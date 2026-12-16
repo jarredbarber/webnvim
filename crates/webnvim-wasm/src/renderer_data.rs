@@ -771,11 +771,11 @@ mod tests {
             6 * PRIMITIVE_STRIDE_FLOATS
         );
         let cw = atlas.cell_width;
-        let prims: Vec<(f32, f32, f32)> = buffers
+        let (prim_chunks, prim_rem) = buffers
             .primitive_instances
-            .chunks_exact(PRIMITIVE_STRIDE_FLOATS)
-            .map(|c| (c[0], c[2], c[8]))
-            .collect();
+            .as_chunks::<PRIMITIVE_STRIDE_FLOATS>();
+        assert!(prim_rem.is_empty());
+        let prims: Vec<(f32, f32, f32)> = prim_chunks.iter().map(|c| (c[0], c[2], c[8])).collect();
         // At col 2 transition: col 0..2 underline & strike flush, then at col 3 transition: col 2..3 underline & strike flush,
         // then at row end: col 4..6 underline & strike flush.
         assert!((prims[0].0 - 0.0).abs() < 1e-4 && (prims[0].1 - 2.0 * cw).abs() < 1e-4);

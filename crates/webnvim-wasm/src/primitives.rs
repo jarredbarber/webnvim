@@ -665,9 +665,9 @@ mod tests {
         let rect_of = |ch: char| -> Vec<[f32; 4]> {
             let mut out = Vec::new();
             emit_box_or_block(ch, 10.0, 20.0, &m, color, &mut out);
-            out.chunks_exact(PRIMITIVE_STRIDE_FLOATS)
-                .map(|c| [c[0], c[1], c[2], c[3]])
-                .collect()
+            let (chunks, rem) = out.as_chunks::<PRIMITIVE_STRIDE_FLOATS>();
+            assert!(rem.is_empty());
+            chunks.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect()
         };
         // cx=15, cy=30, vx_l=14, vx_h=13, hy_l=29, hy_h=28, vx0=12, vx1=17, hy0=27, hy1=32
         // ╔ (U+2554): Right=Double, Down=Double
