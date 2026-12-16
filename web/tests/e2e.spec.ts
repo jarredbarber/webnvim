@@ -1209,12 +1209,13 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
   page,
 }) => {
   const daemon = await startDaemon();
+  let releasePut = (): void => {};
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
 
     let failServerGet = true;
     let putCount = 0;
-    let delayPutMs = 0;
+    let putGate: Promise<void> | null = null;
 
     await page.route('**/api/settings', async (route) => {
       const method = route.request().method();
@@ -1228,8 +1229,8 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
       }
       if (method === 'PUT') {
         putCount += 1;
-        if (delayPutMs > 0) {
-          await new Promise((r) => setTimeout(r, delayPutMs));
+        if (putGate) {
+          await putGate;
         }
       }
       await route.fallback();
@@ -1279,29 +1280,40 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
     await expect(errorBanner).toBeHidden();
     await expect(retryBtn).toBeHidden();
 
-    // Concurrent submit guard: delay PUT and fire duplicate submits while first is in flight
-    delayPutMs = 300;
+    // Concurrent submit guard: hold first PUT in flight while duplicate submits fire
+    putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
     await ttlInput.fill('1200');
     const firstSave = saveBtn.click();
     await expect.poll(() => putCount).toBe(1);
+    await expect(saveBtn).toBeDisabled();
     await page.evaluate(() => {
       const form = document.getElementById('settings-form') as HTMLFormElement | null;
       form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      form?.requestSubmit();
     });
     await ttlInput.press('Enter');
+    expect(putCount).toBe(1);
+
+    putGate = null;
+    releasePut();
     await firstSave;
 
     await expect(statusBanner).toBeVisible();
     await expect(statusBanner).toContainText('Settings saved.');
+    await expect(ttlInput).toHaveValue('1200');
+    await expect(saveBtn).toBeEnabled();
     expect(putCount).toBe(1);
 
     // Subsequent submit after completion works normally
-    delayPutMs = 0;
     await ttlInput.fill('1500');
     await saveBtn.click();
     await expect(statusBanner).toContainText('Settings saved.');
+    await expect(ttlInput).toHaveValue('1500');
     expect(putCount).toBe(2);
   } finally {
+    releasePut();
     await daemon.stop();
   }
 });
