@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, Cursor};
+use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ const DETACH_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 const WS_OUTBOUND_QUEUE_CAP: usize = 256;
 const DEFAULT_CLIENT_RPC_TIMEOUT_SECS: u64 = 2;
 const TIMED_OUT_MSGID_HISTORY_CAP: usize = 256;
+const MAX_MSGPACK_DEPTH: usize = 256;
 
 /// WebSocket Ping/Pong heartbeat configuration.
 #[derive(Debug, Clone, Copy)]
@@ -113,11 +114,97 @@ fn decode_rpc_array(frame: &[u8]) -> Option<Vec<Value>> {
     }
 }
 
+fn read_msgpack_array_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+    let &marker = buf.get(pos)?;
+    let next = pos + 1;
+    match marker {
+        0x90..=0x9f => Some(((marker & 0x0f) as usize, next)),
+        0xdc => {
+            let (len, elem_pos) = read_be_u16(buf, next)?;
+            Some((len as usize, elem_pos))
+        }
+        0xdd => {
+            let (len, elem_pos) = read_be_u32(buf, next)?;
+            Some((len as usize, elem_pos))
+        }
+        _ => None,
+    }
+}
+
+fn read_msgpack_u64(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
+    let &marker = buf.get(pos)?;
+    let next = pos + 1;
+    match marker {
+        0x00..=0x7f => Some((marker as u64, next)),
+        0xcc => Some((*buf.get(next)? as u64, next + 1)),
+        0xcd => {
+            let (v, after) = read_be_u16(buf, next)?;
+            Some((v as u64, after))
+        }
+        0xce => {
+            let (v, after) = read_be_u32(buf, next)?;
+            Some((v as u64, after))
+        }
+        0xcf => {
+            let end = next.checked_add(8)?;
+            let bytes: [u8; 8] = buf.get(next..end)?.try_into().ok()?;
+            Some((u64::from_be_bytes(bytes), end))
+        }
+        _ => None,
+    }
+}
+
+fn read_msgpack_str(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
+    let &marker = buf.get(pos)?;
+    let next = pos + 1;
+    let (len, data_pos) = match marker {
+        0xa0..=0xbf => ((marker & 0x1f) as usize, next),
+        0xd9 => (*buf.get(next)? as usize, next + 1),
+        0xda => {
+            let (len, after) = read_be_u16(buf, next)?;
+            (len as usize, after)
+        }
+        0xdb => {
+            let (len, after) = read_be_u32(buf, next)?;
+            (len as usize, after)
+        }
+        _ => return None,
+    };
+    let end = skip_bytes(buf, data_pos, len)?;
+    let s = std::str::from_utf8(buf.get(data_pos..end)?).ok()?;
+    Some((s, end))
+}
+
+fn should_decode_rpc_frame(frame: &[u8], inspect_images: bool) -> bool {
+    let Some((arr_len, pos)) = read_msgpack_array_len(frame, 0) else {
+        return false;
+    };
+    if arr_len < 3 {
+        return false;
+    }
+    let Some((msg_type, pos)) = read_msgpack_u64(frame, pos) else {
+        return false;
+    };
+    match msg_type {
+        RPC_REQUEST | RPC_RESPONSE => arr_len >= 4,
+        RPC_NOTIFICATION => {
+            if !inspect_images {
+                return false;
+            }
+            matches!(read_msgpack_str(frame, pos), Some((method, _)) if method == NOTIFY_IMAGE)
+        }
+        _ => false,
+    }
+}
+
 fn inspect_rpc_frame(
     frame: &[u8],
     inspect_images: bool,
     inspect_viewport: bool,
 ) -> Option<RpcFrameHeader> {
+    if !should_decode_rpc_frame(frame, inspect_images) {
+        return None;
+    }
     let arr = decode_rpc_array(frame)?;
     if arr.len() < 3 {
         return None;
@@ -248,24 +335,161 @@ pub async fn call_rpc_request(
     .with_context(|| format!("timed out waiting for {method} response"))?
 }
 
+fn skip_bytes(buf: &[u8], pos: usize, len: usize) -> Option<usize> {
+    pos.checked_add(len).filter(|&end| end <= buf.len())
+}
+
+fn read_be_u16(buf: &[u8], pos: usize) -> Option<(u16, usize)> {
+    let end = pos.checked_add(2)?;
+    let bytes: [u8; 2] = buf.get(pos..end)?.try_into().ok()?;
+    Some((u16::from_be_bytes(bytes), end))
+}
+
+fn read_be_u32(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = buf.get(pos..end)?.try_into().ok()?;
+    Some((u32::from_be_bytes(bytes), end))
+}
+
+fn skip_msgpack_sequence(
+    buf: &[u8],
+    mut pos: usize,
+    count: usize,
+    child_depth: usize,
+) -> Result<Option<usize>, String> {
+    for _ in 0..count {
+        match skip_msgpack_value_at(buf, pos, child_depth)? {
+            Some(next_pos) => pos = next_pos,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(pos))
+}
+
+fn skip_msgpack_pairs(
+    buf: &[u8],
+    mut pos: usize,
+    count: usize,
+    child_depth: usize,
+) -> Result<Option<usize>, String> {
+    for _ in 0..count {
+        match skip_msgpack_value_at(buf, pos, child_depth)? {
+            Some(val_pos) => match skip_msgpack_value_at(buf, val_pos, child_depth)? {
+                Some(next_pos) => pos = next_pos,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(pos))
+}
+
+fn skip_msgpack_value_at(
+    buf: &[u8],
+    pos: usize,
+    depth: usize,
+) -> Result<Option<usize>, String> {
+    if depth > MAX_MSGPACK_DEPTH {
+        return Err("msgpack frame exceeded maximum nesting depth".to_string());
+    }
+    let Some(&marker) = buf.get(pos) else {
+        return Ok(None);
+    };
+    let next = pos + 1;
+    match marker {
+        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Ok(Some(next)),
+        0xc1 => Err("invalid msgpack marker 0xc1".to_string()),
+        0xcc | 0xd0 => Ok(skip_bytes(buf, next, 1)),
+        0xcd | 0xd1 | 0xd4 => Ok(skip_bytes(buf, next, 2)),
+        0xd5 => Ok(skip_bytes(buf, next, 3)),
+        0xca | 0xce | 0xd2 => Ok(skip_bytes(buf, next, 4)),
+        0xd6 => Ok(skip_bytes(buf, next, 5)),
+        0xcb | 0xcf | 0xd3 => Ok(skip_bytes(buf, next, 8)),
+        0xd7 => Ok(skip_bytes(buf, next, 9)),
+        0xd8 => Ok(skip_bytes(buf, next, 17)),
+        0xa0..=0xbf => Ok(skip_bytes(buf, next, (marker & 0x1f) as usize)),
+        0xd9 | 0xc4 => {
+            let Some(&len) = buf.get(next) else {
+                return Ok(None);
+            };
+            Ok(skip_bytes(buf, next + 1, len as usize))
+        }
+        0xda | 0xc5 => {
+            let Some((len, data_pos)) = read_be_u16(buf, next) else {
+                return Ok(None);
+            };
+            Ok(skip_bytes(buf, data_pos, len as usize))
+        }
+        0xdb | 0xc6 => {
+            let Some((len, data_pos)) = read_be_u32(buf, next) else {
+                return Ok(None);
+            };
+            Ok(skip_bytes(buf, data_pos, len as usize))
+        }
+        0xc7 => {
+            let Some(&len) = buf.get(next) else {
+                return Ok(None);
+            };
+            Ok((len as usize)
+                .checked_add(1)
+                .and_then(|total| skip_bytes(buf, next + 1, total)))
+        }
+        0xc8 => {
+            let Some((len, data_pos)) = read_be_u16(buf, next) else {
+                return Ok(None);
+            };
+            Ok((len as usize)
+                .checked_add(1)
+                .and_then(|total| skip_bytes(buf, data_pos, total)))
+        }
+        0xc9 => {
+            let Some((len, data_pos)) = read_be_u32(buf, next) else {
+                return Ok(None);
+            };
+            Ok((len as usize)
+                .checked_add(1)
+                .and_then(|total| skip_bytes(buf, data_pos, total)))
+        }
+        0x90..=0x9f => skip_msgpack_sequence(buf, next, (marker & 0x0f) as usize, depth + 1),
+        0xdc => {
+            let Some((count, elem_pos)) = read_be_u16(buf, next) else {
+                return Ok(None);
+            };
+            skip_msgpack_sequence(buf, elem_pos, count as usize, depth + 1)
+        }
+        0xdd => {
+            let Some((count, elem_pos)) = read_be_u32(buf, next) else {
+                return Ok(None);
+            };
+            skip_msgpack_sequence(buf, elem_pos, count as usize, depth + 1)
+        }
+        0x80..=0x8f => skip_msgpack_pairs(buf, next, (marker & 0x0f) as usize, depth + 1),
+        0xde => {
+            let Some((count, elem_pos)) = read_be_u16(buf, next) else {
+                return Ok(None);
+            };
+            skip_msgpack_pairs(buf, elem_pos, count as usize, depth + 1)
+        }
+        0xdf => {
+            let Some((count, elem_pos)) = read_be_u32(buf, next) else {
+                return Ok(None);
+            };
+            skip_msgpack_pairs(buf, elem_pos, count as usize, depth + 1)
+        }
+    }
+}
+
+/// Zero-allocation cursor scanner that returns the byte length of one complete Msgpack value
+/// at the start of `buf`, `Ok(None)` if truncated, or `Err` on `0xc1` or excessive nesting depth.
+pub fn skip_msgpack_value(buf: &[u8]) -> Result<Option<usize>, String> {
+    skip_msgpack_value_at(buf, 0, 0)
+}
+
 /// Attempts to extract one complete Msgpack value slice from `buf`.
 /// Returns `Ok(Some(len))` when a full value is buffered, `Ok(None)` if more bytes are needed,
 /// or `Err` on malformed Msgpack.
 pub fn next_msgpack_frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-    let mut cursor = Cursor::new(buf);
-    match rmpv::decode::read_value_ref(&mut cursor) {
-        Ok(_) => Ok(Some(cursor.position() as usize)),
-        Err(rmpv::decode::Error::InvalidMarkerRead(ref e))
-        | Err(rmpv::decode::Error::InvalidDataRead(ref e))
-            if e.kind() == io::ErrorKind::UnexpectedEof =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(format!("invalid msgpack frame from nvim: {e}")),
-    }
+    skip_msgpack_value(buf)
 }
 
 /// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
@@ -1189,6 +1413,144 @@ mod tests {
                 payload: Value::from("payload"),
             })
         );
+
+        let redraw_notif = encode_redraw_frame(64);
+        assert_eq!(inspect_rpc_frame(&redraw_notif, false, false), None);
+        assert_eq!(inspect_rpc_frame(&redraw_notif, true, true), None);
+        assert!(!should_decode_rpc_frame(&redraw_notif, true));
+        assert!(!should_decode_rpc_frame(&redraw_notif, false));
+        assert!(!should_decode_rpc_frame(&img_notif, false));
+        assert!(should_decode_rpc_frame(&img_notif, true));
+        assert!(should_decode_rpc_frame(&attach, false));
+        assert!(should_decode_rpc_frame(&resp, false));
+
+        let mode_notif = {
+            let v = Value::Array(vec![
+                Value::from(RPC_NOTIFICATION),
+                Value::from("webnvim_mode"),
+                Value::Array(vec![Value::from("n")]),
+            ]);
+            let mut buf = Vec::new();
+            rmpv::encode::write_value(&mut buf, &v).unwrap();
+            buf
+        };
+        assert!(!should_decode_rpc_frame(&mode_notif, true));
+        assert_eq!(inspect_rpc_frame(&mode_notif, true, false), None);
+
+        // Even with non-fixstr/non-fixarray header or trailing invalid marker in params,
+        // the O(1) redraw fast path returns None without touching the payload.
+        let redraw_with_uninspected_payload = [
+            0x93, 0x02, 0xa6, b'r', b'e', b'd', b'r', b'a', b'w', 0xc1,
+        ];
+        assert!(!should_decode_rpc_frame(&redraw_with_uninspected_payload, true));
+        assert_eq!(
+            inspect_rpc_frame(&redraw_with_uninspected_payload, true, true),
+            None
+        );
+    }
+
+    #[test]
+    fn skip_msgpack_value_covers_all_wire_types_truncation_and_errors() {
+        assert_eq!(skip_msgpack_value(&[]), Ok(None));
+
+        let samples: Vec<Vec<u8>> = vec![
+            vec![0x00],                                         // pos fixint 0
+            vec![0x7f],                                         // pos fixint 127
+            vec![0xe0],                                         // neg fixint -32
+            vec![0xff],                                         // neg fixint -1
+            vec![0xc0],                                         // nil
+            vec![0xc2],                                         // false
+            vec![0xc3],                                         // true
+            vec![0xcc, 0xab],                                   // uint8
+            vec![0xcd, 0x12, 0x34],                             // uint16
+            vec![0xce, 0x12, 0x34, 0x56, 0x78],                 // uint32
+            vec![0xcf, 1, 2, 3, 4, 5, 6, 7, 8],                 // uint64
+            vec![0xd0, 0x80],                                   // int8
+            vec![0xd1, 0x80, 0x01],                             // int16
+            vec![0xd2, 0x80, 0x00, 0x00, 0x01],                 // int32
+            vec![0xd3, 0x80, 0, 0, 0, 0, 0, 0, 1],              // int64
+            vec![0xca, 0x3f, 0x80, 0x00, 0x00],                 // float32
+            vec![0xcb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0],           // float64
+            vec![0xa0],                                         // empty fixstr
+            vec![0xa3, b'a', b'b', b'c'],                       // fixstr
+            vec![0xd9, 2, b'h', b'i'],                          // str8
+            vec![0xda, 0, 3, b'x', b'y', b'z'],                 // str16
+            vec![0xdb, 0, 0, 0, 2, b'o', b'k'],                 // str32
+            vec![0xc4, 2, 0xde, 0xad],                          // bin8
+            vec![0xc5, 0, 2, 0xbe, 0xef],                       // bin16
+            vec![0xc6, 0, 0, 0, 2, 0xca, 0xfe],                 // bin32
+            vec![0xd4, 1, 0x42],                                // fixext1
+            vec![0xd5, 2, 1, 2],                                // fixext2
+            vec![0xd6, 3, 1, 2, 3, 4],                          // fixext4
+            vec![0xd7, 4, 1, 2, 3, 4, 5, 6, 7, 8],              // fixext8
+            {
+                let mut v = vec![0xd8, 5];
+                v.extend_from_slice(&[9; 16]);
+                v
+            },                                                  // fixext16
+            vec![0xc7, 3, -1_i8 as u8, 10, 20, 30],             // ext8
+            vec![0xc8, 0, 2, 7, 10, 20],                        // ext16
+            vec![0xc9, 0, 0, 0, 2, 8, 10, 20],                  // ext32
+            vec![0x90],                                         // empty fixarray
+            vec![0x92, 0x01, 0xa1, b'a'],                       // fixarray
+            vec![0xdc, 0, 2, 0xc0, 0xc3],                       // array16
+            vec![0xdd, 0, 0, 0, 2, 0xc2, 0x05],                 // array32
+            vec![0x80],                                         // empty fixmap
+            vec![0x81, 0xa1, b'k', 0x2a],                       // fixmap
+            vec![0xde, 0, 1, 0xa1, b'a', 0x91, 0x01],           // map16
+            vec![0xdf, 0, 0, 0, 1, 0xa1, b'b', 0x81, 0x01, 0x02], // map32
+        ];
+
+        for sample in &samples {
+            // Every strict prefix must return Ok(None)
+            for prefix_len in 0..sample.len() {
+                assert_eq!(
+                    skip_msgpack_value(&sample[..prefix_len]),
+                    Ok(None),
+                    "prefix_len={prefix_len} for {sample:02x?}"
+                );
+                assert_eq!(
+                    next_msgpack_frame_len(&sample[..prefix_len]),
+                    Ok(None)
+                );
+            }
+            // Exact length must return Ok(Some(sample.len()))
+            assert_eq!(
+                skip_msgpack_value(sample),
+                Ok(Some(sample.len())),
+                "exact len for {sample:02x?}"
+            );
+            // Extra trailing byte must still return Ok(Some(sample.len()))
+            let mut with_trailing = sample.clone();
+            with_trailing.push(0xc1);
+            assert_eq!(
+                skip_msgpack_value(&with_trailing),
+                Ok(Some(sample.len())),
+                "with trailing for {sample:02x?}"
+            );
+        }
+
+        // 0xc1 unused marker -> Err (both top-level and nested)
+        assert!(skip_msgpack_value(&[0xc1]).is_err());
+        assert!(skip_msgpack_value(&[0x91, 0xc1]).is_err());
+        assert!(skip_msgpack_value(&[0x81, 0xa1, b'k', 0xc1]).is_err());
+        assert!(next_msgpack_frame_len(&[0xc1]).is_err());
+
+        // Huge declared sizes on truncated buffers immediately return Ok(None)
+        assert_eq!(skip_msgpack_value(&[0xdd, 0xff, 0xff, 0xff, 0xff]), Ok(None));
+        assert_eq!(skip_msgpack_value(&[0xdf, 0xff, 0xff, 0xff, 0xff]), Ok(None));
+        assert_eq!(skip_msgpack_value(&[0xc6, 0xff, 0xff, 0xff, 0xff]), Ok(None));
+        assert_eq!(skip_msgpack_value(&[0xc9, 0xff, 0xff, 0xff, 0xff, 0x01]), Ok(None));
+
+        // Nesting depth boundary: 256 nested arrays + nil succeeds, 257 returns Err
+        let mut depth_256 = vec![0x91; 256];
+        depth_256.push(0xc0);
+        assert_eq!(skip_msgpack_value(&depth_256), Ok(Some(257)));
+
+        let mut depth_257 = vec![0x91; 257];
+        depth_257.push(0xc0);
+        assert!(skip_msgpack_value(&depth_257).is_err());
+        assert!(next_msgpack_frame_len(&depth_257).is_err());
     }
 
     #[tokio::test]

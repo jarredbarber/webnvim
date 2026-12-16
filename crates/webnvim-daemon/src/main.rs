@@ -71,12 +71,24 @@ async fn main() -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
     info!("webnvim-daemon listening on http://{}", local_addr);
 
-    axum::serve(listener, app)
+    axum::serve(with_tcp_nodelay(listener), app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
     sessions.shutdown_all().await;
     Ok(())
+}
+
+fn with_tcp_nodelay(
+    listener: TcpListener,
+) -> axum::serve::TapIo<TcpListener, impl FnMut(&mut tokio::net::TcpStream) + Send + 'static> {
+    use axum::serve::ListenerExt as _;
+
+    listener.tap_io(|tcp_stream| {
+        if let Err(err) = tcp_stream.set_nodelay(true) {
+            tracing::trace!("failed to set TCP_NODELAY on incoming connection: {err:#}");
+        }
+    })
 }
 
 async fn shutdown_signal() {
@@ -117,5 +129,25 @@ mod tests {
         ])
         .expect("parse --config");
         assert_eq!(cli.config, Some(PathBuf::from("/tmp/custom-settings.json")));
+    }
+
+    #[tokio::test]
+    async fn nodelay_listener_enables_tcp_nodelay_on_accepted_streams() {
+        use axum::serve::Listener as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut listener = with_tcp_nodelay(listener);
+
+        let client_task = tokio::spawn(async move {
+            tokio::net::TcpStream::connect(addr).await.unwrap()
+        });
+
+        let (accepted_stream, _peer_addr) = listener.accept().await;
+        assert!(
+            accepted_stream.nodelay().unwrap(),
+            "accepted TCP stream must enable TCP_NODELAY"
+        );
+        let _client = client_task.await.unwrap();
     }
 }

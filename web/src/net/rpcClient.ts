@@ -133,6 +133,14 @@ export class RpcClient {
     });
   }
 
+  sendNotification(method: string, params: unknown[]): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const payload = encode([RPC_NOTIFICATION, method, params]);
+    this.ws.send(payload);
+  }
+
   attachUi(cols: number, rows: number): Promise<unknown> {
     return this.sendRequest('nvim_ui_attach', [
       cols,
@@ -146,10 +154,7 @@ export class RpcClient {
   }
 
   sendInput(keys: string): void {
-    if (!this.isOpen()) return;
-    void this.sendRequest('nvim_input', [keys]).catch(() => {
-      // Errors surface via socket close and automatic reconnect
-    });
+    this.sendNotification('nvim_input', [keys]);
   }
 
   sendResponse(
@@ -176,17 +181,14 @@ export class RpcClient {
     row: number,
     col: number,
   ): void {
-    if (!this.isOpen()) return;
-    void this.sendRequest(NVIM_INPUT_MOUSE, [
+    this.sendNotification(NVIM_INPUT_MOUSE, [
       button,
       action,
       modifier,
       grid,
       row,
       col,
-    ]).catch(() => {
-      // Errors surface via socket close and automatic reconnect
-    });
+    ]);
   }
 
   close(): void {
