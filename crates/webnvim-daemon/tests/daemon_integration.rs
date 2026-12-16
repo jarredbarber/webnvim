@@ -1023,6 +1023,120 @@ async fn auto_injects_lua_runtime_and_webnvim_env_in_clean_and_custom_init_sessi
 }
 
 #[tokio::test]
+async fn reinjects_lua_runtime_when_init_lua_resets_rtp_like_lazy_nvim() {
+    let xdg_dir = TempDir::new().unwrap();
+    let nvim_dir = xdg_dir.path().join("nvim");
+    std::fs::create_dir_all(&nvim_dir).unwrap();
+    std::fs::write(
+        nvim_dir.join("init.lua"),
+        concat!(
+            "vim.g.saw_lua_module_before_reset = (pcall(require, 'webnvim') and 1 or 0)\n",
+            "vim.opt.rtp = { vim.env.VIMRUNTIME }\n",
+            "vim.opt.clipboard = 'unnamedplus'\n",
+        ),
+    )
+    .unwrap();
+
+    let workdir = TempDir::new().unwrap();
+    let target_file = workdir.path().join("lazy_clip.txt");
+    std::fs::write(&target_file, "lazy clipboard line\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: false,
+            xdg_config_home: Some(xdg_dir.path().to_path_buf()),
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(target_file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    assert_eq!(
+        eval_nvim(&mut ws, 1, "g:saw_lua_module_before_reset")
+            .await
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        eval_nvim(&mut ws, 2, "get(g:, 'loaded_webnvim', 0)")
+            .await
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        eval_nvim(&mut ws, 3, "get(get(g:, 'clipboard', {}), 'name', '')")
+            .await
+            .as_str(),
+        Some("webnvim-clipboard")
+    );
+    let found_plugin = eval_nvim(
+        &mut ws,
+        4,
+        "len(nvim_get_runtime_file('plugin/webnvim.lua', v:true))",
+    )
+    .await;
+    assert!(
+        found_plugin.as_u64().unwrap_or(0) >= 1,
+        "expected managed runtime plugin/webnvim.lua on &runtimepath after rtp reset, got {found_plugin:?}"
+    );
+
+    let mut editor = attach_ui_with(&mut ws, 5, 80, 24, false, |ed| {
+        grid_contains_text(ed, "lazy clipboard line")
+    })
+    .await;
+
+    ws.send(Message::Binary(
+        encode_rpc_request(6, NVIM_INPUT, vec![Value::from("\"+yy")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let payload = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, &mut editor);
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_CLIPBOARD_SET) {
+                    return payload;
+                }
+            }
+        }
+        panic!("ws closed before NOTIFY_CLIPBOARD_SET");
+    })
+    .await
+    .expect("timeout waiting for NOTIFY_CLIPBOARD_SET after rtp reset");
+
+    assert_eq!(
+        map_lookup(&payload, "register").and_then(|v| v.as_str()),
+        Some("+")
+    );
+    let lines: Vec<&str> = map_lookup(&payload, "lines")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(lines, vec!["lazy clipboard line", ""]);
+
+    let errmsg = eval_nvim(&mut ws, 7, "v:errmsg").await;
+    assert_eq!(errmsg.as_str(), Some(""));
+    let messages = eval_nvim(&mut ws, 8, "execute('messages')").await;
+    let messages_str = messages.as_str().unwrap_or_default();
+    assert!(
+        !messages_str.contains("clipboard: No provider"),
+        "unexpected clipboard error in messages: {messages_str:?}"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
 async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
     let workdir = TempDir::new().unwrap();
     let target_file = workdir.path().join("clip.txt");

@@ -261,6 +261,8 @@ impl NvimSession {
         };
         cmd.current_dir(&workdir);
 
+        cmd.arg("-c").arg(lua_runtime.post_init_cmd());
+
         if let Some(file) = &config.initial_file {
             cmd.arg("--").arg(file);
         }
