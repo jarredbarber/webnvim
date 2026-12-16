@@ -1008,7 +1008,7 @@ export async function mountEditorView(
 }
 
 export function mountWebNvim(root: HTMLElement): AppRouter {
-  const router = new AppRouter(root, (route, mountRoot, navigate) => {
+  const router = new AppRouter(root, async (route, mountRoot, navigate) => {
     if (route.kind === 'settings') {
       return mountSettingsView(mountRoot);
     }
@@ -1018,6 +1018,10 @@ export function mountWebNvim(root: HTMLElement): AppRouter {
         targetSessionId: route.sessionId,
         navigate,
       });
+    }
+    if (route.kind === 'preview') {
+      const { mountPreviewView } = await import('./PreviewView');
+      return mountPreviewView(mountRoot, route.filePath);
     }
     if (route.kind === 'editor') {
       return mountEditorView(mountRoot, route.sessionId, { navigate });

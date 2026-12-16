@@ -9,17 +9,36 @@ export const SESSIONS_ROUTE = '/api/sessions';
 export const IMAGES_ROUTE = '/api/images';
 export const FILES_ROUTE = '/api/files';
 export const FILES_SEARCH_ROUTE = '/api/files/search';
+export const PREVIEW_PAGE_PREFIX = '/p';
+export const PREVIEW_CONTENT_ROUTE = '/api/preview/content';
+export const PREVIEW_ASSET_ROUTE = '/api/preview/asset';
+export const PREVIEW_EVENTS_ROUTE = '/api/preview/events';
 export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
+export const NOTIFY_PREVIEW = 'webnvim_preview';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
 export const IMAGE_ACTION_PLACE = 'place';
 export const IMAGE_ACTION_UPDATE = 'update';
 export const IMAGE_ACTION_CLEAR = 'clear';
+export const PREVIEW_EVENT_CHANGE = 'change';
+export const PREVIEW_EVENT_SAVE = 'save';
 
 export type ImageAction =
   | typeof IMAGE_ACTION_PLACE
   | typeof IMAGE_ACTION_UPDATE
   | typeof IMAGE_ACTION_CLEAR;
+
+export type PreviewEventKind =
+  | typeof PREVIEW_EVENT_CHANGE
+  | typeof PREVIEW_EVENT_SAVE;
+
+export interface PreviewNotificationPayload {
+  event: PreviewEventKind;
+  path: string;
+  content?: string;
+  bufnr?: number;
+  session_id?: string;
+}
 
 export type ImageAnchor = 'buffer' | 'grid';
 export type ImageFit = 'contain' | 'fill';

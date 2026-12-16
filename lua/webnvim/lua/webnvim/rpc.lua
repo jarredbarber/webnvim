@@ -17,6 +17,12 @@ M.image_actions = {
   clear = "clear",
 }
 
+--- Shared preview event kinds matching `crates/webnvim-protocol`.
+M.preview_events = {
+  change = "change",
+  save = "save",
+}
+
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.
 function M.active_ui_channel()
   local ok, uis = pcall(vim.api.nvim_list_uis)
@@ -37,6 +43,12 @@ end
 function M.notify(method, payload, chan)
   local target_chan = (type(chan) == "number" and chan > 0) and chan or M.active_ui_channel() or 0
   return pcall(vim.rpcnotify, target_chan, method, payload)
+end
+
+--- Broadcasts a fire-and-forget custom RPC notification on channel 0 to all RPC clients
+--- (including daemon-side session listeners when no UI client is attached).
+function M.broadcast(method, payload)
+  return pcall(vim.rpcnotify, 0, method, payload)
 end
 
 --- Issues a synchronous custom RPC request to the active attached UI channel.

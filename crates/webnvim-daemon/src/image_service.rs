@@ -21,7 +21,7 @@ use crate::path_guard::{
 const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 256;
 const IMAGE_CACHE_CONTROL: &str = "private, max-age=60, must-revalidate";
-const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+pub(crate) const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /// Supported inline image formats served by `/api/images`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,7 +197,7 @@ fn map_lookup<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
         .map(|(_, v)| v)
 }
 
-fn map_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn map_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
     map_lookup(val, key)?.as_str()
 }
 

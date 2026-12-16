@@ -16,14 +16,16 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, warn};
 use webnvim_protocol::{
-    CreateSessionRequest, DEFAULT_COLS, DEFAULT_ROWS, NVIM_EXEC_LUA, RPC_REQUEST, RPC_RESPONSE,
-    SessionBufferInfo, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
+    CreateSessionRequest, DEFAULT_COLS, DEFAULT_ROWS, NOTIFY_PREVIEW, NVIM_EXEC_LUA,
+    RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SessionBufferInfo, SessionInfo, SessionMode,
+    UpdateSessionRequest, WEBNVIM_ENV_VAR,
 };
 
 use crate::file_service::normalized_rel_string;
 use crate::image_service::SessionImageRegistry;
 use crate::lua_runtime::LuaRuntime;
 use crate::path_guard::resolve_candidate_within_root;
+use crate::preview_service::PreviewHub;
 use crate::rpc_bridge::next_msgpack_frame_len;
 use crate::settings::SettingsStore;
 
@@ -200,7 +202,16 @@ impl NvimSession {
     /// and waits until its RPC socket accepts connections.
     pub async fn spawn(id: impl Into<String>, config: &NvimSessionConfig) -> Result<Self> {
         let lua_runtime = Arc::new(LuaRuntime::extract()?);
-        Self::spawn_with_metadata(id, "Neovim".to_string(), false, 0, config, lua_runtime).await
+        Self::spawn_with_metadata(
+            id,
+            "Neovim".to_string(),
+            false,
+            0,
+            config,
+            lua_runtime,
+            None,
+        )
+        .await
     }
 
     async fn spawn_with_metadata(
@@ -210,6 +221,7 @@ impl NvimSession {
         created_seq: u64,
         config: &NvimSessionConfig,
         lua_runtime: Arc<LuaRuntime>,
+        preview_listener: Option<(Arc<PreviewHub>, Arc<SettingsStore>)>,
     ) -> Result<Self> {
         let id = id.into();
         let socket_dir = TempDir::new().context("create temp dir for nvim socket")?;
@@ -268,11 +280,10 @@ impl NvimSession {
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let ready_stream = loop {
             if socket_path.exists() {
                 if let Ok(stream) = UnixStream::connect(&socket_path).await {
-                    drop(stream);
-                    break;
+                    break stream;
                 }
             }
             if let Some(status) = child.try_wait().context("poll nvim child")? {
@@ -283,6 +294,12 @@ impl NvimSession {
                 bail!("timed out waiting for nvim RPC socket at {:?}", socket_path);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        if let Some((preview_hub, settings)) = preview_listener {
+            spawn_preview_rpc_listener(id.clone(), ready_stream, preview_hub, settings);
+        } else {
+            drop(ready_stream);
         }
 
         let canonical_initial_workdir = std::fs::canonicalize(&workdir).ok();
@@ -578,6 +595,7 @@ pub struct SessionManager {
     _lua_runtime: Arc<LuaRuntime>,
     base_config: NvimSessionConfig,
     settings: Arc<SettingsStore>,
+    preview_hub: Option<Arc<PreviewHub>>,
     sessions: RwLock<HashMap<String, Arc<NvimSession>>>,
     next_seq: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -589,6 +607,15 @@ impl SessionManager {
         config: &NvimSessionConfig,
         settings: Arc<SettingsStore>,
         reaper: ReaperConfig,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_default_and_preview(config, settings, reaper, None).await
+    }
+
+    pub async fn new_with_default_and_preview(
+        config: &NvimSessionConfig,
+        settings: Arc<SettingsStore>,
+        reaper: ReaperConfig,
+        preview_hub: Option<Arc<PreviewHub>>,
     ) -> Result<Arc<Self>> {
         let lua_runtime = Arc::new(LuaRuntime::extract()?);
         let mut default_cfg = config.clone();
@@ -602,6 +629,9 @@ impl SessionManager {
             default_cfg.initial_file.as_deref(),
             default_cfg.workdir.as_deref(),
         );
+        let listener_deps = preview_hub
+            .as_ref()
+            .map(|hub| (Arc::clone(hub), Arc::clone(&settings)));
         let default_session = NvimSession::spawn_with_metadata(
             DEFAULT_SESSION_ID,
             default_title,
@@ -609,6 +639,7 @@ impl SessionManager {
             0,
             &default_cfg,
             Arc::clone(&lua_runtime),
+            listener_deps,
         )
         .await?;
 
@@ -620,6 +651,7 @@ impl SessionManager {
             _lua_runtime: lua_runtime,
             base_config: config.clone(),
             settings,
+            preview_hub,
             sessions: RwLock::new(map),
             next_seq: AtomicU64::new(1),
             shutdown_tx,
@@ -756,6 +788,10 @@ impl SessionManager {
             initial_file,
         };
 
+        let listener_deps = self
+            .preview_hub
+            .as_ref()
+            .map(|hub| (Arc::clone(hub), Arc::clone(&self.settings)));
         let session = Arc::new(
             NvimSession::spawn_with_metadata(
                 &id,
@@ -764,6 +800,7 @@ impl SessionManager {
                 seq,
                 &spawn_cfg,
                 Arc::clone(&self._lua_runtime),
+                listener_deps,
             )
             .await?,
         );
@@ -951,4 +988,62 @@ fn generate_session_id(seq: u64) -> String {
         .as_nanos() as u64;
     let mixed = nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     format!("s-{seq}-{:06x}", (mixed ^ (mixed >> 24)) & 0xFF_FFFF)
+}
+
+fn spawn_preview_rpc_listener(
+    session_id: String,
+    stream: UnixStream,
+    preview_hub: Arc<PreviewHub>,
+    settings: Arc<SettingsStore>,
+) {
+    tokio::spawn(async move {
+        let (mut unix_read, _unix_write) = stream.into_split();
+        let mut read_buf = BytesMut::with_capacity(8 * 1024);
+        let mut tmp = [0_u8; 4096];
+
+        loop {
+            match unix_read.read(&mut tmp).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    read_buf.put_slice(&tmp[..n]);
+                    loop {
+                        match next_msgpack_frame_len(&read_buf) {
+                            Ok(Some(frame_len)) => {
+                                let frame = read_buf.split_to(frame_len);
+                                let mut cursor = Cursor::new(&frame[..]);
+                                let Ok(Value::Array(arr)) = rmpv::decode::read_value(&mut cursor)
+                                else {
+                                    continue;
+                                };
+                                if arr.len() >= 3
+                                    && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                                    && arr[1].as_str() == Some(NOTIFY_PREVIEW)
+                                {
+                                    if let Some(payload) =
+                                        arr[2].as_array().and_then(|params| params.first())
+                                    {
+                                        let base_dir = settings.get().await.default_base_dir;
+                                        preview_hub.handle_rpc_notification(
+                                            &session_id,
+                                            Path::new(&base_dir),
+                                            payload,
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!(session_id = %session_id, %err, "preview rpc listener framing error");
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    debug!(session_id = %session_id, error = %err, "preview rpc listener closed");
+                    break;
+                }
+            }
+        }
+    });
 }

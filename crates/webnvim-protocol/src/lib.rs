@@ -51,6 +51,19 @@ pub const SESSION_BUFFERS_ROUTE: &str = "/api/sessions/{id}/buffers";
 /// Open file or switch buffer in an existing session REST endpoint (Axum route pattern).
 pub const SESSION_OPEN_ROUTE: &str = "/api/sessions/{id}/open";
 
+/// Preview SPA route prefix and Axum route pattern.
+pub const PREVIEW_PAGE_PREFIX: &str = "/p";
+pub const PREVIEW_PAGE_ROUTE: &str = "/p/{*path}";
+
+/// Preview content REST endpoint.
+pub const PREVIEW_CONTENT_ROUTE: &str = "/api/preview/content";
+
+/// Preview relative asset REST endpoint.
+pub const PREVIEW_ASSET_ROUTE: &str = "/api/preview/asset";
+
+/// Preview live-reload Server-Sent Events endpoint.
+pub const PREVIEW_EVENTS_ROUTE: &str = "/api/preview/events";
+
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;
 pub const RPC_RESPONSE: u64 = 1;
@@ -85,6 +98,31 @@ pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
 pub const IMAGE_ACTION_PLACE: &str = "place";
 pub const IMAGE_ACTION_UPDATE: &str = "update";
 pub const IMAGE_ACTION_CLEAR: &str = "clear";
+
+/// Preview event identifiers for `NOTIFY_PREVIEW` (`webnvim_preview`) notifications.
+pub const PREVIEW_EVENT_CHANGE: &str = "change";
+pub const PREVIEW_EVENT_SAVE: &str = "save";
+
+/// Event kind for `NOTIFY_PREVIEW` (`webnvim_preview`) payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewEventKind {
+    Change,
+    Save,
+}
+
+/// Structured RPC payload emitted by `lua/webnvim/preview.lua` over `NOTIFY_PREVIEW` (`webnvim_preview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewNotificationPayload {
+    pub event: PreviewEventKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bufnr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
 
 /// Action kind for `NOTIFY_IMAGE` (`webnvim_image`) payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,16 +208,33 @@ export const SESSIONS_ROUTE = '{SESSIONS_ROUTE}';\n\
 export const IMAGES_ROUTE = '{IMAGES_ROUTE}';\n\
 export const FILES_ROUTE = '{FILES_ROUTE}';\n\
 export const FILES_SEARCH_ROUTE = '{FILES_SEARCH_ROUTE}';\n\
+export const PREVIEW_PAGE_PREFIX = '{PREVIEW_PAGE_PREFIX}';\n\
+export const PREVIEW_CONTENT_ROUTE = '{PREVIEW_CONTENT_ROUTE}';\n\
+export const PREVIEW_ASSET_ROUTE = '{PREVIEW_ASSET_ROUTE}';\n\
+export const PREVIEW_EVENTS_ROUTE = '{PREVIEW_EVENTS_ROUTE}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
+export const NOTIFY_PREVIEW = '{NOTIFY_PREVIEW}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
 export const IMAGE_ACTION_PLACE = '{IMAGE_ACTION_PLACE}';\n\
 export const IMAGE_ACTION_UPDATE = '{IMAGE_ACTION_UPDATE}';\n\
-export const IMAGE_ACTION_CLEAR = '{IMAGE_ACTION_CLEAR}';\n\n\
+export const IMAGE_ACTION_CLEAR = '{IMAGE_ACTION_CLEAR}';\n\
+export const PREVIEW_EVENT_CHANGE = '{PREVIEW_EVENT_CHANGE}';\n\
+export const PREVIEW_EVENT_SAVE = '{PREVIEW_EVENT_SAVE}';\n\n\
 export type ImageAction =\n  \
   | typeof IMAGE_ACTION_PLACE\n  \
   | typeof IMAGE_ACTION_UPDATE\n  \
   | typeof IMAGE_ACTION_CLEAR;\n\n\
+export type PreviewEventKind =\n  \
+  | typeof PREVIEW_EVENT_CHANGE\n  \
+  | typeof PREVIEW_EVENT_SAVE;\n\n\
+export interface PreviewNotificationPayload {{\n  \
+  event: PreviewEventKind;\n  \
+  path: string;\n  \
+  content?: string;\n  \
+  bufnr?: number;\n  \
+  session_id?: string;\n\
+}}\n\n\
 export type ImageAnchor = 'buffer' | 'grid';\n\
 export type ImageFit = 'contain' | 'fill';\n\n\
 export interface ImageNotificationPayload {{\n  \
@@ -639,6 +694,34 @@ mod tests {
                 lua_path.display()
             );
         }
+
+        let expected_preview_events = [
+            ("change", PREVIEW_EVENT_CHANGE),
+            ("save", PREVIEW_EVENT_SAVE),
+        ];
+        for (key, value) in expected_preview_events {
+            let needle = format!("{key} = \"{value}\"");
+            assert!(
+                lua_src.contains(&needle),
+                "expected `{needle}` in {}",
+                lua_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn preview_notification_payload_roundtrips() {
+        let payload = PreviewNotificationPayload {
+            event: PreviewEventKind::Save,
+            path: "docs/readme.md".to_string(),
+            content: Some("# Hello\n".to_string()),
+            bufnr: Some(3),
+            session_id: Some("default".to_string()),
+        };
+        let json = serde_json::to_string(&payload).expect("serialize preview payload");
+        let parsed: PreviewNotificationPayload =
+            serde_json::from_str(&json).expect("deserialize preview payload");
+        assert_eq!(payload, parsed);
     }
 
     #[test]

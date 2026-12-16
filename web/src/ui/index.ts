@@ -20,6 +20,7 @@ export {
   type FileNavigatorTab,
 } from './FileNavigator';
 export { mountLandingView } from './LandingView';
+export { mountPreviewView } from './PreviewView';
 export { mountSettingsView } from './SettingsView';
 export {
   AppRouter,
