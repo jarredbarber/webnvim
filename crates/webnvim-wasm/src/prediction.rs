@@ -83,6 +83,10 @@ pub struct PredictionEngine {
     overlay: Option<PredictionOverlay>,
     overlay_version: u64,
     suppressed_until_ms: f64,
+    suppressed_from_mode: Option<String>,
+    suppressed_mode_version: u32,
+    suppressed_left_origin_mode: bool,
+    unflushed_dirty: bool,
     last_now_ms: f64,
 }
 
@@ -95,7 +99,11 @@ impl PredictionEngine {
     }
 
     pub fn overlay(&self) -> Option<&PredictionOverlay> {
-        self.overlay.as_ref()
+        if self.unflushed_dirty {
+            None
+        } else {
+            self.overlay.as_ref()
+        }
     }
 
     pub fn overlay_version(&self) -> u64 {
@@ -110,12 +118,41 @@ impl PredictionEngine {
         self.last_now_ms
     }
 
+    /// Returns the remaining milliseconds until the oldest pending op expires,
+    /// or `0.0` when no predictions are pending.
+    pub fn next_expiry_delay_ms(&self, now_ms: f64) -> f64 {
+        let Some(front) = self.ops.front() else {
+            return 0.0;
+        };
+        (front.created_at_ms + EXPIRY_MS - now_ms).max(0.0)
+    }
+
     pub fn effective_cursor(&self, state: &EditorState) -> (u64, usize, usize) {
-        if let Some(ov) = &self.overlay {
+        if let Some(ov) = self.overlay() {
             (ov.grid_id, ov.cursor_row, ov.cursor_col)
         } else {
             (state.cursor_grid, state.cursor_row, state.cursor_col)
         }
+    }
+
+    fn activate_suppression(&mut self, state: &EditorState, now_ms: f64) {
+        self.suppressed_until_ms = now_ms + SUPPRESSION_MS;
+        self.suppressed_from_mode = Some(state.current_mode_name.clone());
+        self.suppressed_mode_version = state.mode_version;
+        self.suppressed_left_origin_mode = false;
+    }
+
+    fn clear_suppression(&mut self) {
+        self.suppressed_until_ms = 0.0;
+        self.suppressed_from_mode = None;
+        self.suppressed_mode_version = 0;
+        self.suppressed_left_origin_mode = false;
+    }
+
+    /// Marks that `EditorState` received an unflushed (`flushed == false`) redraw frame.
+    /// Suspends overlay synthesis until `on_redraw_flush` reconciles the settled frame.
+    pub fn on_unflushed_redraw(&mut self) {
+        self.unflushed_dirty = true;
     }
 
     /// Clears all pending ops and overlay state. Returns `true` if an overlay was active.
@@ -131,7 +168,8 @@ impl PredictionEngine {
 
     /// Resets all prediction and suppression state (e.g. on session re-attach).
     pub fn reset(&mut self) -> bool {
-        self.suppressed_until_ms = 0.0;
+        self.clear_suppression();
+        self.unflushed_dirty = false;
         self.clear()
     }
 
@@ -140,10 +178,10 @@ impl PredictionEngine {
         let prev = self.config;
         self.config = PredictionConfig { enabled, underline };
         if !enabled {
-            self.suppressed_until_ms = 0.0;
+            self.clear_suppression();
             return self.clear();
         }
-        prev.underline != underline && self.overlay.as_ref().is_some_and(|o| o.edited_row.is_some())
+        prev.underline != underline && self.overlay().is_some_and(|o| o.edited_row.is_some())
     }
 
     /// Expires predictions older than `1500.0 ms`. Returns `true` if the overlay cleared.
@@ -166,11 +204,18 @@ impl PredictionEngine {
             return self.clear();
         }
 
+        if self.unflushed_dirty {
+            if parse_predictable_key(&state.current_mode_name, keys).is_none() {
+                self.activate_suppression(state, now_ms);
+            }
+            return self.clear();
+        }
+
         let mut changed = self.expire(now_ms);
 
         let Some(kind) = parse_predictable_key(&state.current_mode_name, keys) else {
             changed |= self.clear();
-            self.suppressed_until_ms = now_ms + SUPPRESSION_MS;
+            self.activate_suppression(state, now_ms);
             return changed;
         };
 
@@ -178,6 +223,7 @@ impl PredictionEngine {
             changed |= self.clear();
             return changed;
         }
+        self.clear_suppression();
 
         // Ensure any existing anchor still matches authoritative state (mode, grid, epoch, topline, dims).
         if let Some(anchor) = &self.anchor {
@@ -209,7 +255,7 @@ impl PredictionEngine {
         if apply_op(state, anchor, &mut next_sim, kind).is_err() {
             // Right-margin wrap/scroll boundary or invalid state: clear and briefly suppress.
             let cleared = self.clear();
-            self.suppressed_until_ms = now_ms + SUPPRESSION_MS;
+            self.activate_suppression(state, now_ms);
             return changed | cleared;
         }
 
@@ -231,11 +277,26 @@ impl PredictionEngine {
     /// Returns `true` if the overlay or cursor changed.
     pub fn on_redraw_flush(&mut self, state: &EditorState, now_ms: f64) -> bool {
         self.last_now_ms = self.last_now_ms.max(now_ms);
+        self.unflushed_dirty = false;
         let has_float = has_visible_float(state);
-        if !has_float
-            && (state.current_mode_name == "insert" || state.current_mode_name == "normal")
-        {
-            self.suppressed_until_ms = 0.0;
+        if self.suppressed_until_ms > 0.0 {
+            if now_ms >= self.suppressed_until_ms {
+                self.clear_suppression();
+            } else {
+                let mode = state.current_mode_name.as_str();
+                if self
+                    .suppressed_from_mode
+                    .as_deref()
+                    .is_some_and(|from| from != mode)
+                {
+                    self.suppressed_left_origin_mode = true;
+                }
+                let mode_transitioned = self.suppressed_left_origin_mode
+                    || state.mode_version != self.suppressed_mode_version;
+                if !has_float && mode_transitioned && (mode == "insert" || mode == "normal") {
+                    self.clear_suppression();
+                }
+            }
         }
 
         if self.ops.is_empty() {
@@ -1316,5 +1377,105 @@ mod tests {
         state.cursor_col = 1;
         assert!(engine2.predict_input(&state, "j", 90.0));
         assert_eq!(engine2.effective_cursor(&state), (1, 1, 0));
+    }
+
+    #[test]
+    fn unrelated_flushes_preserve_active_suppression_until_mode_transition_or_timeout() {
+        let mut engine = PredictionEngine::default();
+        let mut state = make_state(20, 4, "normal");
+        write_row(&mut state, 0, 0, "hello", 0);
+        write_row(&mut state, 1, 0, "world", 0);
+
+        // 1. Operator 'd' in normal mode suppresses 'j' even when unrelated normal-mode flushes arrive.
+        assert!(!engine.predict_input(&state, "d", 100.0));
+        write_row(&mut state, 3, 0, "12:01", 0);
+        assert!(!engine.on_redraw_flush(&state, 150.0));
+        assert!(!engine.predict_input(&state, "j", 160.0));
+        assert_eq!(engine.pending_count(), 0);
+
+        // Transitioning through "operator" and back to "normal" lifts suppression early.
+        state.current_mode_name = "operator".to_string();
+        assert!(!engine.on_redraw_flush(&state, 180.0));
+        assert!(!engine.predict_input(&state, "j", 190.0));
+        state.current_mode_name = "normal".to_string();
+        assert!(!engine.on_redraw_flush(&state, 200.0));
+        assert!(engine.predict_input(&state, "j", 210.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 0));
+
+        // 2. <Esc> in insert mode suppresses even when an in-flight insert flush arrives.
+        let mut ins_engine = PredictionEngine::default();
+        let mut ins_state = make_state(20, 4, "insert");
+        write_row(&mut ins_state, 0, 0, "hi", 0);
+        ins_state.cursor_col = 2;
+
+        assert!(!ins_engine.predict_input(&ins_state, "<Esc>", 300.0));
+        write_row(&mut ins_state, 0, 2, "!", 0);
+        ins_state.cursor_col = 3;
+        assert!(!ins_engine.on_redraw_flush(&ins_state, 320.0));
+        assert!(!ins_engine.predict_input(&ins_state, "j", 330.0));
+
+        // Mode transition "insert" -> "normal" lifts suppression immediately.
+        ins_state.current_mode_name = "normal".to_string();
+        assert!(!ins_engine.on_redraw_flush(&ins_state, 350.0));
+        assert!(ins_engine.predict_input(&ins_state, "j", 360.0));
+        ins_state.cursor_row = 1;
+        assert!(ins_engine.on_redraw_flush(&ins_state, 380.0));
+
+        // 3. Without a mode transition, unrelated flushes keep suppression active until SUPPRESSION_MS.
+        assert!(!ins_engine.predict_input(&ins_state, "d", 400.0));
+        assert!(!ins_engine.on_redraw_flush(&ins_state, 500.0));
+        assert!(!ins_engine.predict_input(&ins_state, "j", 510.0));
+        assert!(!ins_engine.on_redraw_flush(&ins_state, 1000.0));
+        assert!(ins_engine.predict_input(&ins_state, "j", 1010.0));
+    }
+
+    #[test]
+    fn unflushed_redraw_suspends_overlay_and_blocks_stale_prediction_until_flush() {
+        let mut engine = PredictionEngine::default();
+        let mut state = make_state(20, 4, "insert");
+        write_row(&mut state, 0, 0, "hello", 0);
+        state.cursor_col = 5;
+
+        assert!(engine.predict_input(&state, "a", 100.0));
+        assert!(engine.overlay().is_some());
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 6));
+
+        // Simulate an unflushed (flushed == false) batch modifying statusline only.
+        engine.on_unflushed_redraw();
+        write_row(&mut state, 3, 0, "12:00", 0);
+        assert!(engine.overlay().is_none());
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 5));
+
+        // Once the batch flushes, unrelated statusline redraw restores the pending overlay.
+        assert!(!engine.on_redraw_flush(&state, 120.0));
+        assert!(engine.overlay().is_some());
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 6));
+
+        // Now simulate an unflushed grid_resize shrinking cols before flush, and predict_input mid-batch.
+        engine.on_unflushed_redraw();
+        state.resize_grid(1, 3, 2);
+        state.cursor_col = 2;
+        assert!(engine.overlay().is_none());
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 2));
+        // Mid-batch predict_input clears stale ops rather than compositing stale row_snapshot.
+        engine.predict_input(&state, "b", 130.0);
+        assert!(engine.overlay().is_none());
+        assert_eq!(engine.pending_count(), 0);
+    }
+
+    #[test]
+    fn next_expiry_delay_ms_tracks_oldest_pending_op() {
+        let mut engine = PredictionEngine::default();
+        let mut state = make_state(20, 4, "insert");
+        state.cursor_col = 0;
+
+        assert_eq!(engine.next_expiry_delay_ms(100.0), 0.0);
+        assert!(engine.predict_input(&state, "a", 100.0));
+        assert!((engine.next_expiry_delay_ms(100.0) - 1500.0).abs() < 1e-6);
+
+        assert!(engine.predict_input(&state, "b", 600.0));
+        assert!(engine.predict_input(&state, "c", 1100.0));
+        assert!((engine.next_expiry_delay_ms(1100.0) - 500.0).abs() < 1e-6);
+        assert_eq!(engine.next_expiry_delay_ms(1700.0), 0.0);
     }
 }

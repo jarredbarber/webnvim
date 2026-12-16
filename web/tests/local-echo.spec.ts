@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import http from 'node:http';
 import net from 'node:net';
+import { PredictionExpiryScheduler } from '../src/ui/App';
 import {
   openEditor,
   startDaemon,
@@ -516,6 +517,152 @@ test('local echo prediction expiry timer clears stale unconfirmed predictions af
 
     // Delayed server redraw eventually arrives and commits 'seedq'
     await waitForCanvasText(page, 'seedq', { row: 0 });
+  } finally {
+    await proxy.stop();
+    await daemon.stop();
+  }
+});
+
+test('unit: PredictionExpiryScheduler targets oldest pending op and does not reset on continuous typing', () => {
+  let now = 1000;
+  const ops: number[] = [];
+  const scheduled: Array<{ id: number; delayMs: number; deadlineMs: number; fn: () => void; cancelled: boolean }> = [];
+  let nextId = 1;
+  let expiredRenders = 0;
+
+  const scheduler = new PredictionExpiryScheduler({
+    isDisposed: () => false,
+    pendingCount: () => ops.length,
+    nextExpiryMs: (t) => (ops.length === 0 ? 0 : Math.max(0, ops[0] + 1500 - t)),
+    expire: (t) => {
+      if (ops.length > 0 && t - ops[0] > 1500) {
+        ops.length = 0;
+        return true;
+      }
+      return false;
+    },
+    onExpired: () => {
+      expiredRenders += 1;
+    },
+    now: () => now,
+    scheduleTimer: (fn, delayMs) => {
+      const entry = { id: nextId++, delayMs, deadlineMs: now + delayMs, fn, cancelled: false };
+      scheduled.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    },
+    cancelTimer: (handle) => {
+      const entry = handle as unknown as { cancelled: boolean };
+      entry.cancelled = true;
+    },
+  });
+
+  // First key at t=1000 schedules for ~1520ms (deadline 2520)
+  ops.push(1000);
+  scheduler.schedule(1000);
+  expect(scheduled).toHaveLength(1);
+  expect(scheduled[0].delayMs).toBe(1520);
+  expect(scheduler.activeDeadlineMs()).toBe(2520);
+
+  // Subsequent keys at t=1500 and t=2000 must NOT cancel or push back the 2520 deadline
+  now = 1500;
+  ops.push(1500);
+  scheduler.schedule(1500);
+  now = 2000;
+  ops.push(2000);
+  scheduler.schedule(2000);
+  expect(scheduled).toHaveLength(1);
+  expect(scheduled[0].cancelled).toBe(false);
+  expect(scheduler.activeDeadlineMs()).toBe(2520);
+
+  // Firing at t=2520 expires all ops based on oldest op (t=1000)
+  now = 2520;
+  scheduled[0].fn();
+  expect(ops).toHaveLength(0);
+  expect(expiredRenders).toBe(1);
+  expect(scheduler.activeDeadlineMs()).toBeNull();
+
+  // Partial confirm case: oldest op expires/confirms early while newer op (t=3400) remains
+  now = 3000;
+  ops.push(3000, 3400);
+  scheduler.schedule(3000);
+  expect(scheduled).toHaveLength(2);
+  expect(scheduled[1].deadlineMs).toBe(4520);
+
+  // Simulate op at 3000 confirmed by server at t=3600, leaving op at 3400
+  ops.shift();
+  // Timer fires at t=4520: op at 3400 is not expired yet (4520 - 3400 = 1120 <= 1500),
+  // so scheduler schedules ONLY the remaining ~400ms (380 + 20) instead of another full 1550ms!
+  now = 4520;
+  scheduled[1].fn();
+  expect(ops).toEqual([3400]);
+  expect(scheduled).toHaveLength(3);
+  expect(scheduled[2].delayMs).toBe(400);
+  expect(scheduled[2].deadlineMs).toBe(4920);
+});
+
+test('local echo continuous typing expires oldest prediction without resetting timer', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({
+    initialContent: 'seed\n',
+  });
+  // ~2400ms RTT gives plenty of headroom past oldest-op 1520ms expiry even with continuous typing up to t=1000ms
+  const proxy = await startWsDelayProxy(daemon.url, 1200);
+
+  try {
+    await openEditor(page, proxy.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'seed',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
+    await page.locator('#editor-input').focus();
+    await waitForAnimationsSettled(page, { mode: 'normal' });
+    await waitForPredictionsReconciled(page);
+
+    await page.keyboard.press('A');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert', undefined, {
+      timeout: 5000,
+    });
+    await waitForPredictionsReconciled(page);
+
+    const t0 = performance.now();
+    await page.keyboard.type('a', { delay: 0 });
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.getRowText(0).trimEnd() === 'seeda' &&
+        window.__webnvim.pendingPredictionCount() === 1,
+      undefined,
+      { timeout: 150 },
+    );
+
+    await page.waitForTimeout(450);
+    await page.keyboard.type('b', { delay: 0 });
+    await page.waitForTimeout(450);
+    await page.keyboard.type('c', { delay: 0 });
+
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.getRowText(0).trimEnd() === 'seedabc' &&
+        window.__webnvim.pendingPredictionCount() === 3,
+      undefined,
+      { timeout: 150 },
+    );
+
+    // Oldest op ('a' at t0) must expire at ~1520ms from t0 (under 1850ms), NOT t0 + 900 + 1550 = 2450ms!
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.pendingPredictionCount() === 0 &&
+        window.__webnvim.getRowText(0).trimEnd() === 'seed',
+      undefined,
+      { timeout: 1850 - Math.min(1200, Math.round(performance.now() - t0)) },
+    );
+    const expiredAtMs = performance.now() - t0;
+    expect(expiredAtMs).toBeLessThan(1900);
+
+    // Delayed server redraw eventually arrives and commits 'seedabc'
+    await waitForCanvasText(page, 'seedabc', { row: 0 });
   } finally {
     await proxy.stop();
     await daemon.stop();
