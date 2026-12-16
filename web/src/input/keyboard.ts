@@ -47,6 +47,7 @@ export class KeyboardLockController {
   private readonly keyCodes: string[];
   private disposed = false;
   private lockActive = false;
+  private lockGeneration = 0;
   private standaloneQuery: MediaQueryList | null = null;
   private fullscreenQuery: MediaQueryList | null = null;
 
@@ -68,17 +69,22 @@ export class KeyboardLockController {
     this.sync();
   }
 
+  private shouldLock(): boolean {
+    const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    return isStandaloneOrFullscreenDisplay() && isVisible;
+  }
+
   private sync = (): void => {
     if (this.disposed) {
       return;
     }
     const kbd = getNavigatorKeyboard();
     if (!kbd) {
+      this.lockGeneration += 1;
       this.lockActive = false;
       return;
     }
-    const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
-    if (isStandaloneOrFullscreenDisplay() && isVisible) {
+    if (this.shouldLock()) {
       this.acquireLock(kbd);
     } else {
       this.releaseLock(kbd);
@@ -89,33 +95,51 @@ export class KeyboardLockController {
     if (typeof kbd.lock !== 'function') {
       return;
     }
-    this.lockActive = true;
+    const gen = ++this.lockGeneration;
     try {
       const promise = kbd.lock([...this.keyCodes]);
       void Promise.resolve(promise)
         .then(() => {
-          if (this.disposed || !isStandaloneOrFullscreenDisplay()) {
-            this.releaseLock(kbd);
+          const isVisible =
+            typeof document === 'undefined' || document.visibilityState !== 'hidden';
+          if (!this.disposed && this.lockGeneration === gen && this.shouldLock() && isVisible) {
+            this.lockActive = true;
+            return;
+          }
+          if (this.lockGeneration === gen) {
+            this.lockActive = false;
+          }
+          if (this.disposed || !this.shouldLock() || !isVisible) {
+            this.unlockSafely(kbd);
           }
         })
         .catch(() => {
-          this.lockActive = false;
+          if (this.lockGeneration === gen) {
+            this.lockActive = false;
+          }
         });
     } catch {
-      this.lockActive = false;
+      if (this.lockGeneration === gen) {
+        this.lockActive = false;
+      }
     }
   }
 
-  private releaseLock(kbd: KeyboardLockApi | null = getNavigatorKeyboard()): void {
-    if (!this.lockActive) {
-      return;
-    }
-    this.lockActive = false;
+  private unlockSafely(kbd: KeyboardLockApi | null): void {
     try {
       kbd?.unlock?.();
     } catch {
       // Ignore unlock errors on unsupported or transitioning environments
     }
+  }
+
+  private releaseLock(kbd: KeyboardLockApi | null = getNavigatorKeyboard()): void {
+    this.lockGeneration += 1;
+    if (!this.lockActive) {
+      return;
+    }
+    this.lockActive = false;
+    this.unlockSafely(kbd);
   }
 
   dispose(): void {

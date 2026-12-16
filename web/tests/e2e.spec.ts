@@ -6,6 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { encodeKeyboardEvent } from '../src/input/keyEncode';
+import { KeyboardLockController } from '../src/input/keyboard';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
@@ -2623,5 +2624,139 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
     );
   } finally {
     await daemon.stop();
+  }
+});
+
+test('KeyboardLockController unlocks when dispose() or visibilitychange(hidden) occurs while lock() is pending', async () => {
+  const docListeners = new Map<string, Array<() => void>>();
+  const winListeners = new Map<string, Array<() => void>>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const createDeferred = (): {
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  } => {
+    let resolve!: () => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  let lockCalls = 0;
+  let unlockCalls = 0;
+  const pending: Array<ReturnType<typeof createDeferred>> = [];
+
+  (globalThis as { document: unknown }).document = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    fullscreenElement: null,
+    addEventListener: (type: string, cb: () => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(cb);
+      docListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      docListeners.set(
+        type,
+        (docListeners.get(type) ?? []).filter((fn) => fn !== cb),
+      );
+    },
+  };
+  (globalThis as { window: unknown }).window = {
+    matchMedia: (query: string) => ({
+      matches: query === '(display-mode: standalone)',
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+    addEventListener: (type: string, cb: () => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(cb);
+      winListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      winListeners.set(
+        type,
+        (winListeners.get(type) ?? []).filter((fn) => fn !== cb),
+      );
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      keyboard: {
+        lock: () => {
+          lockCalls += 1;
+          const d = createDeferred();
+          pending.push(d);
+          return d.promise;
+        },
+        unlock: () => {
+          unlockCalls += 1;
+        },
+      },
+    },
+  });
+
+  try {
+    // 1. dispose() while lock() promise is still pending
+    visibilityState = 'visible';
+    const ctrl1 = new KeyboardLockController();
+    expect(lockCalls).toBe(1);
+    expect(unlockCalls).toBe(0);
+    ctrl1.dispose();
+    expect(unlockCalls).toBe(0);
+    pending[0].resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(unlockCalls).toBe(1);
+
+    // 2. visibilitychange -> 'hidden' while lock() promise is still pending
+    lockCalls = 0;
+    unlockCalls = 0;
+    pending.length = 0;
+    visibilityState = 'visible';
+    const ctrl2 = new KeyboardLockController();
+    expect(lockCalls).toBe(1);
+    expect(unlockCalls).toBe(0);
+    visibilityState = 'hidden';
+    for (const cb of docListeners.get('visibilitychange') ?? []) cb();
+    expect(unlockCalls).toBe(0);
+    pending[0].resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(unlockCalls).toBe(1);
+    ctrl2.dispose();
+
+    // 3. Stale lock() rejection does not clear lockActive of a newer lock() generation
+    lockCalls = 0;
+    unlockCalls = 0;
+    pending.length = 0;
+    visibilityState = 'visible';
+    const ctrl3 = new KeyboardLockController();
+    expect(lockCalls).toBe(1);
+    for (const cb of winListeners.get('focus') ?? []) cb();
+    expect(lockCalls).toBe(2);
+    pending[1].resolve();
+    pending[0].reject(new Error('stale failure'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(unlockCalls).toBe(0);
+    ctrl3.dispose();
+    expect(unlockCalls).toBe(1);
+  } finally {
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
+    if (origNavDesc) {
+      Object.defineProperty(globalThis, 'navigator', origNavDesc);
+    } else {
+      delete (globalThis as { navigator?: unknown }).navigator;
+    }
   }
 });
