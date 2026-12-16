@@ -233,6 +233,7 @@ export class KeyboardController {
   private readonly inputElement: HTMLTextAreaElement | null;
   private readonly onInput: (keys: string) => void;
   private readonly keyboardLock: KeyboardLockController | null;
+  private disposed = false;
 
   private isComposing = false;
   private stickyCtrl = false;
@@ -272,6 +273,9 @@ export class KeyboardController {
   }
 
   focus(): void {
+    if (this.disposed) {
+      return;
+    }
     if (this.inputElement) {
       this.inputElement.focus({ preventScroll: true });
       return;
@@ -436,6 +440,9 @@ export class KeyboardController {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
+    if (this.disposed) {
+      return;
+    }
     if (isInteractiveControlOutsideCanvas(event.target, this.inputElement ?? undefined)) {
       return;
     }
@@ -462,17 +469,26 @@ export class KeyboardController {
   };
 
   private handleKeyUp = (): void => {
+    if (this.disposed) {
+      return;
+    }
     this.clearKeydownSuppression();
     this.handledInCurrentInputTurn = false;
   };
 
   private handleCompositionStart = (): void => {
+    if (this.disposed) {
+      return;
+    }
     this.isComposing = true;
     this.clearCompositionSuppression();
     this.clearKeydownSuppression();
   };
 
   private handleCompositionEnd = (event: CompositionEvent): void => {
+    if (this.disposed) {
+      return;
+    }
     this.isComposing = false;
     const data = event.data ?? '';
     this.clearInputValue();
@@ -484,6 +500,9 @@ export class KeyboardController {
   };
 
   private handleBeforeInput = (event: InputEvent): void => {
+    if (this.disposed) {
+      return;
+    }
     if (event.target !== this.inputElement) {
       return;
     }
@@ -577,7 +596,7 @@ export class KeyboardController {
   };
 
   private handleInput = (): void => {
-    if (this.isComposing || !this.inputElement) {
+    if (this.disposed || this.isComposing || !this.inputElement) {
       return;
     }
     const leftover = this.inputElement.value;
@@ -592,6 +611,10 @@ export class KeyboardController {
   };
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.target.removeEventListener('keydown', this.handleKeyDown as EventListener);
     this.target.removeEventListener('keyup', this.handleKeyUp as EventListener);
     if (this.inputElement) {

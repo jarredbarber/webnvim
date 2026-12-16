@@ -174,8 +174,6 @@ export async function mountEditorView(
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'Neovim editor canvas');
 
-  const editorInput = createEditorInputElement();
-
   const navBar = document.createElement('nav');
   navBar.className = 'editor-nav';
   navBar.setAttribute('aria-label', 'Editor navigation');
@@ -222,8 +220,38 @@ export async function mountEditorView(
   sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
   sessionErrorBox.append(sessionErrorCard);
 
-  shell.append(canvas, editorInput, navBar, sessionErrorBox);
+  shell.append(canvas, navBar, sessionErrorBox);
   root.replaceChildren(shell);
+
+  const presentMissingSessionOverlay = (): void => {
+    canvas.blur();
+    canvas.tabIndex = -1;
+    canvas.inert = true;
+    navBar.inert = true;
+    sessionErrorBox.hidden = false;
+    sessionErrorHomeLink.focus();
+  };
+
+  const initialSessions = await listSessions().catch(() => null);
+  if (disposed || !shell.isConnected) {
+    return { dispose: () => {} };
+  }
+
+  // Check session existence up front so missing/reaped sessions render an immediate error
+  // without allocating WASM, WebGL2, WebSocket, ResizeObserver, #editor-input, AccessoryBar, or input controllers.
+  const sessionExists =
+    initialSessions === null || initialSessions.some((s) => s.id === sessionId);
+  if (!sessionExists) {
+    presentMissingSessionOverlay();
+    return {
+      dispose: () => {
+        disposed = true;
+      },
+    };
+  }
+
+  const editorInput = createEditorInputElement();
+  navBar.before(editorInput);
 
   let activeSettings = getDeviceSettings();
   let activeFontSize = activeSettings.fontSize;
@@ -232,10 +260,7 @@ export async function mountEditorView(
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
   });
 
-  const [wasmExports, initialSessions] = await Promise.all([
-    initWasm(),
-    listSessions().catch(() => null),
-  ]);
+  const wasmExports = await initWasm();
   if (disposed || !shell.isConnected) {
     return { dispose: () => {} };
   }
@@ -301,30 +326,52 @@ export async function mountEditorView(
   lastCols = dims.cols;
   lastRows = dims.rows;
 
+  let missingSessionShown = false;
+  let verifyingSession = false;
+
   const showMissingSessionError = (): void => {
-    if (disposed) return;
+    if (disposed || missingSessionShown) return;
+    missingSessionShown = true;
     connected = false;
-    sessionErrorBox.hidden = false;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    rpc.close();
+    resizeObserver.disconnect();
+    modeListeners.clear();
+    accessoryBar.dispose();
+    mouse.dispose();
+    keyboard.dispose();
+    imageManager.dispose();
+    editorInput.blur();
+    editorInput.tabIndex = -1;
+    editorInput.inert = true;
+    presentMissingSessionOverlay();
   };
 
   const verifySessionExistsOrShowError = (): void => {
+    if (disposed || missingSessionShown || verifyingSession) return;
+    verifyingSession = true;
     void listSessions()
       .then((sessions) => {
-        if (disposed) return;
+        if (disposed || missingSessionShown) return;
         if (!sessions.some((s) => s.id === sessionId)) {
-          rpc.close();
           showMissingSessionError();
         }
       })
       .catch(() => {
         // Transient network outage; let RpcClient auto-reconnect silently.
+      })
+      .finally(() => {
+        verifyingSession = false;
       });
   };
 
   const rpc = new RpcClient({
     url: sessionWsUrl(sessionId),
     onOpen: () => {
-      if (disposed) return;
+      if (disposed || missingSessionShown) return;
       sessionErrorBox.hidden = true;
       const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
@@ -442,16 +489,6 @@ export async function mountEditorView(
     },
   });
 
-  // Check session existence up front so missing/reaped sessions render an immediate error.
-  const sessionExists =
-    initialSessions === null || initialSessions.some((s) => s.id === sessionId);
-
-  if (!sessionExists) {
-    showMissingSessionError();
-  } else {
-    rpc.connect();
-  }
-
   const keyboard = new KeyboardController({
     target: window,
     inputElement: editorInput,
@@ -508,8 +545,6 @@ export async function mountEditorView(
       rpc.sendMouseInput(button, action, modifier, grid, row, col);
     },
   });
-
-  keyboard.focus();
 
   const resizeObserver = new ResizeObserver(() => {
     applyCanvasMetrics(true);
@@ -626,6 +661,8 @@ export async function mountEditorView(
     isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
   };
 
+  keyboard.focus();
+  rpc.connect();
   scheduleRender();
 
   return { dispose };
