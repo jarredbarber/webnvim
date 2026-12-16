@@ -233,22 +233,6 @@ impl WebNvimCore {
         self.state.composited_row_text(row as usize)
     }
 
-    pub fn grid_exists(&self, grid_id: u32) -> bool {
-        self.state.grid(grid_id as u64).is_some()
-    }
-
-    pub fn grid_cols(&self, grid_id: u32) -> u32 {
-        self.state
-            .grid(grid_id as u64)
-            .map_or(0, |g| g.cols as u32)
-    }
-
-    pub fn grid_rows(&self, grid_id: u32) -> u32 {
-        self.state
-            .grid(grid_id as u64)
-            .map_or(0, |g| g.rows as u32)
-    }
-
     pub fn grid_row_text(&self, grid_id: u32, row: u32) -> String {
         self.state
             .grid(grid_id as u64)
@@ -257,10 +241,6 @@ impl WebNvimCore {
 
     pub fn layer_count(&self) -> u32 {
         self.buffers.layers.len() as u32
-    }
-
-    pub fn has_unplaced_grids(&self) -> bool {
-        self.state.has_unplaced_grids()
     }
 
     pub fn needs_multigrid_resync(&self) -> bool {
@@ -349,18 +329,6 @@ impl WebNvimCore {
 
     pub fn layer_viewport_topline(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.viewport_topline as u32)
-    }
-
-    pub fn layer_viewport_botline(&self, idx: u32) -> u32 {
-        self.layer(idx).map_or(0, |l| l.viewport_botline as u32)
-    }
-
-    pub fn layer_viewport_line_count(&self, idx: u32) -> u32 {
-        self.layer(idx).map_or(0, |l| l.viewport_line_count as u32)
-    }
-
-    pub fn layer_viewport_scroll_delta(&self, idx: u32) -> i32 {
-        self.layer(idx).map_or(0, |l| l.viewport_scroll_delta as i32)
     }
 
     pub fn layer_margin_top(&self, idx: u32) -> u32 {
@@ -1428,7 +1396,7 @@ mod tests {
         ]);
         assert!(core.process_rpc_frame(&hide_frame));
         assert_eq!(core.layer_count(), 3);
-        assert!(core.grid_exists(5));
+        assert!(core.state.grid(5).is_some());
         assert!(core.grid_row_text(5, 0).starts_with("SAVED_FLOAT"));
 
         // Re-show float 5 via win_float_pos, then close and destroy
@@ -1458,7 +1426,7 @@ mod tests {
         ]);
         assert!(core.process_rpc_frame(&close_destroy));
         assert_eq!(core.layer_count(), 3);
-        assert!(!core.grid_exists(5));
+        assert!(core.state.grid(5).is_none());
 
         // prepare_reattach preserves multi-grid layers until next redraw arrives, then clears stale subgrids
         core.prepare_reattach();
@@ -1472,9 +1440,9 @@ mod tests {
         ]);
         assert!(core.process_rpc_frame(&reattach));
         assert_eq!(core.layer_count(), 1);
-        assert!(!core.grid_exists(2));
-        assert!(!core.grid_exists(3));
-        assert!(!core.has_unplaced_grids());
+        assert!(core.state.grid(2).is_none());
+        assert!(core.state.grid(3).is_none());
+        assert!(!core.state.has_unplaced_grids());
 
         // If reattach receives grid_resize for a subgrid without win_pos, flag unplaced grids
         let reattach_missing_win_pos = encode_redraw(vec![
@@ -1486,7 +1454,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&reattach_missing_win_pos));
-        assert!(core.has_unplaced_grids());
+        assert!(core.state.has_unplaced_grids());
 
         // Once win_pos arrives, unplaced flag clears
         let got_win_pos = encode_redraw(vec![
@@ -1504,7 +1472,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&got_win_pos));
-        assert!(!core.has_unplaced_grids());
+        assert!(!core.state.has_unplaced_grids());
         // Still awaiting grid_line until initial cells arrive for grid 4
         assert!(core.needs_multigrid_resync());
         let got_lines = encode_redraw(vec![
@@ -1616,9 +1584,10 @@ mod tests {
         assert!((core.layer_origin_y(1) - 0.0).abs() < 0.01);
         assert!(core.layer_has_viewport(1));
         assert_eq!(core.layer_viewport_topline(1), 12);
-        assert_eq!(core.layer_viewport_botline(1), 34);
-        assert_eq!(core.layer_viewport_line_count(1), 150);
-        assert_eq!(core.layer_viewport_scroll_delta(1), 4);
+        let vp = core.state.viewports.get(&2).expect("viewport stored for grid 2");
+        assert_eq!(vp.botline, 34);
+        assert_eq!(vp.line_count, 150);
+        assert_eq!(vp.scroll_delta, 4);
 
         // Layer 2 is float grid 5 at (3, 10 + 4 = 14) with 1-cell border margins
         assert_eq!(core.layer_grid_id(2), 5);

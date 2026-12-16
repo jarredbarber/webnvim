@@ -60,12 +60,18 @@ pub struct GlyphAtlas {
     row_height: u32,
     entries: HashMap<GlyphKey, GlyphEntry>,
     scale_context: ScaleContext,
+    primary_font: FontRef<'static>,
+    nerd_font: FontRef<'static>,
     primary_face: rustybuzz::Face<'static>,
     nerd_face: rustybuzz::Face<'static>,
 }
 
 impl GlyphAtlas {
     pub fn new(font_size_css: f32, line_height: f32, dpr: f32) -> Self {
+        let primary_font = FontRef::from_index(PRIMARY_FONT_BYTES, 0)
+            .expect("embedded JetBrainsMono TTF is valid for swash");
+        let nerd_font = FontRef::from_index(NERD_FONT_BYTES, 0)
+            .expect("embedded SymbolsNerdFontMono TTF is valid for swash");
         let primary_face = rustybuzz::Face::from_slice(PRIMARY_FONT_BYTES, 0)
             .expect("embedded JetBrainsMono TTF is valid for rustybuzz");
         let nerd_face = rustybuzz::Face::from_slice(NERD_FONT_BYTES, 0)
@@ -88,6 +94,8 @@ impl GlyphAtlas {
             row_height: 0,
             entries: HashMap::new(),
             scale_context: ScaleContext::new(),
+            primary_font,
+            nerd_font,
             primary_face,
             nerd_face,
         };
@@ -96,17 +104,11 @@ impl GlyphAtlas {
     }
 
     #[inline]
-    pub fn font_bytes(font_id: u8) -> &'static [u8] {
-        match font_id {
-            FONT_NERD_SYMBOLS => NERD_FONT_BYTES,
-            _ => PRIMARY_FONT_BYTES,
-        }
-    }
-
-    #[inline]
     pub fn font_ref(&self, font_id: u8) -> FontRef<'static> {
-        FontRef::from_index(Self::font_bytes(font_id), 0)
-            .expect("embedded TTF font is valid for swash")
+        match font_id {
+            FONT_NERD_SYMBOLS => self.nerd_font,
+            _ => self.primary_font,
+        }
     }
 
     #[inline]
@@ -140,6 +142,7 @@ impl GlyphAtlas {
     }
 
     /// Maps a single character to `(font_id, glyph_id)` using the bundled fallback chain.
+    #[cfg(test)]
     pub fn resolve_char_glyph(&self, ch: char) -> (u8, u16) {
         let primary_gid = self.font_ref(FONT_PRIMARY).charmap().map(ch);
         if primary_gid != 0 {
@@ -153,6 +156,7 @@ impl GlyphAtlas {
     }
 
     /// Returns the unligatured glyph ID for a single character in its resolved font.
+    #[cfg(test)]
     pub fn shape_char_glyph_id(&self, ch: char) -> u16 {
         self.resolve_char_glyph(ch).1
     }
@@ -219,6 +223,7 @@ impl GlyphAtlas {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub fn get_or_rasterize(&mut self, ch: char) -> GlyphEntry {
         if ch == ' ' || ch == '\0' {
             return GlyphEntry::default();
@@ -368,5 +373,21 @@ mod tests {
         atlas_1x.set_metrics(14.0, 1.25, 0.5);
         assert_eq!(atlas_1x.cell_width, atlas_half.cell_width);
         assert_eq!(atlas_1x.cell_height, atlas_half.cell_height);
+    }
+
+    #[test]
+    fn cached_font_refs_resolve_primary_and_nerd_glyphs_consistently() {
+        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        assert_eq!(atlas.resolve_font("   "), FONT_PRIMARY);
+        assert_eq!(atlas.resolve_font("A"), FONT_PRIMARY);
+        assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
+        assert_ne!(
+            atlas.font_ref(FONT_PRIMARY).charmap().map('A'),
+            0
+        );
+        assert_ne!(
+            atlas.font_ref(FONT_NERD_SYMBOLS).charmap().map('\u{f121}'),
+            0
+        );
     }
 }
