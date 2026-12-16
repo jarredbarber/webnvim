@@ -4,6 +4,8 @@ import {
   clientCoordsToCanvasPx,
   encodeMouseModifiers,
   mapPointerButton,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
 } from './mouseEncode';
 
 export interface GridHitCoords {
@@ -93,11 +95,7 @@ export class MouseController {
     if (!button) return;
     e.preventDefault();
 
-    try {
-      this.canvas.setPointerCapture?.(e.pointerId);
-    } catch {
-      // Synthetic events in tests may not have an active browser pointerId
-    }
+    trySetPointerCapture(this.canvas, e.pointerId);
 
     const { xPx, yPx } = this.eventToCanvasPx(e);
     const hit = this.hitTest(xPx, yPx);
@@ -154,13 +152,7 @@ export class MouseController {
     this.activeGrid = 1;
     this.lastSent = null;
 
-    try {
-      if (this.canvas.hasPointerCapture?.(e.pointerId)) {
-        this.canvas.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Ignore synthetic pointerId cleanup
-    }
+    tryReleasePointerCapture(this.canvas, e.pointerId);
 
     const { xPx, yPx } = this.eventToCanvasPx(e);
     const hit = this.hitTestGrid(gridId, xPx, yPx);

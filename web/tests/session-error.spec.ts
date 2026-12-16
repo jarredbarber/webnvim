@@ -193,6 +193,13 @@ test('deleting a live session mid-session halts reconnects, disables input, blur
     await expect(page.locator('#editor-input')).toBeFocused();
     await expect(page.locator('#editor-accessory-bar')).toHaveCount(1);
 
+    // Open and close the drawer once so fileNavigator and sheetControls are allocated prior to expiry.
+    await page.locator('#editor-files-drawer-btn').click();
+    await expect(page.locator('#editor-file-drawer')).toBeVisible();
+    await page.locator('#editor-file-drawer-close').click();
+    await expect(page.locator('#editor-file-drawer')).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+
     // Register a late window keydown observer; active KeyboardController would stopPropagation before this runs.
     await page.evaluate(() => {
       window.__lateKeyEvents = [];
@@ -215,6 +222,7 @@ test('deleting a live session mid-session halts reconnects, disables input, blur
     await expect(page.locator('#editor-input')).not.toBeFocused();
     await expect(page.locator('#editor-accessory-bar')).toHaveCount(0);
     await expect(page.locator('#session-error-home-link')).toBeFocused();
+    expect(await page.evaluate(() => window.__webnvim)).toBeUndefined();
     expect(await page.evaluate(() => window.__webnvim?.isConnected() ?? false)).toBe(false);
 
     // Wait past initial reconnect backoff and fire online event to confirm reconnects stay halted.

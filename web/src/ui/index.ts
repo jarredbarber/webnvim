@@ -1,8 +1,5 @@
 export {
   AccessoryBar,
-  DEFAULT_ACCESSORY_BAR_HEIGHT_PX,
-  DEFAULT_SOFT_KEYBOARD_THRESHOLD_PX,
-  classifyNeovimMode,
   type AccessoryBarOptions,
   type AccessoryModeGroup,
 } from './AccessoryBar';
@@ -33,12 +30,7 @@ export {
 } from './TouchContextMenu';
 export {
   DeviceModeController,
-  PHONE_LANDSCAPE_MAX_HEIGHT_PX,
-  PHONE_MAX_WIDTH_PX,
-  TABLET_MAX_WIDTH_PX,
   classifyDeviceMode,
-  computeDeviceLayoutState,
-  readDeviceViewportMetrics,
   type DeviceLayoutState,
   type DeviceMode,
   type DeviceViewportMetrics,

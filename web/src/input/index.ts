@@ -8,9 +8,7 @@ export {
 export {
   KeyboardController,
   KeyboardLockController,
-  LOCKED_SHORTCUT_KEY_CODES,
   createEditorInputElement,
-  isStandaloneOrFullscreenDisplay,
   type KeyboardControllerOptions,
   type KeyboardLockApi,
 } from './keyboard';

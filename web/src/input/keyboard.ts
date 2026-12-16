@@ -105,16 +105,14 @@ export class KeyboardLockController {
       const promise = kbd.lock([...this.keyCodes]);
       void Promise.resolve(promise)
         .then(() => {
-          const isVisible =
-            typeof document === 'undefined' || document.visibilityState !== 'hidden';
-          if (!this.disposed && this.lockGeneration === gen && this.shouldLock() && isVisible) {
+          if (!this.disposed && this.lockGeneration === gen && this.shouldLock()) {
             this.lockActive = true;
             return;
           }
           if (this.lockGeneration === gen) {
             this.lockActive = false;
           }
-          if (this.disposed || !this.shouldLock() || !isVisible) {
+          if (this.disposed || !this.shouldLock()) {
             this.unlockSafely(kbd);
           }
         })
@@ -190,6 +188,13 @@ export interface KeyboardControllerOptions {
   keyboardLock?: boolean;
   isPaused?: () => boolean;
 }
+
+const BEFORE_INPUT_SPECIAL_KEYS: ReadonlyMap<string, 'Enter' | 'Backspace' | 'Delete'> = new Map([
+  ['insertLineBreak', 'Enter'],
+  ['insertParagraph', 'Enter'],
+  ['deleteContentBackward', 'Backspace'],
+  ['deleteContentForward', 'Delete'],
+]);
 
 const INTERACTIVE_CONTROL_SELECTOR =
   'a, button, input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="button"]';
@@ -290,17 +295,6 @@ export class KeyboardController {
 
   getStickyModifiers(): StickyModifiers {
     return { ctrl: this.stickyCtrl, alt: this.stickyAlt };
-  }
-
-  setStickyModifier(mod: 'ctrl' | 'alt', active: boolean): void {
-    const changed = mod === 'ctrl' ? this.stickyCtrl !== active : this.stickyAlt !== active;
-    if (!changed) return;
-    if (mod === 'ctrl') {
-      this.stickyCtrl = active;
-    } else {
-      this.stickyAlt = active;
-    }
-    this.emitStickyModifiers();
   }
 
   toggleStickyModifier(mod: 'ctrl' | 'alt'): StickyModifiers {
@@ -526,6 +520,23 @@ export class KeyboardController {
     }
   };
 
+  private consumeBeforeInputEvent(event: InputEvent): void {
+    event.preventDefault();
+    this.clearInputValue();
+    this.markHandledInCurrentTurn();
+  }
+
+  private handleBeforeInputSpecialKey(
+    event: InputEvent,
+    key: 'Enter' | 'Backspace' | 'Delete',
+  ): void {
+    const suppressed = this.matchesKeydownSuppression(event);
+    this.consumeBeforeInputEvent(event);
+    if (!suppressed) {
+      this.dispatchSpecialKey(key);
+    }
+  }
+
   private handleBeforeInput = (event: InputEvent): void => {
     if (this.disposed) {
       return;
@@ -553,74 +564,30 @@ export class KeyboardController {
         this.compositionSuppression.value === data
       ) {
         this.clearCompositionSuppression();
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
+        this.consumeBeforeInputEvent(event);
         return;
       }
       if (this.matchesKeydownSuppression(event)) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
+        this.consumeBeforeInputEvent(event);
         return;
       }
       if (data.length > 0) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
+        this.consumeBeforeInputEvent(event);
         this.dispatchText(data);
       }
       return;
     }
 
-    if (inputType === 'insertLineBreak' || inputType === 'insertParagraph') {
-      if (this.matchesKeydownSuppression(event)) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
-        return;
-      }
-      event.preventDefault();
-      this.clearInputValue();
-      this.markHandledInCurrentTurn();
-      this.dispatchSpecialKey('Enter');
-      return;
-    }
-
-    if (inputType === 'deleteContentBackward') {
-      if (this.matchesKeydownSuppression(event)) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
-        return;
-      }
-      event.preventDefault();
-      this.clearInputValue();
-      this.markHandledInCurrentTurn();
-      this.dispatchSpecialKey('Backspace');
-      return;
-    }
-
-    if (inputType === 'deleteContentForward') {
-      if (this.matchesKeydownSuppression(event)) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
-        return;
-      }
-      event.preventDefault();
-      this.clearInputValue();
-      this.markHandledInCurrentTurn();
-      this.dispatchSpecialKey('Delete');
+    const specialKey = BEFORE_INPUT_SPECIAL_KEYS.get(inputType);
+    if (specialKey) {
+      this.handleBeforeInputSpecialKey(event, specialKey);
       return;
     }
 
     if (inputType === 'insertReplacementText' || inputType === 'insertFromPaste') {
       const data = event.data ?? '';
       if (data.length > 0) {
-        event.preventDefault();
-        this.clearInputValue();
-        this.markHandledInCurrentTurn();
+        this.consumeBeforeInputEvent(event);
         this.dispatchText(data);
       }
     }
