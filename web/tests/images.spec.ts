@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { openEditor, startDaemon } from './helpers';
@@ -442,6 +443,173 @@ test.describe('inline images E2E', () => {
 
       expect(pageErrors).toEqual([]);
     } finally {
+      await daemon.stop();
+    }
+  });
+
+  test('resyncs active inline images across WebSocket reconnect and browser reload', async ({
+    page,
+  }) => {
+    const lines = Array.from({ length: 60 }, (_, i) => `persist_line_${String(i).padStart(2, '0')}`).join(
+      '\n',
+    );
+    const daemon = await startDaemon({ initialContent: `${lines}\n` });
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-img-resync-'));
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const parsed = new URL(daemon.url);
+    const targetHost = parsed.hostname;
+    const targetPort = Number(parsed.port);
+    let accepting = true;
+    const sockets = new Set<net.Socket>();
+    const proxyServer = net.createServer((clientSocket) => {
+      if (!accepting) {
+        clientSocket.destroy();
+        return;
+      }
+      const upstream = net.connect(targetPort, targetHost);
+      sockets.add(clientSocket);
+      sockets.add(upstream);
+      const cleanup = (): void => {
+        sockets.delete(clientSocket);
+        sockets.delete(upstream);
+        clientSocket.destroy();
+        upstream.destroy();
+      };
+      clientSocket.on('error', cleanup);
+      upstream.on('error', cleanup);
+      clientSocket.on('close', cleanup);
+      upstream.on('close', cleanup);
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+    });
+    await new Promise<void>((resolve) => {
+      proxyServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const proxyPort = (proxyServer.address() as net.AddressInfo).port;
+    const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+    try {
+      const assets = await createColorImageFiles(page, daemon.workdir);
+      const tempSvg = path.join(tempDir, 'persist-diagram.svg');
+      fs.copyFileSync(assets.svg, tempSvg);
+
+      await openEditor(page, proxyUrl, {
+        width: 1024,
+        height: 700,
+        expectedText: 'persist_line_00',
+      });
+
+      await runNvimLua(
+        page,
+        [
+          'vim.opt.ruler = false; vim.opt.showcmd = false; vim.opt.laststatus = 0;',
+          `local img = require('webnvim.image');`,
+          `img.place({ id = 'persist_png', path = '${assets.png.replace(/'/g, "''")}', row = 2, col = 12, width = 8, height = 4 });`,
+          `img.adapters.snacks_image.place({ id = 'persist_svg', file = '${tempSvg.replace(/'/g, "''")}', pos = { 13, 12 }, width = 8, height = 4 });`,
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        return imgs.length === 2 && imgs.every((i) => i.status === 'ready' && i.visible === true);
+      });
+
+      // Scroll down 6 lines: persist_png moves off-screen, persist_svg stays visible
+      await page.keyboard.press('6');
+      await page.keyboard.press('Control+e');
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const png = imgs.find((i) => i.imageId === 'persist_png');
+        const svg = imgs.find((i) => i.imageId === 'persist_svg');
+        return png?.visible === false && svg?.visible === true && svg.status === 'ready';
+      });
+
+      // 1. Simulate WebSocket drop and automatic reconnect
+      accepting = false;
+      for (const s of [...sockets]) {
+        s.destroy();
+      }
+      sockets.clear();
+      await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+
+      accepting = true;
+      await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
+        timeout: 5000,
+      });
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const svg = imgs.find((i) => i.imageId === 'persist_svg');
+        return imgs.length === 2 && svg?.visible === true && svg.status === 'ready';
+      });
+
+      // 2. Reload browser page -> creates fresh ImageManager -> UIEnter must resync placements
+      await page.reload();
+      await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+      await page.waitForFunction(() => {
+        const w = window.__webnvim;
+        if (!w) return false;
+        for (let r = 0; r < w.rows(); r += 1) {
+          if (w.getRowText(r).includes('persist_line_06')) return true;
+        }
+        return false;
+      });
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const png = imgs.find((i) => i.imageId === 'persist_png');
+        const svg = imgs.find((i) => i.imageId === 'persist_svg');
+        return (
+          imgs.length === 2 &&
+          png?.status === 'ready' &&
+          png.visible === false &&
+          svg?.status === 'ready' &&
+          svg.visible === true
+        );
+      });
+
+      const reloadedSvg = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'persist_svg')!,
+      );
+      const reloadedSvgPx = await readCanvasPixel(
+        page,
+        reloadedSvg.screenX + reloadedSvg.screenW * 0.5,
+        reloadedSvg.screenY + reloadedSvg.screenH * 0.5,
+      );
+      expect(reloadedSvgPx[0]).toBeLessThan(80);
+      expect(reloadedSvgPx[1]).toBeGreaterThan(130);
+      expect(reloadedSvgPx[2]).toBeGreaterThan(210);
+
+      // Scroll back to top and confirm persist_png becomes visible and renders green pixels
+      await page.locator('#editor-canvas').click();
+      await page.keyboard.press('6');
+      await page.keyboard.press('Control+y');
+      await page.waitForFunction(() => {
+        const png = window.__webnvim?.getImages().find((i) => i.imageId === 'persist_png');
+        return png?.status === 'ready' && png.visible === true;
+      });
+
+      const topPng = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'persist_png')!,
+      );
+      const topPngPx = await readCanvasPixel(
+        page,
+        topPng.screenX + topPng.screenW * 0.5,
+        topPng.screenY + topPng.screenH * 0.5,
+      );
+      expect(topPngPx[1]).toBeGreaterThan(190);
+      expect(topPngPx[0]).toBeLessThan(40);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      for (const s of [...sockets]) {
+        s.destroy();
+      }
+      sockets.clear();
+      await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
+      fs.rmSync(tempDir, { recursive: true, force: true });
       await daemon.stop();
     }
   });
