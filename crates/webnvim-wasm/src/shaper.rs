@@ -1,7 +1,7 @@
 use rustybuzz::UnicodeBuffer;
 
 use crate::atlas::{GlyphAtlas, FONT_PRIMARY};
-use crate::grid::{Grid, ResolvedStyle};
+use crate::grid::{Cell, Grid, ResolvedStyle};
 use crate::primitives::is_box_or_block;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,12 +24,11 @@ fn is_non_text_cell(text: &str) -> bool {
     first == ' ' || first == '\0' || is_box_or_block(first)
 }
 
-/// Segments `row` into contiguous attributed runs sharing `(hl_id, font_id)` and split at
-/// `cursor_col`, whitespace, and box/block primitives, then shapes each run with `rustybuzz`.
+/// Segments a slice of `Cell`s into contiguous attributed runs sharing `(hl_id, font_id)` and
+/// split at `cursor_col`, whitespace, and box/block primitives, then shapes each run with `rustybuzz`.
 #[allow(clippy::too_many_arguments)]
-pub fn shape_grid_row(
-    grid: &Grid,
-    row: usize,
+pub fn shape_row_cells(
+    cells: &[Cell],
     cw: f32,
     cursor_col: Option<usize>,
     cursor_is_block: bool,
@@ -38,16 +37,13 @@ pub fn shape_grid_row(
     scratch_buf: &mut Option<UnicodeBuffer>,
     out: &mut Vec<ShapedPlacement>,
 ) {
-    let cols = grid.cols;
+    let cols = cells.len();
     let mut col = 0;
     let mut run_text = String::new();
     let mut byte_to_col: Vec<(usize, usize)> = Vec::new();
 
     while col < cols {
-        let Some(cell) = grid.cell(row, col) else {
-            col += 1;
-            continue;
-        };
+        let cell = &cells[col];
 
         if cell.text.is_empty() || is_non_text_cell(&cell.text) {
             col += 1;
@@ -65,9 +61,7 @@ pub fn shape_grid_row(
         // Collect contiguous cells into `run_text`. Cursor cells are isolated to 1 logical cell
         // so programming ligatures never span onto or across the cursor.
         while col < cols {
-            let Some(c) = grid.cell(row, col) else {
-                break;
-            };
+            let c = &cells[col];
             if c.text.is_empty() || is_non_text_cell(&c.text) {
                 break;
             }
@@ -90,7 +84,7 @@ pub fn shape_grid_row(
             // Consume trailing double-width continuation cell (`text == ""`) if present
             if col < cols
                 && cursor_col != Some(col)
-                && grid.cell(row, col).is_some_and(|next| next.text.is_empty())
+                && cells.get(col).is_some_and(|next| next.text.is_empty())
             {
                 col += 1;
             }
@@ -117,6 +111,31 @@ pub fn shape_grid_row(
             out,
         );
     }
+}
+
+/// Segments `row` of `grid` via [`shape_row_cells`].
+#[allow(clippy::too_many_arguments)]
+pub fn shape_grid_row(
+    grid: &Grid,
+    row: usize,
+    cw: f32,
+    cursor_col: Option<usize>,
+    cursor_is_block: bool,
+    resolve_style: impl Fn(usize, u64, bool) -> ResolvedStyle,
+    atlas: &GlyphAtlas,
+    scratch_buf: &mut Option<UnicodeBuffer>,
+    out: &mut Vec<ShapedPlacement>,
+) {
+    shape_row_cells(
+        grid.row_cells(row),
+        cw,
+        cursor_col,
+        cursor_is_block,
+        resolve_style,
+        atlas,
+        scratch_buf,
+        out,
+    );
 }
 
 #[inline]

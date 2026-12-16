@@ -5,11 +5,12 @@ use rustybuzz::UnicodeBuffer;
 use crate::animation::AnimationState;
 use crate::atlas::{GlyphAtlas, GlyphKey};
 use crate::grid::{CursorShape, EditorState, LayerKind, ResolvedStyle, UnderlineStyle};
+use crate::prediction::PredictionEngine;
 use crate::primitives::{
     emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
     PRIMITIVE_STRIDE_FLOATS,
 };
-use crate::shaper::{shape_grid_row, ShapedPlacement};
+use crate::shaper::{shape_row_cells, ShapedPlacement};
 
 /// Floats per background or overlay quad: `[x, y, w, h, r, g, b, a]`.
 pub const QUAD_STRIDE_FLOATS: usize = 8;
@@ -80,6 +81,7 @@ pub struct HitTestCoords {
 struct ShapeCacheKey {
     grid_epoch: u64,
     row_gen: u64,
+    overlay_version: u64,
     col_limit: usize,
     cursor_col: Option<usize>,
     cursor_draw_static_block: bool,
@@ -95,6 +97,7 @@ struct RowGeomKey {
     y_bits: u32,
     paint_default_bg: bool,
     cursor_overlay: Option<(CursorShape, u16)>,
+    underline_unconfirmed: bool,
 }
 
 #[derive(Default)]
@@ -127,6 +130,8 @@ pub struct InstanceBuffers {
 struct RowEmitContext<'a> {
     state: &'a EditorState,
     grid: &'a crate::grid::Grid,
+    prediction: Option<&'a PredictionEngine>,
+    effective_cursor: (u64, usize, usize),
     layer_grid_id: u64,
     origin_x: f32,
     col_limit: usize,
@@ -149,6 +154,7 @@ impl InstanceBuffers {
         state: &EditorState,
         atlas: &mut GlyphAtlas,
         anim: &AnimationState,
+        prediction: Option<&PredictionEngine>,
     ) {
         for _attempt in 0..3 {
             let start_gen = atlas.generation;
@@ -162,7 +168,7 @@ impl InstanceBuffers {
             #[cfg(test)]
             self.shaped_glyphs.clear();
 
-            if self.rebuild_pass(state, atlas, anim, start_gen) {
+            if self.rebuild_pass(state, atlas, anim, prediction, start_gen) {
                 self.row_cache
                     .retain(|&(gid, r), _| state.grid(gid).is_some_and(|g| r < g.rows));
                 return;
@@ -173,7 +179,11 @@ impl InstanceBuffers {
     /// Fast-path update for animation frames when only vertical scroll offsets or cursor
     /// animation coordinates changed. Returns `false` if a full `rebuild` is required
     /// (e.g., when a scroll settles to `0.0` or block-cursor inversion toggles).
-    pub fn apply_animation_deltas(&mut self, state: &EditorState, anim: &AnimationState) -> bool {
+    pub fn apply_animation_deltas(
+        &mut self,
+        cursor_grid: u64,
+        anim: &AnimationState,
+    ) -> bool {
         let cursor_animating = anim.is_cursor_animating();
         if self.built_with_block_cursor && self.built_with_cursor_animating != cursor_animating {
             return false;
@@ -220,7 +230,7 @@ impl InstanceBuffers {
             }
         } else if !self.built_with_block_cursor {
             // Keep settled vertical/horizontal overlay cursor aligned with any ongoing scroll
-            if let Some(layer) = self.layers.iter().find(|l| l.grid_id == state.cursor_grid) {
+            if let Some(layer) = self.layers.iter().find(|l| l.grid_id == cursor_grid) {
                 let start = layer.overlay_start as usize * QUAD_STRIDE_FLOATS;
                 if layer.overlay_count > 0 && start + 3 < self.overlay_instances.len() {
                     let [cx, cy, cw, ch] = anim.cursor_target_xywh();
@@ -341,10 +351,25 @@ impl InstanceBuffers {
         let default_bg = state.default_colors.bg;
         let default_fg = state.default_colors.fg;
 
-        let cursor_col = if state.cursor_grid == ctx.layer_grid_id && row == state.cursor_row {
-            Some(state.cursor_col)
+        let cursor_col = if ctx.effective_cursor.0 == ctx.layer_grid_id
+            && row == ctx.effective_cursor.1
+        {
+            Some(ctx.effective_cursor.2)
         } else {
             None
+        };
+        let overlay_row = ctx.prediction.and_then(|p| {
+            let ov = p.overlay()?;
+            (ov.grid_id == ctx.layer_grid_id && ov.edited_row == Some(row)).then_some((
+                ov.row_cells.as_slice(),
+                ov.unconfirmed.as_slice(),
+                p.overlay_version(),
+                p.config.underline,
+            ))
+        });
+        let (row_cells, unconfirmed, overlay_version, underline_unconfirmed) = match overlay_row {
+            Some((cells, unconf, ver, ul)) => (cells, Some(unconf), ver, ul),
+            None => (ctx.grid.row_cells(row), None, 0, false),
         };
         let row_gen = ctx.grid.row_gens.get(row).copied().unwrap_or(0);
         let cursor_mode_attr_id = if cursor_col.is_some() && ctx.cursor_draw_static_block {
@@ -355,9 +380,10 @@ impl InstanceBuffers {
         let shape_key = ShapeCacheKey {
             grid_epoch: ctx.grid.epoch,
             row_gen,
+            overlay_version,
             col_limit: ctx.col_limit,
             cursor_col,
-            cursor_draw_static_block: ctx.cursor_draw_static_block,
+            cursor_draw_static_block: cursor_col.is_some() && ctx.cursor_draw_static_block,
             cursor_mode_attr_id,
             hl_version: state.hl_version,
             atlas_gen: ctx.start_gen,
@@ -374,6 +400,7 @@ impl InstanceBuffers {
             y_bits: y.to_bits(),
             paint_default_bg,
             cursor_overlay,
+            underline_unconfirmed,
         };
 
         if let Some(cached) = self.row_cache.get(&(ctx.layer_grid_id, row)) {
@@ -398,17 +425,22 @@ impl InstanceBuffers {
         let mut strike_span: Option<(u32, usize, usize)> = None;
 
         for col in 0..ctx.col_limit {
-            let Some(cell) = ctx.grid.cell(row, col) else {
+            let Some(cell) = row_cells.get(col) else {
                 continue;
             };
             let x = ctx.origin_x + col as f32 * cw;
             let is_cursor = cursor_col == Some(col);
-            let style = Self::resolve_cell_style(
+            let mut style = Self::resolve_cell_style(
                 state,
                 cell.hl_id,
                 is_cursor && ctx.cursor_draw_static_block,
                 ctx.mode.attr_id,
             );
+            if underline_unconfirmed
+                && unconfirmed.is_some_and(|u| u.get(col).copied().unwrap_or(false))
+            {
+                style.underline = UnderlineStyle::Dotted;
+            }
 
             if paint_default_bg
                 || style.bg != default_bg
@@ -504,9 +536,9 @@ impl InstanceBuffers {
             .unwrap_or_default();
         if cached.shape_key != Some(shape_key) {
             cached.placements.clear();
-            shape_grid_row(
-                ctx.grid,
-                row,
+            let shaped_slice = &row_cells[..ctx.col_limit.min(row_cells.len())];
+            shape_row_cells(
+                shaped_slice,
                 cw,
                 cursor_col,
                 ctx.cursor_draw_static_block,
@@ -576,6 +608,7 @@ impl InstanceBuffers {
         state: &EditorState,
         atlas: &mut GlyphAtlas,
         anim: &AnimationState,
+        prediction: Option<&PredictionEngine>,
         start_gen: u64,
     ) -> bool {
         let cw = atlas.cell_width;
@@ -595,6 +628,10 @@ impl InstanceBuffers {
             !state.cursor_style_enabled || mode.cursor_shape == CursorShape::Block;
         let cursor_animating = anim.is_cursor_animating();
         let cursor_draw_static_block = is_block_cursor && !cursor_animating;
+        let effective_cursor = prediction.map_or(
+            (state.cursor_grid, state.cursor_row, state.cursor_col),
+            |p| p.effective_cursor(state),
+        );
         self.built_with_cursor_animating = cursor_animating;
         self.built_with_block_cursor = is_block_cursor;
 
@@ -644,6 +681,8 @@ impl InstanceBuffers {
             let ctx = RowEmitContext {
                 state,
                 grid,
+                prediction,
+                effective_cursor,
                 layer_grid_id: layer.grid_id,
                 origin_x,
                 col_limit,
@@ -700,7 +739,7 @@ impl InstanceBuffers {
                 return false;
             }
 
-            if cursor_animating && state.cursor_grid == layer.grid_id {
+            if cursor_animating && effective_cursor.0 == layer.grid_id {
                 let [cx, cy, cw_cur, ch_cur] = anim.cursor_anim_xywh();
                 let cc = if mode.attr_id > 0 {
                     let (_cfg, cbg) = state.resolve_colors(mode.attr_id);
@@ -874,7 +913,7 @@ mod tests {
         let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
         let anim = AnimationState::default();
         let mut buffers = InstanceBuffers::default();
-        buffers.rebuild(&state, &mut atlas, &anim);
+        buffers.rebuild(&state, &mut atlas, &anim, None);
 
         // Expect 3 underline spans: [0..2) Single, [2..3) Curl, [4..6) Single
         // Expect 3 strikethrough spans: [0..2) red, [2..3) blue, [4..6) red
@@ -944,11 +983,11 @@ mod tests {
         let cw = atlas.cell_width;
         let ch = atlas.cell_height;
         let mut anim = AnimationState::default();
-        anim.on_redraw_flush(&mut state, cw, ch);
+        anim.on_redraw_flush(&mut state, None, cw, ch);
         assert!(anim.grid_scroll_offset_px(1) > 0.0);
 
         let mut buffers = InstanceBuffers::default();
-        buffers.rebuild(&state, &mut atlas, &anim);
+        buffers.rebuild(&state, &mut atlas, &anim, None);
 
         assert_eq!(buffers.layers.len(), 1);
         let layer = &buffers.layers[0];
