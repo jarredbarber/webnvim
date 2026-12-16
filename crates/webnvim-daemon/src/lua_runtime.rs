@@ -68,6 +68,44 @@ impl LuaRuntime {
     pub fn rtp_cmd(&self) -> String {
         format!("set rtp+={}", escape_vim_path(&self.dir.path().to_string_lossy()))
     }
+
+    /// Formats the `-c` post-init Lua command that restores the managed runtime directory
+    /// if user config (such as `lazy.nvim`) reset `vim.opt.rtp`, and runs `plugin/webnvim.lua`.
+    pub fn post_init_cmd(&self) -> String {
+        format_post_init_cmd(&self.dir.path().to_string_lossy())
+    }
+}
+
+fn format_post_init_cmd(path: &str) -> String {
+    let lua_raw_path = escape_lua_string(path);
+    let lua_rtp_path = escape_lua_string(&escape_vim_path(path));
+    format!(
+        "lua local p = {lua_raw_path}; local e = {lua_rtp_path}; \
+         local norm = function(s) return (s:gsub('/+$', '')) end; \
+         local has = false; \
+         for _, v in ipairs(vim.api.nvim_list_runtime_paths()) do \
+           if norm(v) == norm(p) then has = true; break end \
+         end; \
+         if not has then vim.o.rtp = (vim.o.rtp == '' and '' or (vim.o.rtp:gsub(',+$', '') .. ',')) .. e end; \
+         vim.cmd('runtime plugin/webnvim.lua')"
+    )
+}
+
+fn escape_lua_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn escape_vim_path(path: &str) -> String {
@@ -106,5 +144,24 @@ mod tests {
             escape_vim_path("/tmp/my path,1\\2"),
             "/tmp/my\\ path\\,1\\\\2"
         );
+    }
+
+    #[test]
+    fn escapes_lua_strings_and_formats_post_init_cmd() {
+        let escaped = escape_lua_string("/tmp/my \"quoted\",1\\2\n3");
+        assert_eq!(escaped, "\"/tmp/my \\\"quoted\\\",1\\\\2\\n3\"");
+
+        let cmd = format_post_init_cmd("/tmp/my \"path\",1\\2");
+        assert!(cmd.starts_with("lua "));
+        assert!(!cmd.contains('\n'));
+        assert!(cmd.contains("local p = \"/tmp/my \\\"path\\\",1\\\\2\""));
+        assert!(cmd.contains("local e = \"/tmp/my\\\\ \\\"path\\\"\\\\,1\\\\\\\\2\""));
+        assert!(cmd.contains("vim.api.nvim_list_runtime_paths()"));
+        assert!(cmd.contains("vim.cmd('runtime plugin/webnvim.lua')"));
+
+        let runtime = LuaRuntime::extract().expect("extract embedded lua runtime");
+        let runtime_cmd = runtime.post_init_cmd();
+        assert!(runtime_cmd.contains(&*runtime.path().to_string_lossy()));
+        assert!(runtime_cmd.contains("runtime plugin/webnvim.lua"));
     }
 }
