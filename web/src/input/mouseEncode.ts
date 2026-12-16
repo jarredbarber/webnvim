@@ -48,22 +48,18 @@ export interface CanvasRectLike {
   height: number;
 }
 
-interface CachedCanvasMetrics extends CanvasRectLike {
-  dpr: number;
-}
-
 function readDevicePixelRatio(): number {
   return typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
 }
 
 /**
- * Caches canvas bounding rect (`left`, `top`, `width`, `height`) and DPR scale across
+ * Caches canvas bounding rect (`left`, `top`, `width`, `height`) across
  * `ResizeObserver`, viewport `resize`/`scroll`, and explicit renderer metric updates so
  * pointer/wheel hot paths never force synchronous layout via `getBoundingClientRect()`.
  */
 export class CanvasMetricsCache {
   private readonly canvas: HTMLCanvasElement;
-  private metrics: CachedCanvasMetrics | null = null;
+  private metrics: CanvasRectLike | null = null;
   private dirty = false;
   private resizeObserver: ResizeObserver | null = null;
   private readonly boundVisualViewport: VisualViewport | null;
@@ -116,7 +112,7 @@ export class CanvasMetricsCache {
    * Updates the cache from an already-measured rect (e.g. `measureAndResizeCanvas`)
    * without triggering another `getBoundingClientRect()`.
    */
-  update(rect: CanvasRectLike, dpr = readDevicePixelRatio()): void {
+  update(rect: CanvasRectLike): void {
     this.dirty = false;
     if (rect.width > 0 && rect.height > 0) {
       this.metrics = {
@@ -124,7 +120,6 @@ export class CanvasMetricsCache {
         top: rect.top,
         width: rect.width,
         height: rect.height,
-        dpr,
       };
     } else {
       this.metrics = null;
@@ -134,10 +129,9 @@ export class CanvasMetricsCache {
   /**
    * Reads `canvas.getBoundingClientRect()` and updates the cached metrics if non-empty.
    */
-  refresh(): CachedCanvasMetrics | null {
+  refresh(): CanvasRectLike | null {
     const rect = this.canvas.getBoundingClientRect();
-    const dpr = readDevicePixelRatio();
-    this.update(rect, dpr);
+    this.update(rect);
     return this.metrics;
   }
 

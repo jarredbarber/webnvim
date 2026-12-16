@@ -531,6 +531,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     filesAbort = controller;
 
     if (!canKeepExisting) {
+      hasRenderedFiles = false;
+      lastFilesPath = '';
+      lastFilesFetchedAt = 0;
       filesListEl.replaceChildren();
       applySelection(-1);
       const loading = document.createElement('p');
@@ -545,11 +548,11 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       clearError();
       currentRoot = res.root;
       currentPath = res.path;
+      renderBreadcrumbs(res.breadcrumbs);
+      renderFileEntries(res.entries);
       hasRenderedFiles = true;
       lastFilesPath = res.path;
       lastFilesFetchedAt = Date.now();
-      renderBreadcrumbs(res.breadcrumbs);
-      renderFileEntries(res.entries);
     } catch (err: unknown) {
       if (disposed || seq !== filesSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -633,6 +636,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     buffersAbort = controller;
 
     if (!canKeepExisting) {
+      hasRenderedBuffers = false;
+      lastBuffersSessionId = '';
+      lastBuffersFetchedAt = 0;
       buffersSummary.textContent = `Loading buffers for ${sid}...`;
       buffersListEl.replaceChildren();
       applySelection(-1);
@@ -641,10 +647,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       const res = await listSessionBuffers(sid, controller.signal);
       if (disposed || seq !== buffersSeq) return;
       clearError();
+      renderBuffers(res.buffers, res.session_id);
       hasRenderedBuffers = true;
       lastBuffersSessionId = res.session_id;
       lastBuffersFetchedAt = Date.now();
-      renderBuffers(res.buffers, res.session_id);
     } catch (err: unknown) {
       if (disposed || seq !== buffersSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -689,6 +695,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     const controller = new AbortController();
     searchAbort = controller;
     if (!canKeepExisting) {
+      hasRenderedSearch = false;
+      lastSearchQuery = '';
+      lastSearchFetchedAt = 0;
       searchPanel.dataset.searchState = 'loading';
     }
 
@@ -697,10 +706,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       if (disposed || seq !== searchSeq) return;
       clearError();
       currentRoot = res.root;
+      renderSearchHits(res.hits, res.query, res.truncated);
       hasRenderedSearch = true;
       lastSearchQuery = res.query;
       lastSearchFetchedAt = Date.now();
-      renderSearchHits(res.hits, res.query, res.truncated);
     } catch (err: unknown) {
       if (disposed || seq !== searchSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;

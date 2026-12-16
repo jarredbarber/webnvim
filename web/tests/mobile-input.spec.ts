@@ -145,7 +145,7 @@ test('KeyboardController isPaused suppresses composition, beforeinput, and input
     inputType: 'insertText',
     data: 'k',
   });
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 60));
   fakeInput.value = 'z';
   fakeInput.dispatch('input', { target: fakeInput });
 
@@ -1038,7 +1038,7 @@ test('E2E: AccessoryBar switches to insert group in cmdline and terminal modes, 
   }
 });
 
-test('unit: KeyboardController deduplicates keydown/compositionend/beforeinput/input via microtask with zero setTimeout timers', async () => {
+test('unit: KeyboardController survives inter-event microtask checkpoints without double-dispatch and creates zero setTimeout timers', async () => {
   type Listener = (ev: unknown) => void;
   const makeEmitter = () => {
     const listeners = new Map<string, Set<Listener>>();
@@ -1103,52 +1103,49 @@ test('unit: KeyboardController deduplicates keydown/compositionend/beforeinput/i
   });
 
   try {
-    // 1. keydown -> beforeinput -> input turn emits once and allocates zero setTimeout timers
+    // 1. Chromium fires microtask checkpoints between keydown -> beforeinput -> input -> keyup;
+    //    suppression must survive microtask checkpoints and emit once with zero setTimeout calls.
     target.dispatch('keydown', { target: fakeInput, key: 'a' });
+    await Promise.resolve();
     fakeInput.value = 'a';
     fakeInput.dispatch('beforeinput', { target: fakeInput, inputType: 'insertText', data: 'a' });
+    await Promise.resolve();
     fakeInput.value = 'a';
     fakeInput.dispatch('input', { target: fakeInput });
+    target.dispatch('keyup', { target: fakeInput, key: 'a' });
     expect(sent).toEqual(['a']);
     expect(setTimeoutCalls).toBe(0);
     expect(clearTimeoutCalls).toBe(0);
 
-    // 2. Microtask flush expires stale suppression so next input turn dispatches cleanly
+    // 2. Timestamp window expires stale suppression cleanly when no keyup/input arrived
     target.dispatch('keydown', { target: fakeInput, key: 'b' });
-    await Promise.resolve();
+    await new Promise((r) => origSetTimeout(r, 60));
     fakeInput.dispatch('beforeinput', { target: fakeInput, inputType: 'insertText', data: 'b' });
-    await Promise.resolve();
+    await new Promise((r) => origSetTimeout(r, 60));
     fakeInput.value = 'c';
     fakeInput.dispatch('input', { target: fakeInput });
     expect(sent).toEqual(['a', 'b', 'b', 'c']);
     expect(setTimeoutCalls).toBe(0);
 
-    // 3. Multi-event synchronous turn does not let an earlier microtask clobber a newer keydown
-    sent.length = 0;
-    target.dispatch('keydown', { target: fakeInput, key: 'x' });
-    await Promise.resolve();
-    target.dispatch('keydown', { target: fakeInput, key: 'y' });
-    // Before microtask runs, duplicate beforeinput for 'y' must still be suppressed
-    fakeInput.dispatch('beforeinput', { target: fakeInput, inputType: 'insertText', data: 'y' });
-    expect(sent).toEqual(['x', 'y']);
-
-    // 4. IME compositionend -> insertFromComposition -> input deduplicates with zero timers
+    // 3. IME compositionend -> microtask -> insertFromComposition -> microtask -> input deduplicates with zero timers
     sent.length = 0;
     fakeInput.dispatch('compositionstart', { data: '' });
     fakeInput.value = '你';
     fakeInput.dispatch('compositionend', { data: '你' });
+    await Promise.resolve();
     fakeInput.dispatch('beforeinput', {
       target: fakeInput,
       inputType: 'insertFromComposition',
       data: '你',
     });
+    await Promise.resolve();
     fakeInput.value = '你';
     fakeInput.dispatch('input', { target: fakeInput });
     expect(sent).toEqual(['你']);
     expect(setTimeoutCalls).toBe(0);
 
-    // After microtask flush, a separate insertText with same character is allowed
-    await Promise.resolve();
+    // After timestamp window expires, a separate insertText with the same character dispatches normally
+    await new Promise((r) => origSetTimeout(r, 60));
     fakeInput.dispatch('beforeinput', {
       target: fakeInput,
       inputType: 'insertText',

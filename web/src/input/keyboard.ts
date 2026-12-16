@@ -229,6 +229,12 @@ function isInteractiveControlOutsideCanvas(
   return el.closest(INTERACTIVE_CONTROL_SELECTOR) !== null;
 }
 
+const SUPPRESSION_WINDOW_MS = 50;
+
+function readNowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
 export class KeyboardController {
   private readonly target: HTMLElement | Window;
   private readonly inputElement: HTMLTextAreaElement | null;
@@ -243,11 +249,10 @@ export class KeyboardController {
   private readonly stickyListeners = new Set<(state: StickyModifiers) => void>();
 
   private keydownSuppression: string | null = null;
-  private keydownSuppressionToken = 0;
+  private keydownSuppressionExpiresAt = 0;
   private compositionSuppression: string | null = null;
-  private compositionSuppressionToken = 0;
-  private inputTurnToken = 0;
-  private handledInCurrentInputTurn = false;
+  private compositionSuppressionExpiresAt = 0;
+  private handledTurnExpiresAt = 0;
 
   constructor(options: KeyboardControllerOptions) {
     this.target = options.target;
@@ -337,8 +342,7 @@ export class KeyboardController {
     this.isComposing = false;
     this.clearKeydownSuppression();
     this.clearCompositionSuppression();
-    this.inputTurnToken += 1;
-    this.handledInCurrentInputTurn = false;
+    this.clearHandledInCurrentTurn();
     this.clearInputValue();
   }
 
@@ -349,48 +353,66 @@ export class KeyboardController {
   }
 
   private markHandledInCurrentTurn(): void {
-    this.handledInCurrentInputTurn = true;
-    const token = ++this.inputTurnToken;
-    queueMicrotask(() => {
-      if (!this.disposed && this.inputTurnToken === token) {
-        this.handledInCurrentInputTurn = false;
-      }
-    });
+    this.handledTurnExpiresAt = readNowMs() + SUPPRESSION_WINDOW_MS;
+  }
+
+  private clearHandledInCurrentTurn(): void {
+    this.handledTurnExpiresAt = 0;
+  }
+
+  private isHandledInCurrentTurn(): boolean {
+    if (this.handledTurnExpiresAt === 0) {
+      return false;
+    }
+    if (readNowMs() > this.handledTurnExpiresAt) {
+      this.handledTurnExpiresAt = 0;
+      return false;
+    }
+    return true;
   }
 
   private clearKeydownSuppression(): void {
-    this.keydownSuppressionToken += 1;
     this.keydownSuppression = null;
+    this.keydownSuppressionExpiresAt = 0;
   }
 
   private setKeydownSuppression(key: string): void {
-    const token = ++this.keydownSuppressionToken;
     this.keydownSuppression = key;
-    queueMicrotask(() => {
-      if (!this.disposed && this.keydownSuppressionToken === token) {
-        this.keydownSuppression = null;
-      }
-    });
+    this.keydownSuppressionExpiresAt = readNowMs() + SUPPRESSION_WINDOW_MS;
   }
 
   private clearCompositionSuppression(): void {
-    this.compositionSuppressionToken += 1;
     this.compositionSuppression = null;
+    this.compositionSuppressionExpiresAt = 0;
   }
 
   private setCompositionSuppression(data: string): void {
-    const token = ++this.compositionSuppressionToken;
     this.compositionSuppression = data;
-    queueMicrotask(() => {
-      if (!this.disposed && this.compositionSuppressionToken === token) {
-        this.compositionSuppression = null;
-      }
-    });
+    this.compositionSuppressionExpiresAt = readNowMs() + SUPPRESSION_WINDOW_MS;
+  }
+
+  private matchesCompositionSuppression(data: string): boolean {
+    if (this.compositionSuppression === null) {
+      return false;
+    }
+    if (readNowMs() > this.compositionSuppressionExpiresAt) {
+      this.clearCompositionSuppression();
+      return false;
+    }
+    if (this.compositionSuppression === data) {
+      this.clearCompositionSuppression();
+      return true;
+    }
+    return false;
   }
 
   private matchesKeydownSuppression(event: InputEvent): boolean {
     const key = this.keydownSuppression;
     if (key === null) {
+      return false;
+    }
+    if (readNowMs() > this.keydownSuppressionExpiresAt) {
+      this.clearKeydownSuppression();
       return false;
     }
     const matched =
@@ -476,8 +498,7 @@ export class KeyboardController {
       return;
     }
     this.clearKeydownSuppression();
-    this.inputTurnToken += 1;
-    this.handledInCurrentInputTurn = false;
+    this.clearHandledInCurrentTurn();
   };
 
   private handleCompositionStart = (): void => {
@@ -550,11 +571,7 @@ export class KeyboardController {
 
     if (inputType === 'insertFromComposition' || inputType === 'insertText') {
       const data = event.data ?? '';
-      if (
-        this.compositionSuppression !== null &&
-        this.compositionSuppression === data
-      ) {
-        this.clearCompositionSuppression();
+      if (this.matchesCompositionSuppression(data)) {
         this.consumeBeforeInputEvent(event);
         return;
       }
@@ -597,9 +614,8 @@ export class KeyboardController {
     }
     const leftover = this.inputElement.value;
     this.clearInputValue();
-    if (this.handledInCurrentInputTurn) {
-      this.inputTurnToken += 1;
-      this.handledInCurrentInputTurn = false;
+    if (this.isHandledInCurrentTurn()) {
+      this.clearHandledInCurrentTurn();
       return;
     }
     if (leftover.length > 0) {

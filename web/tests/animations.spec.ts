@@ -721,17 +721,29 @@ test('burst redraw frames within one rAF interval coalesce into a single rAF ren
   try {
     await page.addInitScript(() => {
       const origRaf = window.requestAnimationFrame.bind(window);
+      const origCancelRaf = window.cancelAnimationFrame.bind(window);
       const state = {
         hold: false,
         held: [] as FrameRequestCallback[],
+        inFlightIds: new Set<number>(),
+        nextHeldId: 1_000_000,
       };
       (window as unknown as { __rafHoldTest: typeof state }).__rafHoldTest = state;
       window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
         if (state.hold) {
           state.held.push(cb);
-          return state.held.length;
+          return state.nextHeldId++;
         }
-        return origRaf(cb);
+        const id = origRaf((ts) => {
+          state.inFlightIds.delete(id);
+          cb(ts);
+        });
+        state.inFlightIds.add(id);
+        return id;
+      };
+      window.cancelAnimationFrame = (id: number): void => {
+        state.inFlightIds.delete(id);
+        origCancelRaf(id);
       };
     });
 
@@ -742,10 +754,21 @@ test('burst redraw frames within one rAF interval coalesce into a single rAF ren
     });
     await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
 
-    const renderBefore = await page.evaluate(() => window.__webnvim!.animationState().renderCount);
-
+    // Enable hold, drain any in-flight native rAF tick + held callbacks, then capture renderBefore.
     await page.evaluate(() => {
       (window as unknown as { __rafHoldTest: { hold: boolean } }).__rafHoldTest.hold = true;
+    });
+    await page.waitForFunction(
+      () => (window as unknown as { __rafHoldTest: { inFlightIds: Set<number> } }).__rafHoldTest.inFlightIds.size === 0,
+      undefined,
+      { polling: 20 },
+    );
+    const renderBefore = await page.evaluate(() => {
+      const t = (window as unknown as { __rafHoldTest: { held: FrameRequestCallback[] } }).__rafHoldTest;
+      for (const cb of t.held.splice(0)) {
+        cb(performance.now());
+      }
+      return window.__webnvim!.animationState().renderCount;
     });
 
     // Emit 3 distinct redraw flushes before releasing rAF

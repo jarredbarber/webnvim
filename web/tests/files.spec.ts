@@ -598,6 +598,41 @@ test('In-editor drawer reuses SWR cache across quick reopen/tab switches and for
     await drawer.locator('.file-refresh-btn').click();
     await expect.poll(() => bufferRequests).toBe(2);
     await expect(drawer.locator('.buffer-row').first()).toBeVisible();
+
+    // 5. Navigating dir A -> failing/aborted dir B -> dir A within 2s SWR window
+    //    must invalidate cleared cache and re-render dir A instead of getting stuck on Loading/empty
+    fs.mkdirSync(path.join(daemon.workdir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'sub', 'inside.txt'), 'INSIDE\n');
+    await drawer.locator('.file-tab-btn[data-tab="files"]').click();
+    // Wait past 2s SWR TTL and reopen drawer so 'sub/' appears
+    await drawer.locator('#editor-file-drawer-close').click();
+    await page.waitForTimeout(2100);
+    await drawerBtn.click();
+    const subDirBtn = drawer.locator('.file-row-dir[data-entry-path="sub"]');
+    await expect(subDirBtn).toBeVisible();
+
+    let failSubOnce = true;
+    await page.route('**/api/files?path=sub', async (route) => {
+      if (failSubOnce) {
+        failSubOnce = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'simulated directory error' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await subDirBtn.click();
+    await expect(drawer.locator('.file-nav-error')).toContainText('simulated directory error');
+
+    // Immediately click root breadcrumb back to '' within 2s SWR window -> alpha.txt must reload and render
+    const rootCrumb = drawer.locator('.file-breadcrumb-btn[data-breadcrumb-path=""]');
+    await rootCrumb.click();
+    await expect(alphaRow).toBeVisible();
+    await expect(drawer.locator('.file-nav-error')).toBeHidden();
   } finally {
     await daemon.stop();
   }

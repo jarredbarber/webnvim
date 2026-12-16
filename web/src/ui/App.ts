@@ -913,7 +913,7 @@ export async function mountEditorView(
   const applyCanvasMetrics = (notifyResize: boolean): void => {
     if (disposed) return;
     const next = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
-    canvasMetrics.update(next.rect, next.dpr);
+    canvasMetrics.update(next.rect);
     scheduleRender();
     if (next.cols !== lastCols || next.rows !== lastRows) {
       lastCols = next.cols;
@@ -927,7 +927,7 @@ export async function mountEditorView(
   };
 
   const dims = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
-  canvasMetrics.update(dims.rect, dims.dpr);
+  canvasMetrics.update(dims.rect);
   lastCols = dims.cols;
   lastRows = dims.rows;
   syncAnimationPrefs();
@@ -1004,7 +1004,7 @@ export async function mountEditorView(
         activeFontSize,
         DEFAULT_LINE_HEIGHT,
       );
-      canvasMetrics.update(currentDims.rect, currentDims.dpr);
+      canvasMetrics.update(currentDims.rect);
       lastCols = currentDims.cols;
       lastRows = currentDims.rows;
       core.prepare_reattach();
