@@ -2420,12 +2420,17 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         );
     }
 
-    // Security rejections: traversal, absolute out-of-root, symlink escape, non-image, missing
+    let missing_outside = outside.path().join("missing-outside.png");
+
+    // Security rejections: traversal, absolute out-of-root (existing or nonexistent), symlink escape, non-image
     for bad_path in [
         "../secret.png",
         "assets/../../secret.png",
         &secret_outside.to_string_lossy(),
+        &missing_outside.to_string_lossy(),
+        "/nonexistent/outside.png",
         "/etc/passwd",
+        "/etc/passwd/sub.png",
         "assets/notes.txt",
         #[cfg(unix)]
         "assets/escape.png",
@@ -2444,12 +2449,78 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         );
     }
 
+    // Verify existing vs nonexistent unregistered out-of-workspace absolute paths produce identical 403 responses
+    let resp_existing_outside = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", secret_outside.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    let resp_missing_outside = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", "/nonexistent/outside.png")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_existing_outside.status(), 403);
+    assert_eq!(resp_missing_outside.status(), 403);
+    assert_eq!(
+        resp_existing_outside.text().await.unwrap(),
+        resp_missing_outside.text().await.unwrap(),
+        "out-of-workspace 403 body must not distinguish existing vs nonexistent paths"
+    );
+
+    // Absolute path inside workspace still serves 200 OK
+    let abs_inside_resp = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", assets.join("a.png").to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(abs_inside_resp.status(), 200);
+
     let missing = client
         .get(format!("{base_url}{IMAGES_ROUTE}?path=assets/missing.png"))
         .send()
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+
+    let missing_abs_inside = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", assets.join("missing.png").to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_abs_inside.status(), 404);
+
+    let empty_path = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?path="))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_path.status(), 400);
+
+    let missing_params = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_params.status(), 400);
+
+    let unknown_id = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?id=unknown"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_id.status(), 404);
+
+    let unknown_session = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?session=missing&path=assets/a.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_session.status(), 404);
 
     state.sessions.shutdown_all().await;
     handle.abort();
@@ -2567,6 +2638,14 @@ async fn lua_image_api_adapters_temp_registration_and_teardown_autocmds() {
     assert!(registered_resp
         .headers()
         .contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
+
+    let registered_by_id = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?id=diag1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(registered_by_id.status(), 200);
+    assert_eq!(registered_by_id.bytes().await.unwrap().as_ref(), svg_bytes);
 
     // 2. Update placement
     ws.send(Message::Binary(

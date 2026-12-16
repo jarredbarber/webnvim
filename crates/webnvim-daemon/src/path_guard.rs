@@ -70,6 +70,46 @@ fn ensure_safe_components(path: &Path, allow_absolute: bool) -> Result<PathBuf, 
     Ok(clean)
 }
 
+fn is_ancestor_within_base(canon_base: &Path, clean_target: &Path) -> bool {
+    let mut tail_rev: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = clean_target;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail_rev.push(name);
+        }
+        cur = parent;
+        if let Ok(canon_anc) = std::fs::canonicalize(cur) {
+            let mut reconstructed = canon_anc;
+            for seg in tail_rev.iter().rev() {
+                reconstructed.push(seg);
+            }
+            return reconstructed.starts_with(canon_base);
+        }
+    }
+    false
+}
+
+fn canonicalize_within_base(
+    canon_base: &Path,
+    clean_target: &Path,
+) -> Result<PathBuf, PathGuardError> {
+    match std::fs::canonicalize(clean_target) {
+        Ok(canon_target) => {
+            if !canon_target.starts_with(canon_base) {
+                return Err(PathGuardError::OutsideRoot);
+            }
+            Ok(canon_target)
+        }
+        Err(err) => {
+            // Avoid leaking filesystem existence (404/ENOTDIR/EACCES) for paths outside `canon_base`.
+            if !is_ancestor_within_base(canon_base, clean_target) {
+                return Err(PathGuardError::OutsideRoot);
+            }
+            Err(map_canonicalize_err(err))
+        }
+    }
+}
+
 /// Single source of truth for workspace-root containment (`#15`, `#18`, `#19`).
 ///
 /// Rejects NUL bytes, absolute `rel` paths, lexical `..` traversal, and symlinks that escape
@@ -82,11 +122,7 @@ pub fn resolve_within_root(base: &Path, rel: &Path) -> Result<PathBuf, PathGuard
     } else {
         canon_base.join(&clean_rel)
     };
-    let canon_target = std::fs::canonicalize(&joined).map_err(map_canonicalize_err)?;
-    if !canon_target.starts_with(&canon_base) {
-        return Err(PathGuardError::OutsideRoot);
-    }
-    Ok(canon_target)
+    canonicalize_within_base(&canon_base, &joined)
 }
 
 /// Resolves a candidate path that may be either relative to `base` or already absolute inside
@@ -104,11 +140,7 @@ pub fn resolve_candidate_within_root(
 
     let canon_base = std::fs::canonicalize(base).map_err(map_canonicalize_err)?;
     let clean_abs = ensure_safe_components(candidate, true)?;
-    let canon_target = std::fs::canonicalize(&clean_abs).map_err(map_canonicalize_err)?;
-    let Ok(rel) = canon_target.strip_prefix(&canon_base) else {
-        return Err(PathGuardError::OutsideRoot);
-    };
-    resolve_within_root(&canon_base, rel)
+    canonicalize_within_base(&canon_base, &clean_abs)
 }
 
 /// Canonicalizes an explicitly registered non-workspace file path and verifies it is a regular
@@ -219,6 +251,42 @@ mod tests {
 
         assert!(matches!(
             resolve_candidate_within_root(root.path(), &outside_file),
+            Err(PathGuardError::OutsideRoot)
+        ));
+
+        let nonexistent_outside = outside.path().join("does-not-exist.png");
+        assert!(matches!(
+            resolve_candidate_within_root(root.path(), &nonexistent_outside),
+            Err(PathGuardError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_candidate_within_root(root.path(), Path::new("/nonexistent/outside.png")),
+            Err(PathGuardError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_candidate_within_root(root.path(), Path::new("/etc/nonexistent-webnvim.png")),
+            Err(PathGuardError::OutsideRoot)
+        ));
+
+        let nonexistent_inside = root.path().join("missing.webp");
+        assert!(matches!(
+            resolve_candidate_within_root(root.path(), &nonexistent_inside),
+            Err(PathGuardError::NotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_within_root_rejects_missing_file_inside_escaping_symlink_dir_as_outside_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let escape_dir_link = root.path().join("escape_dir");
+        symlink(outside.path(), &escape_dir_link).unwrap();
+
+        assert!(matches!(
+            resolve_within_root(root.path(), Path::new("escape_dir/missing.png")),
             Err(PathGuardError::OutsideRoot)
         ));
     }
