@@ -2,11 +2,15 @@ import {
   FILES_ROUTE,
   FILES_SEARCH_ROUTE,
   IMAGES_ROUTE,
+  PREVIEW_ASSET_ROUTE,
+  PREVIEW_CONTENT_ROUTE,
+  PREVIEW_EVENTS_ROUTE,
   SESSIONS_ROUTE,
   SETTINGS_ROUTE,
   type FileListResponse,
   type FileSearchResponse,
   type OpenInSessionRequest,
+  type PreviewEventKind,
   type SessionBuffersResponse,
 } from './protocol';
 
@@ -238,5 +242,84 @@ export function openInSession(
       Accept: 'application/json',
     },
     body: JSON.stringify(req),
+  });
+}
+
+export type PreviewKind = 'markdown' | 'html';
+
+export interface PreviewContentResponse {
+  path: string;
+  kind: PreviewKind;
+  content: string;
+}
+
+export interface PreviewLiveEvent {
+  event: PreviewEventKind;
+  path: string;
+  kind: PreviewKind;
+  content?: string;
+  session_id?: string;
+}
+
+export function previewContentUrl(filePath: string): string {
+  const params = new URLSearchParams();
+  params.set('path', filePath);
+  return `${PREVIEW_CONTENT_ROUTE}?${params.toString()}`;
+}
+
+export function previewAssetUrl(filePath: string): string {
+  const params = new URLSearchParams();
+  params.set('path', filePath);
+  return `${PREVIEW_ASSET_ROUTE}?${params.toString()}`;
+}
+
+export function previewEventsUrl(filePath: string): string {
+  const params = new URLSearchParams();
+  params.set('path', filePath);
+  return `${PREVIEW_EVENTS_ROUTE}?${params.toString()}`;
+}
+
+export function resolvePreviewRelativeAsset(docPath: string, rawSrc: string): string {
+  const src = rawSrc.trim();
+  if (
+    src.length === 0 ||
+    src.startsWith('http://') ||
+    src.startsWith('https://') ||
+    src.startsWith('//') ||
+    src.startsWith('data:') ||
+    src.startsWith(`${PREVIEW_ASSET_ROUTE}?`)
+  ) {
+    return src;
+  }
+  if (src.startsWith('/')) {
+    return previewAssetUrl(src);
+  }
+
+  const stack = docPath.split('/').slice(0, -1).filter(Boolean);
+  let escaped = false;
+  for (const seg of src.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (!escaped && stack.length > 0) {
+        stack.pop();
+      } else {
+        escaped = true;
+        stack.push('..');
+      }
+    } else {
+      stack.push(seg);
+    }
+  }
+  return previewAssetUrl(stack.join('/'));
+}
+
+export function fetchPreviewContent(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<PreviewContentResponse> {
+  return requestJson<PreviewContentResponse>(previewContentUrl(filePath), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
   });
 }

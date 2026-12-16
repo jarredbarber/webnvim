@@ -2,6 +2,7 @@ pub mod file_service;
 pub mod image_service;
 pub mod lua_runtime;
 pub mod path_guard;
+pub mod preview_service;
 pub mod rpc_bridge;
 pub mod session;
 pub mod settings;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State, WebSocketUpgrade};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,14 +20,19 @@ use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 use webnvim_protocol::{
     CreateSessionRequest, FILES_ROUTE, FILES_SEARCH_ROUTE, HEALTH_ROUTE, IMAGES_ROUTE,
-    OpenInSessionRequest, SESSION_BUFFERS_ROUTE, SESSION_OPEN_ROUTE, SESSION_ROUTE,
-    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, UpdateSessionRequest,
-    WS_ROUTE, WS_SESSION_ROUTE,
+    OpenInSessionRequest, PREVIEW_ASSET_ROUTE, PREVIEW_CONTENT_ROUTE, PREVIEW_EVENTS_ROUTE,
+    PREVIEW_PAGE_ROUTE, SESSION_BUFFERS_ROUTE, SESSION_OPEN_ROUTE, SESSION_ROUTE, SESSIONS_ROUTE,
+    SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, UpdateSessionRequest, WS_ROUTE,
+    WS_SESSION_ROUTE,
 };
 
 use crate::file_service::{list_files_handler, search_files_handler};
 use crate::image_service::{ImageCache, get_image_handler};
 use crate::path_guard::{PathGuardError, resolve_within_root};
+use crate::preview_service::{
+    PreviewHub, get_preview_asset_handler, get_preview_content_handler, preview_events_handler,
+    preview_page_handler,
+};
 use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_guard};
 use crate::session::{NvimSessionConfig, ReaperConfig, SessionError, SessionManager};
 use crate::settings::{SettingsError, SettingsStore};
@@ -36,6 +42,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub settings: Arc<SettingsStore>,
     pub image_cache: Arc<ImageCache>,
+    pub preview_hub: Arc<PreviewHub>,
     pub static_dir: Option<PathBuf>,
     pub heartbeat: HeartbeatConfig,
 }
@@ -55,12 +62,19 @@ impl AppState {
         settings: Arc<SettingsStore>,
         reaper: ReaperConfig,
     ) -> anyhow::Result<Self> {
-        let sessions =
-            SessionManager::new_with_default(&nvim_config, Arc::clone(&settings), reaper).await?;
+        let preview_hub = Arc::new(PreviewHub::default());
+        let sessions = SessionManager::new_with_default_and_preview(
+            &nvim_config,
+            Arc::clone(&settings),
+            reaper,
+            Some(Arc::clone(&preview_hub)),
+        )
+        .await?;
         Ok(Self {
             sessions,
             settings,
             image_cache: Arc::new(ImageCache::default()),
+            preview_hub,
             static_dir,
             heartbeat: HeartbeatConfig::default(),
         })
@@ -80,6 +94,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(IMAGES_ROUTE, get(get_image_handler))
         .route(FILES_ROUTE, get(list_files_handler))
         .route(FILES_SEARCH_ROUTE, get(search_files_handler))
+        .route(PREVIEW_CONTENT_ROUTE, get(get_preview_content_handler))
+        .route(PREVIEW_ASSET_ROUTE, get(get_preview_asset_handler))
+        .route(PREVIEW_EVENTS_ROUTE, get(preview_events_handler))
+        .route(PREVIEW_PAGE_ROUTE, get(preview_page_handler))
         .route(
             SESSIONS_ROUTE,
             get(list_sessions_handler).post(create_session_handler),
@@ -116,7 +134,7 @@ pub fn build_router(state: AppState) -> Router {
     router.with_state(state)
 }
 
-fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf> {
+pub(crate) fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf> {
     if let Some(dir) = configured {
         if dir.exists() {
             return Some(dir.clone());
@@ -162,10 +180,21 @@ fn session_error_response(err: SessionError) -> Response {
     }
 }
 
+fn is_null_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|origin| origin.trim().eq_ignore_ascii_case("null"))
+}
+
 async fn ws_default_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
+    if is_null_origin(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "opaque origin is not allowed");
+    }
     let Some(attach_guard) = state.sessions.reserve_default_attach().await else {
         return json_error(StatusCode::NOT_FOUND, "default session not found");
     };
@@ -176,9 +205,13 @@ async fn ws_default_handler(
 
 async fn ws_session_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Response {
+    if is_null_origin(&headers) {
+        return json_error(StatusCode::FORBIDDEN, "opaque origin is not allowed");
+    }
     let Some(attach_guard) = state.sessions.reserve_attach(&id).await else {
         return json_error(StatusCode::NOT_FOUND, format!("unknown session: {id}"));
     };
@@ -349,7 +382,7 @@ async fn serve_manifest_file(path: PathBuf) -> Response {
     }
 }
 
-async fn missing_static_handler() -> impl IntoResponse {
+pub(crate) async fn missing_static_handler() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         "webnvim frontend assets not found; pass --static-dir <path> or build web/dist",

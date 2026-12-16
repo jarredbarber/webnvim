@@ -1,7 +1,10 @@
+import { PREVIEW_PAGE_PREFIX } from '../net/protocol';
+
 export type AppRoute =
   | { kind: 'landing' }
   | { kind: 'editor'; sessionId: string }
   | { kind: 'files'; path: string; sessionId?: string }
+  | { kind: 'preview'; filePath: string }
   | { kind: 'settings' };
 
 export interface ViewHandle {
@@ -52,6 +55,17 @@ export function matchRoute(pathname: string, search = ''): AppRoute {
     const params = new URLSearchParams(search);
     const sessionId = params.get('session')?.trim() || undefined;
     return { kind: 'files', path: decodedPath, sessionId };
+  }
+  if (normalized === PREVIEW_PAGE_PREFIX) {
+    return { kind: 'preview', filePath: '' };
+  }
+  if (normalized.startsWith(`${PREVIEW_PAGE_PREFIX}/`)) {
+    const rawPath = normalized.slice(`${PREVIEW_PAGE_PREFIX}/`.length);
+    try {
+      return { kind: 'preview', filePath: decodeURIComponent(rawPath) };
+    } catch {
+      return { kind: 'preview', filePath: rawPath };
+    }
   }
   if (normalized.startsWith('/s/')) {
     const rawId = normalized.slice('/s/'.length);

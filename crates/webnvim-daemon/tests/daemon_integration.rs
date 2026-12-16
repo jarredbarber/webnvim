@@ -16,10 +16,12 @@ use webnvim_protocol::{
     CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, FILES_ROUTE,
     FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse, FileSearchResponse, IMAGE_ACTION_CLEAR,
     IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE, NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
-    NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE,
-    OpenInSessionRequest, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
-    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo,
-    SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
+    NVIM_UI_TRY_RESIZE, OpenInSessionRequest, PREVIEW_ASSET_ROUTE, PREVIEW_CONTENT_ROUTE,
+    PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE, PREVIEW_PAGE_PREFIX,
+    REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE,
+    SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo, SessionMode,
+    UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -3981,6 +3983,447 @@ async fn files_listing_search_and_session_buffers_enforce_root_guard_and_query_l
             .any(|b| b.bufnr == readme_bufnr && b.current),
         "expected README.md buffer to be active again: {:?}",
         bufs_after_switch.buffers
+    );
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn preview_enforces_workspace_root_containment_and_serves_markdown_html_and_assets() {
+    let workdir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let static_dir = TempDir::new().unwrap();
+    std::fs::write(
+        static_dir.path().join("index.html"),
+        "<html><body>webnvim-preview-spa</body></html>",
+    )
+    .unwrap();
+
+    let docs = workdir.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let readme = docs.join("guide.md");
+    std::fs::write(&readme, "# Guide\n\nHello **world**!\n").unwrap();
+
+    let page_html = workdir.path().join("demo.html");
+    std::fs::write(
+        &page_html,
+        "<!doctype html><html><body><script>window.x=1;</script></body></html>",
+    )
+    .unwrap();
+
+    let asset_png = docs.join("diagram.png");
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    std::fs::write(&asset_png, png_bytes).unwrap();
+
+    let secret_txt = workdir.path().join("notes.txt");
+    std::fs::write(&secret_txt, "not previewable").unwrap();
+
+    let outside_md = outside.path().join("secret.md");
+    std::fs::write(&outside_md, "# Top Secret").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_md, workdir.path().join("escape.md")).unwrap();
+        symlink(outside.path(), workdir.path().join("escape_dir")).unwrap();
+    }
+
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_string(&ServerSettings {
+            default_base_dir: workdir.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (base_url, state, handle) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        Some(static_dir.path().to_path_buf()),
+        config_path,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Valid Markdown & HTML via /api/preview/content
+    let md_resp = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", "docs/guide.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(md_resp.status(), 200);
+    assert_eq!(
+        md_resp
+            .headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let md_json: serde_json::Value = md_resp.json().await.unwrap();
+    assert_eq!(md_json["path"], "docs/guide.md");
+    assert_eq!(md_json["kind"], "markdown");
+    assert_eq!(md_json["content"], "# Guide\n\nHello **world**!\n");
+
+    let html_resp = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", "demo.html")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), 200);
+    // Raw HTML MUST be served as application/json, never text/html on the webnvim origin
+    let html_ct = html_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        html_ct.starts_with("application/json"),
+        "unexpected content-type: {html_ct}"
+    );
+    let html_json: serde_json::Value = html_resp.json().await.unwrap();
+    assert_eq!(html_json["kind"], "html");
+    assert!(html_json["content"].as_str().unwrap().contains("<script>"));
+
+    // 2. Relative asset endpoint inside root
+    let asset_resp = client
+        .get(format!("{base_url}{PREVIEW_ASSET_ROUTE}"))
+        .query(&[("path", "docs/diagram.png")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), 200);
+    assert_eq!(asset_resp.bytes().await.unwrap().as_ref(), png_bytes);
+
+    // 3. SPA shell at /p/<path> serves index.html for valid paths, 404 for missing, 400/403 for traversal/escape
+    let spa_resp = client
+        .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/docs/guide.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_resp.status(), 200);
+    assert!(spa_resp.text().await.unwrap().contains("webnvim-preview-spa"));
+
+    let spa_missing = client
+        .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/docs/missing.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_missing.status(), 404);
+
+    let spa_traversal = client
+        .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/..%2Fsecret.md"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_traversal.status(), 400);
+
+    #[cfg(unix)]
+    {
+        let spa_escape = client
+            .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/escape.md"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spa_escape.status(), 403);
+    }
+
+    // 4. Security rejections on /api/preview/content and /api/preview/asset
+    for bad_traversal in ["../secret.md", "docs/../../etc/passwd"] {
+        let resp = client
+            .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+            .query(&[("path", bad_traversal)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "expected 400 Bad Request for {bad_traversal}, got {}",
+            resp.status()
+        );
+    }
+
+    for bad_path in [
+        "/etc/passwd",
+        &outside_md.to_string_lossy(),
+        "/nonexistent/outside.md",
+        "docs",
+        "notes.txt",
+        #[cfg(unix)]
+        "escape.md",
+        #[cfg(unix)]
+        "escape_dir/secret.md",
+        #[cfg(unix)]
+        "escape_dir/missing.md",
+    ] {
+        let resp = client
+            .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+            .query(&[("path", bad_path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "expected 403 Forbidden for {bad_path}, got {}",
+            resp.status()
+        );
+    }
+
+    // Zero oracle between existing vs nonexistent out-of-root paths
+    let resp_existing_out = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", outside_md.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    let resp_missing_out = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", "/nonexistent/outside.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_existing_out.status(), 403);
+    assert_eq!(resp_missing_out.status(), 403);
+    assert_eq!(
+        resp_existing_out.text().await.unwrap(),
+        resp_missing_out.text().await.unwrap()
+    );
+
+    // Missing file inside root returns 404
+    let missing_resp = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", "docs/missing.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+
+    // Empty path returns 400
+    let empty_resp = client
+        .get(format!("{base_url}{PREVIEW_CONTENT_ROUTE}"))
+        .query(&[("path", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), 400);
+
+    // Asset endpoint rejects traversal / escape / non-image
+    let bad_asset_traversal = client
+        .get(format!("{base_url}{PREVIEW_ASSET_ROUTE}"))
+        .query(&[("path", "../secret.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_asset_traversal.status(), 400);
+
+    for bad_asset in ["notes.txt", "docs/guide.md"] {
+        let resp = client
+            .get(format!("{base_url}{PREVIEW_ASSET_ROUTE}"))
+            .query(&[("path", bad_asset)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "expected 403 for asset {bad_asset}");
+    }
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn websocket_rejects_null_origin_from_sandboxed_iframes() {
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&ws_url)
+        .header("Host", base_url.trim_start_matches("http://"))
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Origin", "null")
+        .body(())
+        .unwrap();
+
+    let err = connect_async(req)
+        .await
+        .expect_err("Origin: null WebSocket upgrade must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 403);
+        }
+        other => panic!("expected HTTP 403 error, got {other:?}"),
+    }
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+async fn read_next_sse_preview_event(
+    resp: &mut reqwest::Response,
+    timeout_dur: Duration,
+) -> serde_json::Value {
+    let mut buf = String::new();
+    tokio::time::timeout(timeout_dur, async {
+        loop {
+            while let Some(idx) = buf.find("\n\n") {
+                let frame = buf[..idx].to_string();
+                buf.drain(..idx + 2);
+                let mut event_name = None;
+                let mut data_lines = Vec::new();
+                for line in frame.lines() {
+                    let line = line.trim_end_matches('\r');
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event_name = Some(ev.trim().to_string());
+                    } else if let Some(d) = line.strip_prefix("data:") {
+                        data_lines.push(d.trim_start().to_string());
+                    }
+                }
+                if event_name.as_deref() == Some("preview") && !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    return serde_json::from_str(&payload)
+                        .expect("SSE preview event data must be valid JSON");
+                }
+            }
+            let chunk = resp
+                .chunk()
+                .await
+                .expect("read SSE chunk")
+                .expect("SSE stream ended unexpectedly");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await
+    .expect("timed out waiting for SSE preview event")
+}
+
+#[tokio::test]
+async fn preview_live_reload_streams_nvim_buffer_edits_and_saves_via_sse() {
+    let workdir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let doc_path = workdir.path().join("live.md");
+    std::fs::write(&doc_path, "# Initial\n").unwrap();
+    let outside_doc = outside.path().join("outside.md");
+    std::fs::write(&outside_doc, "# Outside\n").unwrap();
+
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_string(&ServerSettings {
+            default_base_dir: workdir.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (base_url, state, handle) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(doc_path.clone()),
+            ..Default::default()
+        },
+        None,
+        config_path,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let mut sse_resp = client
+        .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+        .query(&[("path", "live.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+
+    // Connect directly to the real headless Neovim RPC socket (without attaching a UI WebSocket)
+    // and trigger a buffer edit (TextChanged) followed by a save (BufWritePost).
+    let session = state.sessions.default_session().await.unwrap();
+    let mut nvim_rpc = session.connect().await.unwrap();
+
+    use tokio::io::AsyncWriteExt;
+    let edit_req = encode_rpc_request(
+        1,
+        NVIM_EXEC_LUA,
+        vec![
+            Value::from(
+                "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'# Live Edit', '', 'Unsaved paragraph'})",
+            ),
+            Value::Array(vec![]),
+        ],
+    );
+    nvim_rpc.write_all(&edit_req).await.unwrap();
+    nvim_rpc.flush().await.unwrap();
+
+    let change_ev = read_next_sse_preview_event(&mut sse_resp, Duration::from_secs(5)).await;
+    assert_eq!(change_ev["event"], PREVIEW_EVENT_CHANGE);
+    assert_eq!(change_ev["path"], "live.md");
+    assert_eq!(change_ev["kind"], "markdown");
+    assert!(change_ev["content"]
+        .as_str()
+        .unwrap()
+        .contains("Unsaved paragraph"));
+
+    let save_req = encode_rpc_request(2, NVIM_COMMAND, vec![Value::from("silent write")]);
+    nvim_rpc.write_all(&save_req).await.unwrap();
+    nvim_rpc.flush().await.unwrap();
+
+    let save_ev = read_next_sse_preview_event(&mut sse_resp, Duration::from_secs(5)).await;
+    assert_eq!(save_ev["event"], PREVIEW_EVENT_SAVE);
+    assert_eq!(save_ev["path"], "live.md");
+    assert!(save_ev["content"]
+        .as_str()
+        .unwrap()
+        .contains("# Live Edit"));
+
+    // Verify out-of-root buffer saves do not leak to subscribers
+    let open_out_req = encode_rpc_request(
+        3,
+        NVIM_COMMAND,
+        vec![Value::from(format!("edit {}", outside_doc.display()))],
+    );
+    nvim_rpc.write_all(&open_out_req).await.unwrap();
+    let edit_out_req = encode_rpc_request(
+        4,
+        NVIM_EXEC_LUA,
+        vec![
+            Value::from("vim.api.nvim_buf_set_lines(0, 0, -1, false, {'# Leaked?'})"),
+            Value::Array(vec![]),
+        ],
+    );
+    nvim_rpc.write_all(&edit_out_req).await.unwrap();
+    let save_out_req = encode_rpc_request(5, NVIM_COMMAND, vec![Value::from("silent write")]);
+    nvim_rpc.write_all(&save_out_req).await.unwrap();
+    nvim_rpc.flush().await.unwrap();
+
+    // Ensure no SSE event arrives within 300ms for the out-of-root file
+    let leak_check = tokio::time::timeout(Duration::from_millis(300), sse_resp.chunk()).await;
+    assert!(
+        leak_check.is_err(),
+        "unexpected SSE chunk for out-of-root file"
     );
 
     state.sessions.shutdown_all().await;
