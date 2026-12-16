@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -8,6 +8,20 @@ import {
   waitForCanvasText,
   type DaemonHandle,
 } from './helpers';
+
+async function assertDenseRowHeight(locator: Locator, maxPx = 36, minPx = 24): Promise<void> {
+  await expect(locator.first()).toBeVisible();
+  const count = await locator.count();
+  expect(count).toBeGreaterThan(0);
+  for (let i = 0; i < count; i += 1) {
+    const item = locator.nth(i);
+    await expect(item).toBeVisible();
+    const box = await item.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThanOrEqual(minPx);
+    expect(box!.height).toBeLessThanOrEqual(maxPx);
+  }
+}
 
 async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
   const resp = await fetch(`${daemon.url}/api/settings`, {
@@ -141,9 +155,13 @@ for (const viewport of [
 
       const drawer = page.locator('#editor-file-drawer');
       await expect(drawer).toBeVisible();
-      await assertMinTouchHeight(drawer.locator('.file-tab-btn'));
       await assertMinTouchHeight(drawer.locator('#editor-file-drawer-close'));
-      await assertMinTouchHeight(drawer.locator('.file-row'));
+      if (viewport.name === 'mobile') {
+        await assertMinTouchHeight(drawer.locator('.file-tab-btn'));
+        await assertMinTouchHeight(drawer.locator('.file-row'));
+      } else {
+        await assertDenseRowHeight(drawer.locator('.file-row'));
+      }
 
       // Switch to Fuzzy Find, ensure typing inside input does NOT mutate Neovim buffer
       await drawer.locator('.file-tab-btn[data-tab="search"]').click();
@@ -171,7 +189,11 @@ for (const viewport of [
       const noteBuf = drawer.locator('.buffer-row', { hasText: 'note.txt' });
       await expect(guideBuf).toContainText('Current');
       await expect(noteBuf).toBeVisible();
-      await assertMinTouchHeight(drawer.locator('.buffer-row'));
+      if (viewport.name === 'mobile') {
+        await assertMinTouchHeight(drawer.locator('.buffer-row'));
+      } else {
+        await assertDenseRowHeight(drawer.locator('.buffer-row'));
+      }
 
       await noteBuf.click();
       await expect(drawer).toBeHidden();
@@ -182,7 +204,9 @@ for (const viewport of [
       await drawer.locator('.file-tab-btn[data-tab="files"]').click();
       const secondRow = drawer.locator('.file-row-file[data-entry-path="second.txt"]');
       await expect(secondRow).toBeVisible();
-      await assertMinTouchHeight(secondRow.locator('.file-row-new-btn'));
+      if (viewport.name === 'mobile') {
+        await assertMinTouchHeight(secondRow.locator('.file-row-new-btn'));
+      }
       await secondRow.locator('.file-row-new-btn').click();
 
       await expect(page).toHaveURL(/\/s\/s-/);
@@ -270,6 +294,236 @@ test('In-editor file drawer search aborts stale empty-query response and exposes
 
     await expect(drawer).toBeHidden();
     await waitForCanvasText(page, 'GUIDE_RACE_TEXT');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('Standalone /f/ renders full-bleed monospace layout with dense desktop rows and >= 44px touch targets under hasTouch', async ({
+  page,
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'DEFAULT_NOTE_LINE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'alpha.txt'), 'ALPHA\n');
+    fs.writeFileSync(path.join(daemon.workdir, 'src', 'main.ts'), 'export const x = 1;\n');
+
+    // 1. Desktop fine-pointer: full-bleed monospace without settings-card/subtitle, dense <= 36px rows
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${daemon.url}/f/`);
+    await expect(page.locator('.file-row').first()).toBeVisible();
+
+    await expect(page.locator('.settings-card')).toHaveCount(0);
+    await expect(page.locator('.landing-subtitle')).toHaveCount(0);
+
+    const monoInfo = await page.evaluate(() => {
+      const rootVar = getComputedStyle(document.documentElement).getPropertyValue('--font-mono').trim();
+      const navEl = document.querySelector('.file-navigator') as HTMLElement;
+      const navFont = getComputedStyle(navEl).fontFamily;
+      return { rootVar, navFont };
+    });
+    expect(monoInfo.rootVar.length).toBeGreaterThan(0);
+    expect(monoInfo.navFont.toLowerCase()).toMatch(/mono|consolas|menlo|courier/);
+
+    await expect(page.locator('.file-row-dir[data-entry-path="src"]')).toContainText('src/');
+    await assertDenseRowHeight(page.locator('.file-row'));
+
+    // Buffers tab rows are also dense on desktop
+    await page.locator('.file-tab-btn[data-tab="buffers"]').click();
+    await assertDenseRowHeight(page.locator('.buffer-row'));
+
+    // 2. Coarse-pointer touch context even at tablet width (820x1024): >= 44px touch targets
+    const touchContext = await browser.newContext({
+      hasTouch: true,
+      viewport: { width: 820, height: 1024 },
+    });
+    try {
+      const touchPage = await touchContext.newPage();
+      await touchPage.goto(`${daemon.url}/f/`);
+      await expect(touchPage.locator('.file-row').first()).toBeVisible();
+
+      await assertMinTouchHeight(touchPage.locator('.file-tab-btn'));
+      await assertMinTouchHeight(touchPage.locator('.file-breadcrumb-btn'));
+      await assertMinTouchHeight(touchPage.locator('#file-target-session'));
+      await assertMinTouchHeight(touchPage.locator('.file-row'));
+      await assertMinTouchHeight(touchPage.locator('.file-row-edit-btn'));
+
+      await touchPage.locator('.file-tab-btn[data-tab="buffers"]').click();
+      await assertMinTouchHeight(touchPage.locator('.buffer-row'));
+
+      await touchPage.locator('.file-tab-btn[data-tab="search"]').click();
+      await assertMinTouchHeight(touchPage.locator('#file-search-input'));
+    } finally {
+      await touchContext.close();
+    }
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('Standalone /f/ supports keyboard navigation (j/k/Arrows, Enter/l, -/Backspace/h, /, Escape) without hijacking input focus', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'DEFAULT_NOTE_LINE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'src', 'ui'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'alpha.txt'), 'ALPHA_CONTENT\n');
+    fs.writeFileSync(path.join(daemon.workdir, 'src', 'ui', 'App.ts'), 'export const APP_TAG = 1;\n');
+    fs.writeFileSync(path.join(daemon.workdir, 'zeta.txt'), 'ZETA_CONTENT\n');
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${daemon.url}/f/?session=default`);
+
+    const rows = page.locator('[data-panel="files"] .file-row');
+    // Sorted: src/ (dir), alpha.txt, note.txt, webnvim-settings.json, zeta.txt
+    await expect(rows).toHaveCount(5);
+    await expect(rows.nth(0)).toHaveClass(/is-selected/);
+    await expect(rows.nth(0)).toHaveAttribute('data-entry-path', 'src');
+
+    // j / ArrowDown / k / ArrowUp move .is-selected
+    await page.keyboard.press('j');
+    await expect(rows.nth(1)).toHaveClass(/is-selected/);
+    await expect(rows.nth(0)).not.toHaveClass(/is-selected/);
+
+    await page.keyboard.press('ArrowDown');
+    await expect(rows.nth(2)).toHaveClass(/is-selected/);
+
+    await page.keyboard.press('k');
+    await expect(rows.nth(1)).toHaveClass(/is-selected/);
+
+    await page.keyboard.press('ArrowUp');
+    await expect(rows.nth(0)).toHaveClass(/is-selected/);
+
+    // Enter opens directory src -> l opens directory src/ui -> - and h return to parent dirs
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/f\/src(\?|$)/);
+    await expect(rows.nth(0)).toHaveAttribute('data-entry-path', 'src/ui');
+
+    await page.keyboard.press('l');
+    await expect(page).toHaveURL(/\/f\/src\/ui(\?|$)/);
+    await expect(rows.nth(0)).toHaveAttribute('data-entry-path', 'src/ui/App.ts');
+
+    await page.keyboard.press('-');
+    await expect(page).toHaveURL(/\/f\/src(\?|$)/);
+
+    await page.keyboard.press('h');
+    await expect(page).toHaveURL(/\/f\/?(\?|$)/);
+
+    // Backspace also navigates to parent directory
+    await expect(rows.nth(0)).toHaveAttribute('data-entry-path', 'src');
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/f\/src(\?|$)/);
+    await page.keyboard.press('Backspace');
+    await expect(page).toHaveURL(/\/f\/?(\?|$)/);
+
+    // Hotkeys are NOT hijacked when focus is inside <select>
+    const sessionSelect = page.locator('#file-target-session');
+    await sessionSelect.focus();
+    await expect(sessionSelect).toBeFocused();
+    await page.keyboard.press('/');
+    await expect(page.locator('.file-tab-btn[data-tab="files"]')).toHaveClass(/is-active/);
+    await page.keyboard.press('l');
+    await expect(page).toHaveURL(/\/f\/?(\?|$)/);
+    await sessionSelect.evaluate((el) => (el as HTMLElement).blur());
+
+    // / focuses #file-search-input; typing j/k/h/l/- inside input types normally; Escape clears then blurs
+    await page.keyboard.press('/');
+    const searchInput = page.locator('#file-search-input');
+    const searchPanel = page.locator('[data-panel="search"]');
+    await expect(page.locator('.file-tab-btn[data-tab="search"]')).toHaveClass(/is-active/);
+    await expect(searchInput).toBeFocused();
+
+    await page.keyboard.type('jkhl-');
+    await expect(searchInput).toHaveValue('jkhl-');
+
+    await page.keyboard.press('Escape');
+    await expect(searchInput).toHaveValue('');
+    await expect(searchInput).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(searchInput).not.toBeFocused();
+
+    // / again -> type App -> Enter edits selected hit in target session (default)
+    await page.keyboard.press('/');
+    await expect(searchInput).toBeFocused();
+    await searchInput.fill('App');
+    await expect(searchPanel).toHaveAttribute('data-search-state', 'ready');
+    await expect(searchPanel).toHaveAttribute('data-search-query', 'App');
+    await expect(
+      searchPanel.locator('.file-row-file[data-entry-path="src/ui/App.ts"]'),
+    ).toHaveClass(/is-selected/);
+
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/s\/default$/);
+    await waitForCanvasText(page, 'APP_TAG');
+
+    // When no target session exists, Enter spawns a new session for the selected file
+    const delResp = await fetch(`${daemon.url}/api/sessions/default`, { method: 'DELETE' });
+    expect(delResp.ok).toBe(true);
+
+    await page.goto(`${daemon.url}/f/`);
+    await expect(page.locator('#file-target-session')).toHaveValue('');
+    const rootRows = page.locator('[data-panel="files"] .file-row');
+    await expect(rootRows).toHaveCount(5);
+    // Move selection to zeta.txt (index 4: src, alpha.txt, note.txt, webnvim-settings.json, zeta.txt)
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await expect(rootRows.nth(4)).toHaveAttribute('data-entry-path', 'zeta.txt');
+    await expect(rootRows.nth(4)).toHaveClass(/is-selected/);
+
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/s\/s-/);
+    await waitForCanvasText(page, 'ZETA_CONTENT');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('In-editor file drawer Escape clears/blurs #file-search-input before closing drawer', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'DRAWER_ESCAPE_NOTE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'docs', 'guide.md'), 'GUIDE\n');
+
+    await openEditor(page, daemon.url, {
+      width: 1280,
+      height: 800,
+      expectedText: 'DRAWER_ESCAPE_NOTE',
+    });
+
+    await page.locator('#editor-files-drawer-btn').click();
+    const drawer = page.locator('#editor-file-drawer');
+    await expect(drawer).toBeVisible();
+
+    await drawer.locator('.file-tab-btn[data-tab="search"]').click();
+    const searchInput = drawer.locator('#file-search-input');
+    await expect(searchInput).toBeFocused();
+
+    await page.keyboard.type('guide');
+    await expect(searchInput).toHaveValue('guide');
+
+    // First Escape clears query without closing drawer
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(searchInput).toHaveValue('');
+    await expect(searchInput).toBeFocused();
+
+    // Second Escape blurs search input without closing drawer
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(searchInput).not.toBeFocused();
+
+    // Third Escape (now outside search input) closes drawer cleanly
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
   } finally {
     await daemon.stop();
   }
