@@ -60,6 +60,64 @@ declare global {
   }
 }
 
+export class MultigridResyncController {
+  private attachGeneration = 0;
+  private resyncedGeneration = 0;
+  private resyncInFlight = false;
+
+  onOpen(): number {
+    const gen = ++this.attachGeneration;
+    this.resyncInFlight = false;
+    return gen;
+  }
+
+  onClose(): void {
+    this.attachGeneration += 1;
+    this.resyncInFlight = false;
+  }
+
+  isCurrentGeneration(gen: number): boolean {
+    return gen === this.attachGeneration;
+  }
+
+  isResyncInFlight(): boolean {
+    return this.resyncInFlight;
+  }
+
+  clearInFlightForReattach(gen: number): boolean {
+    if (gen !== this.attachGeneration) {
+      return false;
+    }
+    this.resyncInFlight = false;
+    return true;
+  }
+
+  startIfNeeded(
+    needsResync: boolean,
+    isOpen: boolean,
+    run: (gen: number) => Promise<void>,
+  ): boolean {
+    if (!needsResync || this.resyncedGeneration === this.attachGeneration || !isOpen) {
+      return false;
+    }
+    const gen = this.attachGeneration;
+    this.resyncedGeneration = gen;
+    this.resyncInFlight = true;
+    void (async () => {
+      try {
+        await run(gen);
+      } catch {
+        // Socket closed or request failed while resync was in flight
+      } finally {
+        if (gen === this.attachGeneration) {
+          this.resyncInFlight = false;
+        }
+      }
+    })();
+    return true;
+  }
+}
+
 export async function mountEditorView(
   root: HTMLElement,
   sessionId: string,
@@ -152,9 +210,7 @@ export async function mountEditorView(
   let lastRows = 0;
   let rafId: number | null = null;
   let connected = false;
-  let attachGeneration = 0;
-  let resyncedGeneration = 0;
-  let resyncInFlight = false;
+  const resync = new MultigridResyncController();
 
   const scheduleRender = (): void => {
     if (disposed || rafId !== null) return;
@@ -210,8 +266,7 @@ export async function mountEditorView(
     onOpen: () => {
       if (disposed) return;
       sessionErrorBox.hidden = true;
-      const gen = ++attachGeneration;
-      resyncInFlight = false;
+      const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
         core,
         activeFontSize,
@@ -223,66 +278,57 @@ export async function mountEditorView(
       void rpc
         .attachUi(lastCols, lastRows)
         .then(() => {
-          if (!disposed && gen === attachGeneration && rpc.isOpen()) {
+          if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
             connected = true;
           }
         })
         .catch(() => {
-          if (gen === attachGeneration) {
+          if (resync.isCurrentGeneration(gen)) {
             connected = false;
           }
         });
     },
     onBinaryFrame: (bytes) => {
-      if (disposed || resyncInFlight) return;
+      if (disposed || resync.isResyncInFlight()) return;
       const flushed = core.process_rpc_frame(bytes);
       if (flushed) {
-        if (
-          core.needs_multigrid_resync() &&
-          resyncedGeneration !== attachGeneration &&
-          rpc.isOpen()
-        ) {
-          const gen = attachGeneration;
-          resyncedGeneration = gen;
-          resyncInFlight = true;
-          const tmpCols = lastCols > 11 ? lastCols - 1 : lastCols + 1;
-          void (async () => {
-            try {
-              await rpc.sendRequest('nvim_ui_detach', []);
-              await rpc.sendRequest('nvim_ui_attach', [
-                tmpCols,
-                lastRows,
-                { ext_linegrid: true, ext_multigrid: false, rgb: true },
+        const started = resync.startIfNeeded(
+          core.needs_multigrid_resync(),
+          rpc.isOpen(),
+          async (gen) => {
+            const tmpCols = lastCols > 11 ? lastCols - 1 : lastCols + 1;
+            await rpc.sendRequest('nvim_ui_detach', []);
+            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
+            await rpc.sendRequest('nvim_ui_attach', [
+              tmpCols,
+              lastRows,
+              { ext_linegrid: true, ext_multigrid: false, rgb: true },
+            ]);
+            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
+            await rpc.sendRequest('nvim_ui_detach', []);
+            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
+            core.prepare_reattach();
+            resync.clearInFlightForReattach(gen);
+            await rpc.attachUi(lastCols, lastRows);
+            if (
+              !disposed &&
+              resync.isCurrentGeneration(gen) &&
+              rpc.isOpen() &&
+              core.needs_multigrid_resync()
+            ) {
+              // Multi-UI fallback: another attached UI kept ext_multigrid active in Neovim.
+              await rpc.tryResize(tmpCols, lastRows);
+              if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
+              await rpc.tryResize(lastCols, lastRows);
+              if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
+              await rpc.sendRequest('nvim_exec_lua', [
+                'for _, w in ipairs(vim.api.nvim_list_wins()) do local o = vim.wo[w].number; vim.wo[w].number = not o; vim.cmd("redraw"); vim.wo[w].number = o end; vim.cmd("redraw")',
+                [],
               ]);
-              await rpc.sendRequest('nvim_ui_detach', []);
-              if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
-              core.prepare_reattach();
-              resyncInFlight = false;
-              await rpc.attachUi(lastCols, lastRows);
-              if (
-                !disposed &&
-                gen === attachGeneration &&
-                rpc.isOpen() &&
-                core.needs_multigrid_resync()
-              ) {
-                // Multi-UI fallback: another attached UI kept ext_multigrid active in Neovim.
-                await rpc.tryResize(tmpCols, lastRows);
-                if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
-                await rpc.tryResize(lastCols, lastRows);
-                if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
-                await rpc.sendRequest('nvim_exec_lua', [
-                  'for _, w in ipairs(vim.api.nvim_list_wins()) do local o = vim.wo[w].number; vim.wo[w].number = not o; vim.cmd("redraw"); vim.wo[w].number = o end; vim.cmd("redraw")',
-                  [],
-                ]);
-              }
-            } catch {
-              // Socket closed while resync was in flight
-            } finally {
-              if (gen === attachGeneration) {
-                resyncInFlight = false;
-              }
             }
-          })();
+          },
+        );
+        if (started) {
           return;
         }
         scheduleRender();
@@ -307,8 +353,7 @@ export async function mountEditorView(
       });
     },
     onClose: () => {
-      attachGeneration += 1;
-      resyncInFlight = false;
+      resync.onClose();
       connected = false;
       if (!disposed) {
         verifySessionExistsOrShowError();

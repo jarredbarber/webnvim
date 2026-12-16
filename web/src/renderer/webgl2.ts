@@ -758,9 +758,17 @@ export class WebGL2Renderer {
     }
   }
 
-  private runBackdropBlur(w: number, h: number): void {
+  private blurSceneToOut(w: number, h: number): void {
     const gl = this.gl;
-    if (!this.sceneTex || !this.blurTempFbo || !this.blurTempTex || !this.blurOutFbo) return;
+    if (
+      !this.sceneFbo ||
+      !this.sceneTex ||
+      !this.blurTempFbo ||
+      !this.blurTempTex ||
+      !this.blurOutFbo
+    ) {
+      return;
+    }
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.screenQuadVao);
@@ -781,12 +789,24 @@ export class WebGL2Renderer {
     gl.uniform2f(this.blurTexelDirLoc, 0.0, 1.5 / this.blurHeight);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // Blit crisp base scene to default framebuffer
+    // Restore sceneFbo so subsequent layers composite back-to-front into the accumulated scene
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+    gl.viewport(0, 0, w, h);
+    gl.enable(gl.BLEND);
+  }
+
+  private blitSceneToScreen(w: number, h: number): void {
+    const gl = this.gl;
+    if (!this.sceneTex) return;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.blitProgram);
     gl.uniform1i(this.blitTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.bindVertexArray(this.screenQuadVao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     gl.enable(gl.BLEND);
   }
@@ -846,20 +866,19 @@ export class WebGL2Renderer {
       gl.clear(gl.COLOR_BUFFER_BIT);
 
       for (let i = 0; i < layerCount; i += 1) {
-        if (core.layer_kind(i) === LAYER_KIND_FLOAT) continue;
-        this.drawLayerChromeBefore(core, i, w, h);
-        this.drawLayerContents(core, i, bgAll, glyphAll, primitiveAll, overlayAll, w, h, 1.0);
-      }
+        if (core.layer_kind(i) !== LAYER_KIND_FLOAT) {
+          this.drawLayerChromeBefore(core, i, w, h);
+          this.drawLayerContents(core, i, bgAll, glyphAll, primitiveAll, overlayAll, w, h, 1.0);
+          continue;
+        }
 
-      this.runBackdropBlur(w, h);
-
-      for (let i = 0; i < layerCount; i += 1) {
-        if (core.layer_kind(i) !== LAYER_KIND_FLOAT) continue;
         const cx = core.layer_clip_x(i);
         const cy = core.layer_clip_y(i);
         const cw = core.layer_clip_w(i);
         const ch = core.layer_clip_h(i);
 
+        // Blur the accumulated scene beneath this float (base layers + any lower floats)
+        this.blurSceneToOut(w, h);
         this.drawFloatShadow(cx, cy, cw, ch, w, h);
         this.drawBlurredBackdropInRect(cx, cy, cw, ch, w, h);
         this.drawLayerContents(
@@ -875,6 +894,8 @@ export class WebGL2Renderer {
         );
         this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
       }
+
+      this.blitSceneToScreen(w, h);
     } else {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, w, h);
