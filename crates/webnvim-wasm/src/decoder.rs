@@ -781,4 +781,183 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn decode_rpc_frame_recovers_cleanly_across_split_flush_vsplit_and_float_frames() {
+        let mut state = EditorState::default();
+
+        // Initial single-window attach: root grid 1 + active split grid 2 placed and drawn
+        let initial = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_resize"),
+                    Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                    Value::Array(vec![Value::from(2), Value::from(80), Value::from(23)]),
+                ]),
+                Value::Array(vec![
+                    Value::from("win_pos"),
+                    Value::Array(vec![
+                        Value::from(2),
+                        Value::from(1000),
+                        Value::from(0),
+                        Value::from(0),
+                        Value::from(80),
+                        Value::from(23),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(2),
+                        Value::from(0),
+                        Value::from(0),
+                        Value::Array(vec![
+                            Value::Array(vec![Value::from("L")]),
+                            Value::Array(vec![Value::from("E")]),
+                            Value::Array(vec![Value::from("F")]),
+                            Value::Array(vec![Value::from("T")]),
+                        ]),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&initial, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+
+        // Split-flush Frame 1 (:vsplit): grid_resize(3) -> flush without win_pos yet
+        let vsplit_resize_only = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_resize"),
+                    Value::Array(vec![Value::from(2), Value::from(39), Value::from(23)]),
+                    Value::Array(vec![Value::from(3), Value::from(40), Value::from(23)]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&vsplit_resize_only, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        // Transiently unplaced between split-flush frames; grid 2 remains placed
+        assert!(state.has_unplaced_grids());
+        assert!(state.needs_multigrid_resync());
+        assert!(!state.pending_placements.contains(&2));
+        assert!(state.pending_placements.contains(&3));
+
+        // Split-flush Frame 2: win_pos(3) + grid_line(3) -> flush
+        let vsplit_place_and_draw = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("win_pos"),
+                    Value::Array(vec![
+                        Value::from(3),
+                        Value::from(1001),
+                        Value::from(0),
+                        Value::from(40),
+                        Value::from(40),
+                        Value::from(23),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(3),
+                        Value::from(0),
+                        Value::from(0),
+                        Value::Array(vec![
+                            Value::Array(vec![Value::from("R")]),
+                            Value::Array(vec![Value::from("I")]),
+                            Value::Array(vec![Value::from("G")]),
+                            Value::Array(vec![Value::from("H")]),
+                            Value::Array(vec![Value::from("T")]),
+                        ]),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&vsplit_place_and_draw, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+        assert!(state.grid(2).unwrap().row_text(0).starts_with("LEFT"));
+        assert!(state.grid(3).unwrap().row_text(0).starts_with("RIGHT"));
+        assert_eq!(state.visible_layers().len(), 3);
+
+        // Split-flush Float Frame 1: grid_resize(4) -> flush without win_float_pos yet
+        let float_resize_only = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_resize"),
+                    Value::Array(vec![Value::from(4), Value::from(12), Value::from(4)]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&float_resize_only, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert!(state.has_unplaced_grids());
+        assert!(state.needs_multigrid_resync());
+
+        // Split-flush Float Frame 2: win_float_pos(4) + grid_line(4) -> flush
+        let float_place_and_draw = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("win_float_pos"),
+                    Value::Array(vec![
+                        Value::from(4),
+                        Value::from(1002),
+                        Value::from("NW"),
+                        Value::from(1),
+                        Value::from(2.0),
+                        Value::from(5.0),
+                        Value::from(false),
+                        Value::from(50),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(4),
+                        Value::from(0),
+                        Value::from(0),
+                        Value::Array(vec![
+                            Value::Array(vec![Value::from("F")]),
+                            Value::Array(vec![Value::from("L")]),
+                            Value::Array(vec![Value::from("T")]),
+                        ]),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&float_place_and_draw, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+        assert!(state.grid(4).unwrap().row_text(0).starts_with("FLT"));
+        assert_eq!(state.visible_layers().len(), 4);
+    }
 }
