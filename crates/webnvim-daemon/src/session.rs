@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+use tracing::debug;
 use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS, SessionInfo, SessionMode};
 
 #[derive(Debug, Clone)]
@@ -86,6 +88,16 @@ impl NvimSession {
             .spawn()
             .with_context(|| format!("failed to spawn {:?}", config.nvim_bin))?;
         let pid = child.id().unwrap_or(0);
+
+        if let Some(stderr) = child.stderr.take() {
+            let session_id = id.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!(session_id = %session_id, nvim_stderr = %line);
+                }
+            });
+        }
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

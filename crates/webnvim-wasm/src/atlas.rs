@@ -30,6 +30,7 @@ pub struct GlyphAtlas {
     pub height: u32,
     pub pixels: Vec<u8>,
     pub dirty: bool,
+    pub generation: u64,
     pen_x: u32,
     pen_y: u32,
     row_height: u32,
@@ -49,6 +50,7 @@ impl GlyphAtlas {
             height: INITIAL_ATLAS_SIZE,
             pixels: vec![0_u8; (INITIAL_ATLAS_SIZE * INITIAL_ATLAS_SIZE) as usize],
             dirty: true,
+            generation: 0,
             pen_x: GLYPH_PADDING,
             pen_y: GLYPH_PADDING,
             row_height: 0,
@@ -95,6 +97,7 @@ impl GlyphAtlas {
         self.row_height = 0;
         self.entries.clear();
         self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn get_or_rasterize(&mut self, ch: char) -> GlyphEntry {
@@ -125,7 +128,12 @@ impl GlyphAtlas {
 
         let gw = image.placement.width;
         let gh = image.placement.height;
-        if gw == 0 || gh == 0 || image.content != Content::Mask {
+        if gw == 0
+            || gh == 0
+            || image.content != Content::Mask
+            || gw + GLYPH_PADDING * 2 > MAX_ATLAS_SIZE
+            || gh + GLYPH_PADDING * 2 > MAX_ATLAS_SIZE
+        {
             let empty = GlyphEntry::default();
             self.entries.insert(ch, empty);
             return empty;
@@ -137,14 +145,19 @@ impl GlyphAtlas {
             self.row_height = 0;
         }
         if self.pen_y + gh + GLYPH_PADDING > self.height {
-            if self.width < MAX_ATLAS_SIZE {
-                let next_size = (self.width * 2).min(MAX_ATLAS_SIZE);
-                self.reset_atlas(next_size);
-                return self.get_or_rasterize(ch);
+            let next_size = if self.width < MAX_ATLAS_SIZE {
+                (self.width * 2).min(MAX_ATLAS_SIZE)
+            } else {
+                MAX_ATLAS_SIZE
+            };
+            self.reset_atlas(next_size);
+            if self.pen_x + gw + GLYPH_PADDING > self.width
+                || self.pen_y + gh + GLYPH_PADDING > self.height
+            {
+                let empty = GlyphEntry::default();
+                self.entries.insert(ch, empty);
+                return empty;
             }
-            // If max atlas is exhausted, clear and repack cleanly
-            self.reset_atlas(MAX_ATLAS_SIZE);
-            return self.get_or_rasterize(ch);
         }
 
         let ax = self.pen_x;

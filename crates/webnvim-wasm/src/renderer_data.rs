@@ -24,10 +24,19 @@ pub struct InstanceBuffers {
 
 impl InstanceBuffers {
     pub fn rebuild(&mut self, state: &EditorState, atlas: &mut GlyphAtlas) {
-        self.bg_instances.clear();
-        self.glyph_instances.clear();
-        self.overlay_instances.clear();
+        for _attempt in 0..3 {
+            let start_gen = atlas.generation;
+            self.bg_instances.clear();
+            self.glyph_instances.clear();
+            self.overlay_instances.clear();
 
+            if self.rebuild_pass(state, atlas, start_gen) {
+                return;
+            }
+        }
+    }
+
+    fn rebuild_pass(&mut self, state: &EditorState, atlas: &mut GlyphAtlas, start_gen: u64) -> bool {
         let cw = atlas.cell_width;
         let ch = atlas.cell_height;
         let baseline = atlas.baseline;
@@ -70,6 +79,9 @@ impl InstanceBuffers {
                 if let Some(first_ch) = cell.text.chars().next() {
                     if first_ch != ' ' && first_ch != '\0' {
                         let glyph = atlas.get_or_rasterize(first_ch);
+                        if atlas.generation != start_gen {
+                            return false;
+                        }
                         if glyph.width > 0 && glyph.height > 0 {
                             let gx = x + glyph.left as f32;
                             let gy = y + baseline - glyph.top as f32;
@@ -111,5 +123,6 @@ impl InstanceBuffers {
                 }
             }
         }
+        true
     }
 }

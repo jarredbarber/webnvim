@@ -64,9 +64,14 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
       );
       lastCols = currentDims.cols;
       lastRows = currentDims.rows;
-      void rpc.attachUi(lastCols, lastRows).then(() => {
-        connected = true;
-      });
+      void rpc
+        .attachUi(lastCols, lastRows)
+        .then(() => {
+          connected = true;
+        })
+        .catch(() => {
+          connected = false;
+        });
     },
     onBinaryFrame: (bytes) => {
       const flushed = core.process_rpc_frame(bytes);
@@ -100,7 +105,9 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
       lastCols = next.cols;
       lastRows = next.rows;
       if (rpc.isOpen()) {
-        void rpc.tryResize(next.cols, next.rows);
+        void rpc.tryResize(next.cols, next.rows).catch(() => {
+          // Socket closed while resize was in flight
+        });
       }
     }
   });

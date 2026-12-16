@@ -317,4 +317,61 @@ mod tests {
         assert_eq!(core.mode_name(), "insert");
         assert_eq!(core.overlay_count(), 1);
     }
+
+    #[test]
+    fn rebuild_restarts_cleanly_when_atlas_resets_and_guards_oversize_glyphs() {
+        // Font size ~110px keeps the 94 pre-warmed ASCII glyphs inside 1024x1024, then
+        // adding ~120 extra Latin glyphs forces growth to 2048x2048 mid-rebuild.
+        let mut core = WebNvimCore::new(110.0, 1.25, 1.0);
+        let initial_width = core.atlas_width();
+        assert_eq!(initial_width, 1024);
+
+        let extra_chars: Vec<char> = ('\u{00C0}'..='\u{0140}').collect();
+        let cells: Vec<Value> = extra_chars
+            .iter()
+            .map(|c| Value::Array(vec![Value::from(c.to_string()), Value::from(0)]))
+            .collect();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(extra_chars.len() as u64),
+                    Value::from(1),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(cells),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        assert_eq!(core.atlas_width(), 2048);
+
+        // Verify the first glyph's UV coordinates in the instance buffer match the final 2048 atlas,
+        // not the stale pre-reset 1024 atlas.
+        let first_entry = core.atlas.get_or_rasterize(extra_chars[0]);
+        assert!(first_entry.width > 0);
+        let u0 = core.buffers.glyph_instances[4];
+        let v0 = core.buffers.glyph_instances[5];
+        let u1 = core.buffers.glyph_instances[6];
+        let v1 = core.buffers.glyph_instances[7];
+        assert!((u0 - first_entry.u0).abs() < 1e-6);
+        assert!((v0 - first_entry.v0).abs() < 1e-6);
+        assert!((u1 - first_entry.u1).abs() < 1e-6);
+        assert!((v1 - first_entry.v1).abs() < 1e-6);
+
+        // Oversize glyph (> MAX_ATLAS_SIZE) must return safely without unbounded recursion
+        let mut huge = WebNvimCore::new(3000.0, 1.25, 1.0);
+        let entry = huge.atlas.get_or_rasterize('M');
+        assert_eq!(entry.width, 0);
+    }
 }

@@ -133,22 +133,6 @@ pub struct SessionInfo {
     pub active: bool,
 }
 
-/// UI attach capabilities sent to `nvim_ui_attach`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiAttachOptions {
-    pub ext_linegrid: bool,
-    pub rgb: bool,
-}
-
-impl Default for UiAttachOptions {
-    fn default() -> Self {
-        Self {
-            ext_linegrid: true,
-            rgb: true,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
