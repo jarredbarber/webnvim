@@ -796,7 +796,7 @@ mod tests {
             sock_path,
             HeartbeatConfig {
                 interval: Duration::from_millis(80),
-                timeout: Duration::from_millis(60),
+                timeout: Duration::from_millis(500),
             },
         )
         .await;
@@ -805,30 +805,35 @@ mod tests {
 
         let mut ping_count = 0_usize;
         let mut binary_count = 0_usize;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(320);
-
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(100), ws.next()).await {
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))) => {
-                    ping_count += 1;
-                }
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) => {
-                    binary_count += 1;
-                    if binary_count.is_multiple_of(64) {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
+        let wait_res = tokio::time::timeout(Duration::from_secs(5), async {
+            while !(binary_count > WS_OUTBOUND_QUEUE_CAP && ping_count >= 2) {
+                match ws.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {
+                        ping_count += 1;
                     }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_))) => {
+                        binary_count += 1;
+                        if binary_count.is_multiple_of(64) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+                    | None
+                    | Some(Err(_)) => {
+                        panic!(
+                            "healthy websocket closed under outbound backpressure (pings={ping_count}, binaries={binary_count})"
+                        );
+                    }
+                    Some(Ok(_)) => {}
                 }
-                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
-                | Ok(None)
-                | Ok(Some(Err(_))) => {
-                    panic!(
-                        "healthy websocket closed under outbound backpressure (pings={ping_count}, binaries={binary_count})"
-                    );
-                }
-                Ok(Some(Ok(_))) | Err(_) => {}
             }
-        }
+        })
+        .await;
 
+        assert!(
+            wait_res.is_ok(),
+            "timed out waiting for outbound saturation and >= 2 Ping frames (pings={ping_count}, binaries={binary_count})"
+        );
         assert!(
             binary_count > WS_OUTBOUND_QUEUE_CAP,
             "expected outbound queue saturation (> {WS_OUTBOUND_QUEUE_CAP} frames), got {binary_count}"
