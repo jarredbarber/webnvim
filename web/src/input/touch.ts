@@ -112,6 +112,7 @@ export class TouchController {
   private pinchStartDistance = 0;
   private pinchStartFontSize = 14;
   private lastPinchFontSize: number | null = null;
+  private lastNotifiedPinchFontSize: number | null = null;
   private lastPinchNotifyAt = 0;
 
   constructor(options: TouchControllerOptions) {
@@ -195,11 +196,33 @@ export class TouchController {
     if (pts.length < 2) {
       return;
     }
+    if (this.state !== 'pinch') {
+      this.onTapDismissOverlays?.();
+    }
     this.state = 'pinch';
     this.pinchStartDistance = Math.max(8, distanceBetween(pts[0], pts[1]));
     this.pinchStartFontSize = this.getFontSize();
     this.lastPinchFontSize = this.pinchStartFontSize;
+    this.lastNotifiedPinchFontSize = this.pinchStartFontSize;
     this.lastPinchNotifyAt = now;
+  }
+
+  private finishPinch(): void {
+    const finalSize = this.lastPinchFontSize;
+    const startSize = this.pinchStartFontSize;
+    const lastNotified = this.lastNotifiedPinchFontSize;
+    this.lastPinchFontSize = null;
+    this.lastNotifiedPinchFontSize = null;
+    this.pinchStartDistance = 0;
+    this.state = this.pointers.size > 0 ? 'pinch_cooldown' : 'idle';
+    if (this.pointers.size === 0) {
+      this.primaryPointerId = null;
+    }
+    if (finalSize !== null && finalSize !== startSize) {
+      this.onFontSizeChange(finalSize, true);
+    } else if (finalSize !== null && lastNotified !== null && lastNotified !== finalSize) {
+      this.onFontSizeChange(finalSize, false);
+    }
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -275,12 +298,13 @@ export class TouchController {
         this.minFontSize,
         Math.min(this.maxFontSize, Math.round(scaled)),
       );
+      this.lastPinchFontSize = nextSize;
       if (
-        nextSize !== this.lastPinchFontSize &&
+        nextSize !== this.lastNotifiedPinchFontSize &&
         (now - this.lastPinchNotifyAt >= PINCH_THROTTLE_MS ||
-          Math.abs(nextSize - (this.lastPinchFontSize ?? nextSize)) >= 2)
+          Math.abs(nextSize - (this.lastNotifiedPinchFontSize ?? nextSize)) >= 2)
       ) {
-        this.lastPinchFontSize = nextSize;
+        this.lastNotifiedPinchFontSize = nextSize;
         this.lastPinchNotifyAt = now;
         this.onFontSizeChange(nextSize, false);
       }
@@ -408,11 +432,7 @@ export class TouchController {
 
     if (this.state === 'pinch') {
       if (this.pointers.size < 2) {
-        if (this.lastPinchFontSize !== null) {
-          this.onFontSizeChange(this.lastPinchFontSize, true);
-        }
-        this.lastPinchFontSize = null;
-        this.state = this.pointers.size > 0 ? 'pinch_cooldown' : 'idle';
+        this.finishPinch();
       }
       return;
     }
@@ -453,18 +473,26 @@ export class TouchController {
     if (this.disposed || e.pointerType !== 'touch') {
       return;
     }
-    this.pointers.delete(e.pointerId);
+    const hadPointer = this.pointers.delete(e.pointerId);
     this.releasePointerCapture(e.pointerId);
+    if (!hadPointer) {
+      return;
+    }
     this.clearLongPressTimer();
     this.cancelInertia();
     this.wheel.reset();
     this.velocitySamples = [];
+    if (this.state === 'pinch') {
+      if (this.pointers.size < 2) {
+        this.finishPinch();
+      }
+      return;
+    }
     if (this.pointers.size === 0) {
       this.state = 'idle';
       this.primaryPointerId = null;
       this.lastPinchFontSize = null;
-    } else if (this.state === 'pinch' && this.pointers.size < 2) {
-      this.state = 'pinch_cooldown';
+      this.lastNotifiedPinchFontSize = null;
     }
   };
 

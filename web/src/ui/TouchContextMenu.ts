@@ -11,6 +11,7 @@ export type TouchMenuAction =
 export interface TouchContextMenuOptions {
   shell: HTMLElement;
   onAction: (action: TouchMenuAction) => void;
+  getBottomObstructionPx?: () => number;
 }
 
 interface MenuItemSpec {
@@ -54,12 +55,14 @@ function readSafeAreaInsets(): { top: number; right: number; bottom: number; lef
 export class TouchContextMenu {
   private readonly shell: HTMLElement;
   private readonly onAction: (action: TouchMenuAction) => void;
+  private readonly getBottomObstructionPx?: () => number;
   private readonly menu: HTMLDivElement;
   private disposed = false;
 
   constructor(options: TouchContextMenuOptions) {
     this.shell = options.shell;
     this.onAction = options.onAction;
+    this.getBottomObstructionPx = options.getBottomObstructionPx;
 
     this.menu = document.createElement('div');
     this.menu.id = 'editor-touch-menu';
@@ -109,15 +112,21 @@ export class TouchContextMenu {
     this.menu.style.top = '0px';
 
     const rect = this.menu.getBoundingClientRect();
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 390;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+    const vv = typeof window !== 'undefined' ? window.visualViewport ?? null : null;
+    const vwLeft = vv ? vv.offsetLeft : 0;
+    const vwTop = vv ? vv.offsetTop : 0;
+    const vwWidth = vv ? vv.width : typeof window !== 'undefined' ? window.innerWidth : 390;
+    const vwHeight = vv ? vv.height : typeof window !== 'undefined' ? window.innerHeight : 844;
     const safe = readSafeAreaInsets();
+    const bottomObstruction = Math.max(0, this.getBottomObstructionPx?.() ?? 0);
+    const bottomInset =
+      bottomObstruction > 0 ? Math.max(safe.bottom, bottomObstruction) : safe.bottom;
     const margin = 8;
 
-    const minX = safe.left + margin;
-    const maxX = Math.max(minX, vw - safe.right - rect.width - margin);
-    const minY = safe.top + margin;
-    const maxY = Math.max(minY, vh - safe.bottom - rect.height - margin);
+    const minX = vwLeft + safe.left + margin;
+    const maxX = Math.max(minX, vwLeft + vwWidth - safe.right - rect.width - margin);
+    const minY = vwTop + safe.top + margin;
+    const maxY = Math.max(minY, vwTop + vwHeight - bottomInset - rect.height - margin);
 
     // Prefer opening slightly above the touch point so the finger does not occlude the menu
     const preferredX = clientX - rect.width / 2;

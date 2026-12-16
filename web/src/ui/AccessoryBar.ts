@@ -104,6 +104,7 @@ export interface AccessoryBarOptions {
   initialSettings?: DeviceSettings;
   leaderKeys?: string;
   keyboardThresholdPx?: number;
+  isSuppressed?: () => boolean;
   onOpenSheet?: () => void;
   onVisibilityChange?: (visible: boolean) => void;
 }
@@ -118,6 +119,7 @@ export class AccessoryBar {
   private readonly keyboard: KeyboardController;
   private readonly bar: HTMLDivElement;
   private readonly keyboardThresholdPx: number;
+  private readonly isSuppressed?: () => boolean;
   private readonly onOpenSheet?: () => void;
   private readonly onVisibilityChange?: (visible: boolean) => void;
 
@@ -142,6 +144,7 @@ export class AccessoryBar {
     this.customKeys = [...(options.initialSettings ?? getDeviceSettings()).accessoryKeys];
     this.keyboardThresholdPx =
       options.keyboardThresholdPx ?? DEFAULT_SOFT_KEYBOARD_THRESHOLD_PX;
+    this.isSuppressed = options.isSuppressed;
     this.onOpenSheet = options.onOpenSheet;
     this.onVisibilityChange = options.onVisibilityChange;
 
@@ -170,6 +173,9 @@ export class AccessoryBar {
     this.boundVisualViewport?.addEventListener('scroll', this.syncViewport);
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', this.syncViewport);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('focusin', this.syncViewport);
     }
 
     this.syncViewport();
@@ -202,6 +208,14 @@ export class AccessoryBar {
 
   isVisible(): boolean {
     return !this.bar.hidden;
+  }
+
+  getVisibleHeight(): number {
+    if (this.disposed || this.bar.hidden) {
+      return 0;
+    }
+    const measured = this.bar.getBoundingClientRect().height;
+    return measured > 0 ? measured : DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
   }
 
   private renderButtons(): void {
@@ -287,8 +301,31 @@ export class AccessoryBar {
     }
   };
 
+  private hasNonEditorFocus(): boolean {
+    if (typeof document === 'undefined') {
+      return false;
+    }
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      return false;
+    }
+    const editorInput = this.keyboard.getInputElement();
+    if (editorInput && (active === editorInput || editorInput.contains(active))) {
+      return false;
+    }
+    if (active.id === 'editor-canvas' || active.closest('#editor-canvas') !== null) {
+      return false;
+    }
+    return true;
+  }
+
   syncViewport = (): void => {
     if (this.disposed || typeof window === 'undefined') {
+      return;
+    }
+
+    if (this.isSuppressed?.() || this.hasNonEditorFocus()) {
+      this.hideAndResetShell();
       return;
     }
 
@@ -353,6 +390,9 @@ export class AccessoryBar {
     this.boundVisualViewport?.removeEventListener('scroll', this.syncViewport);
     if (typeof window !== 'undefined') {
       window.removeEventListener('resize', this.syncViewport);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('focusin', this.syncViewport);
     }
     this.bar.removeEventListener('pointerdown', this.preventFocusSteal);
     this.bar.removeEventListener('mousedown', this.preventFocusSteal);

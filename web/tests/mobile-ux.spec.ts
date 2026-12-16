@@ -309,6 +309,94 @@ test('unit: TouchController handles tap, inertial drag scroll, 2-finger pinch, a
   controller.dispose();
 });
 
+test('unit: TouchController handles pinch pointercancel, unthrottled final size, unchanged skip, and long_pressed overlay dismissal', async () => {
+  const fakeCanvas = createFakeCanvas();
+  const fontUpdates: Array<{ size: number; persist: boolean }> = [];
+  const longPresses: Array<{ clientX: number; clientY: number }> = [];
+  let dismissCalls = 0;
+  let currentFontSize = 14;
+
+  const controller = new TouchController({
+    canvas: fakeCanvas as unknown as HTMLCanvasElement,
+    hitTest: (xPx, yPx) => ({ gridId: 1, row: Math.floor(yPx / 20), col: Math.floor(xPx / 10) }),
+    hitTestGrid: (gridId, xPx, yPx) => ({
+      gridId,
+      row: Math.floor(yPx / 20),
+      col: Math.floor(xPx / 10),
+    }),
+    getFontSize: () => currentFontSize,
+    onFontSizeChange: (nextSize, persist) => {
+      currentFontSize = nextSize;
+      fontUpdates.push({ size: nextSize, persist });
+    },
+    onLongPress: (info) => {
+      longPresses.push({ clientX: info.clientX, clientY: info.clientY });
+    },
+    onTapDismissOverlays: () => {
+      dismissCalls += 1;
+      return true;
+    },
+    onMouseInput: () => {},
+    longPressMs: 40,
+  });
+
+  // 1. pointercancel during 'pinch' persists final changed size once even when 1 finger remains
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 2, clientX: 250, clientY: 300 });
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 2, clientX: 300, clientY: 300 }); // 14 * 1.5 = 21
+  fakeCanvas.dispatch('pointercancel', { pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 300 });
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([{ size: 21, persist: true }]);
+  expect(currentFontSize).toBe(21);
+
+  // Lifting or cancelling remaining pointer must NOT persist again
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 2, clientX: 300, clientY: 300 });
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([{ size: 21, persist: true }]);
+
+  // 2. 1pt pinch change inside PINCH_THROTTLE_MS (45ms) still persists exact final size on pointerup
+  fontUpdates.length = 0;
+  currentFontSize = 14;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 3, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 4, clientX: 250, clientY: 300 });
+  // Distance 100 -> 108 => 14 * 1.08 = 15.12 -> 15 (delta=1 inside throttle window)
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 4, clientX: 258, clientY: 300 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 3, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 4, clientX: 258, clientY: 300 });
+  expect(currentFontSize).toBe(15);
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([{ size: 15, persist: true }]);
+
+  // 3. Unchanged pinch size skips redundant persistence (both stationary and round-trip back to start)
+  fontUpdates.length = 0;
+  currentFontSize = 15;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 5, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 6, clientX: 250, clientY: 300 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 5, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 6, clientX: 250, clientY: 300 });
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([]);
+
+  fontUpdates.length = 0;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 7, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 8, clientX: 250, clientY: 300 });
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 8, clientX: 310, clientY: 300 }); // 15 * 1.6 = 24
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 8, clientX: 250, clientY: 300 }); // back to 15
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 7, clientX: 150, clientY: 300 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 8, clientX: 250, clientY: 300 });
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([]);
+  expect(currentFontSize).toBe(15);
+
+  // 4. Second pointer down during 'long_pressed' dismisses open overlays before entering 'pinch'
+  dismissCalls = 0;
+  longPresses.length = 0;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 9, clientX: 100, clientY: 200 });
+  await new Promise((r) => setTimeout(r, 60));
+  expect(longPresses.length).toBe(1);
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 10, clientX: 200, clientY: 200 });
+  expect(dismissCalls).toBe(1);
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 9, clientX: 100, clientY: 200 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 10, clientX: 200, clientY: 200 });
+
+  controller.dispose();
+});
+
 test('unit: classifyDeviceMode distinguishes iPhone, Pixel Fold 11 folded/unfolded, iPad Air, and Desktop', () => {
   expect(
     classifyDeviceMode({
@@ -790,6 +878,261 @@ test('E2E: Pixel Fold 11 live fold-to-unfold transition and iPad Air tablet chro
       }));
       expect(overflow.scrollW).toBeLessThanOrEqual(overflow.innerW);
       expect(overflow.scrollH).toBeLessThanOrEqual(overflow.innerH);
+    }
+  } finally {
+    await context.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: phone bottom sheet isolates AccessoryBar/inert/Tab focus trap, clears soft keyboard, and TouchContextMenu clamps above AccessoryBar', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'alpha line\nbeta line\n' });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+
+  try {
+    await installMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0, offsetLeft: 0 });
+    await page.goto(`${daemon.url}/s/default`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForCanvasText(page, 'alpha line');
+
+    const initialGrid = await page.evaluate(() => ({
+      rows: window.__webnvim!.rows(),
+      cols: window.__webnvim!.cols(),
+    }));
+
+    // 1. Soft keyboard open -> long-press near bottom of visible canvas clamps TouchContextMenu above AccessoryBar
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
+        }
+      ).__setMockVisualViewport({ width: 390, height: 500, offsetTop: 20 });
+    });
+
+    const bar = page.locator('#editor-accessory-bar');
+    await expect(bar).toBeVisible();
+    const barBox = await bar.boundingBox();
+    expect(barBox).not.toBeNull();
+
+    const cdp = await context.newCDPSession(page);
+    await dispatchCdpTouch(cdp, 'touchStart', [{ x: 180, y: 455, id: 1 }]);
+    await page.waitForTimeout(560);
+    await dispatchCdpTouch(cdp, 'touchEnd', [{ x: 180, y: 455, id: 1 }]);
+
+    const menu = page.locator('#editor-touch-menu');
+    await expect(menu).toBeVisible();
+    const menuBox = await menu.boundingBox();
+    expect(menuBox).not.toBeNull();
+    expect(menuBox!.y).toBeGreaterThanOrEqual(20);
+    expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(barBox!.y + 0.5);
+
+    await menu.locator('[data-touch-action="dismiss"]').click();
+    await expect(menu).toBeHidden();
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    // Close soft keyboard before opening bottom sheet via pill
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
+        }
+      ).__setMockVisualViewport({ width: 390, height: 844, offsetTop: 0 });
+    });
+    await expect(bar).toBeHidden();
+    await page.waitForFunction(
+      (exp) => window.__webnvim?.rows() === exp.rows && window.__webnvim?.cols() === exp.cols,
+      initialGrid,
+    );
+
+    // 2. Open drawer -> verify phone header touch-action: none, background inert, and Tab/Shift+Tab focus trap
+    await page.locator('#editor-sheet-pill').click();
+    const drawer = page.locator('#editor-file-drawer');
+    await expect(drawer).toBeVisible();
+
+    const headerTouchAction = await page
+      .locator('.editor-drawer-header')
+      .evaluate((el) => getComputedStyle(el).touchAction);
+    expect(headerTouchAction).toBe('none');
+
+    const inertWhileOpen = await page.evaluate(() => ({
+      canvas: (document.getElementById('editor-canvas') as HTMLElement).inert,
+      input: (document.getElementById('editor-input') as HTMLElement).inert,
+      nav: (document.querySelector('.editor-nav') as HTMLElement).inert,
+      pill: (document.getElementById('editor-sheet-pill') as HTMLElement).inert,
+    }));
+    expect(inertWhileOpen).toEqual({ canvas: true, input: true, nav: true, pill: true });
+
+    // Focus first focusable element inside drawer, Shift+Tab wraps to last, Tab wraps back to first
+    await page.locator('#drawer-full-files-link').focus();
+    await expect(page.locator('#drawer-full-files-link')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    const afterShiftTab = await page.evaluate(() => {
+      const drawerEl = document.getElementById('editor-file-drawer');
+      const active = document.activeElement;
+      return Boolean(drawerEl && active && active !== drawerEl && drawerEl.contains(active));
+    });
+    expect(afterShiftTab).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#drawer-full-files-link')).toBeFocused();
+
+    // 3. Focus #file-search-input and shrink visualViewport -> AccessoryBar stays hidden, shell stays unresized, drawer clears keyboard
+    await drawer.locator('.file-tab-btn[data-tab="search"]').click();
+    const searchInput = drawer.locator('#file-search-input');
+    await searchInput.focus();
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
+        }
+      ).__setMockVisualViewport({ width: 390, height: 460, offsetTop: 20 });
+    });
+
+    await expect(bar).toBeHidden();
+    const sheetLayout = await page.evaluate(() => {
+      const shellRect = document.querySelector('.editor-shell')!.getBoundingClientRect();
+      const drawerRect = document.getElementById('editor-file-drawer')!.getBoundingClientRect();
+      const searchRect = document.getElementById('file-search-input')!.getBoundingClientRect();
+      return {
+        shellHeight: shellRect.height,
+        drawerTop: drawerRect.top,
+        drawerBottom: drawerRect.bottom,
+        searchBottom: searchRect.bottom,
+        rows: window.__webnvim!.rows(),
+        cols: window.__webnvim!.cols(),
+      };
+    });
+    expect(sheetLayout.shellHeight).toBeGreaterThanOrEqual(840);
+    expect(sheetLayout.rows).toBe(initialGrid.rows);
+    expect(sheetLayout.cols).toBe(initialGrid.cols);
+    expect(sheetLayout.drawerTop).toBeGreaterThanOrEqual(20);
+    expect(sheetLayout.drawerBottom).toBeLessThanOrEqual(480.5);
+    expect(sheetLayout.searchBottom).toBeLessThanOrEqual(480.5);
+
+    // Typing inside #file-search-input does not mutate Neovim buffer
+    await page.keyboard.type('alpha');
+    await expect(searchInput).toHaveValue('alpha');
+    expect(await page.evaluate(() => window.__webnvim!.getRowText(0))).toContain('alpha line');
+
+    // 4. Close drawer -> inert cleared before restoring focus to #editor-input
+    await page.locator('#editor-file-drawer-close').click();
+    await expect(drawer).toBeHidden();
+    const inertAfterClose = await page.evaluate(() => ({
+      canvas: (document.getElementById('editor-canvas') as HTMLElement).inert,
+      input: (document.getElementById('editor-input') as HTMLElement).inert,
+      nav: (document.querySelector('.editor-nav') as HTMLElement).inert,
+      pill: (document.getElementById('editor-sheet-pill') as HTMLElement).inert,
+    }));
+    expect(inertAfterClose).toEqual({ canvas: false, input: false, nav: false, pill: false });
+    await expect(page.locator('#editor-input')).toBeFocused();
+  } finally {
+    await context.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: TouchContextMenu copy, visual, and line-visual exit Insert, Replace, and Terminal modes without inserting literal keys', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'alpha line\nbeta line\n' });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    permissions: ['clipboard-read', 'clipboard-write'],
+  });
+  const page = await context.newPage();
+
+  try {
+    await page.goto(`${daemon.url}/s/default`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForCanvasText(page, 'alpha line');
+
+    const cdp = await context.newCDPSession(page);
+    const metrics = await page.evaluate(() => ({
+      cellW: window.__webnvim!.cellWidth(),
+      cellH: window.__webnvim!.cellHeight(),
+      dpr: window.devicePixelRatio || 1,
+    }));
+    const pressX = (2.5 * metrics.cellW) / metrics.dpr;
+    const pressY = (0.5 * metrics.cellH) / metrics.dpr;
+    const menu = page.locator('#editor-touch-menu');
+
+    let touchId = 1;
+    const openMenuAtRow0 = async (): Promise<void> => {
+      const id = touchId++;
+      await dispatchCdpTouch(cdp, 'touchStart', [{ x: pressX, y: pressY, id }]);
+      await page.waitForTimeout(560);
+      await dispatchCdpTouch(cdp, 'touchEnd', [{ x: pressX, y: pressY, id }]);
+      await expect(menu).toBeVisible();
+    };
+
+    // 1. Insert mode
+    for (const action of ['visual', 'line-visual', 'copy'] as const) {
+      await page.keyboard.press('i');
+      await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+      await openMenuAtRow0();
+      await menu.locator(`[data-touch-action="${action}"]`).click();
+      await expect(menu).toBeHidden();
+      if (action === 'copy') {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      } else {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'visual');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      }
+      const row0 = await page.evaluate(() => window.__webnvim!.getRowText(0));
+      expect(row0.trimEnd()).toBe('alpha line');
+    }
+
+    // 2. Replace mode
+    for (const action of ['visual', 'line-visual', 'copy'] as const) {
+      await page.keyboard.press('R');
+      await page.waitForFunction(() => window.__webnvim?.mode() === 'replace');
+      await openMenuAtRow0();
+      await menu.locator(`[data-touch-action="${action}"]`).click();
+      await expect(menu).toBeHidden();
+      if (action === 'copy') {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      } else {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'visual');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      }
+      const row0 = await page.evaluate(() => window.__webnvim!.getRowText(0));
+      expect(row0.trimEnd()).toBe('alpha line');
+    }
+
+    // 3. :terminal mode (cat echoes any literal input sent to the pty)
+    await page.keyboard.type(':terminal cat');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    for (const action of ['copy', 'visual', 'line-visual'] as const) {
+      await page.keyboard.press('i');
+      await page.waitForFunction(() => window.__webnvim?.mode() === 'terminal');
+      await openMenuAtRow0();
+      await menu.locator(`[data-touch-action="${action}"]`).click();
+      await expect(menu).toBeHidden();
+      if (action === 'copy') {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      } else {
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'visual');
+        await page.keyboard.press('Escape');
+        await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+      }
+      await page.waitForTimeout(100);
+      const allRows = await page.evaluate(() => {
+        const w = window.__webnvim!;
+        return Array.from({ length: w.rows() }, (_, r) => w.getRowText(r)).join('\n');
+      });
+      expect(allRows).not.toContain('"+yy');
+      expect(allRows).not.toMatch(/^\s*[vV]\s*$/m);
     }
   } finally {
     await context.close();
