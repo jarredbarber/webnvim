@@ -1,4 +1,17 @@
-export { mountEditorView, mountWebNvim, type WebNvimDebugApi } from './App';
+export {
+  AccessoryBar,
+  DEFAULT_ACCESSORY_BAR_HEIGHT_PX,
+  DEFAULT_SOFT_KEYBOARD_THRESHOLD_PX,
+  classifyNeovimMode,
+  type AccessoryBarOptions,
+  type AccessoryModeGroup,
+} from './AccessoryBar';
+export {
+  mountEditorView,
+  mountWebNvim,
+  type MountEditorOptions,
+  type WebNvimDebugApi,
+} from './App';
 export { mountLandingView } from './LandingView';
 export { mountSettingsView } from './SettingsView';
 export {

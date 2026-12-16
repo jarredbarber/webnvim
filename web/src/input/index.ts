@@ -1,8 +1,15 @@
-export { encodeKeyboardEvent, type KeyEventLike } from './keyEncode';
+export {
+  encodeAccessoryKey,
+  encodeKeyboardEvent,
+  encodeTextForNvim,
+  type KeyEventLike,
+  type StickyModifiers,
+} from './keyEncode';
 export {
   KeyboardController,
   KeyboardLockController,
   LOCKED_SHORTCUT_KEY_CODES,
+  createEditorInputElement,
   isStandaloneOrFullscreenDisplay,
   type KeyboardControllerOptions,
   type KeyboardLockApi,
