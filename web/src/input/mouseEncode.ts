@@ -127,3 +127,27 @@ export class WheelAccumulator {
     this.accumY = 0;
   }
 }
+
+/**
+ * Safely captures a pointer on an element, ignoring synthetic test events without an active pointerId.
+ */
+export function trySetPointerCapture(target: Element, pointerId: number): void {
+  try {
+    target.setPointerCapture?.(pointerId);
+  } catch {
+    // Synthetic events in tests may lack an active browser pointerId
+  }
+}
+
+/**
+ * Safely releases a captured pointer on an element if currently captured.
+ */
+export function tryReleasePointerCapture(target: Element, pointerId: number): void {
+  try {
+    if (target.hasPointerCapture?.(pointerId)) {
+      target.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore synthetic pointerId cleanup
+  }
+}

@@ -1,11 +1,14 @@
-import { expect, test, type CDPSession, type Page } from '@playwright/test';
+import { expect, test, type CDPSession } from '@playwright/test';
 import { MouseController, TouchController } from '../src/input';
 import { classifyDeviceMode } from '../src/ui/deviceMode';
 import { DEVICE_SETTINGS_STORAGE_KEY } from '../src/ui/settingsStore';
 import {
   assertMinTouchHeight,
   installMockVisualViewport,
+  openEditor,
+  setMockVisualViewport,
   startDaemon,
+  waitForCanvasText,
 } from './helpers';
 
 interface FakeEventTarget {
@@ -55,17 +58,6 @@ function createFakeCanvas(width = 400, height = 800): FakeEventTarget {
     },
     focus() {},
   };
-}
-
-async function waitForCanvasText(page: Page, needle: string): Promise<void> {
-  await page.waitForFunction((text) => {
-    const w = window.__webnvim;
-    if (!w || !w.isConnected()) return false;
-    for (let r = 0; r < w.rows(); r += 1) {
-      if (w.getRowText(r).includes(text)) return true;
-    }
-    return false;
-  }, needle);
 }
 
 async function dispatchCdpTouch(
@@ -477,9 +469,7 @@ test('E2E: canvas touch tap-to-cursor, 1-finger drag with inertia, and 2-finger 
   const page = await context.newPage();
 
   try {
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'line 01 content');
+    await openEditor(page, daemon.url, { expectedText: 'line 01 content', focusCanvas: false });
 
     const metrics = await page.evaluate(() => ({
       cellW: window.__webnvim!.cellWidth(),
@@ -576,9 +566,7 @@ test('E2E: long-press enters Visual mode and opens safe-area-clamped Touch Conte
   const page = await context.newPage();
 
   try {
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'alpha beta');
+    await openEditor(page, daemon.url, { expectedText: 'alpha beta', focusCanvas: false });
 
     const cdp = await context.newCDPSession(page);
     const cellMetrics = await page.evaluate(() => ({
@@ -638,8 +626,7 @@ test('E2E: long-press enters Visual mode and opens safe-area-clamped Touch Conte
     await expect(menu).toBeVisible();
     await menu.locator('[data-touch-action="paste"]').click();
     await expect(menu).toBeHidden();
-    await waitForCanvasText(page, 'alpha beta');
-    await page.waitForFunction(() => window.__webnvim?.getRowText(2).includes('alpha beta') === true);
+    await waitForCanvasText(page, 'alpha beta', { row: 2 });
 
     // Reopen menu and trigger LSP Hover cleanly
     await dispatchCdpTouch(cdp, 'touchStart', [{ x: pressX, y: row1Y, id: 5 }]);
@@ -675,9 +662,7 @@ test('E2E: phone bottom sheet, floating pill vs AccessoryBar trigger, font contr
 
   try {
     await installMockVisualViewport(page, { width: 390, height: 844 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'left pane');
+    await openEditor(page, daemon.url, { expectedText: 'left pane', focusCanvas: false });
 
     const shell = page.locator('.editor-shell');
     await expect(shell).toHaveAttribute('data-device-mode', 'phone');
@@ -690,13 +675,7 @@ test('E2E: phone bottom sheet, floating pill vs AccessoryBar trigger, font contr
     expect(pillBox!.y + pillBox!.height).toBeLessThanOrEqual(844);
 
     // Simulate soft keyboard opening -> AccessoryBar appears, pill hides, #accessory-sheet-btn opens sheet
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 500 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 500 });
     const bar = page.locator('#editor-accessory-bar');
     await expect(bar).toBeVisible();
     await expect(pill).toBeHidden();
@@ -711,13 +690,7 @@ test('E2E: phone bottom sheet, floating pill vs AccessoryBar trigger, font contr
     await expect(page.locator('#editor-input')).toBeFocused();
 
     // Close soft keyboard -> pill returns
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 844 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 844 });
     await expect(bar).toBeHidden();
     await expect(pill).toBeVisible();
 
@@ -806,9 +779,7 @@ test('E2E: Pixel Fold 11 live fold-to-unfold transition and iPad Air tablet chro
 
   try {
     await installMockVisualViewport(page, { width: 373, height: 836 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'foldable line');
+    await openEditor(page, daemon.url, { expectedText: 'foldable line', focusCanvas: false });
 
     const shell = page.locator('.editor-shell');
     await expect(shell).toHaveAttribute('data-device-mode', 'phone');
@@ -825,13 +796,7 @@ test('E2E: Pixel Fold 11 live fold-to-unfold transition and iPad Air tablet chro
 
     // Live unfold to Pixel Fold 11 inner display (841x701) -> switches to tablet side drawer without dropping session
     await page.setViewportSize({ width: 841, height: 701 });
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 841, height: 701 });
-    });
+    await setMockVisualViewport(page, { width: 841, height: 701 });
 
     await expect(shell).toHaveAttribute('data-device-mode', 'tablet');
     await expect.poll(() => page.evaluate(() => window.__webnvim?.isConnected())).toBe(true);
@@ -857,13 +822,7 @@ test('E2E: Pixel Fold 11 live fold-to-unfold transition and iPad Air tablet chro
       { width: 1180, height: 820 },
     ]) {
       await page.setViewportSize(vp);
-      await page.evaluate((next) => {
-        (
-          window as unknown as {
-            __setMockVisualViewport: (v: { width?: number; height?: number }) => void;
-          }
-        ).__setMockVisualViewport(next);
-      }, vp);
+      await setMockVisualViewport(page, vp);
 
       await expect(shell).toHaveAttribute('data-device-mode', 'tablet');
       await expect(page.locator('#editor-accessory-bar')).toBeHidden();
@@ -897,9 +856,7 @@ test('E2E: phone bottom sheet isolates AccessoryBar/inert/Tab focus trap, clears
 
   try {
     await installMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0, offsetLeft: 0 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'alpha line');
+    await openEditor(page, daemon.url, { expectedText: 'alpha line', focusCanvas: false });
 
     const initialGrid = await page.evaluate(() => ({
       rows: window.__webnvim!.rows(),
@@ -907,13 +864,7 @@ test('E2E: phone bottom sheet isolates AccessoryBar/inert/Tab focus trap, clears
     }));
 
     // 1. Soft keyboard open -> long-press near bottom of visible canvas clamps TouchContextMenu above AccessoryBar
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 500, offsetTop: 20 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 500, offsetTop: 20 });
 
     const bar = page.locator('#editor-accessory-bar');
     await expect(bar).toBeVisible();
@@ -938,13 +889,7 @@ test('E2E: phone bottom sheet isolates AccessoryBar/inert/Tab focus trap, clears
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
 
     // Close soft keyboard before opening bottom sheet via pill
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 844, offsetTop: 0 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0 });
     await expect(bar).toBeHidden();
     await page.waitForFunction(
       (exp) => window.__webnvim?.rows() === exp.rows && window.__webnvim?.cols() === exp.cols,
@@ -986,13 +931,7 @@ test('E2E: phone bottom sheet isolates AccessoryBar/inert/Tab focus trap, clears
     await drawer.locator('.file-tab-btn[data-tab="search"]').click();
     const searchInput = drawer.locator('#file-search-input');
     await searchInput.focus();
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: { width?: number; height?: number; offsetTop?: number }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 460, offsetTop: 20 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 460, offsetTop: 20 });
 
     await expect(bar).toBeHidden();
     const sheetLayout = await page.evaluate(() => {
@@ -1049,9 +988,7 @@ test('E2E: TouchContextMenu copy, visual, and line-visual exit Insert, Replace, 
   const page = await context.newPage();
 
   try {
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await waitForCanvasText(page, 'alpha line');
+    await openEditor(page, daemon.url, { expectedText: 'alpha line', focusCanvas: false });
 
     const cdp = await context.newCDPSession(page);
     const metrics = await page.evaluate(() => ({

@@ -1,6 +1,11 @@
 import type { MouseAction, MouseButton } from '../net';
 import type { GridHitCoords } from './mouse';
-import { WheelAccumulator, clientCoordsToCanvasPx } from './mouseEncode';
+import {
+  WheelAccumulator,
+  clientCoordsToCanvasPx,
+  tryReleasePointerCapture,
+  trySetPointerCapture,
+} from './mouseEncode';
 
 export interface TouchLongPressInfo {
   clientX: number;
@@ -232,11 +237,7 @@ export class TouchController {
     e.preventDefault();
     this.cancelInertia();
 
-    try {
-      this.canvas.setPointerCapture?.(e.pointerId);
-    } catch {
-      // Synthetic events may lack active browser pointerId
-    }
+    trySetPointerCapture(this.canvas, e.pointerId);
 
     const now = Date.now();
     this.pointers.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
@@ -351,16 +352,6 @@ export class TouchController {
     this.emitWheelSteps(scrollDy, scrollDx, hit);
   };
 
-  private releasePointerCapture(pointerId: number): void {
-    try {
-      if (this.canvas.hasPointerCapture?.(pointerId)) {
-        this.canvas.releasePointerCapture(pointerId);
-      }
-    } catch {
-      // Ignore synthetic pointerId cleanup
-    }
-  }
-
   private startInertiaIfNeeded(now: number): void {
     if (now - this.lastMoveAt > VELOCITY_WINDOW_MS || this.velocitySamples.length === 0) {
       return;
@@ -423,7 +414,7 @@ export class TouchController {
       return;
     }
     const hadPointer = this.pointers.delete(e.pointerId);
-    this.releasePointerCapture(e.pointerId);
+    tryReleasePointerCapture(this.canvas, e.pointerId);
     if (!hadPointer) {
       return;
     }
@@ -474,7 +465,7 @@ export class TouchController {
       return;
     }
     const hadPointer = this.pointers.delete(e.pointerId);
-    this.releasePointerCapture(e.pointerId);
+    tryReleasePointerCapture(this.canvas, e.pointerId);
     if (!hadPointer) {
       return;
     }

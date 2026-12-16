@@ -316,6 +316,7 @@ export async function mountEditorView(
       window.location.assign(nextPath);
     });
   let disposed = false;
+  let resourcesTornDown = false;
   let drawerOpen = false;
   let fileNavigator: FileNavigatorHandle | null = null;
 
@@ -622,22 +623,7 @@ export async function mountEditorView(
     if (disposed || missingSessionShown) return;
     missingSessionShown = true;
     connected = false;
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    rpc.close();
-    resync.dispose();
-    resizeObserver.disconnect();
-    deviceModeController.dispose();
-    modeListeners.clear();
-    accessoryBar.dispose();
-    touchMenu.dispose();
-    touch.dispose();
-    mouse.dispose();
-    keyboard.dispose();
-    sheetControls?.dispose();
-    imageManager.dispose();
+    teardownSessionResources();
     editorInput.blur();
     editorInput.tabIndex = -1;
     editorInput.inert = true;
@@ -1281,9 +1267,9 @@ export async function mountEditorView(
     syncAnimationPrefs();
   });
 
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
+  const teardownSessionResources = (): void => {
+    if (resourcesTornDown) return;
+    resourcesTornDown = true;
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -1317,6 +1303,12 @@ export async function mountEditorView(
     imageManager.dispose();
     renderer.dispose();
     core.free();
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    teardownSessionResources();
   };
 
   window.addEventListener('beforeunload', dispose);

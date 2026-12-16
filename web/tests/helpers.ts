@@ -104,11 +104,38 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   };
 }
 
+export interface WaitForCanvasTextOptions {
+  row?: number;
+}
+
+export async function waitForCanvasText(
+  page: Page,
+  needle: string,
+  options: WaitForCanvasTextOptions = {},
+): Promise<void> {
+  await page.waitForFunction(
+    ({ text, row }) => {
+      const w = window.__webnvim;
+      if (!w || !w.isConnected()) return false;
+      if (typeof row === 'number') {
+        return w.getRowText(row).includes(text);
+      }
+      for (let r = 0; r < w.rows(); r += 1) {
+        if (w.getRowText(r).includes(text)) return true;
+      }
+      return false;
+    },
+    { text: needle, row: options.row },
+  );
+}
+
 export interface OpenEditorOptions {
   sessionId?: string;
   width?: number;
   height?: number;
   expectedText?: string;
+  expectedRow?: number;
+  focusCanvas?: boolean;
 }
 
 export async function openEditor(
@@ -126,16 +153,11 @@ export async function openEditor(
   await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}`);
   await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
   if (options.expectedText !== undefined) {
-    await page.waitForFunction((needle) => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        if (w.getRowText(r).includes(needle)) return true;
-      }
-      return false;
-    }, options.expectedText);
+    await waitForCanvasText(page, options.expectedText, { row: options.expectedRow });
   }
-  await page.locator('#editor-canvas').click();
+  if (options.focusCanvas !== false) {
+    await page.locator('#editor-canvas').click();
+  }
 }
 
 export async function assertMinTouchHeight(locator: Locator, minPx = 44): Promise<void> {
@@ -289,6 +311,26 @@ export async function sampleCanvasCellRects<K extends string>(
   };
 }
 
+export interface MockVisualViewportUpdate {
+  width?: number;
+  height?: number;
+  offsetTop?: number;
+  offsetLeft?: number;
+}
+
+export async function setMockVisualViewport(
+  page: Page,
+  next: MockVisualViewportUpdate,
+): Promise<void> {
+  await page.evaluate((update) => {
+    (
+      window as unknown as {
+        __setMockVisualViewport: (v: MockVisualViewportUpdate) => void;
+      }
+    ).__setMockVisualViewport(update);
+  }, next);
+}
+
 export async function installMockVisualViewport(
   page: Page,
   initial: { width: number; height: number; offsetTop?: number; offsetLeft?: number },
@@ -359,12 +401,7 @@ export async function installMockVisualViewport(
 
     (
       window as unknown as {
-        __setMockVisualViewport: (next: {
-          width?: number;
-          height?: number;
-          offsetTop?: number;
-          offsetLeft?: number;
-        }) => void;
+        __setMockVisualViewport: (next: MockVisualViewportUpdate) => void;
       }
     ).__setMockVisualViewport = (next) => {
       if (typeof next.width === 'number') state.width = next.width;

@@ -1,24 +1,16 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import {
   KeyboardController,
   encodeAccessoryKey,
   encodeKeyboardEvent,
   encodeTextForNvim,
 } from '../src/input';
-import { installMockVisualViewport, startDaemon } from './helpers';
-
-async function openDefaultSession(
-  page: Page,
-  daemonUrl: string,
-  expectedText = 'hello world',
-): Promise<void> {
-  await page.goto(`${daemonUrl}/s/default`);
-  await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-  await page.waitForFunction(
-    (text) => window.__webnvim?.getRowText(0).includes(text) === true,
-    expectedText,
-  );
-}
+import {
+  installMockVisualViewport,
+  openEditor,
+  setMockVisualViewport,
+  startDaemon,
+} from './helpers';
 
 test('input encoding unit expectations for text, sticky modifiers, and accessory keys', () => {
   expect(encodeTextForNvim('hello')).toEqual({ encoded: 'hello', consumedSticky: false });
@@ -155,13 +147,112 @@ test('KeyboardController isPaused suppresses composition, beforeinput, and input
   controller.dispose();
 });
 
+test('KeyboardController handleBeforeInput dispatches and suppresses Enter/Backspace/Delete uniformly', async () => {
+  type Listener = (ev: unknown) => void;
+  const makeEmitter = () => {
+    const listeners = new Map<string, Set<Listener>>();
+    return {
+      addEventListener(type: string, cb: Listener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: Listener) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatch(type: string, event: Record<string, unknown> = {}) {
+        let defaultPrevented = false;
+        const ev = {
+          preventDefault() {
+            defaultPrevented = true;
+          },
+          stopPropagation() {},
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposing: false,
+          ...event,
+        };
+        for (const cb of listeners.get(type) ?? []) {
+          cb(ev);
+        }
+        return defaultPrevented;
+      },
+    };
+  };
+
+  const target = makeEmitter();
+  const inputBase = makeEmitter();
+  const fakeInput = {
+    ...inputBase,
+    value: '',
+    focus() {},
+    contains: (node: unknown) => node === fakeInput,
+    closest: () => null,
+  };
+
+  const sent: string[] = [];
+  const controller = new KeyboardController({
+    target: target as unknown as HTMLElement,
+    inputElement: fakeInput as unknown as HTMLTextAreaElement,
+    keyboardLock: false,
+    onInput: (keys) => sent.push(keys),
+  });
+
+  // Unsuppressed special beforeinput events
+  for (const inputType of [
+    'insertLineBreak',
+    'insertParagraph',
+    'deleteContentBackward',
+    'deleteContentForward',
+  ]) {
+    fakeInput.value = 'dirty';
+    const prevented = fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType,
+    });
+    expect(prevented).toBe(true);
+    expect(fakeInput.value).toBe('');
+  }
+  expect(sent).toEqual(['<CR>', '<CR>', '<BS>', '<Del>']);
+
+  // Keydown followed by matching beforeinput suppresses duplicate dispatch
+  sent.length = 0;
+  for (const [key, inputType] of [
+    ['Enter', 'insertParagraph'],
+    ['Backspace', 'deleteContentBackward'],
+    ['Delete', 'deleteContentForward'],
+  ] as const) {
+    target.dispatch('keydown', { target: fakeInput, key });
+    fakeInput.value = 'stale';
+    const prevented = fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType,
+    });
+    expect(prevented).toBe(true);
+    expect(fakeInput.value).toBe('');
+    target.dispatch('keyup', { target: fakeInput, key });
+  }
+  expect(sent).toEqual(['<CR>', '<BS>', '<Del>']);
+
+  controller.dispose();
+});
+
 test('hidden textarea disables IME assistance, focuses on canvas tap, and handles keydown + beforeinput + compositionend without duplicates', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'alpha\n' });
   try {
     await page.setViewportSize({ width: 390, height: 844 });
-    await openDefaultSession(page, daemon.url, 'alpha');
+    await openEditor(page, daemon.url, {
+      expectedText: 'alpha',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     const textarea = page.locator('#editor-input');
     await expect(textarea).toHaveAttribute('autocorrect', 'off');
@@ -293,7 +384,11 @@ test('accessory bar docks above visualViewport soft keyboard, resizes grid, and 
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await installMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0, offsetLeft: 0 });
-    await openDefaultSession(page, daemon.url);
+    await openEditor(page, daemon.url, {
+      expectedText: 'hello world',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     const bar = page.locator('#editor-accessory-bar');
     // No soft keyboard visible initially -> bar is hidden
@@ -305,17 +400,7 @@ test('accessory bar docks above visualViewport soft keyboard, resizes grid, and 
     }));
 
     // Simulate soft keyboard opening with offsetTop = 20 and height = 500
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: {
-            width?: number;
-            height?: number;
-            offsetTop?: number;
-          }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 500, offsetTop: 20 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 500, offsetTop: 20 });
 
     await expect(bar).toBeVisible();
     await page.waitForFunction(
@@ -344,17 +429,7 @@ test('accessory bar docks above visualViewport soft keyboard, resizes grid, and 
     expect(docked.rows).toBeLessThan(fullMetrics.rows);
 
     // Simulate soft keyboard closing (e.g. iPad Air / desktop / dismissed keyboard)
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: {
-            width?: number;
-            height?: number;
-            offsetTop?: number;
-          }) => void;
-        }
-      ).__setMockVisualViewport({ width: 390, height: 844, offsetTop: 0 });
-    });
+    await setMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0 });
 
     await expect(bar).toBeHidden();
     await page.waitForFunction(
@@ -364,17 +439,7 @@ test('accessory bar docks above visualViewport soft keyboard, resizes grid, and 
 
     // Resize to iPad Air with hardware keyboard (820x1180, no soft keyboard open)
     await page.setViewportSize({ width: 820, height: 1180 });
-    await page.evaluate(() => {
-      (
-        window as unknown as {
-          __setMockVisualViewport: (next: {
-            width?: number;
-            height?: number;
-            offsetTop?: number;
-          }) => void;
-        }
-      ).__setMockVisualViewport({ width: 820, height: 1180, offsetTop: 0 });
-    });
+    await setMockVisualViewport(page, { width: 820, height: 1180, offsetTop: 0 });
     await page.locator('#editor-canvas').click();
     await expect(page.locator('#editor-input')).toBeFocused();
     await expect(bar).toBeHidden();
@@ -401,7 +466,11 @@ test('accessory bar swaps keys on mode_change, applies sticky Ctrl/Alt one-shot,
     await page.locator('#save-settings-btn').click();
     await expect(page.locator('#settings-status')).toBeVisible();
 
-    await openDefaultSession(page, daemon.url, 'first line');
+    await openEditor(page, daemon.url, {
+      expectedText: 'first line',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
     await page.locator('#editor-canvas').click();
     await expect(page.locator('#editor-input')).toBeFocused();
 

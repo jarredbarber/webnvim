@@ -1,7 +1,13 @@
 import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertMinTouchHeight, openEditor, startDaemon, type DaemonHandle } from './helpers';
+import {
+  assertMinTouchHeight,
+  openEditor,
+  startDaemon,
+  waitForCanvasText,
+  type DaemonHandle,
+} from './helpers';
 
 async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
   const resp = await fetch(`${daemon.url}/api/settings`, {
@@ -13,20 +19,6 @@ async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
     }),
   });
   expect(resp.ok).toBe(true);
-}
-
-async function waitForCanvasText(
-  page: import('@playwright/test').Page,
-  needle: string,
-): Promise<void> {
-  await page.waitForFunction((text) => {
-    const w = window.__webnvim;
-    if (!w || !w.isConnected()) return false;
-    for (let r = 0; r < w.rows(); r += 1) {
-      if (w.getRowText(r).includes(text)) return true;
-    }
-    return false;
-  }, needle);
 }
 
 test('Standalone /f/ and /f/<path> browser navigates breadcrumbs, fuzzy-searches, and opens files in new or existing sessions', async ({
