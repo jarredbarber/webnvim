@@ -24,6 +24,7 @@ export interface MouseControllerOptions {
     col: number,
   ) => void;
   wheelStepPx?: number;
+  onFocusEditor?: () => void;
 }
 
 /**
@@ -35,6 +36,7 @@ export class MouseController {
   private readonly hitTest: (xPx: number, yPx: number) => GridHitCoords;
   private readonly hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   private readonly onMouseInput: MouseControllerOptions['onMouseInput'];
+  private readonly onFocusEditor?: () => void;
   private readonly wheel: WheelAccumulator;
 
   private activeButton: MouseButton | null = null;
@@ -47,12 +49,14 @@ export class MouseController {
     this.hitTest = options.hitTest;
     this.hitTestGrid = options.hitTestGrid;
     this.onMouseInput = options.onMouseInput;
+    this.onFocusEditor = options.onFocusEditor;
     this.wheel = new WheelAccumulator(options.wheelStepPx ?? 48);
 
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
     this.canvas.addEventListener('pointermove', this.handlePointerMove);
     this.canvas.addEventListener('pointerup', this.handlePointerUp);
     this.canvas.addEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.addEventListener('click', this.handleClick);
     this.canvas.addEventListener('wheel', this.handleWheel, { passive: false });
     this.canvas.addEventListener('contextmenu', this.handleContextMenu);
   }
@@ -69,8 +73,20 @@ export class MouseController {
     };
   }
 
-  private handlePointerDown = (e: PointerEvent): void => {
+  private focusEditor(): void {
+    if (this.onFocusEditor) {
+      this.onFocusEditor();
+      return;
+    }
     this.canvas.focus();
+  }
+
+  private handleClick = (): void => {
+    this.focusEditor();
+  };
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.focusEditor();
     const button = mapPointerButton(e.button);
     if (!button) return;
     e.preventDefault();
@@ -176,6 +192,7 @@ export class MouseController {
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.canvas.removeEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.removeEventListener('click', this.handleClick);
     this.canvas.removeEventListener('wheel', this.handleWheel);
     this.canvas.removeEventListener('contextmenu', this.handleContextMenu);
   }

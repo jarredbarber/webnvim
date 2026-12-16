@@ -1,7 +1,12 @@
 import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
-import { KeyboardController, MouseController } from '../input';
+import {
+  KeyboardController,
+  MouseController,
+  createEditorInputElement,
+} from '../input';
 import { ClipboardBridge, RpcClient, listSessions, sessionWsUrl } from '../net';
 import { ImageManager, WebGL2Renderer } from '../renderer';
+import { AccessoryBar } from './AccessoryBar';
 import { mountLandingView } from './LandingView';
 import { AppRouter, type ViewHandle } from './router';
 import { mountSettingsView } from './SettingsView';
@@ -150,9 +155,14 @@ export class MultigridResyncController {
   }
 }
 
+export interface MountEditorOptions {
+  onModeChange?: (mode: string) => void;
+}
+
 export async function mountEditorView(
   root: HTMLElement,
   sessionId: string,
+  options?: MountEditorOptions,
 ): Promise<ViewHandle> {
   let disposed = false;
 
@@ -163,6 +173,8 @@ export async function mountEditorView(
   canvas.id = 'editor-canvas';
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'Neovim editor canvas');
+
+  const editorInput = createEditorInputElement();
 
   const navBar = document.createElement('nav');
   navBar.className = 'editor-nav';
@@ -210,7 +222,7 @@ export async function mountEditorView(
   sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
   sessionErrorBox.append(sessionErrorCard);
 
-  shell.append(canvas, navBar, sessionErrorBox);
+  shell.append(canvas, editorInput, navBar, sessionErrorBox);
   root.replaceChildren(shell);
 
   let activeSettings = getDeviceSettings();
@@ -243,6 +255,16 @@ export async function mountEditorView(
   let rafId: number | null = null;
   let connected = false;
   const resync = new MultigridResyncController();
+  const modeListeners = new Set<(mode: string) => void>();
+  if (options?.onModeChange) {
+    modeListeners.add(options.onModeChange);
+  }
+
+  const notifyModeChange = (mode: string): void => {
+    for (const listener of modeListeners) {
+      listener(mode);
+    }
+  };
 
   const scheduleRender = (): void => {
     if (disposed || rafId !== null) return;
@@ -318,6 +340,19 @@ export async function mountEditorView(
         .then(() => {
           if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
             connected = true;
+            void rpc
+              .sendRequest('nvim_exec_lua', [
+                "return type(vim.g.mapleader) == 'string' and vim.g.mapleader ~= '' and vim.g.mapleader or nil",
+                [],
+              ])
+              .then((leader) => {
+                if (!disposed && typeof leader === 'string' && leader.length > 0) {
+                  accessoryBar.setLeaderKeys(leader === ' ' ? '<Space>' : leader);
+                }
+              })
+              .catch(() => {
+                // Ignore if socket closes before leader query completes
+              });
           }
         })
         .catch(() => {
@@ -328,7 +363,12 @@ export async function mountEditorView(
     },
     onBinaryFrame: (bytes) => {
       if (disposed || resync.isResyncInFlight()) return;
+      const prevMode = core.mode_name();
       const flushed = core.process_rpc_frame(bytes);
+      const nextMode = core.mode_name();
+      if (nextMode !== prevMode) {
+        notifyModeChange(nextMode);
+      }
       if (flushed) {
         const started = resync.startIfNeeded(
           core.needs_multigrid_resync(),
@@ -414,9 +454,20 @@ export async function mountEditorView(
 
   const keyboard = new KeyboardController({
     target: window,
+    inputElement: editorInput,
     onInput: (keys) => {
       rpc.sendInput(keys);
     },
+  });
+
+  const accessoryBar = new AccessoryBar({
+    shell,
+    keyboard,
+    initialMode: core.mode_name(),
+    initialSettings: activeSettings,
+  });
+  modeListeners.add((mode) => {
+    accessoryBar.setMode(mode);
   });
 
   const hitTestCoords = (xPx: number, yPx: number) => {
@@ -450,12 +501,15 @@ export async function mountEditorView(
     canvas,
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
+    onFocusEditor: () => {
+      keyboard.focus();
+    },
     onMouseInput: (button, action, modifier, grid, row, col) => {
       rpc.sendMouseInput(button, action, modifier, grid, row, col);
     },
   });
 
-  canvas.focus();
+  keyboard.focus();
 
   const resizeObserver = new ResizeObserver(() => {
     applyCanvasMetrics(true);
@@ -480,6 +534,8 @@ export async function mountEditorView(
     unsubscribeDevice();
     window.removeEventListener('beforeunload', dispose);
     resizeObserver.disconnect();
+    modeListeners.clear();
+    accessoryBar.dispose();
     mouse.dispose();
     keyboard.dispose();
     rpc.close();
