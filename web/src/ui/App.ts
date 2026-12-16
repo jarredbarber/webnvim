@@ -15,7 +15,7 @@ import {
   parseSplitZoomPayload,
   sessionWsUrl,
 } from '../net';
-import { ImageManager, WebGL2Renderer } from '../renderer';
+import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
 import { AccessoryBar } from './AccessoryBar';
 import { EditorSheetControls } from './EditorSheetControls';
 import { mountFileBrowserView } from './FileBrowserView';
@@ -507,7 +507,7 @@ export async function mountEditorView(
     return { dispose: () => {} };
   }
 
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = normalizeDpr(window.devicePixelRatio);
   const core = new WebNvimCore(activeFontSize, DEFAULT_LINE_HEIGHT, dpr);
   let renderer: WebGL2Renderer;
   try {
@@ -1273,7 +1273,7 @@ export async function mountEditorView(
     },
     imageCount: () => imageManager.placementCount(),
     getImages: () =>
-      imageManager.resolveAllLayers(core, window.devicePixelRatio || 1).map((img) => ({
+      imageManager.resolveAllLayers(core, normalizeDpr(window.devicePixelRatio)).map((img) => ({
         imageId: img.imageId,
         src: img.src,
         gridId: img.gridId,

@@ -296,6 +296,7 @@ pub enum PlacementKind {
         scrolled: bool,
         sep_char: String,
         zindex: i64,
+        order: u64,
     },
     External {
         win: u64,
@@ -654,7 +655,7 @@ impl EditorState {
     }
 
     /// Returns all visible layers sorted back-to-front:
-    /// Root (grid 1) -> Split windows -> Message grid -> Floating windows (by zindex, compindex, order).
+    /// Root (grid 1) -> Split windows -> Overlay layers (Message and Float by zindex, compindex, order, grid_id).
     pub fn visible_layers(&self) -> Vec<ResolvedLayer> {
         let root = self.root_grid();
         let root_cols = root.cols;
@@ -729,6 +730,7 @@ impl EditorState {
                     row,
                     scrolled,
                     zindex,
+                    order,
                     ..
                 } => {
                     let r = (*row).min(root_rows.saturating_sub(1));
@@ -748,7 +750,7 @@ impl EditorState {
                         focusable: true,
                         zindex: *zindex,
                         compindex: 0,
-                        order: 0,
+                        order: *order,
                         msg_scrolled: *scrolled,
                     });
                 }
@@ -792,19 +794,27 @@ impl EditorState {
             }
         }
 
+        fn layer_group(kind: LayerKind) -> u8 {
+            match kind {
+                LayerKind::Root => 0,
+                LayerKind::Split => 1,
+                LayerKind::Message | LayerKind::Float => 2,
+            }
+        }
+
         layers.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| match a.kind {
-                    LayerKind::Float => a
+            layer_group(a.kind)
+                .cmp(&layer_group(b.kind))
+                .then_with(|| match layer_group(a.kind) {
+                    1 => (a.row as usize)
+                        .cmp(&(b.row as usize))
+                        .then_with(|| (a.col as usize).cmp(&(b.col as usize)))
+                        .then_with(|| a.grid_id.cmp(&b.grid_id)),
+                    2 => a
                         .zindex
                         .cmp(&b.zindex)
                         .then_with(|| a.compindex.cmp(&b.compindex))
                         .then_with(|| a.order.cmp(&b.order))
-                        .then_with(|| a.grid_id.cmp(&b.grid_id)),
-                    LayerKind::Split => (a.row as usize)
-                        .cmp(&(b.row as usize))
-                        .then_with(|| (a.col as usize).cmp(&(b.col as usize)))
                         .then_with(|| a.grid_id.cmp(&b.grid_id)),
                     _ => a.grid_id.cmp(&b.grid_id),
                 })

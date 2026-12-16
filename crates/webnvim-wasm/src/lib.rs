@@ -1409,12 +1409,14 @@ mod tests {
         ]);
 
         assert!(core.process_rpc_frame(&frame1));
-        // Visible layers: root(1), split(2), msg(3), float(5); external(6) is excluded from canvas layers
+        // Visible layers: root(1), split(2), float(5, z=50), msg(3, z=200); external(6) is excluded from canvas layers
         assert_eq!(core.layer_count(), 4);
-        assert_eq!(core.layer_grid_id(2), 3);
-        assert_eq!(core.layer_kind(2), 2); // message
-        assert!(core.layer_msg_scrolled(2));
-        assert_eq!(core.layer_grid_height(2), 3); // rows 21..24
+        assert_eq!(core.layer_grid_id(2), 5);
+        assert_eq!(core.layer_kind(2), 3); // float
+        assert_eq!(core.layer_grid_id(3), 3);
+        assert_eq!(core.layer_kind(3), 2); // message
+        assert!(core.layer_msg_scrolled(3));
+        assert_eq!(core.layer_grid_height(3), 3); // rows 21..24
         assert!(core.grid_row_text(3, 0).starts_with("MSG_OK"));
         let vp = core.state.viewports.get(&2).expect("win_viewport stored");
         assert_eq!((vp.topline, vp.botline, vp.curline, vp.curcol, vp.line_count, vp.scroll_delta), (10, 32, 15, 4, 200, -3));
@@ -2208,5 +2210,214 @@ mod tests {
         assert!((core.cursor_anim_w() - core.cursor_target_w()).abs() < 1e-4);
         assert!((core.cursor_anim_h() - core.cursor_target_h()).abs() < 1e-4);
         assert!(!core.step_animations(1.0));
+    }
+
+    #[test]
+    fn float_layer_emits_single_bg_quad_per_cell_without_overlapping_backdrop() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("default_colors_set"),
+                Value::Array(vec![
+                    Value::from(0xFF_FF_FF),
+                    Value::from(0x10_00_00), // distinct red default_bg
+                    Value::from(0xFF_FF_FF),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(10),
+                    Value::Map(vec![(Value::from("background"), Value::from(0x00_20_80))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(40), Value::from(16)]),
+                Value::Array(vec![Value::from(5), Value::from(6), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(2.0),
+                    Value::from(4.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport_margins"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(0),
+                ]),
+            ]),
+            // Row 0 (margin row): hl_id = 10 (NormalFloat)
+            // Row 1: first 3 cells hl_id = 10, remaining 3 cells hl_id = 0 (default_bg)
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(5),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("M"), Value::from(10), Value::from(6)]),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from(5),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("A"), Value::from(10), Value::from(3)]),
+                        Value::Array(vec![Value::from("B"), Value::from(0), Value::from(3)]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+
+        let float_idx = (0..core.layer_count())
+            .find(|&i| core.layer_grid_id(i) == 5)
+            .expect("float layer present");
+        let bg_start = core.layer_bg_start(float_idx) as usize;
+        let bg_count = core.layer_bg_count(float_idx) as usize;
+        assert_eq!(
+            bg_count,
+            6 * 4,
+            "float must emit exactly one bg quad per covered cell (no extra full-layer backdrop quad)"
+        );
+
+        let quads = &core.buffers.bg_instances[bg_start * 8..(bg_start + bg_count) * 8];
+        // Verify no full-layer backdrop quad (6*cw by 4*ch) exists in the float's bg instances
+        for q in quads.chunks_exact(8) {
+            assert!(
+                (q[2] - cw).abs() < 0.01 && (q[3] - ch).abs() < 0.01,
+                "float quad must be single-cell sized, got {}x{}",
+                q[2],
+                q[3]
+            );
+        }
+        // Row 0 margin cell (0, 0) has NormalFloat color (0x00, 0x20, 0x80), NOT default_bg
+        let first = &quads[0..8];
+        assert!(first[4] < 0.01 && (first[5] - 0x20 as f32 / 255.0).abs() < 0.01);
+
+        // Also trigger an active scroll on the float (so has_margins == true) and confirm still 24 quads
+        let scroll = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(5),
+                    Value::from(1),
+                    Value::from(4),
+                    Value::from(0),
+                    Value::from(6),
+                    Value::from(1),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&scroll));
+        let float_idx = (0..core.layer_count())
+            .find(|&i| core.layer_grid_id(i) == 5)
+            .expect("float layer present during scroll");
+        assert_eq!(core.layer_bg_count(float_idx) as usize, 6 * 4);
+    }
+
+    #[test]
+    fn message_and_float_layers_sort_and_hittest_by_zindex() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(80), Value::from(22)]),
+                Value::Array(vec![Value::from(10), Value::from(30), Value::from(6)]),
+                Value::Array(vec![Value::from(11), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(80),
+                    Value::from(22),
+                ]),
+            ]),
+            // Float 10 (zindex=50) covers rows 18..24, cols 0..30
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(10),
+                    ext_win(1010),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(18.0),
+                    Value::from(0.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+                // Float 11 (zindex=250) covers rows 20..24, cols 20..30
+                Value::Array(vec![
+                    Value::from(11),
+                    ext_win(1011),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(20.0),
+                    Value::from(20.0),
+                    Value::from(true),
+                    Value::from(250),
+                ]),
+            ]),
+            // Message 3 at row 21 (default zindex=200) covers rows 21..24, cols 0..80
+            Value::Array(vec![
+                Value::from("msg_set_pos"),
+                Value::Array(vec![Value::from(3), Value::from(21), Value::from(true), Value::from(" ")]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&frame));
+
+        // Expected back-to-front order:
+        // Root(1) -> Split(2) -> Float(10, z=50) -> Message(3, z=200) -> Float(11, z=250)
+        assert_eq!(core.layer_count(), 5);
+        assert_eq!(core.layer_grid_id(0), 1);
+        assert_eq!(core.layer_grid_id(1), 2);
+        assert_eq!(core.layer_grid_id(2), 10);
+        assert_eq!(core.layer_grid_id(3), 3);
+        assert_eq!(core.layer_grid_id(4), 11);
+
+        // Hit-test inside Float(10, z=50) AND Message(3, z=200), outside Float(11):
+        // (row 22, col 5) must hit Message(3), NOT Float(10)!
+        let hit_msg = core.hit_test(5.0 * cw + 1.0, 22.0 * ch + 1.0);
+        assert_eq!((hit_msg.grid_id, hit_msg.row, hit_msg.col, hit_msg.is_floating), (3, 1, 5, false));
+
+        // Hit-test inside Float(11, z=250) AND Message(3, z=200):
+        // (row 22, col 24) must hit Float(11)!
+        let hit_top_float = core.hit_test(24.0 * cw + 1.0, 22.0 * ch + 1.0);
+        assert_eq!(
+            (hit_top_float.grid_id, hit_top_float.row, hit_top_float.col, hit_top_float.is_floating),
+            (11, 2, 4, true)
+        );
     }
 }
