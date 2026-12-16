@@ -4658,6 +4658,68 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     let remaining_wins = eval_nvim(&mut ws, 9, "len(nvim_tabpage_list_wins(0))").await;
     assert_eq!(remaining_wins.as_i64(), Some(2));
 
+    // 4. In a 3-split layout, closing the zoomed window itself clears zoom and equalizes remaining splits
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            10,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.cmd('split'); local z = vim.api.nvim_get_current_win(); vim.g.test_zoomed_win = z; return require('webnvim.split_zoom').zoom()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let zoom3 = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&zoom3, "zoomed").and_then(|v| v.as_bool()), Some(true));
+
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            11,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.api.nvim_win_close(vim.g.test_zoomed_win, true)"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let auto_unzoom = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&auto_unzoom, "zoomed").and_then(|v| v.as_bool()), Some(false));
+
+    let post_close_dims = eval_nvim(
+        &mut ws,
+        12,
+        "[luaeval('require(\"webnvim.split_zoom\").is_zoomed()'), len(nvim_tabpage_list_wins(0)), winwidth(0), winheight(0)]",
+    )
+    .await;
+    let pcd = post_close_dims.as_array().unwrap();
+    assert_eq!(pcd[0].as_bool(), Some(false));
+    assert_eq!(pcd[1].as_i64(), Some(2));
+    assert!(pcd[2].as_i64().unwrap() >= 10, "remaining split should be equalized, width: {:?}", pcd[2]);
+    assert!(pcd[3].as_i64().unwrap() >= 10, "remaining split should be equalized, height: {:?}", pcd[3]);
+
+    // 5. Single-window tabpage refuses to enter zoomed state
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            13,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.cmd('only'); return require('webnvim.split_zoom').zoom()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let single_zoom = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&single_zoom, "zoomed").and_then(|v| v.as_bool()), Some(false));
+
     let _ = ws.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();

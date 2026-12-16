@@ -86,6 +86,16 @@ function M.zoom(tabpage)
   local win_id = ensure_normal_win_focused(target_tab)
   local normal_wins = list_normal_wins(target_tab)
 
+  if #normal_wins <= 1 then
+    zoomed_tabs[target_tab] = nil
+    restore_global_min_sizes_if_unused()
+    local payload = notify_state(target_tab)
+    if target_tab ~= prev_tab and vim.api.nvim_tabpage_is_valid(prev_tab) then
+      pcall(vim.api.nvim_set_current_tabpage, prev_tab)
+    end
+    return payload
+  end
+
   if zoomed_tabs[target_tab] == nil then
     if saved_min_sizes == nil then
       saved_min_sizes = {
@@ -160,15 +170,34 @@ end
 local function prune_stale_tabs()
   local current_tab = vim.api.nvim_get_current_tabpage()
   local changed_current = false
-  for tab, _ in pairs(zoomed_tabs) do
-    if not vim.api.nvim_tabpage_is_valid(tab) or #list_normal_wins(tab) <= 1 then
+  local tabs_to_equalize = {}
+  for tab, entry in pairs(zoomed_tabs) do
+    local tab_valid = vim.api.nvim_tabpage_is_valid(tab)
+    local normal_wins = tab_valid and list_normal_wins(tab) or {}
+    local zoomed_win_closed = entry.win_id ~= nil and not vim.api.nvim_win_is_valid(entry.win_id)
+    if not tab_valid or #normal_wins <= 1 or zoomed_win_closed then
       zoomed_tabs[tab] = nil
+      if tab_valid and #normal_wins > 1 and zoomed_win_closed then
+        table.insert(tabs_to_equalize, tab)
+      end
       if tab == current_tab then
         changed_current = true
       end
     end
   end
   restore_global_min_sizes_if_unused()
+  for _, tab in ipairs(tabs_to_equalize) do
+    if vim.api.nvim_tabpage_is_valid(tab) then
+      local prev_tab = vim.api.nvim_get_current_tabpage()
+      if tab ~= prev_tab then
+        pcall(vim.api.nvim_set_current_tabpage, tab)
+      end
+      pcall(vim.cmd, "wincmd =")
+      if tab ~= prev_tab and vim.api.nvim_tabpage_is_valid(prev_tab) then
+        pcall(vim.api.nvim_set_current_tabpage, prev_tab)
+      end
+    end
+  end
   if changed_current then
     notify_state(current_tab)
   end

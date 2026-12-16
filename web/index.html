@@ -805,20 +805,6 @@
           calc(16px + env(safe-area-inset-bottom, 0px))
           14px;
       }
-      @media (max-width: 639px) {
-        .editor-drawer {
-          top: auto;
-          left: 0;
-          right: 0;
-          bottom: 0;
-          width: 100%;
-          height: min(86dvh, 720px);
-          border-left: none;
-          border-top: 1px solid var(--border);
-          border-radius: 16px 16px 0 0;
-          padding-left: calc(14px + env(safe-area-inset-left, 0px));
-        }
-      }
       .editor-shell[data-device-mode='phone'] .editor-drawer {
         top: auto;
         left: 0;
@@ -846,7 +832,7 @@
       }
       @media (horizontal-viewport-segments: 2) {
         .editor-shell[data-device-mode='tablet'] .editor-drawer {
-          left: env(viewport-segment-left 1 0, auto);
+          left: auto;
           right: 0;
           width: min(460px, env(viewport-segment-width 1 0, 94vw));
         }
