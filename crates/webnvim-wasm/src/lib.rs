@@ -1,13 +1,16 @@
 pub mod atlas;
 pub mod decoder;
 pub mod grid;
+pub mod primitives;
 pub mod renderer_data;
+pub mod shaper;
 
 use wasm_bindgen::prelude::*;
 
 use crate::atlas::GlyphAtlas;
 use crate::decoder::{decode_rpc_frame, FrameKind};
 use crate::grid::EditorState;
+use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{rgb_to_rgba_f32, InstanceBuffers, GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS};
 
 #[wasm_bindgen]
@@ -161,6 +164,18 @@ impl WebNvimCore {
     pub fn overlay_count(&self) -> u32 {
         (self.buffers.overlay_instances.len() / QUAD_STRIDE_FLOATS) as u32
     }
+
+    pub fn primitive_ptr(&self) -> *const f32 {
+        self.buffers.primitive_instances.as_ptr()
+    }
+
+    pub fn primitive_len(&self) -> usize {
+        self.buffers.primitive_instances.len()
+    }
+
+    pub fn primitive_count(&self) -> u32 {
+        (self.buffers.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32
+    }
 }
 
 #[cfg(test)]
@@ -239,7 +254,7 @@ mod tests {
         assert_eq!(core.cursor_row(), 0);
         assert_eq!(core.cursor_col(), 1);
         assert!(core.row_text(0).starts_with("Hi!!"));
-        assert!(core.glyph_count() >= 4);
+        assert!(core.glyph_count() >= 3);
         assert!(core.bg_count() >= 2);
         assert!(core.atlas_dirty());
         assert!(core.atlas_len() > 0);
@@ -427,5 +442,345 @@ mod tests {
         assert!(core.process_rpc_frame(&reattach_frame));
         assert!(core.row_text(0).starts_with("NEW_LIVE"));
         assert!(!core.row_text(3).contains("OLD_GHOST"));
+    }
+
+    #[test]
+    fn decodes_hl_attr_undercurl_and_extended_underline_styles() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(10),
+                    Value::Map(vec![
+                        (Value::from("foreground"), Value::from(0xCC_DD_EE)),
+                        (Value::from("special"), Value::from(0xFF_55_55)),
+                        (Value::from("undercurl"), Value::from(true)),
+                        (Value::from("strikethrough"), Value::from(true)),
+                    ]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+                Value::Array(vec![
+                    Value::from(11),
+                    Value::Map(vec![
+                        (Value::from("underdouble"), Value::from(true)),
+                        (Value::from("special"), Value::from(0x00_FF_88)),
+                    ]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+                Value::Array(vec![
+                    Value::from(12),
+                    Value::Map(vec![(Value::from("underdotted"), Value::from(true))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+                Value::Array(vec![
+                    Value::from(13),
+                    Value::Map(vec![(Value::from("underdashed"), Value::from(true))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+                Value::Array(vec![
+                    Value::from(14),
+                    Value::Map(vec![(Value::from("underline"), Value::from(true))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        let attr10 = core.state.hl_attrs.get(&10).expect("hl 10");
+        assert_eq!(attr10.underline, crate::grid::UnderlineStyle::Curl);
+        assert!(attr10.strikethrough);
+        assert_eq!(attr10.sp, Some(0xFF_55_55));
+
+        assert_eq!(
+            core.state.hl_attrs.get(&11).unwrap().underline,
+            crate::grid::UnderlineStyle::Double
+        );
+        assert_eq!(
+            core.state.hl_attrs.get(&12).unwrap().underline,
+            crate::grid::UnderlineStyle::Dotted
+        );
+        assert_eq!(
+            core.state.hl_attrs.get(&13).unwrap().underline,
+            crate::grid::UnderlineStyle::Dashed
+        );
+        assert_eq!(
+            core.state.hl_attrs.get(&14).unwrap().underline,
+            crate::grid::UnderlineStyle::Single
+        );
+    }
+
+    #[test]
+    fn shapes_programming_ligatures_and_splits_at_cursor_and_highlight_changes() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let arrow_cells: Vec<Value> = "-> !== ==>"
+            .chars()
+            .map(|c| Value::Array(vec![Value::from(c.to_string()), Value::from(0)]))
+            .collect();
+
+        // Place cursor far away (row 1) so the full row shapes as ligatures
+        let ligature_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(arrow_cells),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(1), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&ligature_frame));
+
+        let unshaped_hyphen = core.atlas.shape_char_glyph_id('-');
+        let unshaped_gt = core.atlas.shape_char_glyph_id('>');
+        let lig_glyphs = core.buffers.last_shaped_glyphs_for_test();
+        assert!(
+            lig_glyphs
+                .iter()
+                .any(|g| g.glyph_id != unshaped_hyphen && g.glyph_id != unshaped_gt),
+            "expected at least one ligature glyph distinct from standalone '-' and '>', got {lig_glyphs:?}"
+        );
+
+        // Now place cursor on col 1 ('>' of "->") -> must split "->" so neither '-' nor '>' forms a ligature
+        let cursor_split_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(1)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&cursor_split_frame));
+        let split_glyphs = core.buffers.last_shaped_glyphs_for_test();
+        let col0_1_ids: Vec<u16> = split_glyphs
+            .iter()
+            .filter(|g| g.col <= 1)
+            .map(|g| g.glyph_id)
+            .collect();
+        assert_eq!(col0_1_ids, vec![unshaped_hyphen, unshaped_gt]);
+
+        // Move cursor away and instead split "->" across two highlight IDs
+        let hl_split_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::Map(vec![(Value::from("foreground"), Value::from(0x00_FF_00))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("-"), Value::from(0)]),
+                        Value::Array(vec![Value::from(">"), Value::from(2)]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(1), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&hl_split_frame));
+        let hl_split_glyphs = core.buffers.last_shaped_glyphs_for_test();
+        let hl_col0_1_ids: Vec<u16> = hl_split_glyphs
+            .iter()
+            .filter(|g| g.col <= 1)
+            .map(|g| g.glyph_id)
+            .collect();
+        assert_eq!(hl_col0_1_ids, vec![unshaped_hyphen, unshaped_gt]);
+
+        // Also test sp -> fg fallback when undercurl has no explicit `sp`
+        let sp_fallback_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(6),
+                    Value::Map(vec![
+                        (Value::from("foreground"), Value::from(0x33_66_99)),
+                        (Value::from("undercurl"), Value::from(true)),
+                    ]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("z"), Value::from(6)])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&sp_fallback_frame));
+        assert!(core.primitive_count() >= 1);
+        let prim = &core.buffers.primitive_instances;
+        // First primitive should carry foreground 0x336699 RGB and PRIM_UNDERCURL
+        assert!((prim[4] - 0x33 as f32 / 255.0).abs() < 1e-4);
+        assert!((prim[5] - 0x66 as f32 / 255.0).abs() < 1e-4);
+        assert!((prim[6] - 0x99 as f32 / 255.0).abs() < 1e-4);
+        assert!((prim[8] - crate::primitives::PRIM_UNDERCURL).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolves_nerd_font_fallback_icons_and_styles_in_glyph_atlas() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let icons = ["\u{e0b0}", "\u{f121}", "\u{ea60}", "\u{f0219}", "\u{e7a8}"];
+        let cells: Vec<Value> = icons
+            .iter()
+            .map(|s| Value::Array(vec![Value::from(*s), Value::from(0)]))
+            .collect();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(3),
+                    Value::Map(vec![
+                        (Value::from("bold"), Value::from(true)),
+                        (Value::from("italic"), Value::from(true)),
+                    ]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(12), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(cells),
+                ]),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("A"), Value::from(0)]),
+                        Value::Array(vec![Value::from("A"), Value::from(3)]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        assert!(core.glyph_count() >= 7);
+
+        let shaped = core.buffers.last_shaped_glyphs_for_test();
+        let nerd_count = shaped
+            .iter()
+            .filter(|g| g.font_id == crate::atlas::FONT_NERD_SYMBOLS)
+            .count();
+        assert_eq!(nerd_count, 4);
+
+        // Regular 'A' and bold+italic 'A' must map to different UV regions in GlyphAtlas
+        let reg_key = crate::atlas::GlyphKey {
+            font_id: crate::atlas::FONT_PRIMARY,
+            glyph_id: core.atlas.shape_char_glyph_id('A'),
+            bold: false,
+            italic: false,
+        };
+        let styled_key = crate::atlas::GlyphKey {
+            bold: true,
+            italic: true,
+            ..reg_key
+        };
+        let reg_entry = core.atlas.get_or_rasterize_glyph(reg_key);
+        let styled_entry = core.atlas.get_or_rasterize_glyph(styled_key);
+        assert!(reg_entry.width > 0 && styled_entry.width > 0);
+        assert!(
+            (reg_entry.u0 - styled_entry.u0).abs() > 1e-6
+                || (reg_entry.v0 - styled_entry.v0).abs() > 1e-6
+        );
+    }
+
+    #[test]
+    fn emits_procedural_primitives_for_box_drawing_blocks_and_decorations() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let box_and_block: Vec<Value> = "╭─╮│╱█░▒▓▙╰─╯"
+            .chars()
+            .map(|c| Value::Array(vec![Value::from(c.to_string()), Value::from(0)]))
+            .collect();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(5),
+                    Value::Map(vec![
+                        (Value::from("foreground"), Value::from(0xAA_BB_CC)),
+                        (Value::from("special"), Value::from(0xFF_00_00)),
+                        (Value::from("undercurl"), Value::from(true)),
+                        (Value::from("strikethrough"), Value::from(true)),
+                    ]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(box_and_block),
+                ]),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("x"), Value::from(5)]),
+                        Value::Array(vec![Value::from("y")]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        // Row 0 has only box/block chars (no glyph quads), row 1 has "xy" (2 glyph quads)
+        assert_eq!(core.glyph_count(), 2);
+        assert!(core.primitive_count() >= 15);
+        assert_eq!(
+            core.primitive_len(),
+            core.primitive_count() as usize * crate::primitives::PRIMITIVE_STRIDE_FLOATS
+        );
     }
 }

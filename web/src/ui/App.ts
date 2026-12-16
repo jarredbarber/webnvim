@@ -20,6 +20,7 @@ export interface WebNvimDebugApi {
   getRowText: (row: number) => string;
   glyphCount: () => number;
   bgCount: () => number;
+  primitiveCount: () => number;
   fontSize: () => number;
   cellWidth: () => number;
   cellHeight: () => number;
@@ -192,6 +193,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     getRowText: (row: number) => core.row_text(row),
     glyphCount: () => core.glyph_count(),
     bgCount: () => core.bg_count(),
+    primitiveCount: () => core.primitive_count(),
     fontSize: () => activeFontSize,
     cellWidth: () => core.cell_width(),
     cellHeight: () => core.cell_height(),

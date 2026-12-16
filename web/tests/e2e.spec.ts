@@ -15,6 +15,7 @@ interface DaemonOptions {
   extraArgs?: string[];
   configPath?: string;
   keepWorkdirOnStop?: boolean;
+  initialContent?: string;
 }
 
 interface DaemonHandle {
@@ -35,7 +36,7 @@ async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
 
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-e2e-'));
   const targetFile = path.join(workdir, 'note.txt');
-  fs.writeFileSync(targetFile, 'hello world\n', 'utf8');
+  fs.writeFileSync(targetFile, options.initialContent ?? 'hello world\n', 'utf8');
   const configPath = options.configPath ?? path.join(workdir, 'webnvim-settings.json');
 
   const child: ChildProcess = spawn(
@@ -727,5 +728,90 @@ test('/settings validates inputs, persists across reload and daemon restart, and
   } finally {
     await daemon2.stop();
     fs.rmSync(sharedTemp, { recursive: true, force: true });
+  }
+});
+
+test('renders ligatures, Nerd Font icons, box-drawing, block elements, and undercurl primitives', async ({
+  page,
+}) => {
+  const sample = [
+    'const fn = (a) => a !== 0 ? a -> b : c ==> d',
+    '╭───╮ ▀▄█░▒▓▙ ╲╱╳',
+    '│ \u{e0b0} │ \u{f121} \u{ea60} \u{f0219}',
+    '╰───╯ error_undercurl',
+  ].join('\n');
+  const daemon = await startDaemon({ initialContent: `${sample}\n` });
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('const fn'),
+    );
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(1).includes('╭───╮'),
+    );
+
+    // Apply undercurl + strikethrough highlight onto row 3 ("error_undercurl")
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type(
+      ":set noruler noshowcmd laststatus=0 | lua vim.api.nvim_set_hl(0,'WebNvimCurl',{undercurl=true,sp='#ff5555',strikethrough=true}); vim.api.nvim_buf_add_highlight(0,-1,'WebNvimCurl',3,6,21); vim.schedule(function() vim.api.nvim_echo({{' '}},false,{}) end)",
+      { delay: 5 },
+    );
+    await page.keyboard.press('Enter');
+
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      return (
+        w !== undefined &&
+        w.primitiveCount() > 10 &&
+        w.getRowText(w.rows() - 1).trim() === ''
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+      if (!canvas) throw new Error('missing canvas');
+      const gl = canvas.getContext('webgl2');
+      if (!gl) throw new Error('missing webgl2 context');
+      const glErr = gl.getError();
+      const w = Math.min(canvas.width, 500);
+      const h = Math.min(canvas.height, 200);
+      const buf = new Uint8Array(w * h * 4);
+      gl.readPixels(0, canvas.height - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      const uniqueColors = new Set<string>();
+      for (let i = 0; i < buf.length; i += 4) {
+        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
+        if (uniqueColors.size >= 8) break;
+      }
+      return {
+        glErr,
+        uniqueColors: uniqueColors.size,
+        glyphCount: window.__webnvim?.glyphCount() ?? 0,
+        primitiveCount: window.__webnvim?.primitiveCount() ?? 0,
+      };
+    });
+
+    expect(stats.glErr).toBe(0);
+    expect(stats.uniqueColors).toBeGreaterThanOrEqual(2);
+    expect(stats.glyphCount).toBeGreaterThan(20);
+    expect(stats.primitiveCount).toBeGreaterThan(10);
+
+    // Move cursor onto `=>` in row 0 (col 16) in Normal mode to verify live ligature splitting
+    const glyphsBeforeSplit = stats.glyphCount;
+    await page.keyboard.type('016l', { delay: 10 });
+    await page.waitForFunction(() => window.__webnvim?.cursorCol() === 16);
+    await page.waitForFunction(
+      (prev) => (window.__webnvim?.glyphCount() ?? 0) === prev + 1,
+      glyphsBeforeSplit,
+    );
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
   }
 });

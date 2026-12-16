@@ -1,12 +1,25 @@
 use std::collections::HashMap;
 use swash::scale::{image::Content, Render, ScaleContext, Source};
+use swash::zeno::{Angle, Transform};
 use swash::FontRef;
 
-const FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+const PRIMARY_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+const NERD_FONT_BYTES: &[u8] = include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf");
+
+pub const FONT_PRIMARY: u8 = 0;
+pub const FONT_NERD_SYMBOLS: u8 = 1;
 
 const INITIAL_ATLAS_SIZE: u32 = 1024;
 const MAX_ATLAS_SIZE: u32 = 2048;
 const GLYPH_PADDING: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlyphKey {
+    pub font_id: u8,
+    pub glyph_id: u16,
+    pub bold: bool,
+    pub italic: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GlyphEntry {
@@ -22,6 +35,7 @@ pub struct GlyphEntry {
 
 pub struct GlyphAtlas {
     pub font_size_px: f32,
+    pub nerd_font_size_px: f32,
     pub line_height: f32,
     pub cell_width: f32,
     pub cell_height: f32,
@@ -34,14 +48,22 @@ pub struct GlyphAtlas {
     pen_x: u32,
     pen_y: u32,
     row_height: u32,
-    entries: HashMap<char, GlyphEntry>,
+    entries: HashMap<GlyphKey, GlyphEntry>,
     scale_context: ScaleContext,
+    primary_face: rustybuzz::Face<'static>,
+    nerd_face: rustybuzz::Face<'static>,
 }
 
 impl GlyphAtlas {
     pub fn new(font_size_css: f32, line_height: f32, dpr: f32) -> Self {
+        let primary_face = rustybuzz::Face::from_slice(PRIMARY_FONT_BYTES, 0)
+            .expect("embedded JetBrainsMono TTF is valid for rustybuzz");
+        let nerd_face = rustybuzz::Face::from_slice(NERD_FONT_BYTES, 0)
+            .expect("embedded SymbolsNerdFontMono TTF is valid for rustybuzz");
+
         let mut atlas = Self {
             font_size_px: 14.0,
+            nerd_font_size_px: 9.0,
             line_height: 1.25,
             cell_width: 9.0,
             cell_height: 18.0,
@@ -56,21 +78,88 @@ impl GlyphAtlas {
             row_height: 0,
             entries: HashMap::new(),
             scale_context: ScaleContext::new(),
+            primary_face,
+            nerd_face,
         };
         atlas.set_metrics(font_size_css, line_height, dpr);
         atlas
     }
 
+    #[inline]
+    pub fn font_bytes(font_id: u8) -> &'static [u8] {
+        match font_id {
+            FONT_NERD_SYMBOLS => NERD_FONT_BYTES,
+            _ => PRIMARY_FONT_BYTES,
+        }
+    }
+
+    #[inline]
+    pub fn font_ref(&self, font_id: u8) -> FontRef<'static> {
+        FontRef::from_index(Self::font_bytes(font_id), 0)
+            .expect("embedded TTF font is valid for swash")
+    }
+
+    #[inline]
+    pub fn face(&self, font_id: u8) -> &rustybuzz::Face<'static> {
+        match font_id {
+            FONT_NERD_SYMBOLS => &self.nerd_face,
+            _ => &self.primary_face,
+        }
+    }
+
+    #[inline]
+    pub fn font_scale_px(&self, font_id: u8) -> f32 {
+        match font_id {
+            FONT_NERD_SYMBOLS => self.nerd_font_size_px,
+            _ => self.font_size_px,
+        }
+    }
+
+    /// Resolves which bundled font slot should render `text` by checking charmaps in fallback order.
+    pub fn resolve_font(&self, text: &str) -> u8 {
+        let Some(ch) = text.chars().find(|c| *c != ' ' && *c != '\0') else {
+            return FONT_PRIMARY;
+        };
+        if self.font_ref(FONT_PRIMARY).charmap().map(ch) != 0 {
+            FONT_PRIMARY
+        } else if self.font_ref(FONT_NERD_SYMBOLS).charmap().map(ch) != 0 {
+            FONT_NERD_SYMBOLS
+        } else {
+            FONT_PRIMARY
+        }
+    }
+
+    /// Maps a single character to `(font_id, glyph_id)` using the bundled fallback chain.
+    pub fn resolve_char_glyph(&self, ch: char) -> (u8, u16) {
+        let primary_gid = self.font_ref(FONT_PRIMARY).charmap().map(ch);
+        if primary_gid != 0 {
+            return (FONT_PRIMARY, primary_gid);
+        }
+        let nerd_gid = self.font_ref(FONT_NERD_SYMBOLS).charmap().map(ch);
+        if nerd_gid != 0 {
+            return (FONT_NERD_SYMBOLS, nerd_gid);
+        }
+        (FONT_PRIMARY, 0)
+    }
+
+    /// Returns the unligatured glyph ID for a single character in its resolved font.
+    pub fn shape_char_glyph_id(&self, ch: char) -> u16 {
+        self.resolve_char_glyph(ch).1
+    }
+
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
         let px = (font_size_css.max(6.0) * dpr.max(1.0)).round();
         let lh = line_height.clamp(0.8, 3.0);
-        if (self.font_size_px - px).abs() < 0.01 && (self.line_height - lh).abs() < 0.001 && !self.entries.is_empty() {
+        if (self.font_size_px - px).abs() < 0.01
+            && (self.line_height - lh).abs() < 0.001
+            && !self.entries.is_empty()
+        {
             return;
         }
         self.font_size_px = px;
         self.line_height = lh;
 
-        let font = FontRef::from_index(FONT_BYTES, 0).expect("embedded JetBrainsMono TTF is valid");
+        let font = self.font_ref(FONT_PRIMARY);
         let metrics = font.metrics(&[]).scale(px);
         let m_gid = font.charmap().map('M');
         let advance = font.glyph_metrics(&[]).scale(px).advance_width(m_gid);
@@ -81,9 +170,28 @@ impl GlyphAtlas {
         let extra = (self.cell_height - raw_line_height).max(0.0);
         self.baseline = (metrics.ascent + extra * 0.5).round();
 
+        // Fit Nerd Font Mono fallback icons inside a single cell width so 1em icons do not
+        // overflow into adjacent monospace cells.
+        let nerd_font = self.font_ref(FONT_NERD_SYMBOLS);
+        let nerd_gid = nerd_font.charmap().map('\u{f121}');
+        let nerd_adv = nerd_font.glyph_metrics(&[]).scale(px).advance_width(nerd_gid);
+        self.nerd_font_size_px = if nerd_adv > self.cell_width && nerd_adv > 0.0 {
+            (px * (self.cell_width / nerd_adv)).max(6.0)
+        } else {
+            px
+        };
+
         self.reset_atlas(INITIAL_ATLAS_SIZE);
         for code in 33_u8..=126_u8 {
-            self.get_or_rasterize(code as char);
+            let gid = font.charmap().map(code as char);
+            if gid != 0 {
+                self.get_or_rasterize_glyph(GlyphKey {
+                    font_id: FONT_PRIMARY,
+                    glyph_id: gid,
+                    bold: false,
+                    italic: false,
+                });
+            }
         }
     }
 
@@ -101,28 +209,53 @@ impl GlyphAtlas {
     }
 
     pub fn get_or_rasterize(&mut self, ch: char) -> GlyphEntry {
-        if let Some(&entry) = self.entries.get(&ch) {
+        if ch == ' ' || ch == '\0' {
+            return GlyphEntry::default();
+        }
+        let (font_id, glyph_id) = self.resolve_char_glyph(ch);
+        self.get_or_rasterize_glyph(GlyphKey {
+            font_id,
+            glyph_id,
+            bold: false,
+            italic: false,
+        })
+    }
+
+    pub fn get_or_rasterize_glyph(&mut self, key: GlyphKey) -> GlyphEntry {
+        if let Some(&entry) = self.entries.get(&key) {
             return entry;
         }
 
-        if ch == ' ' || ch == '\0' {
+        if key.glyph_id == 0 {
             let empty = GlyphEntry::default();
-            self.entries.insert(ch, empty);
+            self.entries.insert(key, empty);
             return empty;
         }
 
-        let font = FontRef::from_index(FONT_BYTES, 0).expect("embedded JetBrainsMono TTF is valid");
-        let gid = font.charmap().map(ch);
+        let font = self.font_ref(key.font_id);
+        let scale_px = self.font_scale_px(key.font_id);
         let mut scaler = self
             .scale_context
             .builder(font)
-            .size(self.font_size_px)
-            .hint(true)
+            .size(scale_px)
+            .hint(!key.italic)
             .build();
 
-        let Some(image) = Render::new(&[Source::Outline]).render(&mut scaler, gid) else {
+        let mut render = Render::new(&[Source::Outline]);
+        if key.bold {
+            let strength = (scale_px * 0.04).clamp(0.4, 2.0);
+            render.embolden(strength);
+        }
+        if key.italic {
+            render.transform(Some(Transform::skew(
+                Angle::from_degrees(14.0),
+                Angle::ZERO,
+            )));
+        }
+
+        let Some(image) = render.render(&mut scaler, key.glyph_id) else {
             let empty = GlyphEntry::default();
-            self.entries.insert(ch, empty);
+            self.entries.insert(key, empty);
             return empty;
         };
 
@@ -135,7 +268,7 @@ impl GlyphAtlas {
             || gh + GLYPH_PADDING * 2 > MAX_ATLAS_SIZE
         {
             let empty = GlyphEntry::default();
-            self.entries.insert(ch, empty);
+            self.entries.insert(key, empty);
             return empty;
         }
 
@@ -155,7 +288,7 @@ impl GlyphAtlas {
                 || self.pen_y + gh + GLYPH_PADDING > self.height
             {
                 let empty = GlyphEntry::default();
-                self.entries.insert(ch, empty);
+                self.entries.insert(key, empty);
                 return empty;
             }
         }
@@ -186,7 +319,7 @@ impl GlyphAtlas {
             width: gw,
             height: gh,
         };
-        self.entries.insert(ch, entry);
+        self.entries.insert(key, entry);
         entry
     }
 }
