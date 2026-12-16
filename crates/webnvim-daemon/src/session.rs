@@ -81,7 +81,7 @@ end
 if mode == 'buffer' then
   vim.api.nvim_set_current_buf(arg)
 else
-  vim.cmd.edit(arg)
+  vim.cmd.edit(vim.fn.fnameescape(arg))
 end
 return true
 "#;
@@ -256,7 +256,7 @@ impl NvimSession {
         cmd.current_dir(&workdir);
 
         if let Some(file) = &config.initial_file {
-            cmd.arg(file);
+            cmd.arg("--").arg(file);
         }
 
         cmd.stdin(Stdio::null())
