@@ -117,6 +117,23 @@ impl SessionRuntime {
     }
 }
 
+#[must_use = "dropping AttachGuard releases the client attach reservation"]
+pub struct AttachGuard {
+    session: Arc<NvimSession>,
+}
+
+impl AttachGuard {
+    pub fn session(&self) -> &Arc<NvimSession> {
+        &self.session
+    }
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        self.session.on_client_detach();
+    }
+}
+
 pub struct NvimSession {
     pub id: String,
     pub socket_path: PathBuf,
@@ -258,6 +275,13 @@ impl NvimSession {
             .with_context(|| format!("connect to nvim socket {:?}", self.socket_path))
     }
 
+    pub fn reserve_attach(self: &Arc<Self>) -> AttachGuard {
+        self.on_client_attach();
+        AttachGuard {
+            session: Arc::clone(self),
+        }
+    }
+
     pub fn on_client_attach(&self) {
         let mut rt = self.runtime.lock().unwrap();
         rt.active_clients += 1;
@@ -379,9 +403,11 @@ impl NvimSession {
                     .ok()
                     .is_some_and(|cur| &cur == init)
             });
-            if !same_initial {
-                rt.cwd = nvim_cwd.to_string();
-            }
+            rt.cwd = if same_initial {
+                self.workdir.display().to_string()
+            } else {
+                nvim_cwd.to_string()
+            };
         }
         Ok(dirty)
     }
@@ -469,6 +495,27 @@ impl SessionManager {
         self.get_session(DEFAULT_SESSION_ID).await
     }
 
+    pub async fn reserve_default_attach(&self) -> Option<AttachGuard> {
+        self.reserve_attach(DEFAULT_SESSION_ID).await
+    }
+
+    pub async fn reserve_attach(&self, id: &str) -> Option<AttachGuard> {
+        let (candidate, attach_guard) = {
+            let guard = self.sessions.read().await;
+            let candidate = guard.get(id).cloned()?;
+            let attach_guard = candidate.reserve_attach();
+            (candidate, attach_guard)
+        };
+
+        if candidate.is_alive().await {
+            Some(attach_guard)
+        } else {
+            drop(attach_guard);
+            self.remove_if_same(id, &candidate).await;
+            None
+        }
+    }
+
     pub async fn get_session(&self, id: &str) -> Option<Arc<NvimSession>> {
         let candidate = {
             let guard = self.sessions.read().await;
@@ -483,6 +530,31 @@ impl SessionManager {
         }
     }
 
+    async fn refresh_live_session(&self, session: &Arc<NvimSession>) -> Option<SessionInfo> {
+        if !session.is_alive().await {
+            self.remove_if_same(&session.id, session).await;
+            return None;
+        }
+        if let Err(err) = session.refresh_nvim_state().await {
+            if !session.is_alive().await {
+                self.remove_if_same(&session.id, session).await;
+                return None;
+            }
+            debug!(session_id = %session.id, error = %err, "failed to refresh nvim state");
+        }
+        Some(session.info())
+    }
+
+    pub async fn get_session_info(&self, id: &str) -> Result<SessionInfo, SessionError> {
+        let session = self
+            .get_session(id)
+            .await
+            .ok_or_else(|| SessionError::NotFound(format!("unknown session: {id}")))?;
+        self.refresh_live_session(&session)
+            .await
+            .ok_or_else(|| SessionError::NotFound(format!("unknown session: {id}")))
+    }
+
     pub async fn list_sessions(&self) -> Vec<SessionInfo> {
         let mut snapshot: Vec<Arc<NvimSession>> = {
             let guard = self.sessions.read().await;
@@ -490,22 +562,14 @@ impl SessionManager {
         };
         snapshot.sort_by_key(|s| s.created_seq);
 
-        let mut live = Vec::with_capacity(snapshot.len());
-        for session in snapshot {
-            if !session.is_alive().await {
-                self.remove_if_same(&session.id, &session).await;
-                continue;
-            }
-            if let Err(err) = session.refresh_nvim_state().await {
-                if !session.is_alive().await {
-                    self.remove_if_same(&session.id, &session).await;
-                    continue;
-                }
-                debug!(session_id = %session.id, error = %err, "failed to refresh nvim state");
-            }
-            live.push(session.info());
-        }
-        live
+        let probed = futures_util::future::join_all(
+            snapshot
+                .into_iter()
+                .map(|session| async move { self.refresh_live_session(&session).await }),
+        )
+        .await;
+
+        probed.into_iter().flatten().collect()
     }
 
     pub async fn create_session(
@@ -624,12 +688,8 @@ impl SessionManager {
 
             match session.refresh_nvim_state().await {
                 Ok(false) => {
-                    // Re-check after await so an attach/pin racing with the probe is never reaped.
-                    if !session.is_pinned()
-                        && !session.is_active()
-                        && session.idle_duration() >= ttl
-                        && self.remove_if_same(&session.id, &session).await
-                    {
+                    // Re-check under the session map write lock so an attach/pin racing with the probe is never reaped.
+                    if self.reap_if_still_expired(&session.id, &session, ttl).await {
                         debug!(session_id = %session.id, "reaping clean expired ephemeral session");
                         session.shutdown().await;
                     }
@@ -657,6 +717,26 @@ impl SessionManager {
         for session in drained {
             session.shutdown().await;
         }
+    }
+
+    async fn reap_if_still_expired(
+        &self,
+        id: &str,
+        target: &Arc<NvimSession>,
+        ttl: Duration,
+    ) -> bool {
+        let mut guard = self.sessions.write().await;
+        if let Some(existing) = guard.get(id) {
+            if Arc::ptr_eq(existing, target)
+                && !existing.is_pinned()
+                && !existing.is_active()
+                && existing.idle_duration() >= ttl
+            {
+                guard.remove(id);
+                return true;
+            }
+        }
+        false
     }
 
     async fn remove_if_same(&self, id: &str, target: &Arc<NvimSession>) -> bool {

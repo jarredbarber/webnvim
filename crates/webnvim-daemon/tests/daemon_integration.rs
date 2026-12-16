@@ -2831,3 +2831,510 @@ async fn lua_image_api_adapters_temp_registration_and_teardown_autocmds() {
     opt_state.sessions.shutdown_all().await;
     opt_handle.abort();
 }
+
+#[tokio::test]
+async fn get_session_item_returns_200_with_refreshed_state_and_404_when_missing_or_deleted() {
+    let workdir = TempDir::new().unwrap();
+    let target_file = workdir.path().join("item.txt");
+    std::fs::write(&target_file, "hello item\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    // 1. GET /api/sessions/default returns 200 with SessionInfo
+    let default_resp = client
+        .get(format!("{sessions_url}/default"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default_resp.status(), 200);
+    let default_info: SessionInfo = default_resp.json().await.unwrap();
+    assert_eq!(default_info.id, "default");
+
+    // 2. Create session, dirty its buffer, verify GET /api/sessions/{id} refreshes dirty state
+    let created: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Item Probe".to_string()),
+            cwd: Some(workdir.path().to_string_lossy().into_owned()),
+            file: Some(target_file.to_string_lossy().into_owned()),
+            pinned: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        created.id
+    );
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    let _ = attach_ui(&mut ws, 1, 80, 24).await;
+    ws.send(Message::Binary(
+        encode_rpc_request(2, NVIM_INPUT, vec![Value::from("iunsaved<Esc>")]).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(eval_nvim(&mut ws, 3, "&modified").await.as_u64(), Some(1));
+    let _ = ws.close(None).await;
+
+    let item_resp = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(item_resp.status(), 200);
+    let item_info: SessionInfo = item_resp.json().await.unwrap();
+    assert_eq!(item_info.id, created.id);
+    assert!(item_info.dirty, "GET /api/sessions/{{id}} should refresh dirty state");
+
+    // 3. Unknown session returns 404 JSON error
+    let missing_resp = client
+        .get(format!("{sessions_url}/nonexistent-session-id"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+    let err_json: serde_json::Value = missing_resp.json().await.unwrap();
+    assert!(
+        err_json["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("nonexistent-session-id")),
+        "expected 404 error payload, got {err_json}"
+    );
+
+    // 4. Deleted session returns 404
+    let del_resp = client
+        .delete(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 204);
+    let after_del_resp = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_del_resp.status(), 404);
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn cd_away_and_back_to_initial_workdir_updates_session_info_cwd() {
+    let workdir = TempDir::new().unwrap();
+    let other_dir = TempDir::new().unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+    let created: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Cwd Roundtrip".to_string()),
+            cwd: Some(workdir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let initial_cwd = workdir.path().to_string_lossy().into_owned();
+    assert_eq!(created.cwd, initial_cwd);
+
+    let ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        created.id
+    );
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+
+    // :cd away to other_dir
+    let other_escaped = other_dir.path().to_string_lossy().replace('\'', "''");
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_COMMAND,
+            vec![Value::from(format!("cd {other_escaped}"))],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = eval_nvim(&mut ws, 2, "getcwd()").await;
+
+    let away_info: SessionInfo = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&away_info.cwd).unwrap(),
+        std::fs::canonicalize(other_dir.path()).unwrap()
+    );
+
+    // :cd back to initial workdir -> SessionInfo.cwd must revert to initial_cwd
+    let init_escaped = workdir.path().to_string_lossy().replace('\'', "''");
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_COMMAND,
+            vec![Value::from(format!("cd {init_escaped}"))],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = eval_nvim(&mut ws, 4, "getcwd()").await;
+
+    let back_info: SessionInfo = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        back_info.cwd, initial_cwd,
+        "cwd should revert to initial workdir instead of staying stuck on {}",
+        away_info.cwd
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn list_sessions_probes_concurrently_without_head_of_line_blocking_and_preserves_order() {
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    let mut created_ids = Vec::new();
+    for idx in 1..=4 {
+        let info: SessionInfo = client
+            .post(&sessions_url)
+            .json(&CreateSessionRequest {
+                title: Some(format!("Session {idx}")),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        created_ids.push(info.id);
+    }
+
+    // Block the first 3 created sessions with `:sleep 2` so each probe hits PROBE_TIMEOUT (500ms).
+    let ws_base = base_url.replace("http://", "ws://");
+    let mut blocked_sockets = Vec::new();
+    for id in &created_ids[0..3] {
+        let (mut ws, _) = connect_async(format!("{ws_base}{WS_SESSION_PREFIX}/{id}"))
+            .await
+            .unwrap();
+        ws.send(Message::Binary(
+            encode_rpc_request(1, NVIM_COMMAND, vec![Value::from("sleep 2")]).into(),
+        ))
+        .await
+        .unwrap();
+        blocked_sockets.push(ws);
+    }
+    // Give the blocked nvim processes a moment to enter `:sleep 2`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Mark session 4 dirty so we verify its probe still completes alongside the blocked ones.
+    let (mut ws4, _) = connect_async(format!("{ws_base}{WS_SESSION_PREFIX}/{}", created_ids[3]))
+        .await
+        .unwrap();
+    ws4.send(Message::Binary(
+        encode_rpc_request(1, NVIM_INPUT, vec![Value::from("iconcurrent<Esc>")]).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(eval_nvim(&mut ws4, 2, "&modified").await.as_u64(), Some(1));
+
+    let started = tokio::time::Instant::now();
+    let listed: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    // Sequential probing across 3 blocked sessions would take >= 3 * 500ms = 1500ms.
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "expected concurrent probing (< 1200ms) across 3 blocked sessions, took {elapsed:?}"
+    );
+
+    let expected_order = vec![
+        "default".to_string(),
+        created_ids[0].clone(),
+        created_ids[1].clone(),
+        created_ids[2].clone(),
+        created_ids[3].clone(),
+    ];
+    let actual_order: Vec<String> = listed.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(actual_order, expected_order);
+    assert!(listed[4].dirty, "session 4 state should still be probed");
+
+    for mut ws in blocked_sockets {
+        let _ = ws.close(None).await;
+    }
+    let _ = ws4.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn multi_client_ws_attach_refcounting_keeps_ephemeral_session_alive_until_last_detach() {
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_reaper(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        ReaperConfig {
+            poll_interval: Duration::from_millis(25),
+            ttl_override: Some(Duration::from_millis(250)),
+        },
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+    let created: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Multi Client".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        created.id
+    );
+    let (mut ws1, _) = connect_async(&ws_url).await.unwrap();
+    let (mut ws2, _) = connect_async(&ws_url).await.unwrap();
+    let _ = attach_ui(&mut ws1, 1, 80, 24).await;
+    assert_eq!(eval_nvim(&mut ws2, 1, "1 + 1").await.as_u64(), Some(2));
+
+    let both_resp: SessionInfo = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(both_resp.active);
+
+    // Close first client and wait past TTL: second client must keep session active & alive.
+    let _ = ws1.close(None).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
+
+    let one_left = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        one_left.status(),
+        200,
+        "session must survive TTL while second client remains attached"
+    );
+    let one_left_info: SessionInfo = one_left.json().await.unwrap();
+    assert!(one_left_info.active);
+
+    // Close last client: active becomes false promptly and session reaps after TTL.
+    let _ = ws2.close(None).await;
+    tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let resp = client
+                .get(format!("{sessions_url}/{}", created.id))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == 200 {
+                let info: SessionInfo = resp.json().await.unwrap();
+                if !info.active {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("active should become false once last client detaches");
+
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    let after_ttl = client
+        .get(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_ttl.status(), 404);
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn attach_reservation_blocks_reaper_mid_handshake_and_releases_on_cancel_or_connect_failure()
+{
+    let ttl = Duration::from_millis(60);
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_reaper(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        ReaperConfig {
+            // Manual reaper ticks only so timing is deterministic.
+            poll_interval: Duration::from_secs(60),
+            ttl_override: Some(ttl),
+        },
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    // 1. Attach reservation blocks reap_expired_once() even when idle >= ttl, and releases on drop.
+    let guarded: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Guarded Handshake".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let attach_guard = state
+        .sessions
+        .reserve_attach(&guarded.id)
+        .await
+        .expect("reserve attach on live session");
+    assert!(attach_guard.session().is_active());
+
+    state.sessions.reap_expired_once(ttl).await;
+    let still_alive = client
+        .get(format!("{sessions_url}/{}", guarded.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_alive.status(), 200);
+    let alive_info: SessionInfo = still_alive.json().await.unwrap();
+    assert!(alive_info.active);
+
+    // Dropping the reservation (cancelled handshake) clears active without double-counting.
+    let guarded_session = Arc::clone(attach_guard.session());
+    drop(attach_guard);
+    assert!(!guarded_session.is_active());
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    state.sessions.reap_expired_once(ttl).await;
+    let reaped_resp = client
+        .get(format!("{sessions_url}/{}", guarded.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reaped_resp.status(), 404);
+
+    // 2. Failed session.connect() after WebSocket upgrade releases the reservation cleanly.
+    let connect_fail: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Connect Fail".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fail_session = state.sessions.get_session(&connect_fail.id).await.unwrap();
+    std::fs::remove_file(&fail_session.socket_path).unwrap();
+
+    let fail_ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        connect_fail.id
+    );
+    let (mut fail_ws, _) = connect_async(&fail_ws_url).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while fail_ws.next().await.is_some() {}
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_millis(300), async {
+        while fail_session.is_active() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reservation must release when session.connect() fails");
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}

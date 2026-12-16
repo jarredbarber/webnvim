@@ -18,7 +18,7 @@ use webnvim_protocol::{
 };
 
 use crate::image_service::SessionImageRegistry;
-use crate::session::NvimSession;
+use crate::session::{AttachGuard, NvimSession};
 
 const DETACH_MSGID: u64 = u32::MAX as u64;
 const DETACH_ACK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -182,16 +182,6 @@ pub fn extract_viewport_from_rpc(buf: &[u8]) -> Option<(u16, u16)> {
     latest
 }
 
-struct AttachGuard {
-    session: Arc<NvimSession>,
-}
-
-impl Drop for AttachGuard {
-    fn drop(&mut self) {
-        self.session.on_client_detach();
-    }
-}
-
 /// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
 /// using the default 25-second heartbeat configuration.
 pub async fn bridge_websocket(ws: WebSocket, session: Arc<NvimSession>) {
@@ -205,17 +195,24 @@ pub async fn bridge_websocket_with_heartbeat(
     session: Arc<NvimSession>,
     heartbeat: HeartbeatConfig,
 ) {
+    let attach_guard = session.reserve_attach();
+    bridge_websocket_with_guard(ws, attach_guard, heartbeat).await;
+}
+
+/// Bridges binary Msgpack-RPC frames using a pre-reserved [`AttachGuard`] so attach/detach
+/// refcounting spans the WebSocket upgrade handshake without double-counting.
+pub async fn bridge_websocket_with_guard(
+    ws: WebSocket,
+    attach_guard: AttachGuard,
+    heartbeat: HeartbeatConfig,
+) {
+    let session = attach_guard.session();
     let unix = match session.connect().await {
         Ok(stream) => stream,
         Err(err) => {
             warn!(error = %err, "failed to connect to nvim unix socket");
             return;
         }
-    };
-
-    session.on_client_attach();
-    let _guard = AttachGuard {
-        session: Arc::clone(&session),
     };
 
     bridge_streams_with_config(
@@ -226,7 +223,7 @@ pub async fn bridge_websocket_with_heartbeat(
             image_registry: Some(Arc::clone(&session.image_registry)),
             ..Default::default()
         },
-        Some(&session),
+        Some(session),
     )
     .await;
 }
