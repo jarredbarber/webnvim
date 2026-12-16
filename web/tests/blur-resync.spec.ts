@@ -3,7 +3,14 @@ import { decode } from '@msgpack/msgpack';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MultigridResyncController } from '../src/ui/App';
-import { openEditor, runNvimLua, sampleCanvasCellRects, startDaemon } from './helpers';
+import {
+  openEditor,
+  runNvimCommand,
+  runNvimLua,
+  sampleCanvasCellRects,
+  startDaemon,
+  waitForAnimationsSettled,
+} from './helpers';
 
 test('overlapping floating windows composite cleanly with backdropBlur enabled', async ({
   page,
@@ -58,17 +65,21 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
     });
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
+    await runNvimCommand(page, `:luafile ${luaPath}`);
 
     await page.waitForFunction(() => {
-      const floats = (window.__webnvim?.getLayers() ?? []).filter((l) => l.isFloating);
+      const api = window.__webnvim;
+      if (!api) return false;
+      const floats = api.getLayers().filter((l) => l.isFloating);
+      const lower = floats.find((f) => f.zindex === 50);
+      const upper = floats.find((f) => f.zindex === 60);
+      if (!lower || !upper) return false;
       return (
-        floats.length >= 2 &&
-        floats.some((f) => f.zindex === 50) &&
-        floats.some((f) => f.zindex === 60)
+        api.getGridRowText(lower.gridId, 1).includes('LOWER_CRISP') &&
+        api.getGridRowText(upper.gridId, 8).includes('UPPER_CRISP')
       );
     });
+    await waitForAnimationsSettled(page);
 
     const layerText = await page.evaluate(() => {
       const api = window.__webnvim!;
@@ -119,6 +130,7 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
       window.__webnvim!.setBackdropBlur(false);
     });
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
+    await waitForAnimationsSettled(page);
 
     const opaqueSample = await sampleCanvasCellRects(page, {
       lowerOnlyBg: { colStart: 10, rowStart: 6, cols: 5, rows: 1 },
@@ -174,13 +186,16 @@ test('resizing viewport with backdropBlur enabled reallocates FBO targets withou
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
-    await page.waitForFunction(() =>
-      (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 50),
-    );
+    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await page.waitForFunction(() => {
+      const api = window.__webnvim;
+      if (!api) return false;
+      const f = api.getLayers().find((l) => l.isFloating && l.zindex === 50);
+      return f !== undefined && api.getGridRowText(f.gridId, 1).includes('RESIZE_BLUR_CRISP');
+    });
 
     const assertFloatBlurComposite = async () => {
+      await waitForAnimationsSettled(page);
       const sample = await sampleCanvasCellRects(page, {
         floatBlurBg: { colStart: 10, rowStart: 6, cols: 12, rows: 3 },
         floatCrispText: { colStart: 8, rowStart: 4, cols: 17, rows: 1 },

@@ -109,11 +109,43 @@ export interface WaitForCanvasTextOptions {
   timeout?: number;
 }
 
+export interface WaitForAnimationsSettledOptions {
+  mode?: string | null;
+  timeout?: number;
+}
+
 export async function waitForEditorConnected(page: Page, timeout?: number): Promise<void> {
   await page.waitForFunction(
     () => window.__webnvim?.isConnected() === true,
     undefined,
     timeout !== undefined ? { timeout } : undefined,
+  );
+}
+
+/**
+ * Wait for Neovim to settle in the expected mode (default `'normal'`), WASM scroll/cursor
+ * springs to finish (`hasActiveAnimations === false`), and two `rAF` frames to render.
+ */
+export async function waitForAnimationsSettled(
+  page: Page,
+  options: WaitForAnimationsSettledOptions = {},
+): Promise<void> {
+  const expectedMode = options.mode === undefined ? 'normal' : options.mode;
+  await page.waitForFunction(
+    (mode) => {
+      const w = window.__webnvim;
+      if (!w || !w.isConnected()) return false;
+      if (mode !== null && w.mode() !== mode) return false;
+      return w.animationState().hasActiveAnimations === false;
+    },
+    expectedMode,
+    options.timeout !== undefined ? { timeout: options.timeout } : undefined,
+  );
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
   );
 }
 
@@ -353,11 +385,19 @@ async function readWebglCanvas(
   }, request);
 }
 
-/** Execute a `:lua ...` command in the focused Neovim session. */
+/** Execute an Ex command (e.g. `:lua ...` or `:luafile ...`) and wait for Normal mode. */
+export async function runNvimCommand(page: Page, command: string): Promise<void> {
+  const text = command.startsWith(':') ? command : `:${command}`;
+  await page.keyboard.type(text, { delay: 2 });
+  await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+}
+
+/** Execute a `:lua ...` command in the focused Neovim session and wait for it to commit. */
 export async function runNvimLua(page: Page, luaCode: string): Promise<void> {
   const escaped = luaCode.replace(/\n/g, ' ');
-  await page.keyboard.type(`:lua ${escaped}`, { delay: 2 });
-  await page.keyboard.press('Enter');
+  await runNvimCommand(page, `:lua ${escaped}`);
 }
 
 /** Read a single RGBA pixel from `#editor-canvas` using top-left pixel coordinates. */

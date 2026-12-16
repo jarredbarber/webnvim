@@ -520,6 +520,8 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
   const renderSearchHits = (hits: readonly FileSearchHit[], query: string, truncated: boolean): void => {
     searchListEl.replaceChildren();
+    searchPanel.dataset.searchState = 'ready';
+    searchPanel.dataset.searchQuery = query;
     searchStatus.textContent =
       hits.length === 0
         ? `No files matching "${query}".`
@@ -541,6 +543,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     searchAbort?.abort();
     const controller = new AbortController();
     searchAbort = controller;
+    searchPanel.dataset.searchState = 'loading';
 
     try {
       const res = await searchFiles(query, 100, controller.signal);
@@ -551,6 +554,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     } catch (err: unknown) {
       if (disposed || seq !== searchSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      searchPanel.dataset.searchState = 'error';
       searchListEl.replaceChildren();
       showError(err instanceof Error ? err.message : 'Failed to search files.');
     }
@@ -560,6 +564,13 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     if (searchTimer !== null) {
       clearTimeout(searchTimer);
     }
+    searchSeq += 1;
+    searchAbort?.abort();
+    searchAbort = null;
+    searchPanel.dataset.searchState = 'pending';
+    delete searchPanel.dataset.searchQuery;
+    searchStatus.textContent = 'Searching...';
+    searchListEl.replaceChildren();
     const q = searchInput.value;
     searchTimer = setTimeout(() => {
       searchTimer = null;
@@ -590,6 +601,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     } else if (tab === 'buffers') {
       void loadBuffers();
     } else if (tab === 'search') {
+      if (searchTimer !== null) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
       void runSearch(searchInput.value);
       queueMicrotask(() => {
         if (!disposed && activeTab === 'search') {
