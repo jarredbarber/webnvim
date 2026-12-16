@@ -74,8 +74,15 @@ if vim.api.nvim_win_get_config(win).relative ~= '' then
     end
   end
 end
-if vim.fn.mode():sub(1, 1) ~= 'n' then
+if vim.fn.mode(1) ~= 'n' then
   vim.cmd('stopinsert')
+  if vim.fn.mode(1) ~= 'n' then
+    vim.api.nvim_feedkeys(
+      vim.api.nvim_replace_termcodes('<C-\\><C-n>', true, false, true),
+      'nx',
+      false
+    )
+  end
 end
 if mode == 'buffer' then
   vim.api.nvim_set_current_buf(arg)

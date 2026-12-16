@@ -4052,8 +4052,7 @@ async fn preview_enforces_workspace_root_containment_and_serves_markdown_html_an
         .get(reqwest::header::CONTENT_SECURITY_POLICY)
         .and_then(|v| v.to_str().ok())
         .expect("SVG preview asset must include restrictive CSP");
-    assert!(svg_csp.contains("default-src 'none'"));
-    assert!(svg_csp.contains("sandbox"));
+    assert_eq!(svg_csp, webnvim_daemon::image_service::SVG_CSP);
     assert_eq!(svg_asset_resp.bytes().await.unwrap().as_ref(), svg_bytes);
 
     // 3. SPA shell at /p/<path> serves index.html for valid paths, 404 for missing, 400/403 for traversal/escape/unsupported
@@ -5589,6 +5588,466 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     );
 
     let _ = ws3.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn file_browser_search_limit_truncation_multiterm_and_non_dir_errors() {
+    let root = TempDir::new().unwrap();
+    let docs_dir = root.path().join("docs");
+    let ui_dir = root.path().join("src").join("ui");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::create_dir_all(&ui_dir).unwrap();
+
+    let readme = root.path().join("README.md");
+    std::fs::write(&readme, "# Root\n").unwrap();
+    std::fs::write(docs_dir.join("guide.md"), "# Guide\n").unwrap();
+    std::fs::write(docs_dir.join("api.md"), "# API\n").unwrap();
+    std::fs::write(ui_dir.join("App.ts"), "export const app = 1;\n").unwrap();
+    std::fs::write(ui_dir.join("Other.ts"), "export const other = 2;\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config: NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(root.path().to_path_buf()),
+            initial_file: Some(readme),
+            ..Default::default()
+        },
+        initial_settings: Some(ServerSettings {
+            default_base_dir: root.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // GET /api/files?path=<regular-file> returns 400
+    let file_as_dir_resp = client
+        .get(format!("{base_url}{FILES_ROUTE}"))
+        .query(&[("path", "README.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_as_dir_resp.status(), 400);
+    let err_body: serde_json::Value = file_as_dir_resp.json().await.unwrap();
+    assert_eq!(err_body["error"], "path is not a directory");
+
+    // GET /api/files/search?limit=2 clamps hits to 2 and sets truncated: true
+    let limited_resp = client
+        .get(format!("{base_url}{FILES_SEARCH_ROUTE}"))
+        .query(&[("limit", "2")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited_resp.status(), 200);
+    let limited: FileSearchResponse = limited_resp.json().await.unwrap();
+    assert_eq!(limited.hits.len(), 2);
+    assert!(
+        limited.truncated,
+        "expected truncated=true when hits exceed limit=2: {limited:?}"
+    );
+
+    // Non-clamped search sets truncated: false
+    let full_resp = client
+        .get(format!("{base_url}{FILES_SEARCH_ROUTE}"))
+        .query(&[("limit", "50")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full_resp.status(), 200);
+    let full: FileSearchResponse = full_resp.json().await.unwrap();
+    assert_eq!(full.hits.len(), 5);
+    assert!(!full.truncated);
+
+    // Multi-term whitespace query over HTTP matches only paths matching all terms
+    let multi_resp = client
+        .get(format!("{base_url}{FILES_SEARCH_ROUTE}"))
+        .query(&[("q", "ui app")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_resp.status(), 200);
+    let multi: FileSearchResponse = multi_resp.json().await.unwrap();
+    assert!(!multi.truncated);
+    let paths: Vec<&str> = multi.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/ui/App.ts"]);
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn session_open_validation_errors_and_insert_visual_mode_switching() {
+    let root = TempDir::new().unwrap();
+    let docs_dir = root.path().join("docs");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+
+    let readme = root.path().join("README.md");
+    let guide = docs_dir.join("guide.md");
+    std::fs::write(&readme, "readme line one\nreadme line two\n").unwrap();
+    std::fs::write(&guide, "guide line one\nguide line two\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config: NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(root.path().to_path_buf()),
+            initial_file: Some(readme.clone()),
+            ..Default::default()
+        },
+        initial_settings: Some(ServerSettings {
+            default_base_dir: root.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+    let open_url = format!("{base_url}{SESSIONS_ROUTE}/default/open");
+
+    // 1. Validation error cases: empty {}, directory path, unknown bufnr
+    let empty_resp = client
+        .post(&open_url)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), 400);
+
+    let dir_resp = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: Some("docs".to_string()),
+            bufnr: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dir_resp.status(), 400);
+
+    let unknown_buf_resp = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(999_999),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_buf_resp.status(), 404);
+
+    // 2. Attach UI over WS and verify mode-safe switching from Insert and Visual modes
+    let ws_url = format!("{}{WS_SESSION_PREFIX}/default", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+    let _editor = attach_ui_with(&mut ws, 1, 80, 24, false, |ed| {
+        grid_contains_text(ed, "readme line one")
+    })
+    .await;
+
+    let bufs_initial: SessionBuffersResponse = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let readme_bufnr = bufs_initial
+        .buffers
+        .iter()
+        .find(|b| b.rel_path.as_deref() == Some("README.md"))
+        .expect("README.md buffer present")
+        .bufnr;
+
+    async fn send_keys_and_assert_mode(
+        ws: &mut WsStream,
+        msgid: u64,
+        keys: &str,
+        expected_prefix: &str,
+    ) {
+        ws.send(Message::Binary(
+            encode_rpc_request(msgid, NVIM_INPUT, vec![Value::from(keys)]).into(),
+        ))
+        .await
+        .unwrap();
+        let mode_val = eval_nvim(ws, msgid + 1, "mode(1)").await;
+        let mode_str = mode_val.as_str().unwrap_or("");
+        assert!(
+            mode_str.starts_with(expected_prefix),
+            "expected mode starting with {expected_prefix:?}, got {mode_str:?}"
+        );
+    }
+
+    let mut next_msgid = 10_u64;
+
+    // Insert mode -> open file -> Normal mode on docs/guide.md
+    send_keys_and_assert_mode(&mut ws, next_msgid, "i", "i").await;
+    next_msgid += 2;
+
+    let insert_open = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: Some("docs/guide.md".to_string()),
+            bufnr: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(insert_open.status(), 200);
+    assert_eq!(
+        eval_nvim(&mut ws, next_msgid, "mode(1)").await.as_str(),
+        Some("n"),
+        "must return to Normal mode after opening file from Insert mode"
+    );
+    next_msgid += 1;
+
+    let bufs_after_insert: SessionBuffersResponse = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bufs_after_insert
+        .buffers
+        .iter()
+        .any(|b| b.rel_path.as_deref() == Some("docs/guide.md") && b.current));
+
+    // Characterwise Visual mode -> switch buffer -> Normal mode on README.md
+    send_keys_and_assert_mode(&mut ws, next_msgid, "v", "v").await;
+    next_msgid += 2;
+
+    let visual_switch = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(readme_bufnr),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(visual_switch.status(), 200);
+    assert_eq!(
+        eval_nvim(&mut ws, next_msgid, "mode(1)").await.as_str(),
+        Some("n"),
+        "must return to Normal mode after switching buffer from Visual mode"
+    );
+    next_msgid += 1;
+
+    let bufs_after_visual: SessionBuffersResponse = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bufs_after_visual
+        .buffers
+        .iter()
+        .any(|b| b.bufnr == readme_bufnr && b.current));
+
+    // Linewise Visual mode -> open file -> Normal mode on docs/guide.md
+    send_keys_and_assert_mode(&mut ws, next_msgid, "V", "V").await;
+    next_msgid += 2;
+
+    let vline_open = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: Some("docs/guide.md".to_string()),
+            bufnr: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vline_open.status(), 200);
+    assert_eq!(
+        eval_nvim(&mut ws, next_msgid, "mode(1)").await.as_str(),
+        Some("n"),
+        "must return to Normal mode after opening file from Visual-line mode"
+    );
+    next_msgid += 1;
+
+    // Blockwise Visual mode -> switch buffer -> Normal mode on README.md
+    send_keys_and_assert_mode(&mut ws, next_msgid, "<C-v>", "\x16").await;
+    next_msgid += 2;
+
+    let vblock_switch = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(readme_bufnr),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vblock_switch.status(), 200);
+    assert_eq!(
+        eval_nvim(&mut ws, next_msgid, "mode(1)").await.as_str(),
+        Some("n"),
+        "must return to Normal mode after switching buffer from Visual-block mode"
+    );
+    next_msgid += 1;
+
+    // Same-buffer switch while in Visual mode must also exit Visual mode cleanly
+    send_keys_and_assert_mode(&mut ws, next_msgid, "v", "v").await;
+    next_msgid += 2;
+
+    let same_buf_switch = client
+        .post(&open_url)
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(readme_bufnr),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_buf_switch.status(), 200);
+    assert_eq!(
+        eval_nvim(&mut ws, next_msgid, "mode(1)").await.as_str(),
+        Some("n"),
+        "must return to Normal mode even when switching to the active buffer from Visual mode"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn preview_events_validates_paths_and_isolates_concurrent_sse_streams() {
+    let workdir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let docs_dir = workdir.path().join("docs");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+
+    let target_md = workdir.path().join("target.md");
+    let other_md = workdir.path().join("other.md");
+    let notes_txt = workdir.path().join("notes.txt");
+    let outside_md = outside.path().join("secret.md");
+
+    std::fs::write(&target_md, "# Target\n").unwrap();
+    std::fs::write(&other_md, "# Other\n").unwrap();
+    std::fs::write(&notes_txt, "plain text\n").unwrap();
+    std::fs::write(&outside_md, "# Secret\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_md, workdir.path().join("escape.md")).unwrap();
+        symlink(outside.path(), workdir.path().join("escape_dir")).unwrap();
+    }
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config: NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(target_md.clone()),
+            ..Default::default()
+        },
+        initial_settings: Some(ServerSettings {
+            default_base_dir: workdir.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+        }),
+        ..Default::default()
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. Path validation errors on /api/preview/events
+    for bad_req in ["", "../secret.md", "docs/../../etc/passwd"] {
+        let resp = client
+            .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+            .query(&[("path", bad_req)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad_req:?}");
+    }
+
+    for forbidden_path in [
+        "/etc/passwd",
+        &outside_md.to_string_lossy(),
+        "/nonexistent/outside.md",
+        "docs",
+        "notes.txt",
+        #[cfg(unix)]
+        "escape.md",
+        #[cfg(unix)]
+        "escape_dir/secret.md",
+    ] {
+        let resp = client
+            .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+            .query(&[("path", forbidden_path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "expected 403 for {forbidden_path:?}");
+    }
+
+    let missing_resp = client
+        .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+        .query(&[("path", "docs/missing.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+
+    // 2. Concurrent SSE stream isolation
+    let mut sse_target = client
+        .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+        .query(&[("path", "target.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_target.status(), 200);
+
+    let mut sse_other = client
+        .get(format!("{base_url}{PREVIEW_EVENTS_ROUTE}"))
+        .query(&[("path", "other.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_other.status(), 200);
+
+    // Emit an edit event for other.md first, then an edit event for target.md
+    let other_payload = Value::Map(vec![
+        (Value::from("event"), Value::from(PREVIEW_EVENT_CHANGE)),
+        (
+            Value::from("path"),
+            Value::from(other_md.to_string_lossy().as_ref()),
+        ),
+        (Value::from("content"), Value::from("# Other Updated\n")),
+    ]);
+    state
+        .preview_hub
+        .handle_rpc_notification("default", workdir.path(), &other_payload);
+
+    let target_payload = Value::Map(vec![
+        (Value::from("event"), Value::from(PREVIEW_EVENT_CHANGE)),
+        (
+            Value::from("path"),
+            Value::from(target_md.to_string_lossy().as_ref()),
+        ),
+        (Value::from("content"), Value::from("# Target Updated\n")),
+    ]);
+    state
+        .preview_hub
+        .handle_rpc_notification("default", workdir.path(), &target_payload);
+
+    let other_ev = read_next_sse_preview_event(&mut sse_other, Duration::from_secs(5)).await;
+    assert_eq!(other_ev["path"], "other.md");
+    assert_eq!(other_ev["content"], "# Other Updated\n");
+
+    let target_ev = read_next_sse_preview_event(&mut sse_target, Duration::from_secs(5)).await;
+    assert_eq!(target_ev["path"], "target.md");
+    assert_eq!(target_ev["content"], "# Target Updated\n");
+
     state.sessions.shutdown_all().await;
     handle.abort();
 }

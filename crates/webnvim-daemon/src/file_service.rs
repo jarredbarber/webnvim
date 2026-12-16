@@ -451,6 +451,7 @@ fn search_files_blocking(
     }
     if hits.len() > limit {
         hits.truncate(limit);
+        truncated = true;
     }
 
     Ok(FileSearchResponse {
