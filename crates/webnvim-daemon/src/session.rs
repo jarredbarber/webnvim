@@ -23,7 +23,7 @@ use webnvim_protocol::{
 use crate::file_service::normalized_rel_string;
 use crate::image_service::SessionImageRegistry;
 use crate::lua_runtime::LuaRuntime;
-use crate::path_guard::resolve_candidate_within_root;
+use crate::path_guard::{canonicalize_root, resolve_candidate_within_canon_root};
 use crate::preview_service::PreviewHub;
 use crate::rpc_bridge::{call_rpc_request, decode_rpc_notification, next_msgpack_frame_len};
 use crate::settings::SettingsStore;
@@ -160,15 +160,6 @@ struct SessionRuntime {
     pinned: bool,
     active_clients: usize,
     dirty: bool,
-    last_active_at: u64,
-    last_active_monotonic: Instant,
-}
-
-impl SessionRuntime {
-    fn touch(&mut self) {
-        self.last_active_at = now_epoch_ms();
-        self.last_active_monotonic = Instant::now();
-    }
 }
 
 #[must_use = "dropping AttachGuard releases the client attach reservation"]
@@ -201,6 +192,9 @@ pub struct NvimSession {
     _lua_runtime: Arc<LuaRuntime>,
     child: Mutex<Child>,
     runtime: StdMutex<SessionRuntime>,
+    epoch_origin_ms: u64,
+    monotonic_origin: Instant,
+    last_active_offset_us: AtomicU64,
 }
 
 impl NvimSession {
@@ -312,6 +306,8 @@ impl NvimSession {
 
         let canonical_initial_workdir = std::fs::canonicalize(&workdir).ok();
         let cwd_display = workdir.display().to_string();
+        let epoch_origin_ms = now_epoch_ms();
+        let monotonic_origin = Instant::now();
 
         Ok(Self {
             id,
@@ -334,9 +330,10 @@ impl NvimSession {
                 pinned,
                 active_clients: 0,
                 dirty: false,
-                last_active_at: now_epoch_ms(),
-                last_active_monotonic: Instant::now(),
             }),
+            epoch_origin_ms,
+            monotonic_origin,
+            last_active_offset_us: AtomicU64::new(0),
         })
     }
 
@@ -354,27 +351,30 @@ impl NvimSession {
     }
 
     pub fn on_client_attach(&self) {
+        self.on_client_activity();
         let mut rt = self.runtime.lock().unwrap();
         rt.active_clients += 1;
-        rt.touch();
     }
 
     pub fn on_client_activity(&self) {
-        let mut rt = self.runtime.lock().unwrap();
-        rt.touch();
+        let offset_us = self.monotonic_origin.elapsed().as_micros() as u64;
+        self.last_active_offset_us
+            .fetch_max(offset_us, Ordering::AcqRel);
     }
 
     pub fn on_client_detach(&self) {
+        // Refresh activity before clearing active_clients so the TTL reaper never observes
+        // an inactive session with a stale idle timestamp.
+        self.on_client_activity();
         let mut rt = self.runtime.lock().unwrap();
         rt.active_clients = rt.active_clients.saturating_sub(1);
-        rt.touch();
     }
 
     pub fn set_viewport(&self, cols: u16, rows: u16) {
+        self.on_client_activity();
         let mut rt = self.runtime.lock().unwrap();
         rt.cols = cols;
         rt.rows = rows;
-        rt.touch();
     }
 
     pub fn set_title(&self, title: String) {
@@ -383,11 +383,11 @@ impl NvimSession {
     }
 
     pub fn set_pinned(&self, pinned: bool) {
+        if !pinned {
+            self.on_client_activity();
+        }
         let mut rt = self.runtime.lock().unwrap();
         rt.pinned = pinned;
-        if !pinned {
-            rt.touch();
-        }
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -399,7 +399,14 @@ impl NvimSession {
     }
 
     pub fn idle_duration(&self) -> Duration {
-        self.runtime.lock().unwrap().last_active_monotonic.elapsed()
+        let now_us = self.monotonic_origin.elapsed().as_micros() as u64;
+        let last_us = self.last_active_offset_us.load(Ordering::Acquire);
+        Duration::from_micros(now_us.saturating_sub(last_us))
+    }
+
+    fn last_active_at_ms(&self) -> u64 {
+        let last_us = self.last_active_offset_us.load(Ordering::Acquire);
+        self.epoch_origin_ms.saturating_add(last_us / 1000)
     }
 
     pub async fn is_alive(&self) -> bool {
@@ -460,7 +467,7 @@ impl NvimSession {
             .as_array()
             .context("expected array from nvim buffer list")?;
 
-        let canon_root = std::fs::canonicalize(workspace_root).ok();
+        let canon_root = canonicalize_root(workspace_root).ok();
         let mut buffers = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(cols) = row.as_array() else {
@@ -481,7 +488,7 @@ impl NvimSession {
             let rel_path = if name.is_empty() {
                 None
             } else if let Some(root) = canon_root.as_deref() {
-                resolve_candidate_within_root(root, Path::new(&name))
+                resolve_candidate_within_canon_root(root, Path::new(&name))
                     .ok()
                     .and_then(|canon| canon.strip_prefix(root).ok().map(normalized_rel_string))
             } else {
@@ -553,7 +560,7 @@ impl NvimSession {
             pinned: rt.pinned,
             active: rt.active_clients > 0,
             dirty: rt.dirty,
-            last_active_at: rt.last_active_at,
+            last_active_at: self.last_active_at_ms(),
         }
     }
 
@@ -991,4 +998,101 @@ fn spawn_preview_rpc_listener(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn on_client_activity_is_lock_free_and_tracks_idle_and_reaper_ttl() {
+        let workspace = TempDir::new().unwrap();
+        let session = NvimSession::spawn(
+            "test-activity",
+            &NvimSessionConfig {
+                clean_nvim: true,
+                workdir: Some(workspace.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn clean nvim");
+
+        let initial_last_active = session.info().last_active_at;
+        assert!(initial_last_active > 0);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            session.idle_duration() >= Duration::from_millis(35),
+            "expected idle_duration >= 35ms, got {:?}",
+            session.idle_duration()
+        );
+
+        // Holding `runtime` mutex must not block `on_client_activity()` or `idle_duration()`.
+        {
+            let _rt_guard = session.runtime.lock().unwrap();
+            session.on_client_activity();
+            let idle = session.idle_duration();
+            assert!(
+                idle < Duration::from_millis(20),
+                "expected idle_duration reset after activity, got {idle:?}"
+            );
+        }
+
+        let updated_last_active = session.info().last_active_at;
+        assert!(
+            updated_last_active >= initial_last_active + 30,
+            "expected last_active_at to advance by >= 30ms ({initial_last_active} -> {updated_last_active})"
+        );
+
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn list_buffers_canonicalizes_root_once_and_filters_outside_buffers() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let inside_file = workspace.path().join("src").join("main.rs");
+        std::fs::create_dir_all(inside_file.parent().unwrap()).unwrap();
+        std::fs::write(&inside_file, "fn main() {}\n").unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+
+        let session = NvimSession::spawn(
+            "test-buffers",
+            &NvimSessionConfig {
+                clean_nvim: true,
+                workdir: Some(workspace.path().to_path_buf()),
+                initial_file: Some(inside_file.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn clean nvim");
+
+        session
+            .open_file(&std::fs::canonicalize(&outside_file).unwrap())
+            .await
+            .expect("open outside buffer");
+
+        let buffers = session
+            .list_buffers(workspace.path())
+            .await
+            .expect("list_buffers");
+
+        let inside_buf = buffers
+            .iter()
+            .find(|b| b.rel_path.as_deref() == Some("src/main.rs"))
+            .expect("inside buffer should have rel_path src/main.rs");
+        assert!(!inside_buf.current);
+
+        let outside_buf = buffers
+            .iter()
+            .find(|b| b.name.ends_with("secret.txt"))
+            .expect("outside buffer should still appear in raw buffer list");
+        assert_eq!(outside_buf.rel_path, None);
+        assert!(outside_buf.current);
+
+        session.shutdown().await;
+    }
 }

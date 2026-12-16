@@ -26,7 +26,7 @@ use webnvim_protocol::{
     WS_SESSION_ROUTE,
 };
 
-use crate::file_service::{list_files_handler, search_files_handler};
+use crate::file_service::{FileSearchCache, list_files_handler, search_files_handler};
 use crate::image_service::{ImageCache, get_image_handler};
 use crate::path_guard::{PathGuardError, resolve_within_root};
 use crate::preview_service::{
@@ -42,6 +42,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub settings: Arc<SettingsStore>,
     pub image_cache: Arc<ImageCache>,
+    pub file_search_cache: Arc<FileSearchCache>,
     pub preview_hub: Arc<PreviewHub>,
     pub static_dir: Option<PathBuf>,
     pub heartbeat: HeartbeatConfig,
@@ -74,6 +75,7 @@ impl AppState {
             sessions,
             settings,
             image_cache: Arc::new(ImageCache::default()),
+            file_search_cache: Arc::new(FileSearchCache::default()),
             preview_hub,
             static_dir,
             heartbeat: HeartbeatConfig::default(),
