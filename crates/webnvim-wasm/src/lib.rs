@@ -2741,4 +2741,123 @@ mod tests {
         assert!(core.process_rpc_frame(&hl_change));
         assert_eq!(core.last_shaped_row_count(), 10);
     }
+
+    #[test]
+    fn dirty_row_cache_invalidates_on_grid_destroy_and_same_id_recreation_before_rebuild() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        // Ensure grid 2 via win_float_pos (row_gen = 1) and write 1 cell on row 0 (row_gen = 2).
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(40), Value::from(12)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1002),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(1.0),
+                    Value::from(1.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("Q")])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+        assert!(core.buffers.last_shaped_glyphs_for_test().iter().any(|g| {
+            g.glyph_id == core.atlas.shape_char_glyph_id('Q')
+        }));
+
+        // Destroy grid 2 and recreate grid 2 via grid_resize (same dimensions, untouched row 0 -> row_gen = 2)
+        // in one batch before rebuild(). Old cached 'Q' must NOT survive.
+        let destroy_and_recreate = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_destroy"),
+                Value::Array(vec![Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(2), Value::from(40), Value::from(12)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1003),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(1.0),
+                    Value::from(1.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&destroy_and_recreate));
+        assert!(
+            core.buffers.last_shaped_glyphs_for_test().is_empty(),
+            "destroyed grid glyphs leaked into recreated same-id grid: {:?}",
+            core.buffers.last_shaped_glyphs_for_test()
+        );
+    }
+
+    #[test]
+    fn dirty_row_cache_invalidates_after_shrink_and_grow_resize_before_rebuild() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        // Edit 2 cells on row 5 after resize so row 5 has a higher row_gen than rows 0..5.
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(10)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(5),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("A")]),
+                        Value::Array(vec![Value::from("B")]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+        assert!(!core.buffers.last_shaped_glyphs_for_test().is_empty());
+
+        // Shrink rows to 5 (dropping row 5) and grow back to 10 in one batch before rebuild().
+        // Row 5 is newly cleared spaces and must NOT match the old cached row 5.
+        let shrink_and_grow = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(5)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(10)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&shrink_and_grow));
+        assert!(
+            core.buffers.last_shaped_glyphs_for_test().is_empty(),
+            "stale row 5 glyphs survived shrink+grow before rebuild: {:?}",
+            core.buffers.last_shaped_glyphs_for_test()
+        );
+    }
 }

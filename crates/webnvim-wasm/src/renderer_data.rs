@@ -78,6 +78,7 @@ pub struct HitTestCoords {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShapeCacheKey {
+    grid_epoch: u64,
     row_gen: u64,
     col_limit: usize,
     cursor_col: Option<usize>,
@@ -352,6 +353,7 @@ impl InstanceBuffers {
             0
         };
         let shape_key = ShapeCacheKey {
+            grid_epoch: ctx.grid.epoch,
             row_gen,
             col_limit: ctx.col_limit,
             cursor_col,
