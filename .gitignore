@@ -5,3 +5,4 @@ web/src/wasm-pkg/
 playwright-report/
 test-results/
 .DS_Store
+.agents/skills/deploy-gigahector/
