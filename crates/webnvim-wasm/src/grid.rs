@@ -1042,11 +1042,6 @@ impl EditorState {
             .find_map(|(&gid, vp)| (vp.win == win_id).then_some(gid))
     }
 
-    /// Returns the composited visible text across all layers at root `row`.
-    pub fn composited_row_text(&self, row: usize) -> String {
-        self.composited_row_text_with_overlay(row, None)
-    }
-
     /// Returns the composited visible text across all layers at root `row`, substituting
     /// `overlay` (`(grid_id, local_row, cells)`) if it covers the matching grid row.
     pub fn composited_row_text_with_overlay(

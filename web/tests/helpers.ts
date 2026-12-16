@@ -122,6 +122,35 @@ export async function waitForEditorConnected(page: Page, timeout?: number): Prom
   );
 }
 
+/** Wait for `count` consecutive `requestAnimationFrame` ticks (default 2). */
+export async function waitForAnimationFrames(page: Page, count = 2): Promise<void> {
+  await page.evaluate(
+    (n) =>
+      new Promise<void>((resolve) => {
+        const step = (remaining: number) => {
+          if (remaining <= 0) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(() => step(remaining - 1));
+        };
+        step(n);
+      }),
+    count,
+  );
+}
+
+/**
+ * Wait for local-echo speculative predictions to reconcile (`pendingPredictionCount() === 0`)
+ * and two `rAF` frames to render.
+ */
+export async function waitForPredictionsReconciled(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () => window.__webnvim?.isConnected() === true && window.__webnvim.pendingPredictionCount() === 0,
+  );
+  await waitForAnimationFrames(page);
+}
+
 /**
  * Wait for Neovim to settle in the expected mode (default `'normal'`), WASM scroll/cursor
  * springs to finish (`hasActiveAnimations === false`), and two `rAF` frames to render.
@@ -141,12 +170,7 @@ export async function waitForAnimationsSettled(
     expectedMode,
     options.timeout !== undefined ? { timeout: options.timeout } : undefined,
   );
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
+  await waitForAnimationFrames(page);
 }
 
 export async function hasCanvasText(
@@ -285,10 +309,8 @@ async function readWebglCanvas(
   | ({ kind: 'uniqueColors' } & CanvasUniqueColorsResult)
   | { kind: 'cellRects'; glError: number; rects: Record<string, CanvasRectStats> }
 > {
-  return page.evaluate(async (req) => {
-    await new Promise<void>((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-    );
+  await waitForAnimationFrames(page);
+  return page.evaluate((req) => {
     const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
     if (!canvas) throw new Error('missing #editor-canvas');
     const gl = canvas.getContext('webgl2');

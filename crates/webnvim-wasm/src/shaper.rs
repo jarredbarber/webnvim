@@ -1,7 +1,7 @@
 use rustybuzz::UnicodeBuffer;
 
 use crate::atlas::{GlyphAtlas, FONT_PRIMARY};
-use crate::grid::{Cell, Grid, ResolvedStyle};
+use crate::grid::{Cell, ResolvedStyle};
 use crate::primitives::is_box_or_block;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -111,31 +111,6 @@ pub fn shape_row_cells(
             out,
         );
     }
-}
-
-/// Segments `row` of `grid` via [`shape_row_cells`].
-#[allow(clippy::too_many_arguments)]
-pub fn shape_grid_row(
-    grid: &Grid,
-    row: usize,
-    cw: f32,
-    cursor_col: Option<usize>,
-    cursor_is_block: bool,
-    resolve_style: impl Fn(usize, u64, bool) -> ResolvedStyle,
-    atlas: &GlyphAtlas,
-    scratch_buf: &mut Option<UnicodeBuffer>,
-    out: &mut Vec<ShapedPlacement>,
-) {
-    shape_row_cells(
-        grid.row_cells(row),
-        cw,
-        cursor_col,
-        cursor_is_block,
-        resolve_style,
-        atlas,
-        scratch_buf,
-        out,
-    );
 }
 
 #[inline]
@@ -297,6 +272,7 @@ fn shape_run_rustybuzz(
 mod tests {
     use super::*;
     use crate::atlas::FONT_NERD_SYMBOLS;
+    use crate::grid::Grid;
 
     fn assert_placements_match_rustybuzz(atlas: &GlyphAtlas, text: &str, cw: f32) {
         let mut grid = Grid::new(text.chars().count().max(1), 1);
@@ -314,7 +290,16 @@ mod tests {
         };
         let mut fast_out = Vec::new();
         let mut scratch = None;
-        shape_grid_row(&grid, 0, cw, None, false, resolve, atlas, &mut scratch, &mut fast_out);
+        shape_row_cells(
+            grid.row_cells(0),
+            cw,
+            None,
+            false,
+            resolve,
+            atlas,
+            &mut scratch,
+            &mut fast_out,
+        );
 
         let mut rb_out = Vec::new();
         let mut col = 0;
@@ -375,9 +360,8 @@ mod tests {
         }
         let mut scratch = None;
         let mut out = Vec::new();
-        shape_grid_row(
-            &grid,
-            0,
+        shape_row_cells(
+            grid.row_cells(0),
             cw,
             None,
             false,
@@ -407,9 +391,8 @@ mod tests {
         let mut nerd_grid = Grid::new(2, 1);
         nerd_grid.set_cell(0, 0, "\u{f121}", 0);
         out.clear();
-        shape_grid_row(
-            &nerd_grid,
-            0,
+        shape_row_cells(
+            nerd_grid.row_cells(0),
             cw,
             None,
             false,

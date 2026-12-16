@@ -7,6 +7,7 @@ import {
   startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
+  waitForPredictionsReconciled,
 } from './helpers';
 
 interface DelayProxyHandle {
@@ -211,16 +212,32 @@ async function startWsDelayProxy(
   };
 }
 
-async function waitForPredictionsReconciled(page: Page): Promise<void> {
-  await page.waitForFunction(
-    () => window.__webnvim?.isConnected() === true && window.__webnvim.pendingPredictionCount() === 0,
-  );
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
+async function updateLocalEchoSettings(
+  page: Page,
+  options: {
+    enabled: boolean;
+    underline?: boolean;
+    assertInitialChecked?: { enabled: boolean; underline: boolean };
+  },
+): Promise<void> {
+  await page.locator('#nav-settings-link').click();
+  await expect(page.locator('#editor-settings-modal')).toBeVisible();
+  if (options.assertInitialChecked) {
+    await expect(page.locator('#setting-local-echo')).toBeChecked({
+      checked: options.assertInitialChecked.enabled,
+    });
+    await expect(page.locator('#setting-local-echo-underline')).toBeChecked({
+      checked: options.assertInitialChecked.underline,
+    });
+  }
+  await page.locator('#setting-local-echo').setChecked(options.enabled);
+  if (options.underline !== undefined) {
+    await page.locator('#setting-local-echo-underline').setChecked(options.underline);
+  }
+  await page.locator('#save-settings-btn').click();
+  await expect(page.locator('#settings-status')).toContainText('Settings saved.');
+  await page.locator('#editor-settings-modal-close').click();
+  await expect(page.locator('#editor-settings-modal')).toBeHidden();
 }
 
 test('local echo renders Insert typing, BS/Left/Right, Normal hjkl vs dj, and settings toggles under 250ms RTT', async ({
@@ -391,16 +408,10 @@ test('local echo renders Insert typing, BS/Left/Right, Normal hjkl vs dj, and se
     await waitForPredictionsReconciled(page);
 
     // Scenario 4a: Disabling #setting-local-echo disables immediate echo
-    await page.locator('#nav-settings-link').click();
-    await expect(page.locator('#editor-settings-modal')).toBeVisible();
-    await expect(page.locator('#setting-local-echo')).toBeChecked();
-    await expect(page.locator('#setting-local-echo-underline')).not.toBeChecked();
-
-    await page.locator('#setting-local-echo').uncheck();
-    await page.locator('#save-settings-btn').click();
-    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
-    await page.locator('#editor-settings-modal-close').click();
-    await expect(page.locator('#editor-settings-modal')).toBeHidden();
+    await updateLocalEchoSettings(page, {
+      enabled: false,
+      assertInitialChecked: { enabled: true, underline: false },
+    });
 
     expect(await page.evaluate(() => window.__webnvim!.localEchoEnabled())).toBe(false);
     expect(await page.evaluate(() => window.__webnvim!.localEchoUnderline())).toBe(false);
@@ -418,14 +429,10 @@ test('local echo renders Insert typing, BS/Left/Right, Normal hjkl vs dj, and se
 
     // Scenario 4b: Re-enabling #setting-local-echo and enabling #setting-local-echo-underline
     // increases primitiveCount() for unconfirmed characters and clears them upon server confirmation.
-    await page.locator('#nav-settings-link').click();
-    await expect(page.locator('#editor-settings-modal')).toBeVisible();
-    await page.locator('#setting-local-echo').check();
-    await page.locator('#setting-local-echo-underline').check();
-    await page.locator('#save-settings-btn').click();
-    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
-    await page.locator('#editor-settings-modal-close').click();
-    await expect(page.locator('#editor-settings-modal')).toBeHidden();
+    await updateLocalEchoSettings(page, {
+      enabled: true,
+      underline: true,
+    });
 
     expect(await page.evaluate(() => window.__webnvim!.localEchoEnabled())).toBe(true);
     expect(await page.evaluate(() => window.__webnvim!.localEchoUnderline())).toBe(true);

@@ -1502,7 +1502,8 @@ async fn attaches_with_ext_multigrid_and_routes_mouse_input_to_split() {
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
     let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |ed| {
-        ed.composited_row_text(0).contains("row0_text")
+        ed.composited_row_text_with_overlay(0, None)
+            .contains("row0_text")
     })
     .await;
 

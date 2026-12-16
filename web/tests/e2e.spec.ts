@@ -15,6 +15,7 @@ import {
   startDaemon,
   waitForCanvasText,
   waitForEditorConnected,
+  waitForPredictionsReconciled,
   withMockRpcEnv,
 } from './helpers';
 import {
@@ -611,12 +612,8 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
       ['c', 'pac'],
     ] as const) {
       await page.keyboard.press(ch);
-      await page.waitForFunction(
-        (needle) =>
-          window.__webnvim?.getRowText(2).includes(needle) === true &&
-          window.__webnvim.pendingPredictionCount() === 0,
-        expected,
-      );
+      await waitForCanvasText(page, expected, { row: 2 });
+      await waitForPredictionsReconciled(page);
     }
     const latencyAfterPaced = await page.evaluate(() => window.__webnvim!.latencyStats());
     expect(latencyAfterPaced.sampleCount - latencyBeforePaced.sampleCount).toBeGreaterThanOrEqual(4);
@@ -633,11 +630,8 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     await page.waitForTimeout(300);
     const singleKeyStartMs = await page.evaluate(() => performance.now());
     await page.keyboard.press('k');
-    await page.waitForFunction(
-      () =>
-        window.__webnvim?.cursorRow() === 1 &&
-        window.__webnvim.pendingPredictionCount() === 0,
-    );
+    await page.waitForFunction(() => window.__webnvim?.cursorRow() === 1);
+    await waitForPredictionsReconciled(page);
     const singleKeyEndMs = await page.evaluate(() => performance.now());
     const singleKeyWallMs = Math.max(0, singleKeyEndMs - singleKeyStartMs);
 

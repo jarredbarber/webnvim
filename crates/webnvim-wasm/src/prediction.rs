@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::grid::{Cell, CellText, EditorState, LayerKind, WinViewportMargins};
+use crate::grid::{Cell, CellText, EditorState, Grid, LayerKind, WinViewportMargins};
 
 /// Milliseconds to suppress speculative predictions after an operator/command/unpredictable key.
 const SUPPRESSION_MS: f64 = 600.0;
@@ -91,13 +91,6 @@ pub struct PredictionEngine {
 }
 
 impl PredictionEngine {
-    pub fn new(config: PredictionConfig) -> Self {
-        Self {
-            config,
-            ..Default::default()
-        }
-    }
-
     pub fn overlay(&self) -> Option<&PredictionOverlay> {
         if self.unflushed_dirty {
             None
@@ -466,10 +459,7 @@ fn build_anchor(state: &EditorState) -> Option<AnchorState> {
         return None;
     }
     let margins = state.viewport_margins.get(&grid_id);
-    let col_limit = grid
-        .cols
-        .saturating_sub(margins.map_or(0, |m| m.right as usize))
-        .min(grid.cols);
+    let col_limit = layer_col_limit(grid.cols, margins);
     if col_limit == 0 {
         return None;
     }
@@ -593,10 +583,8 @@ fn apply_op(
             }
             let hl_id = if sim.col > anchor.min_editable_col {
                 sim.row_cells[sim.col - 1].hl_id
-            } else if sim.col < anchor.col_limit {
-                sim.row_cells[sim.col].hl_id
             } else {
-                0
+                sim.row_cells[sim.col].hl_id
             };
             let pushed_off_continuation = is_continuation(&sim.row_cells, anchor.col_limit - 1);
             for c in (sim.col + 1..anchor.col_limit).rev() {
@@ -697,10 +685,7 @@ fn apply_op(
                 return Err(());
             }
             let max_row = row_bot - 1;
-            let col_limit = grid
-                .cols
-                .saturating_sub(margins.map_or(0, |m| m.right as usize))
-                .min(grid.cols);
+            let col_limit = layer_col_limit(grid.cols, margins);
             if col_limit == 0 {
                 return Err(());
             }
@@ -724,30 +709,45 @@ fn apply_op(
                     sim.curswant = sim.col;
                 }
                 OpKind::NormalDown => {
-                    sim.row = (sim.row + 1).min(max_row).max(row_top);
-                    let cells = grid.row_cells(sim.row);
-                    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
-                    sim.col = snap_left_from_continuation(
-                        cells,
-                        sim.curswant.clamp(min_col, end_col),
-                        min_col,
-                    );
+                    apply_vertical_move(grid, margins, sim, 1, row_top, max_row, col_limit);
                 }
                 OpKind::NormalUp => {
-                    sim.row = sim.row.saturating_sub(1).max(row_top).min(max_row);
-                    let cells = grid.row_cells(sim.row);
-                    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
-                    sim.col = snap_left_from_continuation(
-                        cells,
-                        sim.curswant.clamp(min_col, end_col),
-                        min_col,
-                    );
+                    apply_vertical_move(grid, margins, sim, -1, row_top, max_row, col_limit);
                 }
                 _ => unreachable!(),
             }
         }
     }
     Ok(())
+}
+
+#[inline]
+fn layer_col_limit(cols: usize, margins: Option<&WinViewportMargins>) -> usize {
+    cols.saturating_sub(margins.map_or(0, |m| m.right as usize))
+}
+
+fn apply_vertical_move(
+    grid: &Grid,
+    margins: Option<&WinViewportMargins>,
+    sim: &mut SimState,
+    delta: isize,
+    row_top: usize,
+    max_row: usize,
+    col_limit: usize,
+) {
+    let next_row = if delta >= 0 {
+        sim.row.saturating_add(delta as usize)
+    } else {
+        sim.row.saturating_sub(delta.unsigned_abs())
+    };
+    sim.row = next_row.clamp(row_top, max_row);
+    let cells = grid.row_cells(sim.row);
+    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
+    sim.col = snap_left_from_continuation(
+        cells,
+        sim.curswant.clamp(min_col, end_col),
+        min_col,
+    );
 }
 
 fn normal_row_bounds(
@@ -787,9 +787,7 @@ pub fn row_min_editable_col(
         return margin_left;
     }
 
-    let trailing_check_col = len
-        .saturating_sub(margins.map_or(0, |m| m.right as usize))
-        .saturating_sub(1);
+    let trailing_check_col = layer_col_limit(len, margins).saturating_sub(1);
     let trailing_hl = cells
         .get(trailing_check_col)
         .filter(|c| c.as_str() == " ")
