@@ -33,6 +33,9 @@ pub const SETTINGS_ROUTE: &str = "/api/settings";
 /// Sessions REST endpoint.
 pub const SESSIONS_ROUTE: &str = "/api/sessions";
 
+/// Session item REST endpoint (Axum route pattern).
+pub const SESSION_ROUTE: &str = "/api/sessions/{id}";
+
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;
 pub const RPC_RESPONSE: u64 = 1;
@@ -46,6 +49,7 @@ pub const NVIM_INPUT: &str = "nvim_input";
 pub const NVIM_INPUT_MOUSE: &str = "nvim_input_mouse";
 pub const NVIM_COMMAND: &str = "nvim_command";
 pub const NVIM_EVAL: &str = "nvim_eval";
+pub const NVIM_EXEC_LUA: &str = "nvim_exec_lua";
 pub const NVIM_GET_MODE: &str = "nvim_get_mode";
 pub const REDRAW_METHOD: &str = "redraw";
 
@@ -202,6 +206,27 @@ pub struct SessionInfo {
     pub rows: u16,
     pub pinned: bool,
     pub active: bool,
+    pub dirty: bool,
+    /// Unix epoch timestamp in milliseconds of last client attach, activity, or detach.
+    pub last_active_at: u64,
+}
+
+/// Request payload for `POST /api/sessions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateSessionRequest {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub file: Option<String>,
+    pub pinned: Option<bool>,
+}
+
+/// Request payload for `PATCH /api/sessions/:id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateSessionRequest {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
 }
 
 #[cfg(test)]
@@ -296,6 +321,8 @@ mod tests {
             rows: 24,
             pinned: false,
             active: true,
+            dirty: false,
+            last_active_at: 1_700_000_000_000,
         };
         let json = serde_json::to_string(&info).expect("serialize session info");
         let parsed: SessionInfo = serde_json::from_str(&json).expect("deserialize session info");
@@ -334,5 +361,34 @@ mod tests {
                 lua_path.display()
             );
         }
+    }
+
+    #[test]
+    fn session_crud_payloads_default_and_roundtrip() {
+        let empty_create: CreateSessionRequest =
+            serde_json::from_str("{}").expect("empty create request");
+        assert_eq!(empty_create, CreateSessionRequest::default());
+
+        let create = CreateSessionRequest {
+            title: Some("api".to_string()),
+            cwd: Some("/srv/app".to_string()),
+            file: Some("src/main.rs".to_string()),
+            pinned: Some(true),
+        };
+        let create_json = serde_json::to_string(&create).expect("serialize create");
+        assert_eq!(
+            serde_json::from_str::<CreateSessionRequest>(&create_json).unwrap(),
+            create
+        );
+
+        let update = UpdateSessionRequest {
+            title: Some("renamed".to_string()),
+            pinned: Some(false),
+        };
+        let update_json = serde_json::to_string(&update).expect("serialize update");
+        assert_eq!(
+            serde_json::from_str::<UpdateSessionRequest>(&update_json).unwrap(),
+            update
+        );
     }
 }

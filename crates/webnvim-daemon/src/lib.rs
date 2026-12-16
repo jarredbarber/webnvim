@@ -10,16 +10,17 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 use webnvim_protocol::{
-    HEALTH_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, WS_ROUTE, WS_SESSION_ROUTE,
+    CreateSessionRequest, HEALTH_ROUTE, SESSION_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE,
+    ServerSettings, UpdateSessionRequest, WS_ROUTE, WS_SESSION_ROUTE,
 };
 
 use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_heartbeat};
-use crate::session::{NvimSessionConfig, SessionManager};
+use crate::session::{NvimSessionConfig, ReaperConfig, SessionError, SessionManager};
 use crate::settings::{SettingsError, SettingsStore};
 
 #[derive(Clone)]
@@ -36,9 +37,19 @@ impl AppState {
         static_dir: Option<PathBuf>,
         settings: Arc<SettingsStore>,
     ) -> anyhow::Result<Self> {
-        let sessions = SessionManager::new_single(&nvim_config).await?;
+        Self::new_with_reaper(nvim_config, static_dir, settings, ReaperConfig::default()).await
+    }
+
+    pub async fn new_with_reaper(
+        nvim_config: NvimSessionConfig,
+        static_dir: Option<PathBuf>,
+        settings: Arc<SettingsStore>,
+        reaper: ReaperConfig,
+    ) -> anyhow::Result<Self> {
+        let sessions =
+            SessionManager::new_with_default(&nvim_config, Arc::clone(&settings), reaper).await?;
         Ok(Self {
-            sessions: Arc::new(sessions),
+            sessions,
             settings,
             static_dir,
             heartbeat: HeartbeatConfig::default(),
@@ -56,7 +67,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(WS_ROUTE, get(ws_default_handler))
         .route(WS_SESSION_ROUTE, get(ws_session_handler))
         .route(HEALTH_ROUTE, get(health_handler))
-        .route(SESSIONS_ROUTE, get(sessions_handler))
+        .route(
+            SESSIONS_ROUTE,
+            get(list_sessions_handler).post(create_session_handler),
+        )
+        .route(
+            SESSION_ROUTE,
+            patch(update_session_handler).delete(delete_session_handler),
+        )
         .route(
             SETTINGS_ROUTE,
             get(get_settings_handler).put(put_settings_handler),
@@ -96,13 +114,37 @@ fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf> {
     }
 }
 
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn extract_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
+    match payload {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => Err(json_error(StatusCode::BAD_REQUEST, rejection.body_text())),
+    }
+}
+
+fn session_error_response(err: SessionError) -> Response {
+    match err {
+        SessionError::NotFound(msg) => json_error(StatusCode::NOT_FOUND, msg),
+        SessionError::Validation(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+        SessionError::Internal(err) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+        }
+    }
+}
+
 async fn ws_default_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
-) -> impl IntoResponse {
-    let session = state.sessions.default_session();
+) -> Response {
+    let Some(session) = state.sessions.default_session().await else {
+        return json_error(StatusCode::NOT_FOUND, "default session not found");
+    };
     let heartbeat = state.heartbeat;
     ws.on_upgrade(move |socket| bridge_websocket_with_heartbeat(socket, session, heartbeat))
+        .into_response()
 }
 
 async fn ws_session_handler(
@@ -110,8 +152,8 @@ async fn ws_session_handler(
     Path(id): Path<String>,
     State(state): State<AppState>,
 ) -> Response {
-    let Some(session) = state.sessions.get_session(&id) else {
-        return (StatusCode::NOT_FOUND, format!("unknown session: {id}")).into_response();
+    let Some(session) = state.sessions.get_session(&id).await else {
+        return json_error(StatusCode::NOT_FOUND, format!("unknown session: {id}"));
     };
     let heartbeat = state.heartbeat;
     ws.on_upgrade(move |socket| bridge_websocket_with_heartbeat(socket, session, heartbeat))
@@ -119,16 +161,57 @@ async fn ws_session_handler(
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let session = state.sessions.default_session();
+    let session = state.sessions.default_session().await;
     Json(json!({
         "status": "ok",
-        "nvim_pid": session.pid,
-        "session_id": session.id,
+        "nvim_pid": session.as_ref().map(|s| s.pid),
+        "session_id": session.as_ref().map(|s| s.id.as_str()),
     }))
 }
 
-async fn sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.sessions.list_sessions())
+async fn list_sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.sessions.list_sessions().await)
+}
+
+async fn create_session_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<CreateSessionRequest>, JsonRejection>,
+) -> Response {
+    let req = match extract_json(payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match state.sessions.create_session(req).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(err) => session_error_response(err),
+    }
+}
+
+async fn update_session_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Result<Json<UpdateSessionRequest>, JsonRejection>,
+) -> Response {
+    let req = match extract_json(payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    match state.sessions.update_session(&id, req).await {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Err(err) => session_error_response(err),
+    }
+}
+
+async fn delete_session_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.sessions.delete_session(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => session_error_response(err),
+    }
 }
 
 async fn get_settings_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -139,27 +222,17 @@ async fn put_settings_handler(
     State(state): State<AppState>,
     payload: Result<Json<ServerSettings>, JsonRejection>,
 ) -> Response {
-    let Json(incoming) = match payload {
-        Ok(json) => json,
-        Err(rejection) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": rejection.body_text() })),
-            )
-                .into_response();
-        }
+    let incoming = match extract_json(payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     match state.settings.update(incoming).await {
         Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
-        Err(SettingsError::Validation(msg)) => {
-            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        Err(SettingsError::Validation(msg)) => json_error(StatusCode::BAD_REQUEST, msg),
+        Err(SettingsError::Io(err)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
         }
-        Err(SettingsError::Io(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
     }
 }
 

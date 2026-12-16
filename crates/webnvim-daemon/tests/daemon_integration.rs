@@ -9,14 +9,15 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use webnvim_daemon::rpc_bridge::{HeartbeatConfig, encode_rpc_response};
-use webnvim_daemon::session::NvimSessionConfig;
+use webnvim_daemon::session::{NvimSessionConfig, ReaperConfig};
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, NOTIFY_CLIPBOARD_SET, NVIM_COMMAND,
-    NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE,
-    REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE,
-    SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS,
+    NOTIFY_CLIPBOARD_SET, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
+    NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
+    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode,
+    UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -1405,7 +1406,7 @@ async fn sessions_api_and_session_ws_route_handle_default_and_unknown_sessions()
     assert_eq!(default_session.cols, DEFAULT_COLS);
     assert_eq!(default_session.rows, DEFAULT_ROWS);
     assert_eq!(default_session.mode, SessionMode::Normal);
-    assert!(default_session.active);
+    assert!(!default_session.active);
     assert!(!default_session.pinned);
 
     // WS /ws/session/default bridges Msgpack-RPC to the default Neovim session
@@ -1625,6 +1626,671 @@ async fn attaches_with_ext_multigrid_and_routes_mouse_input_to_split() {
     assert_eq!(editor.cursor_row, 2);
 
     let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+async fn spawn_test_server_with_reaper(
+    nvim_config: NvimSessionConfig,
+    reaper: ReaperConfig,
+) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
+    let config_dir = TempDir::new().unwrap();
+    let settings = Arc::new(
+        SettingsStore::load_or_default(config_dir.path().join("settings.json"))
+            .expect("load settings store for test"),
+    );
+    let state = AppState::new_with_reaper(nvim_config, None, settings, reaper)
+        .await
+        .expect("start AppState with real nvim");
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state, handle, config_dir)
+}
+
+async fn attach_ui(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    msgid: u64,
+    cols: u16,
+    rows: u16,
+) -> EditorState {
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            msgid,
+            NVIM_UI_ATTACH,
+            vec![Value::from(cols), Value::from(rows), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut got_resp = false;
+        let mut got_flush = false;
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                match decode_rpc_frame(&bytes, &mut editor) {
+                    Ok(FrameKind::Response { msgid: id }) if id == msgid => got_resp = true,
+                    Ok(FrameKind::Redraw { flushed: true }) => got_flush = true,
+                    _ => {}
+                }
+                if got_resp && got_flush {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for initial attach flush");
+    editor
+}
+
+#[tokio::test]
+async fn multi_session_crud_and_isolated_ws_attachment() {
+    let default_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    let project_file = project_dir.path().join("app.txt");
+    std::fs::write(&project_file, "project_file_marker\n").unwrap();
+
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    let settings = Arc::new(SettingsStore::load_or_default(&config_path).unwrap());
+    settings
+        .update(ServerSettings {
+            default_base_dir: default_dir.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: 1800,
+        })
+        .await
+        .unwrap();
+
+    let state = AppState::new(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(default_dir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+        settings,
+    )
+    .await
+    .unwrap();
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    // 1. Initially lists default session
+    let initial: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].id, "default");
+    assert!(!initial[0].active);
+    assert!(!initial[0].pinned);
+    assert!(!initial[0].dirty);
+    assert!(initial[0].last_active_at > 0);
+
+    // 2. Create session with custom cwd, title, and file
+    let create_resp = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Project Alpha".to_string()),
+            cwd: Some(project_dir.path().to_string_lossy().into_owned()),
+            file: Some(project_file.to_string_lossy().into_owned()),
+            pinned: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let created: SessionInfo = create_resp.json().await.unwrap();
+    assert_ne!(created.id, "default");
+    assert_eq!(created.title, "Project Alpha");
+    assert_eq!(created.cwd, project_dir.path().to_string_lossy());
+    assert!(!created.pinned);
+    assert!(!created.active);
+    assert!(!created.dirty);
+    assert!(created.pid.is_some());
+    assert_ne!(created.pid, initial[0].pid);
+
+    // 3. Create session with omitted cwd -> defaults to ServerSettings.default_base_dir
+    let default_cwd_resp = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Fallback Base".to_string()),
+            cwd: None,
+            file: None,
+            pinned: Some(true),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default_cwd_resp.status(), 201);
+    let fallback_session: SessionInfo = default_cwd_resp.json().await.unwrap();
+    assert_eq!(fallback_session.cwd, default_dir.path().to_string_lossy());
+    assert!(fallback_session.pinned);
+
+    // 4. Invalid cwd returns 400 Bad Request
+    let missing_cwd = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: None,
+            cwd: Some(
+                project_dir
+                    .path()
+                    .join("nonexistent-subdir")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            file: None,
+            pinned: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_cwd.status(), 400);
+
+    // 5. Connect WS to created session, verify isolated nvim process + active tracking
+    let ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        created.id
+    );
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect session ws");
+    let editor = attach_ui(&mut ws, 1, 90, 28).await;
+    assert!(grid_contains_text(&editor, "project_file_marker"));
+    assert_eq!(
+        eval_nvim(&mut ws, 2, "getpid()").await.as_u64(),
+        created.pid.map(u64::from)
+    );
+
+    let active_list: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_entry = active_list.iter().find(|s| s.id == created.id).unwrap();
+    assert!(active_entry.active);
+    assert_eq!(active_entry.cols, 90);
+    assert_eq!(active_entry.rows, 28);
+
+    // 6. Unknown WS session returns 404
+    let unknown_ws_url = format!(
+        "{}{}/does-not-exist",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX
+    );
+    let err = connect_async(&unknown_ws_url)
+        .await
+        .expect_err("unknown session ws should fail");
+    let err_str = err.to_string();
+    assert!(err_str.contains("404"), "expected 404 error, got: {err_str}");
+
+    // 7. Disconnect WS detaches UI while keeping session alive
+    let _ = ws.close(None).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_detach: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detached_entry = after_detach.iter().find(|s| s.id == created.id).unwrap();
+    assert!(!detached_entry.active);
+
+    // 8. PATCH renames and pins session; rejects empty title and missing id
+    let patch_resp = client
+        .patch(format!("{sessions_url}/{}", created.id))
+        .json(&UpdateSessionRequest {
+            title: Some("Renamed Project".to_string()),
+            pinned: Some(true),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), 200);
+    let patched: SessionInfo = patch_resp.json().await.unwrap();
+    assert_eq!(patched.title, "Renamed Project");
+    assert!(patched.pinned);
+
+    let bad_patch = client
+        .patch(format!("{sessions_url}/{}", created.id))
+        .json(&UpdateSessionRequest {
+            title: Some("   ".to_string()),
+            pinned: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), 400);
+
+    let missing_patch = client
+        .patch(format!("{sessions_url}/missing-id"))
+        .json(&UpdateSessionRequest {
+            title: Some("Nope".to_string()),
+            pinned: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_patch.status(), 404);
+
+    // 9. DELETE kills session and subsequent WS/DELETE return 404
+    let del_resp = client
+        .delete(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        del_resp.status() == 204 || del_resp.status() == 200,
+        "unexpected delete status {}",
+        del_resp.status()
+    );
+    let after_delete: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_delete.iter().all(|s| s.id != created.id));
+
+    let missing_del = client
+        .delete(format!("{sessions_url}/{}", created.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_del.status(), 404);
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn multi_session_independent_viewports_without_clamping() {
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    let desktop_session: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Desktop".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mobile_session: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Mobile".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let ws_desktop_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        desktop_session.id
+    );
+    let ws_mobile_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        mobile_session.id
+    );
+
+    let (mut ws_desktop, _) = connect_async(&ws_desktop_url).await.unwrap();
+    let (mut ws_mobile, _) = connect_async(&ws_mobile_url).await.unwrap();
+
+    let desktop_editor = attach_ui(&mut ws_desktop, 1, 144, 46).await;
+    let mobile_editor = attach_ui(&mut ws_mobile, 1, 42, 26).await;
+
+    assert_eq!(desktop_editor.root_grid().cols, 144);
+    assert_eq!(desktop_editor.root_grid().rows, 46);
+    assert_eq!(mobile_editor.root_grid().cols, 42);
+    assert_eq!(mobile_editor.root_grid().rows, 26);
+
+    assert_eq!(eval_nvim(&mut ws_desktop, 2, "&columns").await.as_u64(), Some(144));
+    assert_eq!(eval_nvim(&mut ws_desktop, 3, "&lines").await.as_u64(), Some(46));
+    assert_eq!(eval_nvim(&mut ws_mobile, 2, "&columns").await.as_u64(), Some(42));
+    assert_eq!(eval_nvim(&mut ws_mobile, 3, "&lines").await.as_u64(), Some(26));
+
+    // Resize mobile only; desktop remains untouched
+    ws_mobile
+        .send(Message::Binary(
+            encode_rpc_request(4, NVIM_UI_TRY_RESIZE, vec![Value::from(38), Value::from(20)])
+                .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(eval_nvim(&mut ws_desktop, 5, "&columns").await.as_u64(), Some(144));
+    assert_eq!(eval_nvim(&mut ws_mobile, 5, "&columns").await.as_u64(), Some(38));
+
+    let list: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let d_info = list.iter().find(|s| s.id == desktop_session.id).unwrap();
+    let m_info = list.iter().find(|s| s.id == mobile_session.id).unwrap();
+    assert_eq!((d_info.cols, d_info.rows), (144, 46));
+    assert_eq!((m_info.cols, m_info.rows), (38, 20));
+
+    let _ = ws_desktop.close(None).await;
+    let _ = ws_mobile.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
+    let workdir = TempDir::new().unwrap();
+    let save_file = workdir.path().join("dirty.txt");
+    std::fs::write(&save_file, "clean\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_reaper(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        ReaperConfig {
+            poll_interval: Duration::from_millis(25),
+            ttl_override: Some(Duration::from_millis(250)),
+        },
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+
+    // 1. Create dirty_s and immediately mark it modified before spawning subsequent sessions
+    let dirty_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Dirty Ephemeral".to_string()),
+            file: Some(save_file.to_string_lossy().into_owned()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let dirty_ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        dirty_s.id
+    );
+    let (mut dirty_ws, _) = connect_async(&dirty_ws_url).await.unwrap();
+    let _ = attach_ui(&mut dirty_ws, 1, 80, 24).await;
+    dirty_ws
+        .send(Message::Binary(
+            encode_rpc_request(2, NVIM_INPUT, vec![Value::from("iunsaved_edit<Esc>")]).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(eval_nvim(&mut dirty_ws, 3, "&modified").await.as_u64(), Some(1));
+    let _ = dirty_ws.close(None).await;
+
+    // 2. Create attached_s and immediately attach WS across TTL window
+    let attached_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Attached Ephemeral".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let attached_ws_url = format!(
+        "{}{}/{}",
+        base_url.replace("http://", "ws://"),
+        WS_SESSION_PREFIX,
+        attached_s.id
+    );
+    let (mut attached_ws, _) = connect_async(&attached_ws_url).await.unwrap();
+    let _ = attach_ui(&mut attached_ws, 1, 80, 24).await;
+
+    // 3. Create pinned_s and clean_s
+    let pinned_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Pinned Keep".to_string()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let clean_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Clean Ephemeral".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Wait past TTL + reaper ticks
+    tokio::time::sleep(Duration::from_millis(380)).await;
+
+    let after_ttl: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert!(
+        after_ttl.iter().all(|s| s.id != clean_s.id),
+        "clean disconnected ephemeral session should be reaped"
+    );
+    let dirty_entry = after_ttl
+        .iter()
+        .find(|s| s.id == dirty_s.id)
+        .expect("dirty ephemeral session must not be reaped");
+    assert!(dirty_entry.dirty, "dirty session must surface dirty: true");
+    assert!(
+        after_ttl.iter().any(|s| s.id == pinned_s.id),
+        "pinned session must survive past TTL"
+    );
+    assert!(
+        after_ttl.iter().any(|s| s.id == attached_s.id),
+        "actively attached ephemeral session must survive past TTL"
+    );
+
+    // Detach attached_s and verify it reaps after TTL
+    let _ = attached_ws.close(None).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    let after_detach_ttl: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_detach_ttl.iter().all(|s| s.id != attached_s.id),
+        "formerly attached clean session should reap after detach + TTL"
+    );
+
+    // Save dirty_s via :w and detach -> should reap once clean
+    let (mut dirty_ws2, _) = connect_async(&dirty_ws_url).await.unwrap();
+    dirty_ws2
+        .send(Message::Binary(
+            encode_rpc_request(10, NVIM_COMMAND, vec![Value::from("w")]).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(eval_nvim(&mut dirty_ws2, 11, "&modified").await.as_u64(), Some(0));
+    let _ = dirty_ws2.close(None).await;
+
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    let after_save: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_save.iter().all(|s| s.id != dirty_s.id),
+        "once saved and clean, session should reap after TTL"
+    );
+
+    // Unpin pinned_s -> should reap after TTL
+    let unpin_resp = client
+        .patch(format!("{sessions_url}/{}", pinned_s.id))
+        .json(&UpdateSessionRequest {
+            title: None,
+            pinned: Some(false),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpin_resp.status(), 200);
+    tokio::time::sleep(Duration::from_millis(380)).await;
+    let after_unpin: Vec<SessionInfo> = client
+        .get(&sessions_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_unpin.iter().all(|s| s.id != pinned_s.id),
+        "unpinned session should reap after TTL"
+    );
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn reaper_respects_runtime_settings_ephemeral_ttl_secs() {
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_reaper(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        ReaperConfig {
+            poll_interval: Duration::from_millis(50),
+            ttl_override: None,
+        },
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
+    let settings_url = format!("{base_url}{SETTINGS_ROUTE}");
+
+    let session: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Dynamic TTL".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Update settings to 1s TTL at runtime without restarting daemon
+    let mut current: ServerSettings = client.get(&settings_url).send().await.unwrap().json().await.unwrap();
+    current.ephemeral_ttl_secs = 1;
+    let put_resp = client.put(&settings_url).json(&current).send().await.unwrap();
+    assert_eq!(put_resp.status(), 200);
+
+    // Still alive shortly after update (< 400ms)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mid: Vec<SessionInfo> = client.get(&sessions_url).send().await.unwrap().json().await.unwrap();
+    assert!(mid.iter().any(|s| s.id == session.id));
+
+    // Reaped after 1s TTL passes
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let after: Vec<SessionInfo> = client.get(&sessions_url).send().await.unwrap().json().await.unwrap();
+    assert!(
+        after.iter().all(|s| s.id != session.id),
+        "ephemeral session should be reaped using updated runtime ephemeral_ttl_secs=1"
+    );
+
     state.sessions.shutdown_all().await;
     handle.abort();
 }

@@ -1,4 +1,7 @@
-export type AppRoute = { kind: 'editor' } | { kind: 'settings' };
+export type AppRoute =
+  | { kind: 'landing' }
+  | { kind: 'editor'; sessionId: string }
+  | { kind: 'settings' };
 
 export interface ViewHandle {
   dispose: () => void;
@@ -20,7 +23,13 @@ export function matchRoute(pathname: string): AppRoute {
   if (normalized === '/settings') {
     return { kind: 'settings' };
   }
-  return { kind: 'editor' };
+  if (normalized.startsWith('/s/')) {
+    const rawId = normalized.slice('/s/'.length);
+    if (rawId.length > 0 && !rawId.includes('/')) {
+      return { kind: 'editor', sessionId: decodeURIComponent(rawId) };
+    }
+  }
+  return { kind: 'landing' };
 }
 
 export class AppRouter {

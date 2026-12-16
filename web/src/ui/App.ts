@@ -1,7 +1,8 @@
 import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
 import { KeyboardController, MouseController } from '../input';
-import { ClipboardBridge, RpcClient, defaultWsUrl } from '../net';
+import { ClipboardBridge, RpcClient, listSessions, sessionWsUrl } from '../net';
 import { WebGL2Renderer } from '../renderer';
+import { mountLandingView } from './LandingView';
 import { AppRouter, type ViewHandle } from './router';
 import { mountSettingsView } from './SettingsView';
 import {
@@ -28,6 +29,7 @@ export interface WebNvimLayerInfo {
 
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
+  sessionId: () => string;
   cols: () => number;
   rows: () => number;
   cursorGrid: () => number;
@@ -58,7 +60,10 @@ declare global {
   }
 }
 
-export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
+export async function mountEditorView(
+  root: HTMLElement,
+  sessionId: string,
+): Promise<ViewHandle> {
   let disposed = false;
 
   const shell = document.createElement('div');
@@ -69,14 +74,53 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'Neovim editor canvas');
 
+  const navBar = document.createElement('nav');
+  navBar.className = 'editor-nav';
+  navBar.setAttribute('aria-label', 'Editor navigation');
+
+  const sessionsLink = document.createElement('a');
+  sessionsLink.href = '/';
+  sessionsLink.dataset.link = 'true';
+  sessionsLink.id = 'nav-sessions-link';
+  sessionsLink.className = 'editor-nav-link';
+  sessionsLink.textContent = 'Sessions';
+
   const settingsLink = document.createElement('a');
   settingsLink.href = '/settings';
   settingsLink.dataset.link = 'true';
   settingsLink.id = 'nav-settings-link';
-  settingsLink.className = 'editor-settings-link';
+  settingsLink.className = 'editor-nav-link';
   settingsLink.textContent = 'Settings';
 
-  shell.append(canvas, settingsLink);
+  navBar.append(sessionsLink, settingsLink);
+
+  const sessionErrorBox = document.createElement('div');
+  sessionErrorBox.id = 'session-error';
+  sessionErrorBox.className = 'session-error-overlay';
+  sessionErrorBox.setAttribute('role', 'alert');
+  sessionErrorBox.hidden = true;
+
+  const sessionErrorCard = document.createElement('div');
+  sessionErrorCard.className = 'session-error-card';
+
+  const sessionErrorTitle = document.createElement('h2');
+  sessionErrorTitle.textContent = 'Session Unavailable';
+
+  const sessionErrorMsg = document.createElement('p');
+  sessionErrorMsg.id = 'session-error-message';
+  sessionErrorMsg.textContent = `Session "${sessionId}" was not found or has expired.`;
+
+  const sessionErrorHomeLink = document.createElement('a');
+  sessionErrorHomeLink.id = 'session-error-home-link';
+  sessionErrorHomeLink.href = '/';
+  sessionErrorHomeLink.dataset.link = 'true';
+  sessionErrorHomeLink.className = 'btn-primary';
+  sessionErrorHomeLink.textContent = 'Back to Sessions';
+
+  sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
+  sessionErrorBox.append(sessionErrorCard);
+
+  shell.append(canvas, navBar, sessionErrorBox);
   root.replaceChildren(shell);
 
   let activeSettings = getDeviceSettings();
@@ -86,7 +130,10 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
   });
 
-  const wasmExports = await initWasm();
+  const [wasmExports, initialSessions] = await Promise.all([
+    initWasm(),
+    listSessions().catch(() => null),
+  ]);
   if (disposed || !shell.isConnected) {
     return { dispose: () => {} };
   }
@@ -138,10 +185,31 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   lastCols = dims.cols;
   lastRows = dims.rows;
 
+  const showMissingSessionError = (): void => {
+    if (disposed) return;
+    connected = false;
+    sessionErrorBox.hidden = false;
+  };
+
+  const verifySessionExistsOrShowError = (): void => {
+    void listSessions()
+      .then((sessions) => {
+        if (disposed) return;
+        if (!sessions.some((s) => s.id === sessionId)) {
+          rpc.close();
+          showMissingSessionError();
+        }
+      })
+      .catch(() => {
+        // Transient network outage; let RpcClient auto-reconnect silently.
+      });
+  };
+
   const rpc = new RpcClient({
-    url: defaultWsUrl(),
+    url: sessionWsUrl(sessionId),
     onOpen: () => {
       if (disposed) return;
+      sessionErrorBox.hidden = true;
       const gen = ++attachGeneration;
       resyncInFlight = false;
       const currentDims = renderer.measureAndResizeCanvas(
@@ -242,10 +310,21 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
       attachGeneration += 1;
       resyncInFlight = false;
       connected = false;
+      if (!disposed) {
+        verifySessionExistsOrShowError();
+      }
     },
   });
 
-  rpc.connect();
+  // Check session existence up front so missing/reaped sessions render an immediate error.
+  const sessionExists =
+    initialSessions === null || initialSessions.some((s) => s.id === sessionId);
+
+  if (!sessionExists) {
+    showMissingSessionError();
+  } else {
+    rpc.connect();
+  }
 
   const keyboard = new KeyboardController({
     target: window,
@@ -327,6 +406,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
 
   window.__webnvim = {
     isConnected: () => connected && rpc.isOpen(),
+    sessionId: () => sessionId,
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorGrid: () => core.cursor_grid(),
@@ -382,7 +462,10 @@ export function mountWebNvim(root: HTMLElement): AppRouter {
     if (route.kind === 'settings') {
       return mountSettingsView(mountRoot);
     }
-    return mountEditorView(mountRoot);
+    if (route.kind === 'editor') {
+      return mountEditorView(mountRoot, route.sessionId);
+    }
+    return mountLandingView(mountRoot);
   });
   router.start();
   return router;

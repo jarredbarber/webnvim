@@ -1,4 +1,5 @@
 export { mountEditorView, mountWebNvim, type WebNvimDebugApi } from './App';
+export { mountLandingView } from './LandingView';
 export { mountSettingsView } from './SettingsView';
 export {
   AppRouter,
