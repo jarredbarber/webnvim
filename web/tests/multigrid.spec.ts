@@ -804,46 +804,60 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
   browser,
 }) => {
   const daemon = await startDaemon();
-  const ctx1x = await browser.newContext({
-    viewport: { width: 1000, height: 700 },
-    deviceScaleFactor: 1,
-  });
-  const ctxHalf = await browser.newContext({
-    viewport: { width: 1000, height: 700 },
-    deviceScaleFactor: 0.5,
-  });
+  let ctx1x: Awaited<ReturnType<typeof browser.newContext>> | null = null;
+  let ctxHalf: Awaited<ReturnType<typeof browser.newContext>> | null = null;
   try {
+    ctx1x = await browser.newContext({
+      viewport: { width: 1000, height: 700 },
+      deviceScaleFactor: 1,
+    });
     const p1 = await ctx1x.newPage();
     await openEditor(p1, daemon.url);
     await waitForAnimationsSettled(p1);
-    const metrics1x = await p1.evaluate(() => {
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-      return {
-        dpr: window.devicePixelRatio,
-        cw: window.__webnvim!.cellWidth(),
-        ch: window.__webnvim!.cellHeight(),
-        cols: window.__webnvim!.cols(),
-        rows: window.__webnvim!.rows(),
-        canvasW: canvas.width,
-        canvasH: canvas.height,
-      };
-    });
+    const readMetrics = async (page: typeof p1) =>
+      page.evaluate(() => {
+        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+        const cw = window.__webnvim!.cellWidth();
+        const ch = window.__webnvim!.cellHeight();
+        return {
+          dpr: window.devicePixelRatio,
+          cw,
+          ch,
+          cols: window.__webnvim!.cols(),
+          rows: window.__webnvim!.rows(),
+          canvasW: canvas.width,
+          canvasH: canvas.height,
+          expectedCols: Math.floor(canvas.width / cw),
+          expectedRows: Math.floor(canvas.height / ch),
+        };
+      });
 
+    await expect
+      .poll(async () => {
+        const m = await readMetrics(p1);
+        return m.cols === m.expectedCols && m.rows === m.expectedRows;
+      })
+      .toBe(true);
+    const metrics1x = await readMetrics(p1);
+    // Close ctx1x before opening ctxHalf so only one UI attaches to 'default'
+    // and MultigridResyncController does not transiently resize cols to lastCols - 1.
+    await ctx1x.close();
+    ctx1x = null;
+
+    ctxHalf = await browser.newContext({
+      viewport: { width: 1000, height: 700 },
+      deviceScaleFactor: 0.5,
+    });
     const pHalf = await ctxHalf.newPage();
     await openEditor(pHalf, daemon.url);
     await waitForAnimationsSettled(pHalf);
-    const metricsHalf = await pHalf.evaluate(() => {
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-      return {
-        dpr: window.devicePixelRatio,
-        cw: window.__webnvim!.cellWidth(),
-        ch: window.__webnvim!.cellHeight(),
-        cols: window.__webnvim!.cols(),
-        rows: window.__webnvim!.rows(),
-        canvasW: canvas.width,
-        canvasH: canvas.height,
-      };
-    });
+    await expect
+      .poll(async () => {
+        const m = await readMetrics(pHalf);
+        return m.cols === m.expectedCols && m.rows === m.expectedRows;
+      })
+      .toBe(true);
+    const metricsHalf = await readMetrics(pHalf);
 
     expect(metrics1x.dpr).toBe(1);
     expect(metricsHalf.dpr).toBe(0.5);
@@ -851,13 +865,13 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
     expect(metricsHalf.canvasH).toBe(Math.floor(metrics1x.canvasH * 0.5));
     expect(metricsHalf.cw).toBeLessThan(metrics1x.cw);
     expect(metricsHalf.ch).toBeLessThan(metrics1x.ch);
-    expect(metricsHalf.cols).toBe(Math.floor(metricsHalf.canvasW / metricsHalf.cw));
-    expect(metricsHalf.rows).toBe(Math.floor(metricsHalf.canvasH / metricsHalf.ch));
+    expect(metricsHalf.cols).toBe(metricsHalf.expectedCols);
+    expect(metricsHalf.rows).toBe(metricsHalf.expectedRows);
     // Grid cols/rows at 0.5x stay close to 1.0x rather than halving
     expect(metricsHalf.cols).toBeGreaterThan(metrics1x.cols * 0.8);
   } finally {
-    await ctx1x.close();
-    await ctxHalf.close();
+    await ctx1x?.close();
+    await ctxHalf?.close();
     await daemon.stop();
   }
 });
