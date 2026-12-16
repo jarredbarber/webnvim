@@ -1,0 +1,192 @@
+use std::collections::HashMap;
+use swash::scale::{image::Content, Render, ScaleContext, Source};
+use swash::FontRef;
+
+const FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
+
+const INITIAL_ATLAS_SIZE: u32 = 1024;
+const MAX_ATLAS_SIZE: u32 = 2048;
+const GLYPH_PADDING: u32 = 1;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlyphEntry {
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct GlyphAtlas {
+    pub font_size_px: f32,
+    pub line_height: f32,
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub baseline: f32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub dirty: bool,
+    pub generation: u64,
+    pen_x: u32,
+    pen_y: u32,
+    row_height: u32,
+    entries: HashMap<char, GlyphEntry>,
+    scale_context: ScaleContext,
+}
+
+impl GlyphAtlas {
+    pub fn new(font_size_css: f32, line_height: f32, dpr: f32) -> Self {
+        let mut atlas = Self {
+            font_size_px: 14.0,
+            line_height: 1.25,
+            cell_width: 9.0,
+            cell_height: 18.0,
+            baseline: 14.0,
+            width: INITIAL_ATLAS_SIZE,
+            height: INITIAL_ATLAS_SIZE,
+            pixels: vec![0_u8; (INITIAL_ATLAS_SIZE * INITIAL_ATLAS_SIZE) as usize],
+            dirty: true,
+            generation: 0,
+            pen_x: GLYPH_PADDING,
+            pen_y: GLYPH_PADDING,
+            row_height: 0,
+            entries: HashMap::new(),
+            scale_context: ScaleContext::new(),
+        };
+        atlas.set_metrics(font_size_css, line_height, dpr);
+        atlas
+    }
+
+    pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
+        let px = (font_size_css.max(6.0) * dpr.max(1.0)).round();
+        let lh = line_height.clamp(0.8, 3.0);
+        if (self.font_size_px - px).abs() < 0.01 && (self.line_height - lh).abs() < 0.001 && !self.entries.is_empty() {
+            return;
+        }
+        self.font_size_px = px;
+        self.line_height = lh;
+
+        let font = FontRef::from_index(FONT_BYTES, 0).expect("embedded JetBrainsMono TTF is valid");
+        let metrics = font.metrics(&[]).scale(px);
+        let m_gid = font.charmap().map('M');
+        let advance = font.glyph_metrics(&[]).scale(px).advance_width(m_gid);
+
+        let raw_line_height = (metrics.ascent + metrics.descent + metrics.leading).max(px);
+        self.cell_width = advance.max(px * 0.5).ceil();
+        self.cell_height = (raw_line_height * lh).ceil();
+        let extra = (self.cell_height - raw_line_height).max(0.0);
+        self.baseline = (metrics.ascent + extra * 0.5).round();
+
+        self.reset_atlas(INITIAL_ATLAS_SIZE);
+        for code in 33_u8..=126_u8 {
+            self.get_or_rasterize(code as char);
+        }
+    }
+
+    fn reset_atlas(&mut self, size: u32) {
+        self.width = size;
+        self.height = size;
+        self.pixels.clear();
+        self.pixels.resize((size * size) as usize, 0);
+        self.pen_x = GLYPH_PADDING;
+        self.pen_y = GLYPH_PADDING;
+        self.row_height = 0;
+        self.entries.clear();
+        self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn get_or_rasterize(&mut self, ch: char) -> GlyphEntry {
+        if let Some(&entry) = self.entries.get(&ch) {
+            return entry;
+        }
+
+        if ch == ' ' || ch == '\0' {
+            let empty = GlyphEntry::default();
+            self.entries.insert(ch, empty);
+            return empty;
+        }
+
+        let font = FontRef::from_index(FONT_BYTES, 0).expect("embedded JetBrainsMono TTF is valid");
+        let gid = font.charmap().map(ch);
+        let mut scaler = self
+            .scale_context
+            .builder(font)
+            .size(self.font_size_px)
+            .hint(true)
+            .build();
+
+        let Some(image) = Render::new(&[Source::Outline]).render(&mut scaler, gid) else {
+            let empty = GlyphEntry::default();
+            self.entries.insert(ch, empty);
+            return empty;
+        };
+
+        let gw = image.placement.width;
+        let gh = image.placement.height;
+        if gw == 0
+            || gh == 0
+            || image.content != Content::Mask
+            || gw + GLYPH_PADDING * 2 > MAX_ATLAS_SIZE
+            || gh + GLYPH_PADDING * 2 > MAX_ATLAS_SIZE
+        {
+            let empty = GlyphEntry::default();
+            self.entries.insert(ch, empty);
+            return empty;
+        }
+
+        if self.pen_x + gw + GLYPH_PADDING > self.width {
+            self.pen_x = GLYPH_PADDING;
+            self.pen_y += self.row_height + GLYPH_PADDING;
+            self.row_height = 0;
+        }
+        if self.pen_y + gh + GLYPH_PADDING > self.height {
+            let next_size = if self.width < MAX_ATLAS_SIZE {
+                (self.width * 2).min(MAX_ATLAS_SIZE)
+            } else {
+                MAX_ATLAS_SIZE
+            };
+            self.reset_atlas(next_size);
+            if self.pen_x + gw + GLYPH_PADDING > self.width
+                || self.pen_y + gh + GLYPH_PADDING > self.height
+            {
+                let empty = GlyphEntry::default();
+                self.entries.insert(ch, empty);
+                return empty;
+            }
+        }
+
+        let ax = self.pen_x;
+        let ay = self.pen_y;
+        for row in 0..gh {
+            let src_start = (row * gw) as usize;
+            let src_end = src_start + gw as usize;
+            let dst_start = ((ay + row) * self.width + ax) as usize;
+            self.pixels[dst_start..dst_start + gw as usize]
+                .copy_from_slice(&image.data[src_start..src_end]);
+        }
+
+        self.pen_x += gw + GLYPH_PADDING;
+        self.row_height = self.row_height.max(gh);
+        self.dirty = true;
+
+        let w_f = self.width as f32;
+        let h_f = self.height as f32;
+        let entry = GlyphEntry {
+            u0: ax as f32 / w_f,
+            v0: ay as f32 / h_f,
+            u1: (ax + gw) as f32 / w_f,
+            v1: (ay + gh) as f32 / h_f,
+            left: image.placement.left,
+            top: image.placement.top,
+            width: gw,
+            height: gh,
+        };
+        self.entries.insert(ch, entry);
+        entry
+    }
+}
