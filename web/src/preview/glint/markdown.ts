@@ -4,7 +4,6 @@ export interface ParsedMarkdown {
   content: string;
   title: string | null;
   frontmatter: Record<string, unknown>;
-  contentStartLine: number;
 }
 
 function fixDisplayMath(content: string): string {
@@ -84,13 +83,10 @@ export function parseMarkdown(raw: string, stripH1: boolean = true): ParsedMarkd
   const normalized = raw.replace(/\r\n/g, '\n');
   let frontmatter: Record<string, unknown> = {};
   let content = normalized;
-  let contentStartLine = 1;
 
   if (normalized.startsWith('---')) {
     const endOfFrontmatter = normalized.indexOf('\n---', 3);
     if (endOfFrontmatter !== -1) {
-      const frontmatterText = normalized.substring(0, endOfFrontmatter + 4);
-      contentStartLine = frontmatterText.split('\n').length + 1;
       frontmatter = parseFrontmatterLite(normalized.substring(3, endOfFrontmatter));
       content = normalized.substring(endOfFrontmatter + 4).replace(/^\n/, '');
     }
@@ -99,7 +95,6 @@ export function parseMarkdown(raw: string, stripH1: boolean = true): ParsedMarkd
   content = fixDisplayMath(content);
 
   let title: string | null = null;
-  let additionalLinesStripped = 0;
 
   const h1Match = content.match(/^#\s+(.+)$/m);
   if (h1Match && h1Match.index !== undefined) {
@@ -121,7 +116,6 @@ export function parseMarkdown(raw: string, stripH1: boolean = true): ParsedMarkd
       }
 
       content = lines.join('\n');
-      additionalLinesStripped = 1 + leadingBlanks;
     }
   }
 
@@ -129,6 +123,5 @@ export function parseMarkdown(raw: string, stripH1: boolean = true): ParsedMarkd
     content,
     title,
     frontmatter,
-    contentStartLine: contentStartLine + additionalLinesStripped,
   };
 }

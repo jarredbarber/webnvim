@@ -61,3 +61,38 @@ export function createToggleRow(
   row.append(textWrap, input);
   return { row, input };
 }
+
+export interface AlertBannerOptions {
+  id?: string;
+  extraClass?: string;
+}
+
+export interface AlertBannerHandle {
+  element: HTMLDivElement;
+  show: (message: string) => void;
+  clear: () => void;
+}
+
+export function createAlertBanner(options: AlertBannerOptions = {}): AlertBannerHandle {
+  const element = document.createElement('div');
+  element.className = options.extraClass
+    ? `settings-banner settings-banner-error ${options.extraClass}`
+    : 'settings-banner settings-banner-error';
+  if (options.id) {
+    element.id = options.id;
+  }
+  element.setAttribute('role', 'alert');
+  element.hidden = true;
+
+  return {
+    element,
+    show: (message: string) => {
+      element.textContent = message;
+      element.hidden = false;
+    },
+    clear: () => {
+      element.hidden = true;
+      element.textContent = '';
+    },
+  };
+}

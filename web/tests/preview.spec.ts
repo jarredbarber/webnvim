@@ -376,6 +376,7 @@ test.describe('Live-reloading Markdown (glint) and sandboxed HTML preview (/p/<p
     try {
       await page.goto(`${daemon.url}/p/missing.md`);
       await expect(page.locator('#preview-error')).toBeVisible();
+      await expect(page.locator('#preview-error')).toHaveAttribute('role', 'alert');
       await expect(page.locator('#preview-error')).toContainText('404');
 
       const traversalResp = await page.request.get(
@@ -693,4 +694,17 @@ test('sanitizes and resolves frontmatter images and validates wiki-links cleanly
   });
   expect(mdCheckedLinks).toContain('href="/p/exists.md" class="internal-link"');
   expect(mdCheckedLinks).toContain('href="/p/missing.md" class="internal-link broken-link"');
+
+  const mdCleanPipeline = await renderMarkdown(
+    '---\ntitle: Clean Doc\n---\n\n## Heading Anchor\n\nParagraph text.\n\n<div class="widget-host"><custom-widget>hi</custom-widget></div>\n',
+  );
+  expect(mdCleanPipeline).toContain('id="heading-anchor"');
+  expect(mdCleanPipeline).toContain('class="heading-anchor"');
+  expect(mdCleanPipeline).toContain('class="glint-custom-embed"');
+  expect(mdCleanPipeline).toContain('srcdoc=');
+  expect(mdCleanPipeline).not.toContain('data-glint-embed');
+  expect(mdCleanPipeline).not.toContain('data-source-line');
+  expect(mdCleanPipeline).not.toContain('data-section-line');
+  expect(mdCleanPipeline).not.toContain('glint-section');
+  expect(mdCleanPipeline).not.toMatch(/\bid="L\d+"/);
 });

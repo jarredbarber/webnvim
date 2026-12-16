@@ -31,7 +31,7 @@ export interface RenderOptions {
 }
 
 export async function renderMarkdown(source: string, opts: RenderOptions = {}): Promise<string> {
-  const { content, title, frontmatter, contentStartLine } = parseMarkdown(source);
+  const { content, title, frontmatter } = parseMarkdown(source);
 
   const config: GlintConfig = {
     ...DEFAULTS,
@@ -46,11 +46,10 @@ export async function renderMarkdown(source: string, opts: RenderOptions = {}): 
           return (p: string) => knownSet.has(p);
         })()
       : undefined;
-  const processor = createProcessor(config, linkValidator, 'portable');
+  const processor = createProcessor(config, linkValidator);
 
   const file = new VFile({ value: content });
   const fileData = file.data as Record<string, unknown>;
-  fileData.contentStartLine = contentStartLine;
   if (opts.resolveAssetSrc) {
     fileData.resolveAssetSrc = opts.resolveAssetSrc;
   }

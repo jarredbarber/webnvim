@@ -26,7 +26,6 @@ function createFigure(imgNode: Element, altText: string): Element {
     tagName: 'figure',
     properties: {
       className: ['image-figure'],
-      'data-source-line': imgNode.properties?.['data-source-line'],
     },
     children: [{ ...imgNode }, figcaption],
     position: imgNode.position,

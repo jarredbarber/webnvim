@@ -111,19 +111,6 @@ pub enum PreviewEventKind {
     Save,
 }
 
-/// Structured RPC payload emitted by `lua/webnvim/preview.lua` over `NOTIFY_PREVIEW` (`webnvim_preview`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreviewNotificationPayload {
-    pub event: PreviewEventKind,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bufnr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
 /// Action kind for `NOTIFY_IMAGE` (`webnvim_image`) payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -229,13 +216,6 @@ export type ImageAction =\n  \
 export type PreviewEventKind =\n  \
   | typeof PREVIEW_EVENT_CHANGE\n  \
   | typeof PREVIEW_EVENT_SAVE;\n\n\
-export interface PreviewNotificationPayload {{\n  \
-  event: PreviewEventKind;\n  \
-  path: string;\n  \
-  content?: string;\n  \
-  bufnr?: number;\n  \
-  session_id?: string;\n\
-}}\n\n\
 export type ImageAnchor = 'buffer' | 'grid';\n\
 export type ImageFit = 'contain' | 'fill';\n\n\
 export interface ImageNotificationPayload {{\n  \
@@ -721,21 +701,6 @@ mod tests {
                 lua_path.display()
             );
         }
-    }
-
-    #[test]
-    fn preview_notification_payload_roundtrips() {
-        let payload = PreviewNotificationPayload {
-            event: PreviewEventKind::Save,
-            path: "docs/readme.md".to_string(),
-            content: Some("# Hello\n".to_string()),
-            bufnr: Some(3),
-            session_id: Some("default".to_string()),
-        };
-        let json = serde_json::to_string(&payload).expect("serialize preview payload");
-        let parsed: PreviewNotificationPayload =
-            serde_json::from_str(&json).expect("deserialize preview payload");
-        assert_eq!(payload, parsed);
     }
 
     #[test]

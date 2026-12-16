@@ -4100,6 +4100,10 @@ async fn preview_enforces_workspace_root_containment_and_serves_markdown_html_an
     let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
     std::fs::write(&asset_png, png_bytes).unwrap();
 
+    let asset_svg = docs.join("diagram.svg");
+    let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
+    std::fs::write(&asset_svg, svg_bytes).unwrap();
+
     let secret_txt = workdir.path().join("notes.txt");
     std::fs::write(&secret_txt, "not previewable").unwrap();
 
@@ -4187,9 +4191,70 @@ async fn preview_enforces_workspace_root_containment_and_serves_markdown_html_an
         .await
         .unwrap();
     assert_eq!(asset_resp.status(), 200);
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        asset_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(!asset_resp
+        .headers()
+        .contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
     assert_eq!(asset_resp.bytes().await.unwrap().as_ref(), png_bytes);
 
-    // 3. SPA shell at /p/<path> serves index.html for valid paths, 404 for missing, 400/403 for traversal/escape
+    let svg_asset_resp = client
+        .get(format!("{base_url}{PREVIEW_ASSET_ROUTE}"))
+        .query(&[("path", "docs/diagram.svg")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_asset_resp.status(), 200);
+    assert_eq!(
+        svg_asset_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert_eq!(
+        svg_asset_resp
+            .headers()
+            .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        svg_asset_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let svg_csp = svg_asset_resp
+        .headers()
+        .get(reqwest::header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("SVG preview asset must include restrictive CSP");
+    assert!(svg_csp.contains("default-src 'none'"));
+    assert!(svg_csp.contains("sandbox"));
+    assert_eq!(svg_asset_resp.bytes().await.unwrap().as_ref(), svg_bytes);
+
+    // 3. SPA shell at /p/<path> serves index.html for valid paths, 404 for missing, 400/403 for traversal/escape/unsupported
     let spa_resp = client
         .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/docs/guide.md"))
         .send()
@@ -4204,6 +4269,20 @@ async fn preview_enforces_workspace_root_containment_and_serves_markdown_html_an
         .await
         .unwrap();
     assert_eq!(spa_missing.status(), 404);
+
+    let spa_unsupported = client
+        .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/notes.txt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_unsupported.status(), 403);
+
+    let spa_dir = client
+        .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/docs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_dir.status(), 403);
 
     let spa_traversal = client
         .get(format!("{base_url}{PREVIEW_PAGE_PREFIX}/..%2Fsecret.md"))

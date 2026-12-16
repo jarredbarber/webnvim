@@ -18,7 +18,31 @@ cargo build -p webnvim-daemon
 
 echo "=== 3. Typechecking, building, and running Playwright E2E ==="
 cd "$ROOT_DIR/web"
-if [[ ! -d "$ROOT_DIR/web/node_modules" || ! -x "$ROOT_DIR/web/node_modules/.bin/tsc" ]]; then
+needs_npm_ci() {
+  [[ ! -d "$ROOT_DIR/web/node_modules" ]] && return 0
+  [[ ! -x "$ROOT_DIR/web/node_modules/.bin/tsc" ]] && return 0
+  [[ ! -f "$ROOT_DIR/web/node_modules/.package-lock.json" ]] && return 0
+  node -e '
+    const fs = require("node:fs");
+    const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+    const inst = JSON.parse(fs.readFileSync("node_modules/.package-lock.json", "utf8"));
+    if (lock.lockfileVersion !== inst.lockfileVersion) process.exit(1);
+    const lp = lock.packages || {};
+    const ip = inst.packages || {};
+    for (const [k, v] of Object.entries(lp)) {
+      if (k === "" || v.optional) continue;
+      const iv = ip[k];
+      if (!iv || iv.version !== v.version || iv.integrity !== v.integrity) process.exit(1);
+    }
+    for (const [k, iv] of Object.entries(ip)) {
+      const v = lp[k];
+      if (!v || iv.version !== v.version || iv.integrity !== v.integrity) process.exit(1);
+    }
+  ' 2>/dev/null || return 0
+  return 1
+}
+
+if needs_npm_ci; then
   echo "=== Bootstrapping web dependencies (npm ci) ==="
   npm ci
 fi
