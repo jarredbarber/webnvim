@@ -7,30 +7,77 @@ local zoomed_tabs = {}
 local saved_min_sizes = nil
 local setup_done = false
 
+local function is_normal_win(win_id)
+  if type(win_id) ~= "number" or not vim.api.nvim_win_is_valid(win_id) then
+    return false
+  end
+  local ok, cfg = pcall(vim.api.nvim_win_get_config, win_id)
+  return ok and type(cfg) == "table" and (cfg.relative == nil or cfg.relative == "")
+end
+
+local function is_normal_win_in_tab(win_id, tabpage)
+  if not is_normal_win(win_id) then
+    return false
+  end
+  local ok_tab, win_tab = pcall(vim.api.nvim_win_get_tabpage, win_id)
+  return ok_tab and win_tab == tabpage
+end
+
 local function list_normal_wins(tabpage)
   local wins = {}
   if not vim.api.nvim_tabpage_is_valid(tabpage) then
     return wins
   end
   for _, win_id in ipairs(vim.api.nvim_tabpage_list_wins(tabpage)) do
-    local ok, cfg = pcall(vim.api.nvim_win_get_config, win_id)
-    if ok and type(cfg) == "table" and (cfg.relative == nil or cfg.relative == "") then
+    if is_normal_win(win_id) then
       table.insert(wins, win_id)
     end
   end
   return wins
 end
 
-local function ensure_normal_win_focused(tabpage)
+local function ensure_normal_win_focused(tabpage, preferred_win)
   local cur_win = vim.api.nvim_get_current_win()
-  local ok, cfg = pcall(vim.api.nvim_win_get_config, cur_win)
-  if ok and type(cfg) == "table" and (cfg.relative == nil or cfg.relative == "") then
+  if is_normal_win_in_tab(cur_win, tabpage) then
     return cur_win
+  end
+  if is_normal_win_in_tab(preferred_win, tabpage) then
+    pcall(vim.api.nvim_set_current_win, preferred_win)
+    return preferred_win
   end
   local normal_wins = list_normal_wins(tabpage)
   if #normal_wins > 0 then
     pcall(vim.api.nvim_set_current_win, normal_wins[1])
     return normal_wins[1]
+  end
+  return cur_win
+end
+
+local function resolve_normal_win(tabpage)
+  if vim.api.nvim_tabpage_is_valid(tabpage) then
+    local ok, tab_win = pcall(vim.api.nvim_tabpage_get_win, tabpage)
+    if ok and is_normal_win(tab_win) then
+      return tab_win
+    end
+    local entry = zoomed_tabs[tabpage]
+    if entry and is_normal_win_in_tab(entry.win_id, tabpage) then
+      return entry.win_id
+    end
+    local normal_wins = list_normal_wins(tabpage)
+    if #normal_wins > 0 then
+      return normal_wins[1]
+    end
+    if ok and type(tab_win) == "number" then
+      return tab_win
+    end
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  if is_normal_win(cur_win) then
+    return cur_win
+  end
+  local cur_normal = list_normal_wins(vim.api.nvim_get_current_tabpage())
+  if #cur_normal > 0 then
+    return cur_normal[1]
   end
   return cur_win
 end
@@ -52,17 +99,10 @@ end
 
 function M.state(tabpage)
   local target_tab = tabpage or vim.api.nvim_get_current_tabpage()
-  local win_id = vim.api.nvim_get_current_win()
-  if vim.api.nvim_tabpage_is_valid(target_tab) then
-    local ok, tab_win = pcall(vim.api.nvim_tabpage_get_win, target_tab)
-    if ok and type(tab_win) == "number" then
-      win_id = tab_win
-    end
-  end
   return {
     zoomed = M.is_zoomed(target_tab),
     tabpage = target_tab,
-    win_id = win_id,
+    win_id = resolve_normal_win(target_tab),
   }
 end
 
@@ -83,7 +123,8 @@ function M.zoom(tabpage)
     pcall(vim.api.nvim_set_current_tabpage, target_tab)
   end
 
-  local win_id = ensure_normal_win_focused(target_tab)
+  local existing = zoomed_tabs[target_tab]
+  local win_id = ensure_normal_win_focused(target_tab, existing and existing.win_id or nil)
   local normal_wins = list_normal_wins(target_tab)
 
   if #normal_wins <= 1 then
@@ -96,20 +137,25 @@ function M.zoom(tabpage)
     return payload
   end
 
-  if zoomed_tabs[target_tab] == nil then
+  if existing == nil then
     if saved_min_sizes == nil then
       saved_min_sizes = {
         winminwidth = vim.o.winminwidth,
         winminheight = vim.o.winminheight,
       }
     end
+    local win_set = {}
+    for _, w in ipairs(normal_wins) do
+      win_set[w] = true
+    end
     zoomed_tabs[target_tab] = {
       winrestcmd = vim.fn.winrestcmd(),
       win_count = #normal_wins,
       win_id = win_id,
+      wins = win_set,
     }
   else
-    zoomed_tabs[target_tab].win_id = win_id
+    existing.win_id = win_id
   end
 
   vim.o.winminwidth = 0
@@ -122,6 +168,20 @@ function M.zoom(tabpage)
     pcall(vim.api.nvim_set_current_tabpage, prev_tab)
   end
   return payload
+end
+
+local function same_normal_wins(normal_wins, entry)
+  if #normal_wins ~= entry.win_count then
+    return false
+  end
+  if type(entry.wins) == "table" then
+    for _, w in ipairs(normal_wins) do
+      if not entry.wins[w] then
+        return false
+      end
+    end
+  end
+  return true
 end
 
 function M.restore(tabpage)
@@ -140,9 +200,10 @@ function M.restore(tabpage)
       pcall(vim.api.nvim_set_current_tabpage, target_tab)
     end
 
+    ensure_normal_win_focused(target_tab, entry.win_id)
     local normal_wins = list_normal_wins(target_tab)
     local restored = false
-    if #normal_wins == entry.win_count and type(entry.winrestcmd) == "string" and entry.winrestcmd ~= "" then
+    if same_normal_wins(normal_wins, entry) and type(entry.winrestcmd) == "string" and entry.winrestcmd ~= "" then
       restored = pcall(vim.cmd, entry.winrestcmd)
     end
     if not restored then
@@ -165,6 +226,38 @@ function M.toggle(tabpage)
     return M.restore(target_tab)
   end
   return M.zoom(target_tab)
+end
+
+local function has_new_normal_win(normal_wins, entry)
+  if #normal_wins > entry.win_count then
+    return true
+  end
+  if type(entry.wins) == "table" then
+    for _, w in ipairs(normal_wins) do
+      if not entry.wins[w] then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function unzoom_on_new_splits()
+  if next(zoomed_tabs) == nil then
+    return
+  end
+  local tabs_to_restore = {}
+  for tab, entry in pairs(zoomed_tabs) do
+    if vim.api.nvim_tabpage_is_valid(tab) then
+      local normal_wins = list_normal_wins(tab)
+      if has_new_normal_win(normal_wins, entry) then
+        table.insert(tabs_to_restore, tab)
+      end
+    end
+  end
+  for _, tab in ipairs(tabs_to_restore) do
+    M.restore(tab)
+  end
 end
 
 local function prune_stale_tabs()
@@ -210,6 +303,10 @@ function M.setup()
   setup_done = true
 
   local group = vim.api.nvim_create_augroup(augroup_name, { clear = true })
+  vim.api.nvim_create_autocmd("WinNew", {
+    group = group,
+    callback = unzoom_on_new_splits,
+  })
   vim.api.nvim_create_autocmd({ "WinClosed", "TabClosed" }, {
     group = group,
     callback = function()
