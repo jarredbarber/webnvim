@@ -318,6 +318,20 @@ pub struct ServerSettings {
     pub ephemeral_ttl_secs: u64,
 }
 
+/// Validates that `path` exists on disk and is a directory, returning a descriptive error
+/// prefixed with `field_name` when invalid.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_existing_dir(path: &std::path::Path, field_name: &str) -> Result<(), String> {
+    let display = path.display();
+    if !path.exists() {
+        return Err(format!("{field_name} does not exist: {display}"));
+    }
+    if !path.is_dir() {
+        return Err(format!("{field_name} is not a directory: {display}"));
+    }
+    Ok(())
+}
+
 impl ServerSettings {
     /// Returns a copy with normalized field values (trimmed paths).
     pub fn normalized(&self) -> Self {
@@ -337,15 +351,7 @@ impl ServerSettings {
             return Err("default_base_dir must not be empty".to_string());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let path = std::path::Path::new(trimmed);
-            if !path.exists() {
-                return Err(format!("default_base_dir does not exist: {trimmed}"));
-            }
-            if !path.is_dir() {
-                return Err(format!("default_base_dir is not a directory: {trimmed}"));
-            }
-        }
+        validate_existing_dir(std::path::Path::new(trimmed), "default_base_dir")?;
         Ok(())
     }
 }
@@ -615,6 +621,25 @@ mod tests {
         let res = file_as_dir.validate();
         let _ = std::fs::remove_file(&file_path);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn validate_existing_dir_reports_field_name_for_missing_and_non_dir() {
+        let valid_dir = std::env::temp_dir();
+        assert!(validate_existing_dir(&valid_dir, "cwd").is_ok());
+
+        let missing = valid_dir.join("webnvim_missing_dir_for_validate_test");
+        let err = validate_existing_dir(&missing, "cwd").unwrap_err();
+        assert!(err.starts_with("cwd does not exist:"), "unexpected err: {err}");
+
+        let file_path = valid_dir.join(format!("webnvim_validate_file_{}.txt", std::process::id()));
+        std::fs::write(&file_path, "not a dir").unwrap();
+        let err = validate_existing_dir(&file_path, "default_base_dir").unwrap_err();
+        let _ = std::fs::remove_file(&file_path);
+        assert!(
+            err.starts_with("default_base_dir is not a directory:"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +9,15 @@ use anyhow::{bail, Context, Result};
 use bytes::{BufMut, BytesMut};
 use rmpv::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, warn};
 use webnvim_protocol::{
     CreateSessionRequest, DEFAULT_COLS, DEFAULT_ROWS, NOTIFY_PREVIEW, NVIM_EXEC_LUA,
-    RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SessionBufferInfo, SessionInfo, SessionMode,
-    UpdateSessionRequest, WEBNVIM_ENV_VAR,
+    SessionBufferInfo, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
+    validate_existing_dir,
 };
 
 use crate::file_service::normalized_rel_string;
@@ -26,7 +25,7 @@ use crate::image_service::SessionImageRegistry;
 use crate::lua_runtime::LuaRuntime;
 use crate::path_guard::resolve_candidate_within_root;
 use crate::preview_service::PreviewHub;
-use crate::rpc_bridge::next_msgpack_frame_len;
+use crate::rpc_bridge::{call_rpc_request, decode_rpc_notification, next_msgpack_frame_len};
 use crate::settings::SettingsStore;
 
 const DEFAULT_SESSION_ID: &str = "default";
@@ -402,49 +401,14 @@ impl NvimSession {
     /// Executes Lua inside this Neovim instance over its Unix RPC socket and returns the result.
     pub async fn exec_lua(&self, code: &str, args: Vec<Value>) -> Result<Value> {
         let mut stream = self.connect().await?;
-        let req = Value::Array(vec![
-            Value::from(RPC_REQUEST),
-            Value::from(1_u64),
-            Value::from(NVIM_EXEC_LUA),
-            Value::Array(vec![Value::from(code), Value::Array(args)]),
-        ]);
-        let mut encoded = Vec::new();
-        rmpv::encode::write_value(&mut encoded, &req).context("encode nvim_exec_lua request")?;
-        stream.write_all(&encoded).await.context("write nvim_exec_lua")?;
-        stream.flush().await.context("flush nvim_exec_lua")?;
-
-        tokio::time::timeout(PROBE_TIMEOUT, async {
-            let mut buf = BytesMut::with_capacity(1024);
-            let mut tmp = [0_u8; 1024];
-            loop {
-                while let Some(frame_len) =
-                    next_msgpack_frame_len(&buf).map_err(|e| anyhow::anyhow!(e))?
-                {
-                    let frame = buf.split_to(frame_len);
-                    let mut cursor = Cursor::new(&frame[..]);
-                    let val = rmpv::decode::read_value(&mut cursor)
-                        .context("decode nvim_exec_lua msgpack")?;
-                    if let Some(arr) = val.as_array() {
-                        if arr.len() >= 4
-                            && arr[0].as_u64() == Some(RPC_RESPONSE)
-                            && arr[1].as_u64() == Some(1)
-                        {
-                            if !arr[2].is_nil() {
-                                bail!("nvim_exec_lua error: {:?}", arr[2]);
-                            }
-                            return Ok(arr[3].clone());
-                        }
-                    }
-                }
-                let n = stream.read(&mut tmp).await.context("read nvim_exec_lua")?;
-                if n == 0 {
-                    bail!("nvim socket closed during rpc");
-                }
-                buf.put_slice(&tmp[..n]);
-            }
-        })
+        call_rpc_request(
+            &mut stream,
+            1,
+            NVIM_EXEC_LUA,
+            vec![Value::from(code), Value::Array(args)],
+            PROBE_TIMEOUT,
+        )
         .await
-        .context("timed out waiting for nvim_exec_lua response")?
     }
 
     /// Queries Neovim via its Unix RPC socket for unsaved modified buffers, active mode, and cwd.
@@ -744,16 +708,7 @@ impl SessionManager {
         };
 
         let cwd_path = PathBuf::from(&cwd_str);
-        if !cwd_path.exists() {
-            return Err(SessionError::Validation(format!(
-                "cwd does not exist: {cwd_str}"
-            )));
-        }
-        if !cwd_path.is_dir() {
-            return Err(SessionError::Validation(format!(
-                "cwd is not a directory: {cwd_str}"
-            )));
-        }
+        validate_existing_dir(&cwd_path, "cwd").map_err(SessionError::Validation)?;
 
         let initial_file = req
             .file
@@ -1001,25 +956,15 @@ fn spawn_preview_rpc_listener(
                         match next_msgpack_frame_len(&read_buf) {
                             Ok(Some(frame_len)) => {
                                 let frame = read_buf.split_to(frame_len);
-                                let mut cursor = Cursor::new(&frame[..]);
-                                let Ok(Value::Array(arr)) = rmpv::decode::read_value(&mut cursor)
-                                else {
-                                    continue;
-                                };
-                                if arr.len() >= 3
-                                    && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                                    && arr[1].as_str() == Some(NOTIFY_PREVIEW)
+                                if let Some(payload) =
+                                    decode_rpc_notification(&frame, NOTIFY_PREVIEW)
                                 {
-                                    if let Some(payload) =
-                                        arr[2].as_array().and_then(|params| params.first())
-                                    {
-                                        let base_dir = settings.get().await.default_base_dir;
-                                        preview_hub.handle_rpc_notification(
-                                            &session_id,
-                                            Path::new(&base_dir),
-                                            payload,
-                                        );
-                                    }
+                                    let base_dir = settings.get().await.default_base_dir;
+                                    preview_hub.handle_rpc_notification(
+                                        &session_id,
+                                        Path::new(&base_dir),
+                                        &payload,
+                                    );
                                 }
                             }
                             Ok(None) => break,

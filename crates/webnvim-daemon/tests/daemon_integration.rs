@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use webnvim_daemon::rpc_bridge::{HeartbeatConfig, encode_rpc_response};
+use webnvim_daemon::rpc_bridge::{HeartbeatConfig, encode_rpc_request, encode_rpc_response};
 use webnvim_daemon::session::{NvimSessionConfig, ReaperConfig};
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
@@ -27,16 +27,60 @@ use webnvim_protocol::{
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
 
-fn encode_rpc_request(msgid: u64, method: &str, params: Vec<Value>) -> Vec<u8> {
-    let req = Value::Array(vec![
-        Value::from(RPC_REQUEST),
-        Value::from(msgid),
-        Value::from(method),
-        Value::Array(params),
-    ]);
-    let mut buf = Vec::new();
-    rmpv::encode::write_value(&mut buf, &req).expect("encode rpc request");
-    buf
+type WsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+#[derive(Default)]
+struct TestServerOptions {
+    nvim_config: NvimSessionConfig,
+    static_dir: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    heartbeat: Option<HeartbeatConfig>,
+    reaper: Option<ReaperConfig>,
+    initial_settings: Option<ServerSettings>,
+}
+
+async fn spawn_test_server_with_options(
+    opts: TestServerOptions,
+) -> (String, AppState, tokio::task::JoinHandle<()>, Option<TempDir>) {
+    let (config_dir, config_path) = match opts.config_path {
+        Some(path) => (None, path),
+        None => {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("settings.json");
+            (Some(dir), path)
+        }
+    };
+    let settings = Arc::new(
+        SettingsStore::load_or_default(config_path).expect("load settings store for test"),
+    );
+    if let Some(initial) = opts.initial_settings {
+        settings
+            .update(initial)
+            .await
+            .expect("apply initial test server settings");
+    }
+    let mut state = AppState::new_with_reaper(
+        opts.nvim_config,
+        opts.static_dir,
+        settings,
+        opts.reaper.unwrap_or_default(),
+    )
+    .await
+    .expect("start AppState with real nvim");
+    if let Some(heartbeat) = opts.heartbeat {
+        state = state.with_heartbeat(heartbeat);
+    }
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state, handle, config_dir)
 }
 
 fn decode_response(bytes: &[u8]) -> Option<(u64, Value, Value)> {
@@ -55,32 +99,27 @@ async fn spawn_test_server_with_config(
     static_dir: Option<PathBuf>,
     config_path: PathBuf,
 ) -> (String, AppState, tokio::task::JoinHandle<()>) {
-    let settings = Arc::new(
-        SettingsStore::load_or_default(config_path).expect("load settings store for test"),
-    );
-    let state = AppState::new(nvim_config, static_dir, settings)
-        .await
-        .expect("start AppState with real nvim");
-    let app = build_router(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), state, handle)
+    let (url, state, handle, _) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config,
+        static_dir,
+        config_path: Some(config_path),
+        ..Default::default()
+    })
+    .await;
+    (url, state, handle)
 }
 
 async fn spawn_test_server(
     nvim_config: NvimSessionConfig,
     static_dir: Option<PathBuf>,
 ) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
-    let config_dir = TempDir::new().unwrap();
-    let config_path = config_dir.path().join("settings.json");
-    let (url, state, handle) =
-        spawn_test_server_with_config(nvim_config, static_dir, config_path).await;
-    (url, state, handle, config_dir)
+    let (url, state, handle, config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config,
+        static_dir,
+        ..Default::default()
+    })
+    .await;
+    (url, state, handle, config_dir.unwrap())
 }
 
 #[tokio::test]
@@ -335,44 +374,10 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
     // 1. Attach UI with ext_linegrid + rgb
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut got_attach_ok = false;
-        let mut got_initial_flush = false;
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                match decode_rpc_frame(&bytes, &mut editor) {
-                    Ok(FrameKind::Response { msgid: 1 }) => got_attach_ok = true,
-                    Ok(FrameKind::Redraw { flushed: true })
-                        if editor.root_grid().row_text(0).contains("initial") =>
-                    {
-                        got_initial_flush = true;
-                    }
-                    _ => {}
-                }
-                if got_attach_ok && got_initial_flush {
-                    break;
-                }
-            }
-        }
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, false, |ed| {
+        ed.root_grid().row_text(0).contains("initial")
     })
-    .await
-    .expect("timeout waiting for initial nvim redraw");
+    .await;
 
     assert!(editor.root_grid().row_text(0).contains("initial"));
     assert_eq!(editor.root_grid().cols, 80);
@@ -446,24 +451,13 @@ async fn spawn_test_server_with_heartbeat(
     nvim_config: NvimSessionConfig,
     heartbeat: HeartbeatConfig,
 ) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
-    let config_dir = TempDir::new().unwrap();
-    let settings = Arc::new(
-        SettingsStore::load_or_default(config_dir.path().join("settings.json"))
-            .expect("load settings store for test"),
-    );
-    let state = AppState::new(nvim_config, None, settings)
-        .await
-        .expect("start AppState with real nvim")
-        .with_heartbeat(heartbeat);
-    let app = build_router(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), state, handle, config_dir)
+    let (url, state, handle, config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config,
+        heartbeat: Some(heartbeat),
+        ..Default::default()
+    })
+    .await;
+    (url, state, handle, config_dir.unwrap())
 }
 
 async fn eval_nvim(
@@ -585,37 +579,9 @@ async fn disconnect_detaches_ui_and_preserves_unsaved_buffer_undo_and_terminal()
     let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
 
     // Attach UI on ws1
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws1.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts.clone()],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor1 = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws1.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor1)
-                {
-                    if grid_contains_text(&editor1, "base line") {
-                        break;
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor1 =
+        attach_ui_with(&mut ws1, 1, 80, 24, false, |ed| grid_contains_text(ed, "base line"))
+            .await;
 
     // Track UILeave events and verify 1 UI attached
     ws1.send(Message::Binary(
@@ -721,35 +687,10 @@ async fn disconnect_detaches_ui_and_preserves_unsaved_buffer_undo_and_terminal()
     assert_eq!(health_after["nvim_pid"].as_u64(), Some(initial_pid));
 
     // Re-attach UI on ws2 into a fresh EditorState
-    ws2.send(Message::Binary(
-        encode_rpc_request(
-            12,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor2 = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws2.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor2)
-                {
-                    if grid_contains_text(&editor2, "term_alive_xyz")
-                        && grid_contains_text(&editor2, "unsaved_step_2")
-                    {
-                        break;
-                    }
-                }
-            }
-        }
+    let mut editor2 = attach_ui_with(&mut ws2, 12, 80, 24, false, |ed| {
+        grid_contains_text(ed, "term_alive_xyz") && grid_contains_text(ed, "unsaved_step_2")
     })
-    .await
-    .expect("re-attach should restore both terminal and unsaved buffer");
+    .await;
 
     // Terminal job is still running (-1)
     assert_eq!(
@@ -1124,37 +1065,10 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
     assert_eq!(eval_nvim(&mut ws, 2, "1 + 1").await.as_i64(), Some(2));
 
     // Attach UI
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            3,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    if grid_contains_text(&editor, "hello clipboard") {
-                        break;
-                    }
-                }
-            }
-        }
+    let mut editor = attach_ui_with(&mut ws, 3, 80, 24, false, |ed| {
+        grid_contains_text(ed, "hello clipboard")
     })
-    .await
-    .expect("wait for initial grid");
+    .await;
 
     // 1. Yank linewise to + register -> NOTIFY_CLIPBOARD_SET
     ws.send(Message::Binary(
@@ -1508,38 +1422,10 @@ async fn attaches_with_ext_multigrid_and_routes_mouse_input_to_split() {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    if editor.composited_row_text(0).contains("row0_text") {
-                        break;
-                    }
-                }
-            }
-        }
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |ed| {
+        ed.composited_row_text(0).contains("row0_text")
     })
-    .await
-    .expect("initial ext_multigrid attach");
+    .await;
 
     ws.send(Message::Binary(
         encode_rpc_request(2, NVIM_COMMAND, vec![Value::from("vsplit")]).into(),
@@ -1639,47 +1525,50 @@ async fn spawn_test_server_with_reaper(
     nvim_config: NvimSessionConfig,
     reaper: ReaperConfig,
 ) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
-    let config_dir = TempDir::new().unwrap();
-    let settings = Arc::new(
-        SettingsStore::load_or_default(config_dir.path().join("settings.json"))
-            .expect("load settings store for test"),
-    );
-    let state = AppState::new_with_reaper(nvim_config, None, settings, reaper)
-        .await
-        .expect("start AppState with real nvim");
-    let app = build_router(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    (format!("http://{addr}"), state, handle, config_dir)
+    let (url, state, handle, config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config,
+        reaper: Some(reaper),
+        ..Default::default()
+    })
+    .await;
+    (url, state, handle, config_dir.unwrap())
 }
 
-async fn attach_ui(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+async fn send_ui_attach(
+    ws: &mut WsStream,
     msgid: u64,
     cols: u16,
     rows: u16,
-) -> EditorState {
-    let attach_opts = Value::Map(vec![
+    ext_multigrid: bool,
+) {
+    let mut opts = vec![
         (Value::from("ext_linegrid"), Value::from(true)),
         (Value::from("rgb"), Value::from(true)),
-    ]);
+    ];
+    if ext_multigrid {
+        opts.push((Value::from("ext_multigrid"), Value::from(true)));
+    }
     ws.send(Message::Binary(
         encode_rpc_request(
             msgid,
             NVIM_UI_ATTACH,
-            vec![Value::from(cols), Value::from(rows), attach_opts],
+            vec![Value::from(cols), Value::from(rows), Value::Map(opts)],
         )
         .into(),
     ))
     .await
     .unwrap();
+}
+
+async fn attach_ui_with(
+    ws: &mut WsStream,
+    msgid: u64,
+    cols: u16,
+    rows: u16,
+    ext_multigrid: bool,
+    mut ready: impl FnMut(&EditorState) -> bool,
+) -> EditorState {
+    send_ui_attach(ws, msgid, cols, rows, ext_multigrid).await;
 
     let mut editor = EditorState::default();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1689,7 +1578,9 @@ async fn attach_ui(
             if let Message::Binary(bytes) = msg {
                 match decode_rpc_frame(&bytes, &mut editor) {
                     Ok(FrameKind::Response { msgid: id }) if id == msgid => got_resp = true,
-                    Ok(FrameKind::Redraw { flushed: true }) => got_flush = true,
+                    Ok(FrameKind::Redraw { flushed: true }) if ready(&editor) => {
+                        got_flush = true;
+                    }
                     _ => {}
                 }
                 if got_resp && got_flush {
@@ -1703,6 +1594,15 @@ async fn attach_ui(
     editor
 }
 
+async fn attach_ui(
+    ws: &mut WsStream,
+    msgid: u64,
+    cols: u16,
+    rows: u16,
+) -> EditorState {
+    attach_ui_with(ws, msgid, cols, rows, false, |_| true).await
+}
+
 #[tokio::test]
 async fn multi_session_crud_and_isolated_ws_attachment() {
     let default_dir = TempDir::new().unwrap();
@@ -1710,34 +1610,19 @@ async fn multi_session_crud_and_isolated_ws_attachment() {
     let project_file = project_dir.path().join("app.txt");
     std::fs::write(&project_file, "project_file_marker\n").unwrap();
 
-    let config_dir = TempDir::new().unwrap();
-    let config_path = config_dir.path().join("settings.json");
-    let settings = Arc::new(SettingsStore::load_or_default(&config_path).unwrap());
-    settings
-        .update(ServerSettings {
-            default_base_dir: default_dir.path().to_string_lossy().into_owned(),
-            ephemeral_ttl_secs: 1800,
-        })
-        .await
-        .unwrap();
-
-    let state = AppState::new(
-        NvimSessionConfig {
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_options(TestServerOptions {
+        nvim_config: NvimSessionConfig {
             clean_nvim: true,
             workdir: Some(default_dir.path().to_path_buf()),
             ..Default::default()
         },
-        None,
-        settings,
-    )
-    .await
-    .unwrap();
-    let app = build_router(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}", listener.local_addr().unwrap());
-    let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+        initial_settings: Some(ServerSettings {
+            default_base_dir: default_dir.path().to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: 1800,
+        }),
+        ..Default::default()
+    })
+    .await;
 
     let client = reqwest::Client::new();
     let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
@@ -2644,36 +2529,7 @@ async fn lua_image_api_adapters_temp_registration_and_teardown_autocmds() {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |_| true).await;
 
     // 1. Place non-workspace temp diagram via require("webnvim.image").place()
     let temp_escaped = temp_diagram.to_string_lossy().replace('\'', "''");
@@ -3451,36 +3307,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws1.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts.clone()],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor1 = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws1.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor1)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor1 = attach_ui_with(&mut ws1, 1, 80, 24, true, |_| true).await;
 
     // Place one valid image in main window/buffer and two placements whose window/buffer
     // will be invalidated with `noautocmd` while detached.
@@ -3559,16 +3386,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
 
     // Re-attach UI on ws2 -> triggers UIEnter -> resync() must prune stale placements and
     // re-emit `place` only for `valid_img` with refreshed topline.
-    ws2.send(Message::Binary(
-        encode_rpc_request(
-            12,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
+    send_ui_attach(&mut ws2, 12, 80, 24, true).await;
 
     let mut editor2 = EditorState::default();
     let mut reemitted: Vec<Value> = Vec::new();
@@ -3724,36 +3542,7 @@ async fn lua_image_topline_scroll_emits_update() {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |_| true).await;
 
     let img_escaped = workspace_img.to_string_lossy().replace('\'', "''");
     ws.send(Message::Binary(
@@ -4630,36 +4419,7 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(100), Value::from(40), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor = attach_ui_with(&mut ws, 1, 100, 40, true, |_| true).await;
 
     // Create horizontal and vertical splits with custom non-equal dimensions and cursor positions
     let setup_lua = format!(
@@ -4936,46 +4696,10 @@ async fn exec_lua_with_notifications(
     (res, notifications)
 }
 
-async fn connect_and_attach_ui(
-    base_url: &str,
-    cols: i64,
-    rows: i64,
-) -> (
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    EditorState,
-) {
+async fn connect_and_attach_ui(base_url: &str, cols: u16, rows: u16) -> (WsStream, EditorState) {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(cols), Value::from(rows), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let editor = attach_ui_with(&mut ws, 1, cols, rows, true, |_| true).await;
     (ws, editor)
 }
 
@@ -5458,36 +5182,7 @@ async fn lua_image_shared_buffer_split_close_and_switch_preserves_surviving_spli
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |_| true).await;
 
     // Two windows w1 (focused) and w2 (unfocused) showing the same buffer buf1
     let img_escaped = img_path.to_string_lossy().replace('\'', "''");
@@ -5624,36 +5319,7 @@ async fn lua_image_update_rejects_empty_and_invalid_src_without_mutating() {
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor = attach_ui_with(&mut ws, 1, 80, 24, true, |_| true).await;
 
     let img_escaped = img_path.to_string_lossy().replace('\'', "''");
     ws.send(Message::Binary(
@@ -5742,36 +5408,7 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
     let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
 
-    let attach_opts = Value::Map(vec![
-        (Value::from("ext_linegrid"), Value::from(true)),
-        (Value::from("ext_multigrid"), Value::from(true)),
-        (Value::from("rgb"), Value::from(true)),
-    ]);
-    ws1.send(Message::Binary(
-        encode_rpc_request(
-            1,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts.clone()],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
-
-    let mut editor1 = EditorState::default();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws1.next().await {
-            if let Message::Binary(bytes) = msg {
-                if let Ok(FrameKind::Redraw { flushed: true }) =
-                    decode_rpc_frame(&bytes, &mut editor1)
-                {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("initial attach flush");
+    let mut editor1 = attach_ui_with(&mut ws1, 1, 80, 24, true, |_| true).await;
 
     let cleared_escaped = temp_cleared.to_string_lossy().replace('\'', "''");
     let pruned_escaped = temp_pruned.to_string_lossy().replace('\'', "''");
@@ -5849,16 +5486,7 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     .expect("detached_cmd ack");
 
     // Re-attach ws2 -> triggers UIEnter -> M.resync() -> sync notification reconciles registry
-    ws2.send(Message::Binary(
-        encode_rpc_request(
-            12,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts.clone()],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
+    send_ui_attach(&mut ws2, 12, 80, 24, true).await;
     let mut editor2 = EditorState::default();
     let sync_payload = next_image_notification(&mut ws2, &mut editor2).await;
     assert_eq!(
@@ -5941,16 +5569,7 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     .await
     .expect("clear last placement while detached");
 
-    ws3.send(Message::Binary(
-        encode_rpc_request(
-            22,
-            NVIM_UI_ATTACH,
-            vec![Value::from(80), Value::from(24), attach_opts],
-        )
-        .into(),
-    ))
-    .await
-    .unwrap();
+    send_ui_attach(&mut ws3, 22, 80, 24, true).await;
     let mut editor3 = EditorState::default();
     let empty_sync = next_image_notification(&mut ws3, &mut editor3).await;
     assert_eq!(
