@@ -4795,6 +4795,374 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     handle.abort();
 }
 
+async fn exec_lua_with_notifications(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    editor: &mut EditorState,
+    msgid: u64,
+    code: &str,
+    method: &str,
+) -> (Value, Vec<Value>) {
+    let req = encode_rpc_request(
+        msgid,
+        NVIM_EXEC_LUA,
+        vec![Value::from(code), Value::Array(vec![])],
+    );
+    ws.send(Message::Binary(req.into())).await.unwrap();
+    let mut notifications = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 3
+                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                        && arr[1].as_str() == Some(method)
+                    {
+                        if let Some(payload) = arr[2].as_array().and_then(|p| p.first()).cloned() {
+                            notifications.push(payload);
+                        }
+                    }
+                }
+                if let Some((id, err, res)) = decode_response(&bytes) {
+                    if id == msgid {
+                        assert!(err.is_nil(), "nvim_exec_lua error: {err:?}");
+                        return res;
+                    }
+                }
+            }
+        }
+        panic!("websocket closed before nvim_exec_lua({msgid}) response");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for nvim_exec_lua({msgid})"));
+    (res, notifications)
+}
+
+async fn connect_and_attach_ui(
+    base_url: &str,
+    cols: i64,
+    rows: i64,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    EditorState,
+) {
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(cols), Value::from(rows), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+    (ws, editor)
+}
+
+#[tokio::test]
+async fn lua_split_zoom_exits_on_new_split_and_ignores_floating_windows() {
+    let workdir = TempDir::new().unwrap();
+    let file_a = workdir.path().join("a.txt");
+    let file_b = workdir.path().join("b.txt");
+    std::fs::write(&file_a, "alpha\n").unwrap();
+    std::fs::write(&file_b, "beta\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_a),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let (mut ws, mut editor) = connect_and_attach_ui(&base_url, 100, 40).await;
+
+    // Set non-default winminwidth/winminheight, create initial split, and zoom.
+    let setup_zoom_lua = format!(
+        "vim.o.winwidth = 3; \
+         vim.o.winminwidth = 3; \
+         vim.o.winheight = 2; \
+         vim.o.winminheight = 2; \
+         vim.cmd('vsplit ' .. vim.fn.fnameescape({:?})); \
+         return require('webnvim.split_zoom').zoom()",
+        file_b.to_string_lossy()
+    );
+    let (zoom_res, zoom_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        2,
+        &setup_zoom_lua,
+        NOTIFY_SPLIT_ZOOM,
+    )
+    .await;
+    assert_eq!(map_lookup(&zoom_res, "zoomed").and_then(|v| v.as_bool()), Some(true));
+    assert!(
+        zoom_notifs
+            .iter()
+            .any(|n| map_lookup(n, "zoomed").and_then(|v| v.as_bool()) == Some(true)),
+        "expected zoomed=true notification: {zoom_notifs:?}"
+    );
+
+    // 1. Opening a floating window while zoomed must preserve zoom state and emit no unzoom.
+    let float_lua = "local buf = vim.api.nvim_create_buf(false, true); \
+        local fw = vim.api.nvim_open_win(buf, true, { relative = 'editor', row = 2, col = 2, width = 20, height = 8 }); \
+        return { float_win = fw, zoomed = require('webnvim.split_zoom').is_zoomed(), winminwidth = vim.o.winminwidth, winminheight = vim.o.winminheight }";
+    let (float_res, float_notifs) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 3, float_lua, NOTIFY_SPLIT_ZOOM).await;
+    assert!(
+        float_notifs.is_empty(),
+        "opening a floating window must not emit split_zoom unzoom: {float_notifs:?}"
+    );
+    assert_eq!(map_lookup(&float_res, "zoomed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(map_lookup(&float_res, "winminwidth").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(map_lookup(&float_res, "winminheight").and_then(|v| v.as_i64()), Some(0));
+    let float_win = map_lookup(&float_res, "float_win").and_then(|v| v.as_u64()).unwrap();
+
+    // Close float before testing :vsplit.
+    let (close_float_res, _) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        4,
+        &format!("vim.api.nvim_win_close({float_win}, true); return require('webnvim.split_zoom').is_zoomed()"),
+        NOTIFY_SPLIT_ZOOM,
+    )
+    .await;
+    assert_eq!(close_float_res.as_bool(), Some(true));
+
+    // 2. Opening :vsplit while zoomed must exit zoom, restore winminwidth/winminheight,
+    //    equalize so no split remains collapsed at 0, and emit webnvim_split_zoom(zoomed=false).
+    let vsplit_lua = "vim.cmd('vsplit'); \
+        local wins = {}; \
+        for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do \
+          local cfg = vim.api.nvim_win_get_config(w); \
+          if cfg.relative == nil or cfg.relative == '' then \
+            table.insert(wins, { id = w, width = vim.api.nvim_win_get_width(w), height = vim.api.nvim_win_get_height(w) }); \
+          end; \
+        end; \
+        return { zoomed = require('webnvim.split_zoom').is_zoomed(), winminwidth = vim.o.winminwidth, winminheight = vim.o.winminheight, wins = wins }";
+    let (vsplit_res, vsplit_notifs) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 5, vsplit_lua, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&vsplit_res, "zoomed").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(map_lookup(&vsplit_res, "winminwidth").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(map_lookup(&vsplit_res, "winminheight").and_then(|v| v.as_i64()), Some(2));
+    let vsplit_wins = map_lookup(&vsplit_res, "wins").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(vsplit_wins.len(), 3);
+    for w in vsplit_wins {
+        let width = map_lookup(w, "width").and_then(|v| v.as_i64()).unwrap();
+        let height = map_lookup(w, "height").and_then(|v| v.as_i64()).unwrap();
+        assert!(width > 0, "split should not remain collapsed at 0 width: {w:?}");
+        assert!(height > 0, "split should not remain collapsed at 0 height: {w:?}");
+    }
+    let vsplit_unzoom_notif = vsplit_notifs
+        .iter()
+        .rfind(|n| map_lookup(n, "zoomed").and_then(|v| v.as_bool()) == Some(false))
+        .expect("expected zoomed=false notification after :vsplit");
+    let notif_win_id = map_lookup(vsplit_unzoom_notif, "win_id")
+        .and_then(|v| v.as_u64())
+        .unwrap();
+    assert!(
+        vsplit_wins
+            .iter()
+            .any(|w| map_lookup(w, "id").and_then(|v| v.as_u64()) == Some(notif_win_id)),
+        "notification win_id {notif_win_id} should be a normal split window: {vsplit_wins:?}"
+    );
+
+    // 3. Re-zoom and verify :split while zoomed also exits zoom cleanly.
+    let (rezoom_res, _) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        6,
+        "return require('webnvim.split_zoom').zoom()",
+        NOTIFY_SPLIT_ZOOM,
+    )
+    .await;
+    assert_eq!(map_lookup(&rezoom_res, "zoomed").and_then(|v| v.as_bool()), Some(true));
+
+    let split_lua = "vim.cmd('split'); \
+        local wins = {}; \
+        for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do \
+          local cfg = vim.api.nvim_win_get_config(w); \
+          if cfg.relative == nil or cfg.relative == '' then \
+            table.insert(wins, { id = w, width = vim.api.nvim_win_get_width(w), height = vim.api.nvim_win_get_height(w) }); \
+          end; \
+        end; \
+        return { zoomed = require('webnvim.split_zoom').is_zoomed(), winminwidth = vim.o.winminwidth, winminheight = vim.o.winminheight, wins = wins }";
+    let (split_res, split_notifs) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 7, split_lua, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&split_res, "zoomed").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(map_lookup(&split_res, "winminwidth").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(map_lookup(&split_res, "winminheight").and_then(|v| v.as_i64()), Some(2));
+    let split_wins = map_lookup(&split_res, "wins").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(split_wins.len(), 4);
+    for w in split_wins {
+        let width = map_lookup(w, "width").and_then(|v| v.as_i64()).unwrap();
+        let height = map_lookup(w, "height").and_then(|v| v.as_i64()).unwrap();
+        assert!(width > 0, "split should not remain collapsed at 0 width after :split: {w:?}");
+        assert!(height > 0, "split should not remain collapsed at 0 height after :split: {w:?}");
+    }
+    assert!(
+        split_notifs
+            .iter()
+            .any(|n| map_lookup(n, "zoomed").and_then(|v| v.as_bool()) == Some(false)),
+        "expected zoomed=false notification after :split: {split_notifs:?}"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_split_zoom_restore_and_state_handle_focused_floating_windows() {
+    let workdir = TempDir::new().unwrap();
+    let file_a = workdir.path().join("a.txt");
+    let file_b = workdir.path().join("b.txt");
+    std::fs::write(&file_a, "alpha\n").unwrap();
+    std::fs::write(&file_b, "beta\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_a),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let (mut ws, mut editor) = connect_and_attach_ui(&base_url, 100, 40).await;
+
+    // Create two splits with custom widths, zoom on win_b, then open and focus a floating window.
+    let setup_lua = format!(
+        "local win_a = vim.api.nvim_get_current_win(); \
+         vim.cmd('vsplit ' .. vim.fn.fnameescape({:?})); \
+         local win_b = vim.api.nvim_get_current_win(); \
+         vim.api.nvim_win_set_width(win_b, 32); \
+         local pre_widths = {{ [tostring(win_a)] = vim.api.nvim_win_get_width(win_a), [tostring(win_b)] = vim.api.nvim_win_get_width(win_b) }}; \
+         require('webnvim.split_zoom').zoom(); \
+         local buf = vim.api.nvim_create_buf(false, true); \
+         local float_win = vim.api.nvim_open_win(buf, true, {{ relative = 'editor', row = 2, col = 2, width = 20, height = 8 }}); \
+         return {{ win_a = win_a, win_b = win_b, float_win = float_win, pre_widths = pre_widths }}",
+        file_b.to_string_lossy()
+    );
+    let (setup_res, _) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 2, &setup_lua, NOTIFY_SPLIT_ZOOM).await;
+    let win_a = map_lookup(&setup_res, "win_a").and_then(|v| v.as_u64()).unwrap();
+    let win_b = map_lookup(&setup_res, "win_b").and_then(|v| v.as_u64()).unwrap();
+    let float_win = map_lookup(&setup_res, "float_win").and_then(|v| v.as_u64()).unwrap();
+    let pre_widths = map_lookup(&setup_res, "pre_widths").unwrap().clone();
+
+    // 1. M.state() while float is focused must return a normal win_id without stealing float focus.
+    let state_lua = "local sz = require('webnvim.split_zoom'); \
+        local st = sz.state(); \
+        return { state = st, cur_win = vim.api.nvim_get_current_win() }";
+    let (state_res, state_notifs) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 3, state_lua, NOTIFY_SPLIT_ZOOM).await;
+    assert!(state_notifs.is_empty());
+    let state_obj = map_lookup(&state_res, "state").unwrap();
+    let state_win_id = map_lookup(state_obj, "win_id").and_then(|v| v.as_u64()).unwrap();
+    assert_eq!(map_lookup(state_obj, "zoomed").and_then(|v| v.as_bool()), Some(true));
+    assert_ne!(state_win_id, float_win, "state().win_id must not be the floating window");
+    assert!(
+        state_win_id == win_a || state_win_id == win_b,
+        "state().win_id should be a normal split win ({win_a} or {win_b}), got {state_win_id}"
+    );
+    assert_eq!(
+        map_lookup(&state_res, "cur_win").and_then(|v| v.as_u64()),
+        Some(float_win),
+        "M.state() must not steal focus from the floating window"
+    );
+
+    // 2. M.restore() while float is focused must focus a normal window, restore proportions,
+    //    and emit webnvim_split_zoom(zoomed=false, win_id=normal_win).
+    let restore_lua = format!(
+        "local ret = require('webnvim.split_zoom').restore(); \
+         local post_widths = {{ [tostring({win_a})] = vim.api.nvim_win_get_width({win_a}), [tostring({win_b})] = vim.api.nvim_win_get_width({win_b}) }}; \
+         return {{ ret = ret, cur_win = vim.api.nvim_get_current_win(), zoomed = require('webnvim.split_zoom').is_zoomed(), post_widths = post_widths }}"
+    );
+    let (restore_res, restore_notifs) =
+        exec_lua_with_notifications(&mut ws, &mut editor, 4, &restore_lua, NOTIFY_SPLIT_ZOOM).await;
+    let cur_win_after_restore = map_lookup(&restore_res, "cur_win").and_then(|v| v.as_u64()).unwrap();
+    assert_ne!(
+        cur_win_after_restore, float_win,
+        "M.restore() must focus a normal window instead of leaving the floating window focused"
+    );
+    assert!(
+        cur_win_after_restore == win_a || cur_win_after_restore == win_b,
+        "focused window after restore should be a normal split ({win_a} or {win_b}), got {cur_win_after_restore}"
+    );
+    assert_eq!(map_lookup(&restore_res, "zoomed").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(map_lookup(&restore_res, "post_widths").unwrap(), &pre_widths);
+
+    let restore_notif = restore_notifs
+        .iter()
+        .rfind(|n| map_lookup(n, "zoomed").and_then(|v| v.as_bool()) == Some(false))
+        .expect("expected zoomed=false notification from M.restore()");
+    let restore_notif_win = map_lookup(restore_notif, "win_id").and_then(|v| v.as_u64()).unwrap();
+    assert_ne!(restore_notif_win, float_win);
+    assert!(
+        restore_notif_win == win_a || restore_notif_win == win_b,
+        "restore notification win_id should be a normal split window, got {restore_notif_win}"
+    );
+
+    // 3. M.state() while unzoomed and float is focused also returns a normal win_id without stealing focus.
+    let unzoomed_state_lua = format!(
+        "vim.api.nvim_set_current_win({float_win}); \
+         local st = require('webnvim.split_zoom').state(); \
+         return {{ state = st, cur_win = vim.api.nvim_get_current_win() }}"
+    );
+    let (unzoomed_state_res, _) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        5,
+        &unzoomed_state_lua,
+        NOTIFY_SPLIT_ZOOM,
+    )
+    .await;
+    let st2 = map_lookup(&unzoomed_state_res, "state").unwrap();
+    let st2_win_id = map_lookup(st2, "win_id").and_then(|v| v.as_u64()).unwrap();
+    assert_eq!(map_lookup(st2, "zoomed").and_then(|v| v.as_bool()), Some(false));
+    assert_ne!(st2_win_id, float_win);
+    assert!(st2_win_id == win_a || st2_win_id == win_b);
+    assert_eq!(
+        map_lookup(&unzoomed_state_res, "cur_win").and_then(|v| v.as_u64()),
+        Some(float_win),
+        "M.state() must preserve float focus when unzoomed"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
 #[tokio::test]
 async fn special_filenames_and_leading_cli_tokens_open_literally_without_injection() {
     let workdir = TempDir::new().unwrap();
