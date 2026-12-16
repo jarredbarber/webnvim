@@ -1995,10 +1995,10 @@ async fn multi_session_independent_viewports_without_clamping() {
     let desktop_editor = attach_ui(&mut ws_desktop, 1, 144, 46).await;
     let mobile_editor = attach_ui(&mut ws_mobile, 1, 42, 26).await;
 
-    assert_eq!(desktop_editor.grid.cols, 144);
-    assert_eq!(desktop_editor.grid.rows, 46);
-    assert_eq!(mobile_editor.grid.cols, 42);
-    assert_eq!(mobile_editor.grid.rows, 26);
+    assert_eq!(desktop_editor.root_grid().cols, 144);
+    assert_eq!(desktop_editor.root_grid().rows, 46);
+    assert_eq!(mobile_editor.root_grid().cols, 42);
+    assert_eq!(mobile_editor.root_grid().rows, 26);
 
     assert_eq!(eval_nvim(&mut ws_desktop, 2, "&columns").await.as_u64(), Some(144));
     assert_eq!(eval_nvim(&mut ws_desktop, 3, "&lines").await.as_u64(), Some(46));

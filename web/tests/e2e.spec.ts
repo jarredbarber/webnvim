@@ -213,12 +213,16 @@ test('AppRouter normalizePathname and matchRoute handle trailing slashes, empty 
   expect(normalizePathname('/settings///')).toBe('/settings');
   expect(normalizePathname('/workspace/file/')).toBe('/workspace/file');
 
-  expect(matchRoute('')).toEqual({ kind: 'editor' });
-  expect(matchRoute('/')).toEqual({ kind: 'editor' });
+  expect(matchRoute('')).toEqual({ kind: 'landing' });
+  expect(matchRoute('/')).toEqual({ kind: 'landing' });
+  expect(matchRoute('/s/default')).toEqual({ kind: 'editor', sessionId: 'default' });
+  expect(matchRoute('/s/s-1-abc123/')).toEqual({ kind: 'editor', sessionId: 's-1-abc123' });
+  expect(matchRoute('/s/')).toEqual({ kind: 'landing' });
+  expect(matchRoute('/s/a/b')).toEqual({ kind: 'landing' });
   expect(matchRoute('/settings')).toEqual({ kind: 'settings' });
   expect(matchRoute('/settings/')).toEqual({ kind: 'settings' });
-  expect(matchRoute('/unknown')).toEqual({ kind: 'editor' });
-  expect(matchRoute('/settings/extra')).toEqual({ kind: 'editor' });
+  expect(matchRoute('/unknown')).toEqual({ kind: 'landing' });
+  expect(matchRoute('/settings/extra')).toEqual({ kind: 'landing' });
 });
 
 test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or out-of-range localStorage', () => {
@@ -318,12 +322,6 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
     await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
-
-    const hasTextInGrid = async (needle: string): Promise<boolean> => {
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -1029,12 +1027,6 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
     await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
-
-    const hasTextInGrid = async (needle: string): Promise<boolean> => {
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
