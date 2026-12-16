@@ -3,6 +3,7 @@ export {
   FILES_SEARCH_ROUTE,
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
+  IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
   IMAGES_ROUTE,
   NOTIFY_CLIPBOARD_SET,
@@ -42,6 +43,7 @@ export {
 import {
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
+  IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
   type ImageAction,
   type ImageAnchor,
@@ -103,7 +105,12 @@ function asNonEmptyString(val: unknown): string | undefined {
 }
 
 function parseImageAction(val: unknown): ImageAction | null {
-  if (val === IMAGE_ACTION_PLACE || val === IMAGE_ACTION_UPDATE || val === IMAGE_ACTION_CLEAR) {
+  if (
+    val === IMAGE_ACTION_PLACE ||
+    val === IMAGE_ACTION_UPDATE ||
+    val === IMAGE_ACTION_CLEAR ||
+    val === IMAGE_ACTION_SYNC
+  ) {
     return val;
   }
   return null;
@@ -134,7 +141,7 @@ export function parseImageNotificationPayload(params: unknown[]): ImageNotificat
     return null;
   }
 
-  return {
+  const payload: ImageNotificationPayload = {
     action,
     image_id: asNonEmptyString(record.image_id),
     grid_id: asFiniteNumber(record.grid_id),
@@ -155,6 +162,17 @@ export function parseImageNotificationPayload(params: unknown[]): ImageNotificat
     leftcol: asFiniteNumber(record.leftcol),
     textoff: asFiniteNumber(record.textoff),
   };
+  if (action === IMAGE_ACTION_SYNC) {
+    payload.placements = Array.isArray(record.placements)
+      ? record.placements
+          .map((item) => parseImageNotificationPayload([item]))
+          .filter(
+            (item): item is ImageNotificationPayload =>
+              item !== null && item.action !== IMAGE_ACTION_SYNC,
+          )
+      : [];
+  }
+  return payload;
 }
 
 export function parseSplitZoomPayload(params: unknown[]): SplitZoomNotificationPayload | null {

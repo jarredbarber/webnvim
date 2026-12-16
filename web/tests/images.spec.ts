@@ -7,7 +7,9 @@ import { openEditor, readCanvasPixel, runNvimLua, startDaemon } from './helpers'
 import { ImageManager } from '../src/renderer/imageManager';
 import type { WebNvimCore } from '../src/wasm-pkg/webnvim_wasm';
 import {
+  IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
+  IMAGE_ACTION_SYNC,
   NOTIFY_IMAGE,
   parseImageNotificationPayload,
 } from '../src/net/protocol';
@@ -92,6 +94,21 @@ test('parseImageNotificationPayload validates actions and normalizes fields', ()
     leftcol: undefined,
     textoff: undefined,
   });
+
+  const parsedSync = parseImageNotificationPayload([
+    {
+      action: IMAGE_ACTION_SYNC,
+      placements: [
+        { action: IMAGE_ACTION_PLACE, image_id: 'keep-1', src: '/tmp/a.png', row: 1 },
+        { action: IMAGE_ACTION_SYNC, image_id: 'nested-ignored' },
+        { action: 'bad' },
+      ],
+    },
+  ]);
+  expect(parsedSync?.action).toBe(IMAGE_ACTION_SYNC);
+  expect(parsedSync?.placements).toHaveLength(1);
+  expect(parsedSync?.placements?.[0].image_id).toBe('keep-1');
+  expect(parseImageNotificationPayload([{ action: IMAGE_ACTION_SYNC, placements: {} }])?.placements).toEqual([]);
 });
 
 test('ImageManager applies smooth scroll offset to buffer-anchored images but not grid-anchored images', () => {
@@ -146,6 +163,176 @@ test('ImageManager applies smooth scroll offset to buffer-anchored images but no
 
   expect(bufImg.screenY).toBe((6 - 4) * 20 + 35);
   expect(gridImg.screenY).toBe(6 * 20);
+  manager.dispose();
+});
+
+test('ImageManager multi-field clear uses AND semantics', () => {
+  const manager = new ImageManager({ getTargetRasterScale: () => 1 });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'p1',
+    bufnr: 1,
+    win_id: 1000,
+    grid_id: 2,
+    src: '/tmp/one.png',
+  });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'p2',
+    bufnr: 1,
+    win_id: 1001,
+    grid_id: 3,
+    src: '/tmp/two.png',
+  });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'p3',
+    bufnr: 2,
+    win_id: 1000,
+    grid_id: 3,
+    src: '/tmp/three.png',
+  });
+
+  // Clearing { bufnr: 1, win_id: 1000 } must remove only p1, keeping p2 and p3
+  manager.applyPayload({
+    action: IMAGE_ACTION_CLEAR,
+    bufnr: 1,
+    win_id: 1000,
+  });
+  expect(manager.placementCount()).toBe(2);
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fone.png&session=default')).toBe(
+    false,
+  );
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Ftwo.png&session=default')).toBe(
+    true,
+  );
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fthree.png&session=default')).toBe(
+    true,
+  );
+
+  // Clearing { bufnr: 1, grid_id: 3 } must remove only p2, keeping p3
+  manager.applyPayload({
+    action: IMAGE_ACTION_CLEAR,
+    bufnr: 1,
+    grid_id: 3,
+  });
+  expect(manager.placementCount()).toBe(1);
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Ftwo.png&session=default')).toBe(
+    false,
+  );
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fthree.png&session=default')).toBe(
+    true,
+  );
+
+  manager.dispose();
+});
+
+test('ImageManager sync reconciles placements without evicting active assets or firing extra updates', () => {
+  let changeCount = 0;
+  const manager = new ImageManager({
+    getTargetRasterScale: () => 1,
+    onChange: () => {
+      changeCount += 1;
+    },
+  });
+
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'keep',
+    grid_id: 1,
+    row: 1,
+    col: 2,
+    width: 4,
+    height: 2,
+    src: '/tmp/keep.png',
+  });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'stale',
+    grid_id: 1,
+    row: 5,
+    col: 2,
+    width: 4,
+    height: 2,
+    src: '/tmp/stale.png',
+  });
+
+  const mockCore = {
+    layer_grid_id: () => 1,
+    layer_win_id: () => 1000,
+    cell_width: () => 10,
+    cell_height: () => 20,
+    layer_clip_x: () => 0,
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 800,
+    layer_clip_h: () => 600,
+    layer_margin_top: () => 0,
+    layer_margin_bottom: () => 0,
+    layer_margin_left: () => 0,
+    layer_margin_right: () => 0,
+    layer_origin_x: () => 0,
+    layer_origin_y: () => 0,
+    layer_has_viewport: () => false,
+    layer_viewport_topline: () => 0,
+    layer_scroll_offset_y: () => 0,
+    grid_for_win: () => 1,
+  } as unknown as WebNvimCore;
+
+  const beforeKeep = manager.resolveForLayer(mockCore, 0, 1).find((i) => i.imageId === 'keep')!;
+  const beforeVersion = beforeKeep.assetVersion;
+  changeCount = 0;
+
+  // Sync removes 'stale', updates 'keep' (same src), and adds 'added' in one atomic notification.
+  manager.applyPayload({
+    action: IMAGE_ACTION_SYNC,
+    placements: [
+      {
+        action: IMAGE_ACTION_PLACE,
+        image_id: 'keep',
+        grid_id: 1,
+        row: 3,
+        col: 4,
+        width: 4,
+        height: 2,
+        src: '/tmp/keep.png',
+      },
+      {
+        action: IMAGE_ACTION_PLACE,
+        image_id: 'added',
+        grid_id: 1,
+        row: 8,
+        col: 1,
+        width: 4,
+        height: 2,
+        src: '/tmp/added.png',
+      },
+    ],
+  });
+
+  expect(changeCount).toBe(1);
+  expect(manager.placementCount()).toBe(2);
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fstale.png&session=default')).toBe(
+    false,
+  );
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fkeep.png&session=default')).toBe(
+    true,
+  );
+  expect(manager.activeAssetKeys().has('/api/images?path=%2Ftmp%2Fadded.png&session=default')).toBe(
+    true,
+  );
+
+  const afterResolved = manager.resolveForLayer(mockCore, 0, 1);
+  expect(afterResolved.some((i) => i.imageId === 'stale')).toBe(false);
+  const afterKeep = afterResolved.find((i) => i.imageId === 'keep')!;
+  expect(afterKeep.row).toBe(3);
+  expect(afterKeep.col).toBe(4);
+  expect(afterKeep.assetVersion).toBe(beforeVersion);
+
+  // Empty sync clears all placements.
+  manager.applyPayload({ action: IMAGE_ACTION_SYNC, placements: [] });
+  expect(manager.placementCount()).toBe(0);
+  expect(manager.activeAssetKeys().size).toBe(0);
+
   manager.dispose();
 });
 
@@ -569,13 +756,28 @@ test.describe('inline images E2E', () => {
         return png?.visible === false && svg?.visible === true && svg.status === 'ready';
       });
 
-      // 1. Simulate WebSocket drop and automatic reconnect
+      // 1. Simulate WebSocket drop and automatic reconnect without evicting/refetching active assets
+      const imageRequestsDuringReconnect: string[] = [];
+      const onRequest = (req: { url: () => string }): void => {
+        if (req.url().includes('/api/images')) {
+          imageRequestsDuringReconnect.push(req.url());
+        }
+      };
+      page.on('request', onRequest);
+
       accepting = false;
       for (const s of [...sockets]) {
         s.destroy();
       }
       sockets.clear();
       await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+
+      // While disconnected, existing rendered placement and decoded asset must stay visible
+      const whileDisconnected = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'persist_svg')!,
+      );
+      expect(whileDisconnected.status).toBe('ready');
+      expect(whileDisconnected.visible).toBe(true);
 
       accepting = true;
       await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
@@ -587,6 +789,9 @@ test.describe('inline images E2E', () => {
         const svg = imgs.find((i) => i.imageId === 'persist_svg');
         return imgs.length === 2 && svg?.visible === true && svg.status === 'ready';
       });
+      page.off('request', onRequest);
+
+      expect(imageRequestsDuringReconnect).toEqual([]);
 
       // 2. Reload browser page -> creates fresh ImageManager -> UIEnter must resync placements
       await page.reload();

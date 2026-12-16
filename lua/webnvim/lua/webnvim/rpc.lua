@@ -15,6 +15,7 @@ M.image_actions = {
   place = "place",
   update = "update",
   clear = "clear",
+  sync = "sync",
 }
 
 --- Shared preview event kinds matching `crates/webnvim-protocol`.
