@@ -13,6 +13,8 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
+use webnvim_protocol::msgpack::MsgpackCursor;
+pub use webnvim_protocol::msgpack::{next_msgpack_frame_len, skip_msgpack_value};
 use webnvim_protocol::{
     DEFAULT_WS_HEARTBEAT_SECS, NOTIFY_IMAGE, NVIM_UI_ATTACH, NVIM_UI_DETACH, NVIM_UI_TRY_RESIZE,
     RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
@@ -28,7 +30,6 @@ const WS_WRITE_BATCH_MAX: usize = 64;
 const UNIX_READ_BUF_SIZE: usize = 64 * 1024;
 const DEFAULT_CLIENT_RPC_TIMEOUT_SECS: u64 = 2;
 const TIMED_OUT_MSGID_HISTORY_CAP: usize = 256;
-const MAX_MSGPACK_DEPTH: usize = 256;
 
 /// WebSocket Ping/Pong heartbeat configuration.
 #[derive(Debug, Clone, Copy)]
@@ -116,75 +117,15 @@ fn decode_rpc_array(frame: &[u8]) -> Option<Vec<Value>> {
     }
 }
 
-fn read_msgpack_array_len(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
-    let &marker = buf.get(pos)?;
-    let next = pos + 1;
-    match marker {
-        0x90..=0x9f => Some(((marker & 0x0f) as usize, next)),
-        0xdc => {
-            let (len, elem_pos) = read_be_u16(buf, next)?;
-            Some((len as usize, elem_pos))
-        }
-        0xdd => {
-            let (len, elem_pos) = read_be_u32(buf, next)?;
-            Some((len as usize, elem_pos))
-        }
-        _ => None,
-    }
-}
-
-fn read_msgpack_u64(buf: &[u8], pos: usize) -> Option<(u64, usize)> {
-    let &marker = buf.get(pos)?;
-    let next = pos + 1;
-    match marker {
-        0x00..=0x7f => Some((marker as u64, next)),
-        0xcc => Some((*buf.get(next)? as u64, next + 1)),
-        0xcd => {
-            let (v, after) = read_be_u16(buf, next)?;
-            Some((v as u64, after))
-        }
-        0xce => {
-            let (v, after) = read_be_u32(buf, next)?;
-            Some((v as u64, after))
-        }
-        0xcf => {
-            let end = next.checked_add(8)?;
-            let bytes: [u8; 8] = buf.get(next..end)?.try_into().ok()?;
-            Some((u64::from_be_bytes(bytes), end))
-        }
-        _ => None,
-    }
-}
-
-fn read_msgpack_str(buf: &[u8], pos: usize) -> Option<(&str, usize)> {
-    let &marker = buf.get(pos)?;
-    let next = pos + 1;
-    let (len, data_pos) = match marker {
-        0xa0..=0xbf => ((marker & 0x1f) as usize, next),
-        0xd9 => (*buf.get(next)? as usize, next + 1),
-        0xda => {
-            let (len, after) = read_be_u16(buf, next)?;
-            (len as usize, after)
-        }
-        0xdb => {
-            let (len, after) = read_be_u32(buf, next)?;
-            (len as usize, after)
-        }
-        _ => return None,
-    };
-    let end = skip_bytes(buf, data_pos, len)?;
-    let s = std::str::from_utf8(buf.get(data_pos..end)?).ok()?;
-    Some((s, end))
-}
-
 fn should_decode_rpc_frame(frame: &[u8], inspect_images: bool) -> bool {
-    let Some((arr_len, pos)) = read_msgpack_array_len(frame, 0) else {
+    let mut cursor = MsgpackCursor::new(frame);
+    let Ok(Some(arr_len)) = cursor.read_array_len() else {
         return false;
     };
     if arr_len < 3 {
         return false;
     }
-    let Some((msg_type, pos)) = read_msgpack_u64(frame, pos) else {
+    let Ok(Some(msg_type)) = cursor.read_u64() else {
         return false;
     };
     match msg_type {
@@ -193,7 +134,7 @@ fn should_decode_rpc_frame(frame: &[u8], inspect_images: bool) -> bool {
             if !inspect_images {
                 return false;
             }
-            matches!(read_msgpack_str(frame, pos), Some((method, _)) if method == NOTIFY_IMAGE)
+            matches!(cursor.read_str(), Ok(Some(method)) if method == NOTIFY_IMAGE)
         }
         _ => false,
     }
@@ -335,163 +276,6 @@ pub async fn call_rpc_request(
     })
     .await
     .with_context(|| format!("timed out waiting for {method} response"))?
-}
-
-fn skip_bytes(buf: &[u8], pos: usize, len: usize) -> Option<usize> {
-    pos.checked_add(len).filter(|&end| end <= buf.len())
-}
-
-fn read_be_u16(buf: &[u8], pos: usize) -> Option<(u16, usize)> {
-    let end = pos.checked_add(2)?;
-    let bytes: [u8; 2] = buf.get(pos..end)?.try_into().ok()?;
-    Some((u16::from_be_bytes(bytes), end))
-}
-
-fn read_be_u32(buf: &[u8], pos: usize) -> Option<(u32, usize)> {
-    let end = pos.checked_add(4)?;
-    let bytes: [u8; 4] = buf.get(pos..end)?.try_into().ok()?;
-    Some((u32::from_be_bytes(bytes), end))
-}
-
-fn skip_msgpack_sequence(
-    buf: &[u8],
-    mut pos: usize,
-    count: usize,
-    child_depth: usize,
-) -> Result<Option<usize>, String> {
-    for _ in 0..count {
-        match skip_msgpack_value_at(buf, pos, child_depth)? {
-            Some(next_pos) => pos = next_pos,
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(pos))
-}
-
-fn skip_msgpack_pairs(
-    buf: &[u8],
-    mut pos: usize,
-    count: usize,
-    child_depth: usize,
-) -> Result<Option<usize>, String> {
-    for _ in 0..count {
-        match skip_msgpack_value_at(buf, pos, child_depth)? {
-            Some(val_pos) => match skip_msgpack_value_at(buf, val_pos, child_depth)? {
-                Some(next_pos) => pos = next_pos,
-                None => return Ok(None),
-            },
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(pos))
-}
-
-fn skip_msgpack_value_at(
-    buf: &[u8],
-    pos: usize,
-    depth: usize,
-) -> Result<Option<usize>, String> {
-    if depth > MAX_MSGPACK_DEPTH {
-        return Err("msgpack frame exceeded maximum nesting depth".to_string());
-    }
-    let Some(&marker) = buf.get(pos) else {
-        return Ok(None);
-    };
-    let next = pos + 1;
-    match marker {
-        0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Ok(Some(next)),
-        0xc1 => Err("invalid msgpack marker 0xc1".to_string()),
-        0xcc | 0xd0 => Ok(skip_bytes(buf, next, 1)),
-        0xcd | 0xd1 | 0xd4 => Ok(skip_bytes(buf, next, 2)),
-        0xd5 => Ok(skip_bytes(buf, next, 3)),
-        0xca | 0xce | 0xd2 => Ok(skip_bytes(buf, next, 4)),
-        0xd6 => Ok(skip_bytes(buf, next, 5)),
-        0xcb | 0xcf | 0xd3 => Ok(skip_bytes(buf, next, 8)),
-        0xd7 => Ok(skip_bytes(buf, next, 9)),
-        0xd8 => Ok(skip_bytes(buf, next, 17)),
-        0xa0..=0xbf => Ok(skip_bytes(buf, next, (marker & 0x1f) as usize)),
-        0xd9 | 0xc4 => {
-            let Some(&len) = buf.get(next) else {
-                return Ok(None);
-            };
-            Ok(skip_bytes(buf, next + 1, len as usize))
-        }
-        0xda | 0xc5 => {
-            let Some((len, data_pos)) = read_be_u16(buf, next) else {
-                return Ok(None);
-            };
-            Ok(skip_bytes(buf, data_pos, len as usize))
-        }
-        0xdb | 0xc6 => {
-            let Some((len, data_pos)) = read_be_u32(buf, next) else {
-                return Ok(None);
-            };
-            Ok(skip_bytes(buf, data_pos, len as usize))
-        }
-        0xc7 => {
-            let Some(&len) = buf.get(next) else {
-                return Ok(None);
-            };
-            Ok((len as usize)
-                .checked_add(1)
-                .and_then(|total| skip_bytes(buf, next + 1, total)))
-        }
-        0xc8 => {
-            let Some((len, data_pos)) = read_be_u16(buf, next) else {
-                return Ok(None);
-            };
-            Ok((len as usize)
-                .checked_add(1)
-                .and_then(|total| skip_bytes(buf, data_pos, total)))
-        }
-        0xc9 => {
-            let Some((len, data_pos)) = read_be_u32(buf, next) else {
-                return Ok(None);
-            };
-            Ok((len as usize)
-                .checked_add(1)
-                .and_then(|total| skip_bytes(buf, data_pos, total)))
-        }
-        0x90..=0x9f => skip_msgpack_sequence(buf, next, (marker & 0x0f) as usize, depth + 1),
-        0xdc => {
-            let Some((count, elem_pos)) = read_be_u16(buf, next) else {
-                return Ok(None);
-            };
-            skip_msgpack_sequence(buf, elem_pos, count as usize, depth + 1)
-        }
-        0xdd => {
-            let Some((count, elem_pos)) = read_be_u32(buf, next) else {
-                return Ok(None);
-            };
-            skip_msgpack_sequence(buf, elem_pos, count as usize, depth + 1)
-        }
-        0x80..=0x8f => skip_msgpack_pairs(buf, next, (marker & 0x0f) as usize, depth + 1),
-        0xde => {
-            let Some((count, elem_pos)) = read_be_u16(buf, next) else {
-                return Ok(None);
-            };
-            skip_msgpack_pairs(buf, elem_pos, count as usize, depth + 1)
-        }
-        0xdf => {
-            let Some((count, elem_pos)) = read_be_u32(buf, next) else {
-                return Ok(None);
-            };
-            skip_msgpack_pairs(buf, elem_pos, count as usize, depth + 1)
-        }
-    }
-}
-
-/// Zero-allocation cursor scanner that returns the byte length of one complete Msgpack value
-/// at the start of `buf`, `Ok(None)` if truncated, or `Err` on `0xc1` or excessive nesting depth.
-pub fn skip_msgpack_value(buf: &[u8]) -> Result<Option<usize>, String> {
-    skip_msgpack_value_at(buf, 0, 0)
-}
-
-/// Attempts to extract one complete Msgpack value slice from `buf`.
-/// Returns `Ok(Some(len))` when a full value is buffered, `Ok(None)` if more bytes are needed,
-/// or `Err` on malformed Msgpack.
-pub fn next_msgpack_frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
-    skip_msgpack_value(buf)
 }
 
 /// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
