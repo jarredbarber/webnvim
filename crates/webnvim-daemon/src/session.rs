@@ -10,7 +10,9 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::debug;
-use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS, SessionInfo, SessionMode};
+use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS, SessionInfo, SessionMode, WEBNVIM_ENV_VAR};
+
+use crate::lua_runtime::LuaRuntime;
 
 #[derive(Debug, Clone)]
 pub struct NvimSessionConfig {
@@ -40,12 +42,24 @@ pub struct NvimSession {
     pub workdir: PathBuf,
     _socket_dir: TempDir,
     _isolated_state_dir: Option<TempDir>,
+    _lua_runtime: Arc<LuaRuntime>,
     child: Mutex<Child>,
 }
 
 impl NvimSession {
-    /// Spawns `nvim --headless --listen <unix_socket>` and waits until its RPC socket accepts connections.
+    /// Spawns `nvim --headless --listen <unix_socket>` with a fresh extracted Lua runtime
+    /// and waits until its RPC socket accepts connections.
     pub async fn spawn(id: impl Into<String>, config: &NvimSessionConfig) -> Result<Self> {
+        let lua_runtime = Arc::new(LuaRuntime::extract()?);
+        Self::spawn_with_runtime(id, config, lua_runtime).await
+    }
+
+    /// Spawns `nvim --headless --listen <unix_socket>` sharing a daemon-managed Lua runtime.
+    pub async fn spawn_with_runtime(
+        id: impl Into<String>,
+        config: &NvimSessionConfig,
+        lua_runtime: Arc<LuaRuntime>,
+    ) -> Result<Self> {
         let id = id.into();
         let socket_dir = TempDir::new().context("create temp dir for nvim socket")?;
         let socket_path = socket_dir.path().join("nvim.sock");
@@ -53,7 +67,10 @@ impl NvimSession {
         let mut cmd = Command::new(&config.nvim_bin);
         cmd.arg("--headless")
             .arg("--listen")
-            .arg(&socket_path);
+            .arg(&socket_path)
+            .arg("--cmd")
+            .arg(lua_runtime.rtp_cmd())
+            .env(WEBNVIM_ENV_VAR, "1");
 
         if config.clean_nvim {
             cmd.arg("--clean");
@@ -124,6 +141,7 @@ impl NvimSession {
             workdir,
             _socket_dir: socket_dir,
             _isolated_state_dir: isolated_state_dir,
+            _lua_runtime: lua_runtime,
             child: Mutex::new(child),
         })
     }
@@ -156,13 +174,17 @@ impl NvimSession {
 }
 
 pub struct SessionManager {
+    _lua_runtime: Arc<LuaRuntime>,
     default_session: Arc<NvimSession>,
 }
 
 impl SessionManager {
     pub async fn new_single(config: &NvimSessionConfig) -> Result<Self> {
-        let session = NvimSession::spawn("default", config).await?;
+        let lua_runtime = Arc::new(LuaRuntime::extract()?);
+        let session =
+            NvimSession::spawn_with_runtime("default", config, Arc::clone(&lua_runtime)).await?;
         Ok(Self {
+            _lua_runtime: lua_runtime,
             default_session: Arc::new(session),
         })
     }

@@ -1,3 +1,4 @@
+import { encode as encodeMsgpack, decode as decodeMsgpack } from '@msgpack/msgpack';
 import { test, expect } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -5,6 +6,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { encodeKeyboardEvent } from '../src/input/keyEncode';
+import { ClipboardBridge } from '../src/net/clipboard';
+import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -1120,6 +1123,302 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
     await saveBtn.click();
     await expect(statusBanner).toContainText('Settings saved.');
     expect(putCount).toBe(2);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes async reply to socket', async () => {
+  const sockets: Array<{
+    sent: Uint8Array[];
+    open: () => void;
+    drop: () => void;
+    emitMessage: (data: ArrayBuffer) => void;
+  }> = [];
+
+  class MockWs {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    binaryType = 'blob';
+    readyState = MockWs.CONNECTING;
+    readonly sent: Uint8Array[] = [];
+    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    constructor(_url: string) {
+      sockets.push(this);
+    }
+
+    addEventListener(type: string, cb: (ev: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(cb);
+      this.listeners.set(type, list);
+    }
+
+    emit(type: string, ev: unknown = {}): void {
+      for (const cb of this.listeners.get(type) ?? []) {
+        cb(ev);
+      }
+    }
+
+    open(): void {
+      this.readyState = MockWs.OPEN;
+      this.emit('open', {});
+    }
+
+    drop(): void {
+      this.readyState = MockWs.CLOSED;
+      this.emit('close', { code: 1006, reason: 'drop' });
+    }
+
+    emitMessage(data: ArrayBuffer): void {
+      this.emit('message', { data });
+    }
+
+    send(data: Uint8Array): void {
+      this.sent.push(data);
+    }
+
+    close(): void {
+      this.readyState = MockWs.CLOSED;
+    }
+  }
+
+  const origWs = globalThis.WebSocket;
+  (globalThis as { WebSocket: unknown }).WebSocket = MockWs;
+
+  try {
+    const notifications: Array<{ method: string; params: unknown[] }> = [];
+    const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
+    const redrawFrames: Uint8Array[] = [];
+    let deferredReply: ((error: unknown, result: unknown) => void) | null = null;
+
+    const rpc = new RpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      autoReconnect: true,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+      jitterRatio: 0,
+      onBinaryFrame: (bytes) => redrawFrames.push(bytes),
+      onNotification: (method, params) => notifications.push({ method, params }),
+      onRequest: (msgid, method, params, reply) => {
+        requests.push({ msgid, method, params });
+        if (msgid === 99) {
+          reply(null, [['from-mock'], 'v']);
+        } else {
+          deferredReply = reply;
+        }
+      },
+    });
+
+    rpc.connect();
+    sockets[0].open();
+
+    // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
+    const redrawRaw = encodeMsgpack([2, 'redraw', []]);
+    sockets[0].emitMessage(
+      redrawRaw.buffer.slice(redrawRaw.byteOffset, redrawRaw.byteOffset + redrawRaw.byteLength),
+    );
+    expect(redrawFrames).toHaveLength(1);
+    expect(notifications).toHaveLength(0);
+
+    // 2. custom notification goes to onNotification
+    const clipSetRaw = encodeMsgpack([
+      2,
+      NOTIFY_CLIPBOARD_SET,
+      [{ register: '+', lines: ['hi', ''], regtype: 'V' }],
+    ]);
+    sockets[0].emitMessage(
+      clipSetRaw.buffer.slice(clipSetRaw.byteOffset, clipSetRaw.byteOffset + clipSetRaw.byteLength),
+    );
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
+
+    // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
+    const clipGetRaw = encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]);
+    sockets[0].emitMessage(
+      clipGetRaw.buffer.slice(clipGetRaw.byteOffset, clipGetRaw.byteOffset + clipGetRaw.byteLength),
+    );
+    expect(requests).toEqual([
+      { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
+    ]);
+    expect(sockets[0].sent).toHaveLength(1);
+    const decodedResp = decodeMsgpack(sockets[0].sent[0]) as unknown[];
+    expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
+
+    // 4. Reconnect race: async request on socket 0 resolves after socket drops and socket 1 connects
+    const slowReqRaw = encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]);
+    sockets[0].emitMessage(
+      slowReqRaw.buffer.slice(slowReqRaw.byteOffset, slowReqRaw.byteOffset + slowReqRaw.byteLength),
+    );
+    expect(deferredReply).not.toBeNull();
+
+    sockets[0].drop();
+    await expect.poll(() => sockets.length, { timeout: 1000 }).toBe(2);
+    sockets[1].open();
+
+    // Resolving the old socket's reply must NOT send a stale response onto socket 1
+    deferredReply!(null, [['stale-clipboard'], 'v']);
+    expect(sockets[0].sent).toHaveLength(1);
+    expect(sockets[1].sent).toHaveLength(0);
+
+    rpc.close();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
+  }
+});
+
+test('ClipboardBridge handles sync gating, linewise/charwise formatting, missing API, and permission denial', async () => {
+  let syncEnabled = true;
+  let storedText = 'first\r\nsecond\r\n';
+  let writeCalls = 0;
+  let readCalls = 0;
+  let shouldThrow = false;
+
+  const bridge = new ClipboardBridge({
+    isClipboardSyncEnabled: () => syncEnabled,
+    getClipboard: () => ({
+      writeText: async (text: string) => {
+        writeCalls += 1;
+        if (shouldThrow) throw new Error('NotAllowedError');
+        storedText = text;
+      },
+      readText: async () => {
+        readCalls += 1;
+        if (shouldThrow) throw new Error('NotAllowedError');
+        return storedText;
+      },
+    }),
+  });
+
+  // 1. Enabled: linewise read preserves V regtype and normalizes CRLF
+  expect(await bridge.handleRequest(REQUEST_CLIPBOARD_GET)).toEqual([
+    ['first', 'second', ''],
+    'V',
+  ]);
+  expect(readCalls).toBe(1);
+
+  // 2. Enabled: charwise write joins lines
+  expect(
+    await bridge.handleNotification(NOTIFY_CLIPBOARD_SET, [
+      { register: '*', lines: ['alpha', 'beta'], regtype: 'v' },
+    ]),
+  ).toBe(true);
+  expect(storedText).toBe('alpha\nbeta');
+  expect(writeCalls).toBe(1);
+  expect(await bridge.handleRequest(REQUEST_CLIPBOARD_GET)).toEqual([['alpha', 'beta'], 'v']);
+
+  // 3. Disabled: never calls readText or writeText
+  syncEnabled = false;
+  await bridge.handleNotification(NOTIFY_CLIPBOARD_SET, [
+    { register: '+', lines: ['blocked'], regtype: 'v' },
+  ]);
+  expect(await bridge.handleRequest(REQUEST_CLIPBOARD_GET)).toEqual([[], 'v']);
+  expect(writeCalls).toBe(1);
+  expect(readCalls).toBe(2);
+
+  // 4. Permission error falls back gracefully without throwing
+  syncEnabled = true;
+  shouldThrow = true;
+  await bridge.handleNotification(NOTIFY_CLIPBOARD_SET, [
+    { register: '+', lines: ['err'], regtype: 'v' },
+  ]);
+  expect(await bridge.handleRequest(REQUEST_CLIPBOARD_GET)).toEqual([[], 'v']);
+
+  // 5. Missing navigator.clipboard falls back gracefully
+  const noApiBridge = new ClipboardBridge({
+    isClipboardSyncEnabled: () => true,
+    getClipboard: () => undefined,
+  });
+  await noApiBridge.handleNotification(NOTIFY_CLIPBOARD_SET, [
+    { register: '+', lines: ['x'], regtype: 'v' },
+  ]);
+  expect(await noApiBridge.handleRequest(REQUEST_CLIPBOARD_GET)).toEqual([[], 'v']);
+  expect(await noApiBridge.handleRequest('unrelated_method')).toBeNull();
+});
+
+test('bidirectional OS clipboard sync for + and * registers gated by /settings clipboardSync', async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const daemon = await startDaemon();
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    const hasTextInGrid = async (needle: string): Promise<boolean> => {
+      return page.evaluate((text) => {
+        const w = window.__webnvim;
+        if (!w) return false;
+        for (let r = 0; r < w.rows(); r += 1) {
+          if (w.getRowText(r).includes(text)) return true;
+        }
+        return false;
+      }, needle);
+    };
+
+    // 1. Enabled by default: yank to + writes browser OS clipboard
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('"+yy', { delay: 15 });
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: 5000 })
+      .toBe('hello world\n');
+
+    // 2. Enabled: paste from + reads browser OS clipboard
+    await page.evaluate(() => navigator.clipboard.writeText('from browser plus\n'));
+    await page.keyboard.type('"+p', { delay: 15 });
+    await expect.poll(() => hasTextInGrid('from browser plus'), { timeout: 5000 }).toBe(true);
+
+    // 3. Enabled: yank to * writes browser OS clipboard, paste from * reads it
+    await page.keyboard.type('gg0"*yiw', { delay: 15 });
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: 5000 })
+      .toBe('hello');
+
+    await page.evaluate(() => navigator.clipboard.writeText('star_from_os'));
+    await page.keyboard.type('G"*p', { delay: 15 });
+    await expect.poll(() => hasTextInGrid('star_from_os'), { timeout: 5000 }).toBe(true);
+
+    // 4. Disable clipboardSync in /settings
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+
+    const clipboardToggle = page.locator('#setting-clipboard-sync');
+    await expect(clipboardToggle).toBeChecked();
+    await clipboardToggle.uncheck();
+    await page.locator('#save-settings-btn').click();
+    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
+
+    await page.locator('#nav-editor-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    // 5. Disabled: Neovim yanks cannot overwrite browser clipboard, and pastes cannot read it
+    await page.evaluate(() => navigator.clipboard.writeText('PROTECTED_CLIPBOARD_DATA'));
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('gg"+yy"*yy', { delay: 15 });
+    await page.keyboard.type('"+p"*p', { delay: 15 });
+
+    // Confirm editor stayed responsive and processed subsequent edits
+    await page.keyboard.type('oafter_disabled', { delay: 15 });
+    await page.keyboard.press('Escape');
+    await expect.poll(() => hasTextInGrid('after_disabled'), { timeout: 5000 }).toBe(true);
+
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      'PROTECTED_CLIPBOARD_DATA',
+    );
+    expect(await hasTextInGrid('PROTECTED_CLIPBOARD_DATA')).toBe(false);
   } finally {
     await daemon.stop();
   }

@@ -1,6 +1,6 @@
 import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
 import { KeyboardController } from '../input';
-import { RpcClient, defaultWsUrl } from '../net';
+import { ClipboardBridge, RpcClient, defaultWsUrl } from '../net';
 import { WebGL2Renderer } from '../renderer';
 import { AppRouter, type ViewHandle } from './router';
 import { mountSettingsView } from './SettingsView';
@@ -53,7 +53,12 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   shell.append(canvas, settingsLink);
   root.replaceChildren(shell);
 
-  let activeFontSize = getDeviceSettings().fontSize;
+  let activeSettings = getDeviceSettings();
+  let activeFontSize = activeSettings.fontSize;
+
+  const clipboardBridge = new ClipboardBridge({
+    isClipboardSyncEnabled: () => activeSettings.clipboardSync,
+  });
 
   const wasmExports = await initWasm();
   if (disposed || !root.isConnected) {
@@ -132,6 +137,24 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
         scheduleRender();
       }
     },
+    onNotification: (method, params) => {
+      if (disposed) return;
+      void clipboardBridge.handleNotification(method, params);
+    },
+    onRequest: (_msgid, method, _params, reply) => {
+      if (disposed) {
+        reply('editor disposed', null);
+        return;
+      }
+      void clipboardBridge.handleRequest(method).then((result) => {
+        if (disposed) return;
+        if (result !== null) {
+          reply(null, result);
+        } else {
+          reply(`unhandled rpc request: ${method}`, null);
+        }
+      });
+    },
     onClose: () => {
       attachGeneration += 1;
       connected = false;
@@ -159,6 +182,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   resizeObserver.observe(shell);
 
   const unsubscribeDevice = subscribeDeviceSettings((next) => {
+    activeSettings = next;
     if (next.fontSize !== activeFontSize) {
       activeFontSize = next.fontSize;
       applyCanvasMetrics(true);

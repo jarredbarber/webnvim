@@ -1,7 +1,24 @@
 import { decode, encode } from '@msgpack/msgpack';
+import {
+  REDRAW_METHOD,
+  RPC_NOTIFICATION,
+  RPC_REQUEST,
+  RPC_RESPONSE,
+} from './protocol';
 
-const RPC_REQUEST = 0;
-const RPC_RESPONSE = 1;
+const REDRAW_PREFIX = [0x93, RPC_NOTIFICATION, 0xa6, 0x72, 0x65, 0x64, 0x72, 0x61, 0x77];
+
+function isRedrawNotificationFrame(bytes: Uint8Array): boolean {
+  if (bytes.length < REDRAW_PREFIX.length) {
+    return false;
+  }
+  for (let i = 0; i < REDRAW_PREFIX.length; i += 1) {
+    if (bytes[i] !== REDRAW_PREFIX[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const DEFAULT_INITIAL_BACKOFF_MS = 250;
 const DEFAULT_MAX_BACKOFF_MS = 15_000;
@@ -13,9 +30,13 @@ interface PendingRequest {
   reject: (reason: unknown) => void;
 }
 
+export type RpcReplyFn = (error: unknown, result: unknown) => void;
+
 export interface RpcClientOptions {
   url: string;
   onBinaryFrame: (bytes: Uint8Array) => void;
+  onNotification?: (method: string, params: unknown[]) => void;
+  onRequest?: (msgid: number, method: string, params: unknown[], reply: RpcReplyFn) => void;
   onOpen?: () => void;
   onClose?: (event: CloseEvent) => void;
   onError?: (event: Event) => void;
@@ -28,6 +49,7 @@ export interface RpcClientOptions {
 
 export class RpcClient {
   private ws: WebSocket | null = null;
+  private connectionId = 0;
   private connectStartedAt = 0;
   private nextMsgId = 1;
   private pending = new Map<number, PendingRequest>();
@@ -126,8 +148,25 @@ export class RpcClient {
     });
   }
 
+  sendResponse(
+    msgid: number,
+    error: unknown,
+    result: unknown,
+    expectedConnectionId?: number,
+  ): void {
+    if (expectedConnectionId !== undefined && expectedConnectionId !== this.connectionId) {
+      return;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const payload = encode([RPC_RESPONSE, msgid, error ?? null, result ?? null]);
+    this.ws.send(payload);
+  }
+
   close(): void {
     this.intentionalClose = true;
+    this.connectionId += 1;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
     this.unbindLifecycleListeners();
@@ -158,6 +197,7 @@ export class RpcClient {
     const ws = new WebSocket(this.options.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    const socketConnectionId = ++this.connectionId;
     this.connectStartedAt = Date.now();
 
     ws.addEventListener('open', () => {
@@ -173,22 +213,56 @@ export class RpcClient {
         return;
       }
       const bytes = new Uint8Array(event.data);
-      // Fast check: RPC response is a 4-element Msgpack array [1, msgid, err, res] -> 0x94 0x01 ...
-      if (bytes.length >= 4 && bytes[0] === 0x94 && bytes[1] === RPC_RESPONSE) {
+      if (isRedrawNotificationFrame(bytes)) {
+        this.options.onBinaryFrame(bytes);
+        return;
+      }
+
+      if (
+        bytes.length >= 3 &&
+        ((bytes[0] === 0x94 && (bytes[1] === RPC_RESPONSE || bytes[1] === RPC_REQUEST)) ||
+          (bytes[0] === 0x93 && bytes[1] === RPC_NOTIFICATION))
+      ) {
         try {
           const decoded = decode(bytes);
-          if (Array.isArray(decoded) && decoded.length >= 4 && decoded[0] === RPC_RESPONSE) {
-            const msgid = Number(decoded[1]);
-            const pending = this.pending.get(msgid);
-            if (pending) {
-              this.pending.delete(msgid);
-              if (decoded[2] != null) {
-                pending.reject(decoded[2]);
-              } else {
-                pending.resolve(decoded[3]);
+          if (Array.isArray(decoded) && decoded.length >= 3) {
+            if (decoded[0] === RPC_RESPONSE && decoded.length >= 4) {
+              const msgid = Number(decoded[1]);
+              const pending = this.pending.get(msgid);
+              if (pending) {
+                this.pending.delete(msgid);
+                if (decoded[2] != null) {
+                  pending.reject(decoded[2]);
+                } else {
+                  pending.resolve(decoded[3]);
+                }
               }
+              return;
             }
-            return;
+            if (decoded[0] === RPC_NOTIFICATION && typeof decoded[1] === 'string') {
+              if (decoded[1] === REDRAW_METHOD) {
+                this.options.onBinaryFrame(bytes);
+                return;
+              }
+              const params = Array.isArray(decoded[2]) ? decoded[2] : [];
+              this.options.onNotification?.(decoded[1], params);
+              return;
+            }
+            if (decoded[0] === RPC_REQUEST && decoded.length >= 4) {
+              const msgid = Number(decoded[1]);
+              const method = String(decoded[2]);
+              const params = Array.isArray(decoded[3]) ? decoded[3] : [];
+              const reply: RpcReplyFn = (error, result) => {
+                if (this.ws !== ws) return;
+                this.sendResponse(msgid, error, result, socketConnectionId);
+              };
+              if (this.options.onRequest) {
+                this.options.onRequest(msgid, method, params, reply);
+              } else {
+                reply(`unhandled rpc request: ${method}`, null);
+              }
+              return;
+            }
           }
         } catch {
           // Fall through to frame handler

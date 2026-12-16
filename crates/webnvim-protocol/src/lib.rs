@@ -48,12 +48,32 @@ pub const NVIM_EVAL: &str = "nvim_eval";
 pub const NVIM_GET_MODE: &str = "nvim_get_mode";
 pub const REDRAW_METHOD: &str = "redraw";
 
+/// Environment variable exposed to every spawned Neovim process (`WEBNVIM=1`).
+pub const WEBNVIM_ENV_VAR: &str = "WEBNVIM";
+
 /// Custom webnvim RPC notification identifiers (shared contract with Lua companion).
 pub const NOTIFY_CLIPBOARD_SET: &str = "webnvim_clipboard_set";
 pub const NOTIFY_IMAGE: &str = "webnvim_image";
 pub const NOTIFY_PREVIEW: &str = "webnvim_preview";
 pub const NOTIFY_MODE: &str = "webnvim_mode";
 pub const NOTIFY_SPLIT_ZOOM: &str = "webnvim_split_zoom";
+
+/// Custom webnvim RPC request identifiers (shared contract with Lua companion).
+pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
+
+/// Renders the TypeScript constants module consumed by `web/src/net/` from this crate's
+/// single source of truth.
+pub fn render_ts_protocol_constants() -> String {
+    format!(
+        "// Generated from crates/webnvim-protocol/src/lib.rs; verified by `cargo test -p webnvim-protocol`.\n\
+         export const RPC_REQUEST = {RPC_REQUEST};\n\
+         export const RPC_RESPONSE = {RPC_RESPONSE};\n\
+         export const RPC_NOTIFICATION = {RPC_NOTIFICATION};\n\
+         export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
+         export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
+         export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"
+    )
+}
 
 /// Default idle timeout in seconds for ephemeral Neovim sessions (30 minutes).
 pub const DEFAULT_EPHEMERAL_TTL_SECS: u64 = 1800;
@@ -278,5 +298,39 @@ mod tests {
         let json = serde_json::to_string(&info).expect("serialize session info");
         let parsed: SessionInfo = serde_json::from_str(&json).expect("deserialize session info");
         assert_eq!(info, parsed);
+    }
+
+    #[test]
+    fn ts_protocol_constants_match_rust_source_of_truth() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ts_path = root.join("web/src/net/protocol.generated.ts");
+        let actual = std::fs::read_to_string(&ts_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", ts_path.display()));
+        assert_eq!(actual, render_ts_protocol_constants());
+    }
+
+    #[test]
+    fn lua_rpc_methods_match_rust_source_of_truth() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lua_path = root.join("lua/webnvim/lua/webnvim/rpc.lua");
+        let lua_src = std::fs::read_to_string(&lua_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", lua_path.display()));
+
+        let expected_entries = [
+            ("clipboard_set", NOTIFY_CLIPBOARD_SET),
+            ("clipboard_get", REQUEST_CLIPBOARD_GET),
+            ("image", NOTIFY_IMAGE),
+            ("preview", NOTIFY_PREVIEW),
+            ("mode", NOTIFY_MODE),
+            ("split_zoom", NOTIFY_SPLIT_ZOOM),
+        ];
+        for (key, value) in expected_entries {
+            let needle = format!("{key} = \"{value}\"");
+            assert!(
+                lua_src.contains(&needle),
+                "expected `{needle}` in {}",
+                lua_path.display()
+            );
+        }
     }
 }
