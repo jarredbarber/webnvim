@@ -1,3 +1,4 @@
+use webnvim_protocol::msgpack::{MsgpackCursor, MsgpackError};
 use webnvim_protocol::{REDRAW_METHOD, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE};
 
 use crate::grid::{
@@ -13,485 +14,68 @@ pub enum FrameKind {
     Notification { method: String },
 }
 
-const MAX_SKIP_DEPTH: usize = 64;
-
-struct MsgpackCursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
+enum DecodeErr {
+    Wire(MsgpackError),
+    Msg(String),
 }
 
-impl<'a> MsgpackCursor<'a> {
-    #[inline]
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+impl From<MsgpackError> for DecodeErr {
+    fn from(err: MsgpackError) -> Self {
+        Self::Wire(err)
     }
+}
 
-    #[inline]
-    fn peek_byte(&self) -> Result<u8, String> {
-        self.buf
-            .get(self.pos)
-            .copied()
-            .ok_or_else(|| "failed to decode msgpack frame: unexpected EOF".to_string())
+impl From<String> for DecodeErr {
+    fn from(msg: String) -> Self {
+        Self::Msg(msg)
     }
+}
 
-    #[inline]
-    fn read_byte(&mut self) -> Result<u8, String> {
-        let b = self.peek_byte()?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    #[inline]
-    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&e| e <= self.buf.len())
-            .ok_or_else(|| "failed to decode msgpack frame: unexpected EOF".to_string())?;
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    #[inline]
-    fn read_u8(&mut self) -> Result<u8, String> {
-        self.read_byte()
-    }
-
-    #[inline]
-    fn read_u16(&mut self) -> Result<u16, String> {
-        let s = self.read_slice(2)?;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
-    }
-
-    #[inline]
-    fn read_u32(&mut self) -> Result<u32, String> {
-        let s = self.read_slice(4)?;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
-    #[inline]
-    fn read_u64_raw(&mut self) -> Result<u64, String> {
-        let s = self.read_slice(8)?;
-        Ok(u64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
-    #[inline]
-    fn read_array_len(&mut self) -> Result<Option<usize>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0x90..=0x9f => {
-                self.pos += 1;
-                Ok(Some((marker & 0x0f) as usize))
-            }
-            0xdc => {
-                self.pos += 1;
-                Ok(Some(self.read_u16()? as usize))
-            }
-            0xdd => {
-                self.pos += 1;
-                Ok(Some(self.read_u32()? as usize))
-            }
-            _ => {
-                self.skip_value(0)?;
-                Ok(None)
-            }
+impl DecodeErr {
+    fn into_string(self) -> String {
+        match self {
+            Self::Wire(err) => err.to_string(),
+            Self::Msg(msg) => msg,
         }
     }
+}
 
-    #[inline]
-    fn read_map_len(&mut self) -> Result<Option<usize>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0x80..=0x8f => {
-                self.pos += 1;
-                Ok(Some((marker & 0x0f) as usize))
-            }
-            0xde => {
-                self.pos += 1;
-                Ok(Some(self.read_u16()? as usize))
-            }
-            0xdf => {
-                self.pos += 1;
-                Ok(Some(self.read_u32()? as usize))
-            }
-            _ => {
-                self.skip_value(0)?;
-                Ok(None)
-            }
+#[inline]
+fn read_rgb(c: &mut MsgpackCursor<'_>) -> Result<Option<u32>, MsgpackError> {
+    Ok(c.read_i64()?
+        .filter(|&n| n >= 0)
+        .map(|n| (n as u32) & 0x00FF_FFFF))
+}
+
+fn read_handle(c: &mut MsgpackCursor<'_>) -> Result<u64, MsgpackError> {
+    if let Some((_ext_type, data)) = c.try_read_ext()? {
+        let mut inner = MsgpackCursor::new(data);
+        if let Ok(Some(id)) = inner.read_u64() {
+            return Ok(id);
         }
-    }
-
-    #[inline]
-    fn read_str(&mut self) -> Result<Option<&'a str>, String> {
-        let marker = self.peek_byte()?;
-        let len = match marker {
-            0xa0..=0xbf => {
-                self.pos += 1;
-                (marker & 0x1f) as usize
-            }
-            0xd9 => {
-                self.pos += 1;
-                self.read_u8()? as usize
-            }
-            0xda => {
-                self.pos += 1;
-                self.read_u16()? as usize
-            }
-            0xdb => {
-                self.pos += 1;
-                self.read_u32()? as usize
-            }
-            _ => {
-                self.skip_value(0)?;
-                return Ok(None);
-            }
-        };
-        let bytes = self.read_slice(len)?;
-        let s = std::str::from_utf8(bytes)
-            .map_err(|e| format!("failed to decode msgpack utf8 string: {e}"))?;
-        Ok(Some(s))
-    }
-
-    #[inline]
-    fn read_i64(&mut self) -> Result<Option<i64>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0x00..=0x7f => {
-                self.pos += 1;
-                Ok(Some(marker as i64))
-            }
-            0xe0..=0xff => {
-                self.pos += 1;
-                Ok(Some((marker as i8) as i64))
-            }
-            0xcc => {
-                self.pos += 1;
-                Ok(Some(self.read_u8()? as i64))
-            }
-            0xcd => {
-                self.pos += 1;
-                Ok(Some(self.read_u16()? as i64))
-            }
-            0xce => {
-                self.pos += 1;
-                Ok(Some(self.read_u32()? as i64))
-            }
-            0xcf => {
-                self.pos += 1;
-                Ok(i64::try_from(self.read_u64_raw()?).ok())
-            }
-            0xd0 => {
-                self.pos += 1;
-                Ok(Some((self.read_u8()? as i8) as i64))
-            }
-            0xd1 => {
-                self.pos += 1;
-                Ok(Some((self.read_u16()? as i16) as i64))
-            }
-            0xd2 => {
-                self.pos += 1;
-                Ok(Some((self.read_u32()? as i32) as i64))
-            }
-            0xd3 => {
-                self.pos += 1;
-                Ok(Some(self.read_u64_raw()? as i64))
-            }
-            _ => {
-                self.skip_value(0)?;
-                Ok(None)
-            }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in data {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
+        return Ok(hash);
     }
-
-    #[inline]
-    fn read_u64(&mut self) -> Result<Option<u64>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0x00..=0x7f => {
-                self.pos += 1;
-                Ok(Some(marker as u64))
-            }
-            0xcc => {
-                self.pos += 1;
-                Ok(Some(self.read_u8()? as u64))
-            }
-            0xcd => {
-                self.pos += 1;
-                Ok(Some(self.read_u16()? as u64))
-            }
-            0xce => {
-                self.pos += 1;
-                Ok(Some(self.read_u32()? as u64))
-            }
-            0xcf => {
-                self.pos += 1;
-                Ok(Some(self.read_u64_raw()?))
-            }
-            0xe0..=0xff => {
-                self.pos += 1;
-                Ok(None)
-            }
-            0xd0 => {
-                self.pos += 1;
-                let v = self.read_u8()? as i8;
-                Ok((v >= 0).then_some(v as u64))
-            }
-            0xd1 => {
-                self.pos += 1;
-                let v = self.read_u16()? as i16;
-                Ok((v >= 0).then_some(v as u64))
-            }
-            0xd2 => {
-                self.pos += 1;
-                let v = self.read_u32()? as i32;
-                Ok((v >= 0).then_some(v as u64))
-            }
-            0xd3 => {
-                self.pos += 1;
-                let v = self.read_u64_raw()? as i64;
-                Ok((v >= 0).then_some(v as u64))
-            }
-            _ => {
-                self.skip_value(0)?;
-                Ok(None)
-            }
-        }
-    }
-
-    #[inline]
-    fn read_f64(&mut self) -> Result<Option<f64>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0xca => {
-                self.pos += 1;
-                let bits = self.read_u32()?;
-                Ok(Some(f32::from_bits(bits) as f64))
-            }
-            0xcb => {
-                self.pos += 1;
-                let bits = self.read_u64_raw()?;
-                Ok(Some(f64::from_bits(bits)))
-            }
-            _ => Ok(self.read_i64()?.map(|n| n as f64)),
-        }
-    }
-
-    #[inline]
-    fn read_bool(&mut self) -> Result<Option<bool>, String> {
-        let marker = self.peek_byte()?;
-        match marker {
-            0xc2 => {
-                self.pos += 1;
-                Ok(Some(false))
-            }
-            0xc3 => {
-                self.pos += 1;
-                Ok(Some(true))
-            }
-            _ => {
-                self.skip_value(0)?;
-                Ok(None)
-            }
-        }
-    }
-
-    #[inline]
-    fn read_rgb(&mut self) -> Result<Option<u32>, String> {
-        Ok(self
-            .read_i64()?
-            .filter(|&n| n >= 0)
-            .map(|n| (n as u32) & 0x00FF_FFFF))
-    }
-
-    fn read_handle(&mut self) -> Result<u64, String> {
-        let marker = self.peek_byte()?;
-        let ext_len = match marker {
-            0xd4 => Some(1_usize),
-            0xd5 => Some(2),
-            0xd6 => Some(4),
-            0xd7 => Some(8),
-            0xd8 => Some(16),
-            0xc7 => {
-                self.pos += 1;
-                Some(self.read_u8()? as usize)
-            }
-            0xc8 => {
-                self.pos += 1;
-                Some(self.read_u16()? as usize)
-            }
-            0xc9 => {
-                self.pos += 1;
-                Some(self.read_u32()? as usize)
-            }
-            _ => None,
-        };
-        if let Some(len) = ext_len {
-            if matches!(marker, 0xd4..=0xd8) {
-                self.pos += 1;
-            }
-            let _ext_type = self.read_u8()?;
-            let data = self.read_slice(len)?;
-            let mut inner = MsgpackCursor::new(data);
-            if let Ok(Some(id)) = inner.read_u64() {
-                return Ok(id);
-            }
-            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-            for &b in data {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-            return Ok(hash);
-        }
-        Ok(self.read_u64()?.unwrap_or(0))
-    }
-
-    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
-        if depth > MAX_SKIP_DEPTH {
-            return Err("failed to decode msgpack frame: nesting too deep".to_string());
-        }
-        let marker = self.read_byte()?;
-        match marker {
-            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Ok(()),
-            0xc1 => Err("failed to decode msgpack frame: invalid marker 0xc1".to_string()),
-            0xa0..=0xbf => {
-                let len = (marker & 0x1f) as usize;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xcc | 0xd0 => {
-                self.read_slice(1)?;
-                Ok(())
-            }
-            0xcd | 0xd1 | 0xd4 => {
-                self.read_slice(2)?;
-                Ok(())
-            }
-            0xd5 => {
-                self.read_slice(3)?;
-                Ok(())
-            }
-            0xce | 0xd2 | 0xca => {
-                self.read_slice(4)?;
-                Ok(())
-            }
-            0xd6 => {
-                self.read_slice(5)?;
-                Ok(())
-            }
-            0xcf | 0xd3 | 0xcb => {
-                self.read_slice(8)?;
-                Ok(())
-            }
-            0xd7 => {
-                self.read_slice(9)?;
-                Ok(())
-            }
-            0xd8 => {
-                self.read_slice(17)?;
-                Ok(())
-            }
-            0xc4 | 0xd9 => {
-                let len = self.read_u8()? as usize;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xc5 | 0xda => {
-                let len = self.read_u16()? as usize;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xc6 | 0xdb => {
-                let len = self.read_u32()? as usize;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xc7 => {
-                let len = self.read_u8()? as usize;
-                self.read_u8()?;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xc8 => {
-                let len = self.read_u16()? as usize;
-                self.read_u8()?;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0xc9 => {
-                let len = self.read_u32()? as usize;
-                self.read_u8()?;
-                self.read_slice(len)?;
-                Ok(())
-            }
-            0x90..=0x9f => {
-                let len = (marker & 0x0f) as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-            0xdc => {
-                let len = self.read_u16()? as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-            0xdd => {
-                let len = self.read_u32()? as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-            0x80..=0x8f => {
-                let len = (marker & 0x0f) as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-            0xde => {
-                let len = self.read_u16()? as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-            0xdf => {
-                let len = self.read_u32()? as usize;
-                for _ in 0..len {
-                    self.skip_value(depth + 1)?;
-                    self.skip_value(depth + 1)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    #[inline]
-    fn skip_remaining(&mut self, count: usize) -> Result<(), String> {
-        for _ in 0..count {
-            self.skip_value(0)?;
-        }
-        Ok(())
-    }
+    Ok(c.read_u64()?.unwrap_or(0))
 }
 
 /// Decodes a single Msgpack-RPC binary frame and updates `EditorState` for `redraw` notifications
 /// using zero-copy slice streaming without allocating an intermediate `Value` tree.
 pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKind, String> {
+    decode_rpc_frame_inner(bytes, state).map_err(DecodeErr::into_string)
+}
+
+fn decode_rpc_frame_inner(bytes: &[u8], state: &mut EditorState) -> Result<FrameKind, DecodeErr> {
     let mut c = MsgpackCursor::new(bytes);
     let arr_len = c
         .read_array_len()?
         .ok_or_else(|| "msgpack-rpc frame is not an array".to_string())?;
     if arr_len == 0 {
-        return Err("msgpack-rpc frame array is empty".to_string());
+        return Err("msgpack-rpc frame array is empty".to_string().into());
     }
 
     let msg_type = c
@@ -501,7 +85,7 @@ pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKi
     match msg_type {
         RPC_REQUEST => {
             if arr_len < 4 {
-                return Err("rpc request missing fields".to_string());
+                return Err("rpc request missing fields".to_string().into());
             }
             let msgid = c.read_u64()?.unwrap_or(0);
             let method = c.read_str()?.unwrap_or_default().to_string();
@@ -509,14 +93,14 @@ pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKi
         }
         RPC_RESPONSE => {
             if arr_len < 4 {
-                return Err("rpc response missing fields".to_string());
+                return Err("rpc response missing fields".to_string().into());
             }
             let msgid = c.read_u64()?.unwrap_or(0);
             Ok(FrameKind::Response { msgid })
         }
         RPC_NOTIFICATION => {
             if arr_len < 3 {
-                return Err("rpc notification missing fields".to_string());
+                return Err("rpc notification missing fields".to_string().into());
             }
             let method = c.read_str()?.unwrap_or_default();
             if method != REDRAW_METHOD {
@@ -541,13 +125,13 @@ pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKi
                     continue;
                 }
                 let Some(event_name) = c.read_str()? else {
-                    c.skip_remaining(group_len - 1)?;
+                    c.skip_values(group_len - 1)?;
                     continue;
                 };
                 if event_name == "flush" {
                     state.flush_count += 1;
                     flushed = true;
-                    c.skip_remaining(group_len - 1)?;
+                    c.skip_values(group_len - 1)?;
                     continue;
                 }
                 for _ in 1..group_len {
@@ -559,7 +143,7 @@ pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKi
             }
             Ok(FrameKind::Redraw { flushed })
         }
-        other => Err(format!("unknown msgpack-rpc type {other}")),
+        other => Err(format!("unknown msgpack-rpc type {other}").into()),
     }
 }
 
@@ -568,7 +152,7 @@ fn apply_redraw_event(
     args_len: usize,
     c: &mut MsgpackCursor<'_>,
     state: &mut EditorState,
-) -> Result<(), String> {
+) -> Result<(), MsgpackError> {
     let mut consumed = 0;
     match name {
         "grid_resize" if args_len >= 3 => {
@@ -593,7 +177,7 @@ fn apply_redraw_event(
                 .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
             consumed = 4;
             let Some(cells_len) = c.read_array_len()? else {
-                return c.skip_remaining(args_len - consumed);
+                return c.skip_values(args_len - consumed);
             };
             state.ensure_grid(grid_id);
             if let Some(entry) = state.grids.get_mut(&grid_id) {
@@ -623,7 +207,7 @@ fn apply_redraw_event(
                 } else {
                     1
                 };
-                c.skip_remaining(cell_len - cell_consumed)?;
+                c.skip_values(cell_len - cell_consumed)?;
 
                 let count = repeat.min(grid.cols.saturating_sub(col));
                 if count == 1 {
@@ -681,7 +265,7 @@ fn apply_redraw_event(
         }
         "win_pos" if args_len >= 6 => {
             let grid_id = c.read_u64()?.unwrap_or(0);
-            let win = c.read_handle()?;
+            let win = read_handle(c)?;
             let start_row = c.read_u64()?.unwrap_or(0) as usize;
             let start_col = c.read_u64()?.unwrap_or(0) as usize;
             let width = c.read_u64()?.unwrap_or(0) as usize;
@@ -707,7 +291,7 @@ fn apply_redraw_event(
         }
         "win_float_pos" if args_len >= 8 => {
             let grid_id = c.read_u64()?.unwrap_or(0);
-            let win = c.read_handle()?;
+            let win = read_handle(c)?;
             let anchor = FloatAnchor::parse(c.read_str()?.unwrap_or("NW"));
             let anchor_grid = c.read_u64()?.unwrap_or(1);
             let anchor_row = c.read_f64()?.unwrap_or(0.0);
@@ -760,7 +344,7 @@ fn apply_redraw_event(
         }
         "win_external_pos" if args_len >= 2 => {
             let grid_id = c.read_u64()?.unwrap_or(0);
-            let win = c.read_handle()?;
+            let win = read_handle(c)?;
             consumed = 2;
             if grid_id > 1 {
                 state.pending_placements.remove(&grid_id);
@@ -796,7 +380,7 @@ fn apply_redraw_event(
         }
         "win_viewport" if args_len >= 6 => {
             let grid_id = c.read_u64()?.unwrap_or(0);
-            let win = c.read_handle()?;
+            let win = read_handle(c)?;
             let topline = c.read_u64()?.unwrap_or(0);
             let botline = c.read_u64()?.unwrap_or(0);
             let curline = c.read_u64()?.unwrap_or(0);
@@ -837,7 +421,7 @@ fn apply_redraw_event(
         }
         "win_viewport_margins" if args_len >= 6 => {
             let grid_id = c.read_u64()?.unwrap_or(0);
-            let win = c.read_handle()?;
+            let win = read_handle(c)?;
             let top = c.read_u64()?.unwrap_or(0) as u16;
             let bottom = c.read_u64()?.unwrap_or(0) as u16;
             let left = c.read_u64()?.unwrap_or(0) as u16;
@@ -888,13 +472,13 @@ fn apply_redraw_event(
             }
         }
         "default_colors_set" if args_len >= 3 => {
-            if let Some(fg) = c.read_rgb()? {
+            if let Some(fg) = read_rgb(c)? {
                 state.default_colors.fg = fg;
             }
-            if let Some(bg) = c.read_rgb()? {
+            if let Some(bg) = read_rgb(c)? {
                 state.default_colors.bg = bg;
             }
-            if let Some(sp) = c.read_rgb()? {
+            if let Some(sp) = read_rgb(c)? {
                 state.default_colors.sp = sp;
             }
             consumed = 3;
@@ -907,13 +491,13 @@ fn apply_redraw_event(
             if let Some(map_len) = c.read_map_len()? {
                 for _ in 0..map_len {
                     let Some(key) = c.read_str()? else {
-                        c.skip_value(0)?;
+                        c.skip_value()?;
                         continue;
                     };
                     match key {
-                        "foreground" => attr.fg = c.read_rgb()?,
-                        "background" => attr.bg = c.read_rgb()?,
-                        "special" => attr.sp = c.read_rgb()?,
+                        "foreground" => attr.fg = read_rgb(c)?,
+                        "background" => attr.bg = read_rgb(c)?,
+                        "special" => attr.sp = read_rgb(c)?,
                         "reverse" => attr.reverse = c.read_bool()?.unwrap_or(false),
                         "bold" => attr.bold = c.read_bool()?.unwrap_or(false),
                         "italic" => attr.italic = c.read_bool()?.unwrap_or(false),
@@ -943,7 +527,7 @@ fn apply_redraw_event(
                             }
                         }
                         "strikethrough" => attr.strikethrough = c.read_bool()?.unwrap_or(false),
-                        _ => c.skip_value(0)?,
+                        _ => c.skip_value()?,
                     }
                 }
             }
@@ -954,14 +538,14 @@ fn apply_redraw_event(
             state.cursor_style_enabled = c.read_bool()?.unwrap_or(true);
             consumed = 2;
             if let Some(list_len) = c.read_array_len()? {
-                let bounded_cap = list_len.min(c.buf.len().saturating_sub(c.pos));
+                let bounded_cap = list_len.min(c.remaining());
                 let mut modes = Vec::with_capacity(bounded_cap);
                 for _ in 0..list_len {
                     let mut info = ModeInfo::default();
                     if let Some(map_len) = c.read_map_len()? {
                         for _ in 0..map_len {
                             let Some(key) = c.read_str()? else {
-                                c.skip_value(0)?;
+                                c.skip_value()?;
                                 continue;
                             };
                             match key {
@@ -988,7 +572,7 @@ fn apply_redraw_event(
                                 "attr_id" => {
                                     info.attr_id = c.read_u64()?.unwrap_or(0);
                                 }
-                                _ => c.skip_value(0)?,
+                                _ => c.skip_value()?,
                             }
                         }
                     }
@@ -1011,7 +595,7 @@ fn apply_redraw_event(
         }
         _ => {}
     }
-    c.skip_remaining(args_len - consumed)
+    c.skip_values(args_len - consumed)
 }
 
 #[cfg(test)]

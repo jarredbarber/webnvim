@@ -1,3 +1,5 @@
+pub mod msgpack;
+
 use serde::{Deserialize, Serialize};
 
 /// Default HTTP/WebSocket bind host.
