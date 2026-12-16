@@ -408,18 +408,17 @@ pub async fn get_image_handler(
             Ok(p) => p,
             Err(PathGuardError::OutsideRoot) if req.is_absolute() => {
                 // Non-workspace absolute paths (such as /tmp rendered diagrams) are permitted
-                // ONLY when explicitly registered to an active session placement.
+                // ONLY when explicitly registered to an active session placement. Return 403
+                // uniformly for any unregistered or unresolvable out-of-workspace path to avoid
+                // leaking filesystem existence via 403 vs 404.
                 match resolve_registered_regular_file(req) {
                     Ok(canon) if session.image_registry.is_path_registered(&canon) => canon,
-                    Ok(_) => {
+                    _ => {
                         return (
                             StatusCode::FORBIDDEN,
                             "image path is outside workspace and not registered in session",
                         )
                             .into_response();
-                    }
-                    Err(err) => {
-                        return (map_guard_error_status(&err), err.to_string()).into_response();
                     }
                 }
             }
