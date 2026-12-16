@@ -15,6 +15,15 @@ interface RecordedDraw {
   count?: number;
   firstRectX?: number;
   texelDir?: [number, number];
+  scissorEnabled?: boolean;
+  scissorBox?: [number, number, number, number];
+}
+
+interface RecordedUpload {
+  texImageCalls: Array<{ w: number; h: number }>;
+  texSubImageCalls: Array<{ x: number; y: number; w: number; h: number; byteLen: number }>;
+  bufferDataSizes: number[];
+  bufferSubDataBytes: number[];
 }
 
 function createMockWebGL2Harness(width = 800, height = 600) {
@@ -24,11 +33,20 @@ function createMockWebGL2Harness(width = 800, height = 600) {
   let activeProgramId = 0;
   let activeTarget: string = 'screen';
   let activeTexId = 0;
+  let activeBufferId = 0;
+  const bufferBytes = new Map<number, Uint8Array>();
   const texDims = new Map<number, { w: number; h: number }>();
   const fboAttachments = new Map<number, number>();
-  let lastQuadData = new Float32Array(0);
   let lastAlphaScale = 1.0;
+  let scissorEnabled = false;
+  let lastScissorBox: [number, number, number, number] = [0, 0, 0, 0];
   const draws: RecordedDraw[] = [];
+  const uploads: RecordedUpload = {
+    texImageCalls: [],
+    texSubImageCalls: [],
+    bufferDataSizes: [],
+    bufferSubDataBytes: [],
+  };
 
   const gl = {
     VERTEX_SHADER: 0x8b31,
@@ -89,10 +107,33 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     vertexAttribDivisor: () => {},
     deleteVertexArray: () => {},
     createBuffer: () => ({ id: nextId++ }),
-    bindBuffer: () => {},
-    bufferData: (_target: number, data: ArrayBufferView) => {
-      if (data instanceof Float32Array) {
-        lastQuadData = new Float32Array(data);
+    bindBuffer: (_target: number, buf: { id: number } | null) => {
+      activeBufferId = buf ? buf.id : 0;
+    },
+    bufferData: (_target: number, data: ArrayBufferView | number) => {
+      if (typeof data === 'number') {
+        uploads.bufferDataSizes.push(data);
+        if (activeBufferId > 0) {
+          bufferBytes.set(activeBufferId, new Uint8Array(data));
+        }
+      } else {
+        uploads.bufferDataSizes.push(data.byteLength);
+        if (activeBufferId > 0) {
+          bufferBytes.set(
+            activeBufferId,
+            new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)),
+          );
+        }
+      }
+    },
+    bufferSubData: (_target: number, offset: number, data: ArrayBufferView) => {
+      uploads.bufferSubDataBytes.push(data.byteLength);
+      if (activeBufferId > 0) {
+        const existing = bufferBytes.get(activeBufferId);
+        if (existing) {
+          const src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          existing.set(src, offset);
+        }
       }
     },
     deleteBuffer: () => {},
@@ -113,6 +154,26 @@ function createMockWebGL2Harness(width = 800, height = 600) {
       if (activeTexId > 0) {
         texDims.set(activeTexId, { w: texW, h: texH });
       }
+      uploads.texImageCalls.push({ w: texW, h: texH });
+    },
+    texSubImage2D: (
+      _target: number,
+      _level: number,
+      xoffset: number,
+      yoffset: number,
+      subW: number,
+      subH: number,
+      _format: number,
+      _type: number,
+      pixels: ArrayBufferView,
+    ) => {
+      uploads.texSubImageCalls.push({
+        x: xoffset,
+        y: yoffset,
+        w: subW,
+        h: subH,
+        byteLen: pixels.byteLength,
+      });
     },
     deleteTexture: () => {},
     createFramebuffer: () => ({ id: nextId++ }),
@@ -131,11 +192,17 @@ function createMockWebGL2Harness(width = 800, height = 600) {
       }
     },
     deleteFramebuffer: () => {},
-    enable: () => {},
-    disable: () => {},
+    enable: (cap: number) => {
+      if (cap === 0x0c11) scissorEnabled = true;
+    },
+    disable: (cap: number) => {
+      if (cap === 0x0c11) scissorEnabled = false;
+    },
     blendFunc: () => {},
     viewport: () => {},
-    scissor: () => {},
+    scissor: (x: number, y: number, w: number, h: number) => {
+      lastScissorBox = [x, y, w, h];
+    },
     clearColor: () => {},
     clear: () => {},
     uniform1f: (loc: object | null, v: number) => {
@@ -146,7 +213,12 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     uniform1i: () => {},
     uniform2f: (loc: object | null, x: number, y: number) => {
       if (loc && uniformLocations.get(loc) === 'u_texel_dir') {
-        draws.push({ kind: 'blur', texelDir: [x, y] });
+        draws.push({
+          kind: 'blur',
+          texelDir: [x, y],
+          scissorEnabled,
+          scissorBox: [...lastScissorBox] as [number, number, number, number],
+        });
       }
     },
     uniform4f: () => {},
@@ -156,11 +228,16 @@ function createMockWebGL2Harness(width = 800, height = 600) {
       }
     },
     drawArraysInstanced: (_mode: number, _first: number, _count: number, instanceCount: number) => {
+      const buf = activeBufferId > 0 ? bufferBytes.get(activeBufferId) : undefined;
+      const firstRectX =
+        buf && buf.byteLength >= 4
+          ? new Float32Array(buf.buffer, buf.byteOffset, 1)[0]
+          : undefined;
       draws.push({
         kind: 'quads',
         alphaScale: lastAlphaScale,
         count: instanceCount,
-        firstRectX: lastQuadData.length > 0 ? lastQuadData[0] : undefined,
+        firstRectX,
       });
     },
   };
@@ -172,7 +249,7 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
   } as unknown as HTMLCanvasElement;
 
-  return { canvas, draws };
+  return { canvas, draws, uploads };
 }
 
 test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and disposeBlurTargets resets dimensions', () => {
@@ -237,6 +314,13 @@ test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and dispos
 
       const blurCalls = draws.filter((d) => d.kind === 'blur');
       expect(blurCalls).toHaveLength(2);
+      for (const bc of blurCalls) {
+        expect(bc.scissorEnabled).toBe(true);
+        // Float is 100x100 inside 800x600; blur FBO is half-res (w/2 x h/2),
+        // so scissored width/height must stay tightly bounded around the float, never full-viewport.
+        expect(bc.scissorBox![2]).toBeLessThan(Math.floor(tc.w / 2));
+        expect(bc.scissorBox![3]).toBeLessThan(Math.floor(tc.h / 2));
+      }
       const [hX, hY] = blurCalls[0].texelDir!;
       const [vX, vY] = blurCalls[1].texelDir!;
       expect(hY).toBe(0);
@@ -775,5 +859,138 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
     await ctx1x.close();
     await ctxHalf.close();
     await daemon.stop();
+  }
+});
+
+test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData, and subscribes once to matchMedia', () => {
+  const { canvas, uploads } = createMockWebGL2Harness(800, 600);
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const floats = new Float32Array(memory.buffer);
+  // 2 bg quads starting at byte 0
+  floats.set([0, 0, 10, 18, 0, 0, 0, 1, 10, 0, 10, 18, 1, 0, 0, 1], 0);
+  const atlasOffsetBytes = 1024;
+  const atlasW = 64;
+  const atlasH = 64;
+
+  let dirty = true;
+  let needsFull = true;
+  let yMin = 0;
+  let yMax = atlasH;
+  let bgCount = 1;
+
+  const fakeCore = {
+    default_bg_r: () => 0,
+    default_bg_g: () => 0,
+    default_bg_b: () => 0,
+    atlas_dirty: () => dirty,
+    atlas_needs_full_upload: () => needsFull,
+    atlas_dirty_y_min: () => yMin,
+    atlas_dirty_y_max: () => yMax,
+    atlas_width: () => atlasW,
+    atlas_height: () => atlasH,
+    atlas_ptr: () => atlasOffsetBytes,
+    atlas_len: () => atlasW * atlasH,
+    clear_atlas_dirty: () => {
+      dirty = false;
+      needsFull = false;
+      yMin = 0;
+      yMax = 0;
+    },
+    layer_count: () => 1,
+    bg_ptr: () => 0,
+    bg_len: () => bgCount * 8,
+    glyph_ptr: () => 0,
+    glyph_len: () => 0,
+    primitive_ptr: () => 0,
+    primitive_len: () => 0,
+    overlay_ptr: () => 0,
+    overlay_len: () => 0,
+    is_cursor_animating: () => false,
+    cursor_grid: () => 1,
+    layer_kind: () => 0,
+    layer_grid_id: () => 1,
+    layer_clip_x: () => 0,
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 800,
+    layer_clip_h: () => 600,
+    layer_msg_scrolled: () => false,
+    layer_bg_start: () => 0,
+    layer_bg_count: () => bgCount,
+    layer_glyph_start: () => 0,
+    layer_glyph_count: () => 0,
+    layer_primitive_start: () => 0,
+    layer_primitive_count: () => 0,
+    layer_overlay_start: () => 0,
+    layer_overlay_count: () => 0,
+  } as unknown as Parameters<WebGL2Renderer['render']>[0];
+
+  let matchMediaCalls = 0;
+  const listeners = new Map<string, Set<() => void>>();
+  const queries = new Map<string, { matches: boolean }>();
+  const originalWindow = (globalThis as { window?: unknown }).window;
+
+  try {
+    (globalThis as { window?: unknown }).window = {
+      matchMedia: (query: string) => {
+        matchMediaCalls += 1;
+        const state = { matches: false };
+        queries.set(query, state);
+        return {
+          get matches() {
+            return state.matches;
+          },
+          addEventListener: (_type: string, fn: () => void) => {
+            if (!listeners.has(query)) listeners.set(query, new Set());
+            listeners.get(query)!.add(fn);
+          },
+          removeEventListener: (_type: string, fn: () => void) => {
+            listeners.get(query)?.delete(fn);
+          },
+        };
+      },
+    };
+
+    const renderer = new WebGL2Renderer(canvas, memory);
+    expect(matchMediaCalls).toBe(2);
+    expect(renderer.isBackdropBlurEnabled()).toBe(true);
+
+    // Frame 1: initial full atlas upload + initial quad VBO allocation
+    uploads.texImageCalls.length = 0;
+    uploads.texSubImageCalls.length = 0;
+    uploads.bufferDataSizes.length = 0;
+    uploads.bufferSubDataBytes.length = 0;
+    renderer.render(fakeCore);
+    expect(uploads.texImageCalls).toEqual([{ w: 64, h: 64 }]);
+    expect(uploads.texSubImageCalls).toHaveLength(0);
+    expect(uploads.bufferDataSizes).toEqual([1024]);
+    expect(uploads.bufferSubDataBytes).toEqual([32]);
+
+    // Frame 2: partial dirty-row atlas update [12..28) -> texSubImage2D only, VBO reused via bufferSubData
+    dirty = true;
+    needsFull = false;
+    yMin = 12;
+    yMax = 28;
+    bgCount = 2;
+    renderer.render(fakeCore);
+    expect(uploads.texImageCalls).toHaveLength(1);
+    expect(uploads.texSubImageCalls).toEqual([
+      { x: 0, y: 12, w: 64, h: 16, byteLen: 64 * 16 },
+    ]);
+    expect(uploads.bufferDataSizes).toEqual([1024]);
+    expect(uploads.bufferSubDataBytes).toEqual([32, 64]);
+
+    // matchMedia is never polled inside render() and reacts to change events
+    expect(matchMediaCalls).toBe(2);
+    queries.get('(prefers-reduced-motion: reduce)')!.matches = true;
+    for (const fn of listeners.get('(prefers-reduced-motion: reduce)') ?? []) {
+      fn();
+    }
+    expect(renderer.isBackdropBlurEnabled()).toBe(false);
+
+    renderer.dispose();
+    expect(listeners.get('(prefers-reduced-motion: reduce)')?.size ?? 0).toBe(0);
+    expect(listeners.get('(prefers-reduced-transparency: reduce)')?.size ?? 0).toBe(0);
+  } finally {
+    (globalThis as { window?: unknown }).window = originalWindow;
   }
 });

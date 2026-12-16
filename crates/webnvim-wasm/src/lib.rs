@@ -413,8 +413,20 @@ impl WebNvimCore {
         self.atlas.dirty
     }
 
+    pub fn atlas_needs_full_upload(&self) -> bool {
+        self.atlas.needs_full_upload
+    }
+
+    pub fn atlas_dirty_y_min(&self) -> u32 {
+        self.atlas.dirty_y_min()
+    }
+
+    pub fn atlas_dirty_y_max(&self) -> u32 {
+        self.atlas.dirty_y_max()
+    }
+
     pub fn clear_atlas_dirty(&mut self) {
-        self.atlas.dirty = false;
+        self.atlas.clear_dirty();
     }
 
     pub fn atlas_width(&self) -> u32 {

@@ -386,7 +386,7 @@ mod tests {
         // Nerd Font icon resolves to FONT_NERD_SYMBOLS and shapes cleanly
         assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
         let mut nerd_grid = Grid::new(2, 1);
-        nerd_grid.set_cell(0, 0, "\u{f121}".to_string(), 0);
+        nerd_grid.set_cell(0, 0, "\u{f121}", 0);
         out.clear();
         shape_grid_row(
             &nerd_grid,
