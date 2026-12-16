@@ -55,27 +55,73 @@ pub const NOTIFY_PREVIEW: &str = "webnvim_preview";
 pub const NOTIFY_MODE: &str = "webnvim_mode";
 pub const NOTIFY_SPLIT_ZOOM: &str = "webnvim_split_zoom";
 
-/// Persistent user settings shared between daemon, WASM core, and frontend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Default idle timeout in seconds for ephemeral Neovim sessions (30 minutes).
+pub const DEFAULT_EPHEMERAL_TTL_SECS: u64 = 1800;
+
+/// Persistent server-side configuration managed by `webnvim-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerSettings {
-    pub font_family: String,
-    pub font_size: f32,
-    pub line_height: f32,
-    pub cursor_animation: bool,
-    pub scroll_animation: bool,
-    pub theme: Option<String>,
+    /// Default workspace root directory for new sessions and file browsing.
+    pub default_base_dir: String,
+    /// Idle timeout in seconds before ephemeral sessions are reaped.
+    pub ephemeral_ttl_secs: u64,
+}
+
+impl ServerSettings {
+    /// Returns a copy with normalized field values (trimmed paths).
+    pub fn normalized(&self) -> Self {
+        Self {
+            default_base_dir: self.default_base_dir.trim().to_string(),
+            ephemeral_ttl_secs: self.ephemeral_ttl_secs,
+        }
+    }
+
+    /// Validates server settings constraints (positive TTL and existing base directory).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.ephemeral_ttl_secs == 0 {
+            return Err("ephemeral_ttl_secs must be greater than 0".to_string());
+        }
+        let trimmed = self.default_base_dir.trim();
+        if trimmed.is_empty() {
+            return Err("default_base_dir must not be empty".to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = std::path::Path::new(trimmed);
+            if !path.exists() {
+                return Err(format!("default_base_dir does not exist: {trimmed}"));
+            }
+            if !path.is_dir() {
+                return Err(format!("default_base_dir is not a directory: {trimmed}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_base_dir_string() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.is_dir() {
+                return cwd.to_string_lossy().into_owned();
+            }
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            if !home.trim().is_empty() && std::path::Path::new(&home).is_dir() {
+                return home;
+            }
+        }
+    }
+    ".".to_string()
 }
 
 impl Default for ServerSettings {
     fn default() -> Self {
         Self {
-            font_family: "JetBrains Mono".to_string(),
-            font_size: 14.0,
-            line_height: 1.25,
-            cursor_animation: true,
-            scroll_animation: true,
-            theme: None,
+            default_base_dir: default_base_dir_string(),
+            ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
         }
     }
 }
@@ -143,11 +189,65 @@ mod tests {
     #[test]
     fn settings_default_roundtrip() {
         let defaults = ServerSettings::default();
+        assert_eq!(defaults.ephemeral_ttl_secs, DEFAULT_EPHEMERAL_TTL_SECS);
+        assert!(!defaults.default_base_dir.trim().is_empty());
+        defaults.validate().expect("defaults should validate");
+
         let json = serde_json::to_string(&defaults).expect("serialize settings");
         let parsed: ServerSettings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(defaults, parsed);
-        assert_eq!(parsed.font_family, "JetBrains Mono");
-        assert!((parsed.font_size - 14.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn settings_partial_json_uses_defaults() {
+        let parsed: ServerSettings =
+            serde_json::from_str(r#"{"ephemeral_ttl_secs": 900}"#).expect("partial json");
+        assert_eq!(parsed.ephemeral_ttl_secs, 900);
+        assert_eq!(
+            parsed.default_base_dir,
+            ServerSettings::default().default_base_dir
+        );
+    }
+
+    #[test]
+    fn settings_validation_rejects_invalid_values() {
+        let valid_dir = std::env::temp_dir();
+        let valid = ServerSettings {
+            default_base_dir: valid_dir.to_string_lossy().into_owned(),
+            ephemeral_ttl_secs: 60,
+        };
+        assert!(valid.validate().is_ok());
+
+        let zero_ttl = ServerSettings {
+            ephemeral_ttl_secs: 0,
+            ..valid.clone()
+        };
+        assert!(zero_ttl.validate().is_err());
+
+        let empty_dir = ServerSettings {
+            default_base_dir: "   ".to_string(),
+            ..valid.clone()
+        };
+        assert!(empty_dir.validate().is_err());
+
+        let missing_dir = ServerSettings {
+            default_base_dir: valid_dir
+                .join("webnvim_definitely_missing_dir_12345")
+                .to_string_lossy()
+                .into_owned(),
+            ..valid.clone()
+        };
+        assert!(missing_dir.validate().is_err());
+
+        let file_path = valid_dir.join(format!("webnvim_protocol_file_{}.txt", std::process::id()));
+        std::fs::write(&file_path, "not a dir").unwrap();
+        let file_as_dir = ServerSettings {
+            default_base_dir: file_path.to_string_lossy().into_owned(),
+            ..valid
+        };
+        let res = file_as_dir.validate();
+        let _ = std::fs::remove_file(&file_path);
+        assert!(res.is_err());
     }
 
     #[test]

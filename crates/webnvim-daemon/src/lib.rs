@@ -1,9 +1,11 @@
 pub mod rpc_bridge;
 pub mod session;
+pub mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,11 +19,12 @@ use webnvim_protocol::{
 
 use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_heartbeat};
 use crate::session::{NvimSessionConfig, SessionManager};
+use crate::settings::{SettingsError, SettingsStore};
 
 #[derive(Clone)]
 pub struct AppState {
     pub sessions: Arc<SessionManager>,
-    pub settings: ServerSettings,
+    pub settings: Arc<SettingsStore>,
     pub static_dir: Option<PathBuf>,
     pub heartbeat: HeartbeatConfig,
 }
@@ -30,7 +33,7 @@ impl AppState {
     pub async fn new(
         nvim_config: NvimSessionConfig,
         static_dir: Option<PathBuf>,
-        settings: ServerSettings,
+        settings: Arc<SettingsStore>,
     ) -> anyhow::Result<Self> {
         let sessions = SessionManager::new_single(&nvim_config).await?;
         Ok(Self {
@@ -53,7 +56,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(WS_SESSION_ROUTE, get(ws_session_handler))
         .route(HEALTH_ROUTE, get(health_handler))
         .route(SESSIONS_ROUTE, get(sessions_handler))
-        .route(SETTINGS_ROUTE, get(settings_handler));
+        .route(
+            SETTINGS_ROUTE,
+            get(get_settings_handler).put(put_settings_handler),
+        );
 
     if let Some(dir) = resolve_static_dir(state.static_dir.as_ref()) {
         let index_file = dir.join("index.html");
@@ -116,8 +122,36 @@ async fn sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.sessions.list_sessions())
 }
 
-async fn settings_handler(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.settings.clone())
+async fn get_settings_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.settings.get().await)
+}
+
+async fn put_settings_handler(
+    State(state): State<AppState>,
+    payload: Result<Json<ServerSettings>, JsonRejection>,
+) -> Response {
+    let Json(incoming) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": rejection.body_text() })),
+            )
+                .into_response();
+        }
+    };
+
+    match state.settings.update(incoming).await {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(SettingsError::Validation(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        Err(SettingsError::Io(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn missing_static_handler() -> impl IntoResponse {
