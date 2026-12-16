@@ -106,20 +106,46 @@ declare global {
   }
 }
 
+export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
+
+export interface MultigridResyncOptions {
+  settleDelayMs?: number;
+}
+
 export class MultigridResyncController {
   private attachGeneration = 0;
+  private settledGeneration = 0;
   private resyncedGeneration = 0;
   private resyncInFlight = false;
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly settleDelayMs: number;
+
+  constructor(options: MultigridResyncOptions = {}) {
+    this.settleDelayMs = options.settleDelayMs ?? DEFAULT_RESYNC_SETTLE_DELAY_MS;
+  }
+
+  private clearSettleTimer(): void {
+    if (this.settleTimer !== null) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
 
   onOpen(): number {
+    this.clearSettleTimer();
     const gen = ++this.attachGeneration;
     this.resyncInFlight = false;
     return gen;
   }
 
   onClose(): void {
+    this.clearSettleTimer();
     this.attachGeneration += 1;
     this.resyncInFlight = false;
+  }
+
+  dispose(): void {
+    this.onClose();
   }
 
   isCurrentGeneration(gen: number): boolean {
@@ -128,6 +154,27 @@ export class MultigridResyncController {
 
   isResyncInFlight(): boolean {
     return this.resyncInFlight;
+  }
+
+  isSettled(): boolean {
+    return this.settledGeneration === this.attachGeneration;
+  }
+
+  hasPendingSettle(): boolean {
+    return this.settleTimer !== null;
+  }
+
+  private markSettled(): void {
+    this.clearSettleTimer();
+    this.settledGeneration = this.attachGeneration;
+  }
+
+  private isResyncBlocked(isOpen: boolean): boolean {
+    return (
+      !isOpen ||
+      this.settledGeneration === this.attachGeneration ||
+      this.resyncedGeneration === this.attachGeneration
+    );
   }
 
   clearInFlightForReattach(gen: number): boolean {
@@ -143,9 +190,14 @@ export class MultigridResyncController {
     isOpen: boolean,
     run: (gen: number) => Promise<void>,
   ): boolean {
-    if (!needsResync || this.resyncedGeneration === this.attachGeneration || !isOpen) {
+    if (this.isResyncBlocked(isOpen)) {
       return false;
     }
+    if (!needsResync) {
+      this.markSettled();
+      return false;
+    }
+    this.clearSettleTimer();
     const gen = this.attachGeneration;
     this.resyncedGeneration = gen;
     this.resyncInFlight = true;
@@ -161,6 +213,44 @@ export class MultigridResyncController {
       }
     })();
     return true;
+  }
+
+  onRedrawFlush(
+    needsResync: boolean,
+    isOpen: boolean,
+    run: (gen: number) => Promise<void>,
+    recheckNeedsResync?: () => boolean,
+    recheckIsOpen?: () => boolean,
+  ): boolean {
+    if (this.isResyncBlocked(isOpen)) {
+      this.clearSettleTimer();
+      return false;
+    }
+    if (!needsResync) {
+      this.markSettled();
+      return false;
+    }
+    if (this.settleDelayMs <= 0) {
+      return this.startIfNeeded(true, isOpen, run);
+    }
+    if (this.settleTimer === null) {
+      const gen = this.attachGeneration;
+      this.settleTimer = setTimeout(() => {
+        this.settleTimer = null;
+        if (
+          gen !== this.attachGeneration ||
+          this.settledGeneration === gen ||
+          this.resyncedGeneration === gen ||
+          this.resyncInFlight
+        ) {
+          return;
+        }
+        const stillOpen = recheckIsOpen ? recheckIsOpen() : true;
+        const stillNeedsResync = recheckNeedsResync ? recheckNeedsResync() : true;
+        this.startIfNeeded(stillNeedsResync, stillOpen, run);
+      }, this.settleDelayMs);
+    }
+    return false;
   }
 }
 
@@ -412,6 +502,7 @@ export async function mountEditorView(
       rafId = null;
     }
     rpc.close();
+    resync.dispose();
     resizeObserver.disconnect();
     modeListeners.clear();
     accessoryBar.dispose();
@@ -491,7 +582,7 @@ export async function mountEditorView(
         notifyModeChange(nextMode);
       }
       if (flushed) {
-        const started = resync.startIfNeeded(
+        const started = resync.onRedrawFlush(
           core.needs_multigrid_resync(),
           rpc.isOpen(),
           async (gen) => {
@@ -526,6 +617,8 @@ export async function mountEditorView(
               ]);
             }
           },
+          () => core.needs_multigrid_resync(),
+          () => !disposed && rpc.isOpen(),
         );
         if (started) {
           return;
@@ -717,6 +810,7 @@ export async function mountEditorView(
     mouse.dispose();
     keyboard.dispose();
     rpc.close();
+    resync.dispose();
     delete window.__webnvim;
     imageManager.dispose();
     renderer.dispose();

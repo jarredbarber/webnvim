@@ -1003,4 +1003,45 @@ mod tests {
         assert_eq!(style3.bg, 0x99_88_77);
         assert_eq!(style3.sp, 0x44_55_66);
     }
+
+    #[test]
+    fn resize_grid_only_marks_unplaced_subgrids_as_pending_placement() {
+        let mut state = EditorState::default();
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+
+        // Root grid resize never populates pending_placements
+        state.resize_grid(1, 80, 24);
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+
+        // Resizing an unplaced subgrid marks it pending until win_pos/win_float_pos places it
+        state.resize_grid(3, 40, 22);
+        assert!(state.has_unplaced_grids());
+        assert!(state.needs_multigrid_resync());
+        assert!(state.pending_placements.contains(&3));
+
+        // Once placed and lines received, subsequent resize_grid on that placed subgrid
+        // does not re-add it to pending_placements
+        state.pending_placements.remove(&3);
+        state.placements.insert(
+            3,
+            WindowPlacement {
+                kind: PlacementKind::Split {
+                    win: 1003,
+                    start_row: 0,
+                    start_col: 40,
+                    width: 40,
+                    height: 22,
+                },
+                hidden: false,
+            },
+        );
+        state.grids.get_mut(&3).unwrap().has_received_lines = true;
+        assert!(!state.needs_multigrid_resync());
+
+        state.resize_grid(3, 35, 22);
+        assert!(!state.has_unplaced_grids());
+        assert!(!state.needs_multigrid_resync());
+    }
 }

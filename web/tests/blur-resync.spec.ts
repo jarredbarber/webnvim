@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { decode } from '@msgpack/msgpack';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MultigridResyncController } from '../src/ui/App';
@@ -261,4 +262,165 @@ test('MultigridResyncController guards resyncInFlight across reconnect generatio
   d2.reject(new Error('current gen2 failure'));
   await new Promise((r) => setTimeout(r, 0));
   expect(controller.isResyncInFlight()).toBe(false);
+});
+
+test('MultigridResyncController only triggers on initial post-onOpen attach and skips mid-session transients', async () => {
+  const controller = new MultigridResyncController({ settleDelayMs: 30 });
+  let runCalls = 0;
+  const run = async (): Promise<void> => {
+    runCalls += 1;
+  };
+
+  // Generation 1 opens and settles cleanly on initial redraw flush
+  controller.onOpen();
+  expect(controller.isSettled()).toBe(false);
+  expect(controller.onRedrawFlush(false, true, run)).toBe(false);
+  expect(controller.isSettled()).toBe(true);
+  expect(controller.hasPendingSettle()).toBe(false);
+
+  // Mid-session :vsplit / float creation where needsMultigridResync is transiently true across two frames
+  expect(controller.onRedrawFlush(true, true, run)).toBe(false);
+  expect(controller.hasPendingSettle()).toBe(false);
+  await new Promise((r) => setTimeout(r, 15));
+  expect(controller.onRedrawFlush(true, true, run)).toBe(false);
+  await new Promise((r) => setTimeout(r, 45));
+  expect(controller.onRedrawFlush(false, true, run)).toBe(false);
+  expect(controller.startIfNeeded(true, true, run)).toBe(false);
+  expect(runCalls).toBe(0);
+
+  // Generation 2 reconnects and experiences transient split-flush ordering during initial attach
+  controller.onClose();
+  controller.onOpen();
+  expect(controller.isSettled()).toBe(false);
+
+  let stillNeedsResync = true;
+  expect(
+    controller.onRedrawFlush(true, true, run, () => stillNeedsResync),
+  ).toBe(false);
+  expect(controller.hasPendingSettle()).toBe(true);
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Placement + grid_line arrives before the 30ms settle window expires
+  stillNeedsResync = false;
+  expect(
+    controller.onRedrawFlush(false, true, run, () => stillNeedsResync),
+  ).toBe(false);
+  expect(controller.isSettled()).toBe(true);
+  expect(controller.hasPendingSettle()).toBe(false);
+  await new Promise((r) => setTimeout(r, 45));
+  expect(runCalls).toBe(0);
+
+  // Generation 3 reconnects with a genuinely stuck initial attach -> fires once after settle delay
+  controller.onClose();
+  controller.onOpen();
+  expect(controller.onRedrawFlush(true, true, run, () => true)).toBe(false);
+  expect(controller.hasPendingSettle()).toBe(true);
+  await new Promise((r) => setTimeout(r, 55));
+  expect(runCalls).toBe(1);
+  expect(controller.hasPendingSettle()).toBe(false);
+  // Subsequent flushes in the same generation do not re-trigger
+  expect(controller.onRedrawFlush(true, true, run, () => true)).toBe(false);
+  await new Promise((r) => setTimeout(r, 45));
+  expect(runCalls).toBe(1);
+
+  // Generation 4 reconnects, arms settle timer, and disposes before timer expires
+  controller.onClose();
+  controller.onOpen();
+  controller.onRedrawFlush(true, true, run, () => true);
+  expect(controller.hasPendingSettle()).toBe(true);
+  controller.dispose();
+  expect(controller.hasPendingSettle()).toBe(false);
+  await new Promise((r) => setTimeout(r, 45));
+  expect(runCalls).toBe(1);
+});
+
+test('mid-session :vsplit and float creation do not trigger nvim_ui_detach resync', async ({
+  page,
+}) => {
+  const lines = Array.from({ length: 20 }, (_, i) => `split_row_${i}`).join('\n');
+  const daemon = await startDaemon({ initialContent: `${lines}\n` });
+
+  try {
+    await page.addInitScript(() => {
+      const sentFrames: number[][] = [];
+      (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames = sentFrames;
+      const origSend = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (
+        data: string | ArrayBufferLike | Blob | ArrayBufferView,
+      ) {
+        if (data instanceof ArrayBuffer) {
+          sentFrames.push(Array.from(new Uint8Array(data)));
+        } else if (ArrayBuffer.isView(data)) {
+          sentFrames.push(
+            Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)),
+          );
+        }
+        return origSend.call(this, data);
+      };
+    });
+
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'split_row_0',
+    });
+
+    const baselineSentCount = await page.evaluate(
+      () => (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames.length,
+    );
+
+    // Trigger mid-session :vsplit and a floating window
+    await page.keyboard.type(':vsplit', { delay: 5 });
+    await page.keyboard.press('Enter');
+
+    await page.waitForFunction(() => {
+      const splits = (window.__webnvim?.getLayers() ?? []).filter((l) => l.kind === 1);
+      return splits.length >= 2;
+    });
+
+    await page.keyboard.type(
+      ':lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{"FLOAT_OK"}); vim.api.nvim_open_win(b,false,{relative="editor",width=12,height=3,row=2,col=4})',
+      { delay: 2 },
+    );
+    await page.keyboard.press('Enter');
+
+    await page.waitForFunction(() => {
+      const layers = window.__webnvim?.getLayers() ?? [];
+      const splits = layers.filter((l) => l.kind === 1);
+      const floats = layers.filter((l) => l.isFloating);
+      return splits.length >= 2 && floats.length >= 1;
+    });
+
+    const result = await page.evaluate((startIdx) => {
+      const api = window.__webnvim!;
+      const splits = api
+        .getLayers()
+        .filter((l) => l.kind === 1)
+        .sort((a, b) => a.col - b.col);
+      const floatLayer = api.getLayers().find((l) => l.isFloating)!;
+      const frames = (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames.slice(
+        startIdx,
+      );
+      return {
+        leftRow0: api.getGridRowText(splits[0].gridId, 0),
+        rightRow0: api.getGridRowText(splits[1].gridId, 0),
+        floatRow0: api.getGridRowText(floatLayer.gridId, 0),
+        frames,
+      };
+    }, baselineSentCount);
+
+    expect(result.leftRow0).toContain('split_row_0');
+    expect(result.rightRow0).toContain('split_row_0');
+    expect(result.floatRow0).toContain('FLOAT_OK');
+
+    const sentMethods = result.frames
+      .map((bytes) => decode(new Uint8Array(bytes)))
+      .filter((msg): msg is [number, number, string, unknown[]] => Array.isArray(msg) && msg[0] === 0)
+      .map((msg) => msg[2]);
+
+    expect(sentMethods).not.toContain('nvim_ui_detach');
+    expect(sentMethods).not.toContain('nvim_ui_attach');
+  } finally {
+    await daemon.stop();
+  }
 });
