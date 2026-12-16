@@ -64,6 +64,7 @@ pub struct GlyphAtlas {
     nerd_font: FontRef<'static>,
     primary_face: rustybuzz::Face<'static>,
     nerd_face: rustybuzz::Face<'static>,
+    pub ascii_glyph_ids: [u16; 128],
 }
 
 impl GlyphAtlas {
@@ -76,6 +77,11 @@ impl GlyphAtlas {
             .expect("embedded JetBrainsMono TTF is valid for rustybuzz");
         let nerd_face = rustybuzz::Face::from_slice(NERD_FONT_BYTES, 0)
             .expect("embedded SymbolsNerdFontMono TTF is valid for rustybuzz");
+
+        let mut ascii_glyph_ids = [0_u16; 128];
+        for b in 0x20_u8..=0x7E_u8 {
+            ascii_glyph_ids[b as usize] = primary_font.charmap().map(b as char);
+        }
 
         let mut atlas = Self {
             font_size_px: 14.0,
@@ -98,6 +104,7 @@ impl GlyphAtlas {
             nerd_font,
             primary_face,
             nerd_face,
+            ascii_glyph_ids,
         };
         atlas.set_metrics(font_size_css, line_height, dpr);
         atlas
@@ -129,10 +136,29 @@ impl GlyphAtlas {
 
     /// Resolves which bundled font slot should render `text` by checking charmaps in fallback order.
     pub fn resolve_font(&self, text: &str) -> u8 {
+        let bytes = text.as_bytes();
+        if bytes.len() == 1 {
+            let b = bytes[0];
+            if b < 128 {
+                if b == b' ' || b == 0 || self.ascii_glyph_ids[b as usize] != 0 {
+                    return FONT_PRIMARY;
+                }
+                return if self.font_ref(FONT_NERD_SYMBOLS).charmap().map(b as char) != 0 {
+                    FONT_NERD_SYMBOLS
+                } else {
+                    FONT_PRIMARY
+                };
+            }
+        }
         let Some(ch) = text.chars().find(|c| *c != ' ' && *c != '\0') else {
             return FONT_PRIMARY;
         };
-        if self.font_ref(FONT_PRIMARY).charmap().map(ch) != 0 {
+        let primary_hit = if (ch as u32) < 128 {
+            self.ascii_glyph_ids[ch as usize] != 0
+        } else {
+            self.font_ref(FONT_PRIMARY).charmap().map(ch) != 0
+        };
+        if primary_hit {
             FONT_PRIMARY
         } else if self.font_ref(FONT_NERD_SYMBOLS).charmap().map(ch) != 0 {
             FONT_NERD_SYMBOLS

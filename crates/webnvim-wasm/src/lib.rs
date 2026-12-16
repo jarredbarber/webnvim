@@ -480,6 +480,10 @@ impl WebNvimCore {
     pub fn primitive_count(&self) -> u32 {
         (self.buffers.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32
     }
+
+    pub fn last_shaped_row_count(&self) -> u32 {
+        self.buffers.last_shaped_row_count
+    }
 }
 
 #[cfg(test)]
@@ -1953,6 +1957,7 @@ mod tests {
     #[test]
     fn cursor_spring_converges_across_block_vertical_and_horizontal_modes_without_overshoot() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        core.set_animation_prefs(true, true);
         let cw = core.cell_width();
         let ch = core.cell_height();
 
@@ -1993,11 +1998,11 @@ mod tests {
         assert!(!core.has_active_animations());
         assert!((core.cursor_anim_x() - 0.0).abs() < 1e-4);
 
-        // Move in Normal (Block) mode to (row 5, col 20)
+        // Move horizontally in Normal (Block) mode to (row 0, col 20)
         let move_block = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(5), Value::from(20)]),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(20)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
@@ -2008,23 +2013,21 @@ mod tests {
 
         core.step_animations(0.016);
         let mid_x = core.cursor_anim_x();
-        let mid_y = core.cursor_anim_y();
         assert!(mid_x > 0.0 && mid_x < 20.0 * cw);
-        assert!(mid_y > 0.0 && mid_y < 5.0 * ch);
+        assert!((core.cursor_anim_y() - 0.0).abs() < 1e-4);
         // Leading right edge moves ahead of trailing left edge, elongating cursor trail width > cw
         assert!(core.cursor_anim_w() > cw + 0.5);
 
         for _ in 0..120 {
             core.step_animations(0.016);
             assert!(core.cursor_anim_x() <= 20.0 * cw + 0.01);
-            assert!(core.cursor_anim_y() <= 5.0 * ch + 0.01);
             if !core.has_active_animations() {
                 break;
             }
         }
         assert!(!core.has_active_animations());
         assert!((core.cursor_anim_x() - 20.0 * cw).abs() < 1e-4);
-        assert!((core.cursor_anim_y() - 5.0 * ch).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - 0.0).abs() < 1e-4);
         assert!((core.cursor_anim_w() - cw).abs() < 1e-4);
         assert!((core.cursor_anim_h() - ch).abs() < 1e-4);
 
@@ -2052,7 +2055,7 @@ mod tests {
         assert!((core.cursor_anim_w() - target_vert_w).abs() < 1e-4);
         assert!((core.cursor_anim_h() - ch).abs() < 1e-4);
 
-        // Switch to Command (Horizontal) mode at (row 11, col 2)
+        // Switch to Command (Horizontal) mode at (row 11, col 2): cross-line jump snaps immediately
         let to_cmd = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("mode_change"),
@@ -2065,10 +2068,25 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&to_cmd));
-        assert!(core.has_active_animations());
+        assert!(!core.has_active_animations());
         assert_eq!(core.cursor_shape(), 2);
         let target_horiz_h = (ch * 0.20).max(2.0);
         let target_horiz_y = 11.0 * ch + ch - target_horiz_h;
+        assert!((core.cursor_anim_x() - 2.0 * cw).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - target_horiz_y).abs() < 1e-4);
+        assert!((core.cursor_anim_w() - cw).abs() < 1e-4);
+        assert!((core.cursor_anim_h() - target_horiz_h).abs() < 1e-4);
+
+        // Horizontal movement along the command line still animates smoothly
+        let cmd_right = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(11), Value::from(12)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&cmd_right));
+        assert!(core.has_active_animations());
         for _ in 0..120 {
             core.step_animations(0.016);
             if !core.has_active_animations() {
@@ -2076,7 +2094,7 @@ mod tests {
             }
         }
         assert!(!core.has_active_animations());
-        assert!((core.cursor_anim_x() - 2.0 * cw).abs() < 1e-4);
+        assert!((core.cursor_anim_x() - 12.0 * cw).abs() < 1e-4);
         assert!((core.cursor_anim_y() - target_horiz_y).abs() < 1e-4);
         assert!((core.cursor_anim_w() - cw).abs() < 1e-4);
         assert!((core.cursor_anim_h() - target_horiz_h).abs() < 1e-4);
@@ -2085,6 +2103,7 @@ mod tests {
     #[test]
     fn disabling_animations_snaps_immediately_with_zero_active_frames() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        core.set_animation_prefs(true, true);
         let cw = core.cell_width();
         let ch = core.cell_height();
 
@@ -2095,13 +2114,13 @@ mod tests {
             ]),
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(0)]),
+                Value::Array(vec![Value::from(1), Value::from(8), Value::from(0)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&setup));
 
-        // Trigger active scroll and cursor animation
+        // Trigger active scroll and horizontal cursor animation simultaneously
         let animate = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_scroll"),
@@ -2117,12 +2136,13 @@ mod tests {
             ]),
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(8), Value::from(15)]),
+                Value::Array(vec![Value::from(1), Value::from(5), Value::from(15)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&animate));
         assert!(core.has_active_animations());
+        assert!(core.is_cursor_animating());
         assert!((core.grid_scroll_offset_px(1) - 3.0 * ch).abs() < 0.05);
 
         // Disabling immediately snaps mid-flight springs to exact target
@@ -2131,7 +2151,7 @@ mod tests {
         assert!(!core.is_cursor_animating());
         assert_eq!(core.grid_scroll_offset_px(1), 0.0);
         assert!((core.cursor_anim_x() - 15.0 * cw).abs() < 1e-4);
-        assert!((core.cursor_anim_y() - 8.0 * ch).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - 5.0 * ch).abs() < 1e-4);
 
         // Subsequent scrolls and cursor moves while disabled snap in a single step
         let move_while_disabled = encode_redraw(vec![
@@ -2163,6 +2183,7 @@ mod tests {
     #[test]
     fn missing_cursor_grid_clears_active_cursor_spring_without_stuck_animation() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        core.set_animation_prefs(true, true);
 
         let setup = encode_redraw(vec![
             Value::Array(vec![
@@ -2191,11 +2212,11 @@ mod tests {
         ]);
         assert!(core.process_rpc_frame(&setup));
 
-        // Start a cursor animation inside float grid 5
+        // Start a cursor animation inside float grid 5 (same row -> horizontal trail)
         let move_in_float = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(5), Value::from(3), Value::from(12)]),
+                Value::Array(vec![Value::from(5), Value::from(0), Value::from(12)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
@@ -2236,7 +2257,7 @@ mod tests {
         let move_then_hide = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(5), Value::from(2), Value::from(10)]),
+                Value::Array(vec![Value::from(5), Value::from(0), Value::from(10)]),
             ]),
             Value::Array(vec![Value::from("win_hide"), Value::Array(vec![Value::from(5)])]),
             Value::Array(vec![Value::from("flush")]),
@@ -2249,6 +2270,7 @@ mod tests {
     #[test]
     fn stalled_frame_step_of_one_second_settles_scroll_and_cursor_springs() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        core.set_animation_prefs(true, true);
         let cw = core.cell_width();
         let ch = core.cell_height();
 
@@ -2259,14 +2281,15 @@ mod tests {
             ]),
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(0)]),
+                Value::Array(vec![Value::from(1), Value::from(14), Value::from(0)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(core.process_rpc_frame(&setup));
         assert!(!core.has_active_animations());
 
-        // Trigger both smooth scroll and cursor spring animations simultaneously.
+        // Trigger both smooth scroll (+6 lines) and horizontal cursor spring animations simultaneously
+        // (cursor row shifts from 14 to 8 so screen y stays at 14*ch while x animates 0 -> 35*cw).
         let animate = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_scroll"),
@@ -2282,7 +2305,7 @@ mod tests {
             ]),
             Value::Array(vec![
                 Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(14), Value::from(35)]),
+                Value::Array(vec![Value::from(1), Value::from(8), Value::from(35)]),
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
@@ -2297,7 +2320,7 @@ mod tests {
         assert!(!core.is_cursor_animating());
         assert_eq!(core.grid_scroll_offset_px(1), 0.0);
         assert!((core.cursor_anim_x() - 35.0 * cw).abs() < 1e-4);
-        assert!((core.cursor_anim_y() - 14.0 * ch).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - 8.0 * ch).abs() < 1e-4);
         assert!((core.cursor_anim_x() - core.cursor_target_x()).abs() < 1e-4);
         assert!((core.cursor_anim_y() - core.cursor_target_y()).abs() < 1e-4);
         assert!((core.cursor_anim_w() - core.cursor_target_w()).abs() < 1e-4);
@@ -2551,5 +2574,171 @@ mod tests {
         core.set_metrics(16.0, 1.25, 1.0);
         assert!(!core.buffers.bg_instances.is_empty());
         assert!(core.atlas_dirty());
+    }
+
+    #[test]
+    fn cursor_animation_defaults_off_and_vertical_line_jumps_snap_when_enabled() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        assert!(!core.cursor_animation_enabled());
+        assert!(core.smooth_scroll_enabled());
+
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(40), Value::from(12)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(2)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+
+        // Same-line move with default cursor_animation == false snaps immediately
+        let same_row_default = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(20)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&same_row_default));
+        assert!(!core.is_cursor_animating());
+        assert!((core.cursor_anim_x() - 20.0 * cw).abs() < 1e-4);
+
+        // Enable cursor_animation: same-line move animates horizontally
+        core.set_animation_prefs(true, true);
+        let same_row_anim = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(4)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&same_row_anim));
+        assert!(core.is_cursor_animating());
+        core.step_animations(0.016);
+        assert!(core.cursor_anim_x() > 4.0 * cw && core.cursor_anim_x() < 20.0 * cw);
+
+        // Cross-line vertical jump (>= 0.5 * ch) snaps immediately even with cursor_animation == true
+        let vertical_jump = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(5), Value::from(15)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&vertical_jump));
+        assert!(!core.is_cursor_animating());
+        assert!(!core.has_active_animations());
+        assert!((core.cursor_anim_x() - 15.0 * cw).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - 5.0 * ch).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dirty_row_cache_skips_unchanged_rows_and_invalidates_on_edits_cursor_scroll_and_hl() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(10)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("row zero")),
+                ]),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(3),
+                    Value::from(0),
+                    Value::Array(text_cells("row three")),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(3), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+        assert_eq!(core.last_shaped_row_count(), 10);
+
+        // No-op flush shapes 0 rows
+        let noop_flush = encode_redraw(vec![Value::Array(vec![Value::from("flush")])]);
+        assert!(core.process_rpc_frame(&noop_flush));
+        assert_eq!(core.last_shaped_row_count(), 0);
+
+        // Single-cell edit on cursor row 3 shapes only 1 row
+        let edit_row3 = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(3),
+                    Value::from(4),
+                    Value::Array(vec![Value::Array(vec![Value::from("X")])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&edit_row3));
+        assert_eq!(core.last_shaped_row_count(), 1);
+        assert!(core.row_text(3).starts_with("row Xhree"));
+
+        // Moving cursor from row 3 to row 4 shapes only 2 rows (old cursor row + new cursor row)
+        let move_cursor = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(4), Value::from(2)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&move_cursor));
+        assert_eq!(core.last_shaped_row_count(), 2);
+
+        // Scroll animation stepping shifts y without re-shaping rows
+        let scroll_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(10),
+                    Value::from(0),
+                    Value::from(20),
+                    Value::from(1),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&scroll_frame));
+        assert_eq!(core.last_shaped_row_count(), 10);
+        // Settle scroll to 0.0 -> rebuild runs with y shifted back, shape_grid_row still skipped
+        assert!(core.step_animations(1.0));
+        assert_eq!(core.last_shaped_row_count(), 0);
+
+        // Highlight change invalidates all rows
+        let hl_change = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("default_colors_set"),
+                Value::Array(vec![
+                    Value::from(0xEE_EE_EE),
+                    Value::from(0x22_22_22),
+                    Value::from(0xFF_00_FF),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&hl_change));
+        assert_eq!(core.last_shaped_row_count(), 10);
     }
 }

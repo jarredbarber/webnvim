@@ -181,7 +181,7 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontFamily: 'JetBrains Mono',
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: true,
-      cursorAnimation: true,
+      cursorAnimation: false,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
 
@@ -193,7 +193,7 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
         fontFamily: 'JetBrains Mono',
         fontSize: DEFAULT_FONT_SIZE,
         smoothScroll: true,
-        cursorAnimation: true,
+        cursorAnimation: false,
         accessoryKeys: DEFAULT_ACCESSORY_KEYS,
       });
     }
@@ -215,7 +215,7 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontFamily: 'JetBrains Mono',
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: true,
-      cursorAnimation: true,
+      cursorAnimation: false,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
 
@@ -236,7 +236,7 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontFamily: 'Fira Code',
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: false,
-      cursorAnimation: true,
+      cursorAnimation: false,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
   } finally {
@@ -494,6 +494,14 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(1).includes('from playwright'),
     );
+
+    const latency = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latency.sampleCount).toBeGreaterThan(0);
+    expect(latency.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latency.lastWasmMs).toBeGreaterThanOrEqual(0);
+    expect(latency.lastRenderMs).toBeGreaterThanOrEqual(0);
+    expect(latency.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latency.p95InputToRedrawMs).toBeGreaterThanOrEqual(latency.p50InputToRedrawMs);
 
     await expect
       .poll(
@@ -910,7 +918,8 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await fontFamilyInput.fill('Fira Code');
     await fontSizeInput.fill('22');
     await smoothScrollInput.uncheck();
-    await cursorAnimInput.uncheck();
+    await expect(cursorAnimInput).not.toBeChecked();
+    await cursorAnimInput.check();
 
     await saveBtn.click();
     await expect(errorBanner).toBeHidden();
@@ -926,7 +935,7 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await expect(fontFamilyInput).toHaveValue('Fira Code');
     await expect(fontSizeInput).toHaveValue('22');
     await expect(smoothScrollInput).not.toBeChecked();
-    await expect(cursorAnimInput).not.toBeChecked();
+    await expect(cursorAnimInput).toBeChecked();
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-label-input')).toHaveValue('Quit');
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-keys-input')).toHaveValue(':q<CR>');
 

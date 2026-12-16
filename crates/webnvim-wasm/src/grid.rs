@@ -108,6 +108,7 @@ pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
+    pub row_gens: Vec<u64>,
 }
 
 impl Grid {
@@ -116,6 +117,14 @@ impl Grid {
             cols,
             rows,
             cells: vec![Cell::default(); cols.saturating_mul(rows)],
+            row_gens: vec![1; rows],
+        }
+    }
+
+    #[inline]
+    fn bump_row(&mut self, row: usize) {
+        if let Some(gen) = self.row_gens.get_mut(row) {
+            *gen = gen.wrapping_add(1);
         }
     }
 
@@ -123,7 +132,10 @@ impl Grid {
         let mut next = vec![Cell::default(); cols.saturating_mul(rows)];
         let copy_rows = self.rows.min(rows);
         let copy_cols = self.cols.min(cols);
+        let new_row_gen = self.row_gens.iter().copied().max().unwrap_or(0).wrapping_add(1);
+        let mut next_gens = vec![new_row_gen; rows];
         for r in 0..copy_rows {
+            next_gens[r] = self.row_gens[r].wrapping_add(1);
             for c in 0..copy_cols {
                 next[r * cols + c] = self.cells[r * self.cols + c].clone();
             }
@@ -131,6 +143,7 @@ impl Grid {
         self.cols = cols;
         self.rows = rows;
         self.cells = next;
+        self.row_gens = next_gens;
     }
 
     pub fn clear(&mut self) {
@@ -138,6 +151,9 @@ impl Grid {
             cell.text.clear();
             cell.text.push(' ');
             cell.hl_id = 0;
+        }
+        for gen in &mut self.row_gens {
+            *gen = gen.wrapping_add(1);
         }
     }
 
@@ -154,6 +170,7 @@ impl Grid {
             let idx = row * self.cols + col;
             self.cells[idx].text = text;
             self.cells[idx].hl_id = hl_id;
+            self.bump_row(row);
         }
     }
 
@@ -194,6 +211,7 @@ impl Grid {
                     let src = self.cells[src_r * self.cols + c].clone();
                     self.cells[r * self.cols + c] = src;
                 }
+                self.bump_row(r);
             }
             for r in (bot - shift)..bot {
                 for c in left..right {
@@ -207,6 +225,7 @@ impl Grid {
                     let src = self.cells[src_r * self.cols + c].clone();
                     self.cells[r * self.cols + c] = src;
                 }
+                self.bump_row(r);
             }
             for r in top..(top + shift) {
                 for c in left..right {
@@ -364,6 +383,7 @@ pub struct EditorState {
     pub viewport_margins: HashMap<u64, WinViewportMargins>,
     pub default_colors: DefaultColors,
     pub hl_attrs: HashMap<u64, HlAttr>,
+    pub hl_version: u64,
     pub modes: Vec<ModeInfo>,
     pub current_mode_idx: usize,
     pub current_mode_name: String,
@@ -406,6 +426,7 @@ impl Default for EditorState {
             viewport_margins: HashMap::new(),
             default_colors: DefaultColors::default(),
             hl_attrs: HashMap::new(),
+            hl_version: 1,
             modes: vec![ModeInfo::default()],
             current_mode_idx: 0,
             current_mode_name: "normal".to_string(),
@@ -519,6 +540,7 @@ impl EditorState {
         self.viewports.clear();
         self.viewport_margins.clear();
         self.hl_attrs.clear();
+        self.hl_version = self.hl_version.wrapping_add(1);
         self.cursor_grid = 1;
         self.cursor_row = 0;
         self.cursor_col = 0;

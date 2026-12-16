@@ -1,6 +1,17 @@
-import { test, expect } from '@playwright/test';
-import { computeAnimationStepDt, STALLED_FRAME_SETTLE_DT_SECS } from '../src/ui/App';
+import { test, expect, type Page } from '@playwright/test';
+import {
+  computeAnimationStepDt,
+  computeInitialAnimationStepDt,
+  STALLED_FRAME_SETTLE_DT_SECS,
+} from '../src/ui/App';
+import { DEVICE_SETTINGS_STORAGE_KEY } from '../src/ui/settingsStore';
 import { openEditor, startDaemon } from './helpers';
+
+async function enableCursorAnimation(page: Page): Promise<void> {
+  await page.addInitScript((storageKey: string) => {
+    window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
+  }, DEVICE_SETTINGS_STORAGE_KEY);
+}
 
 test('per-window smooth scrolling via keyboard and mouse wheel leaves neighboring splits stationary and stops rAF at rest', async ({
   page,
@@ -134,6 +145,87 @@ test('per-window smooth scrolling via keyboard and mouse wheel leaves neighborin
   }
 });
 
+test('cursor animation defaults off and snaps cross-line vertical jumps even when enabled', async ({
+  page,
+}) => {
+  const lines = Array.from(
+    { length: 40 },
+    (_, i) => `row_${String(i + 1).padStart(2, '0')} abcdefghijklmnopqrstuvwxyz_0123456789`,
+  );
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+  try {
+    // 1. Default cursorAnimation == false -> same-line horizontal moves snap immediately
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'row_01',
+    });
+    const defaults = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(defaults.cursorAnimationEnabled).toBe(false);
+    expect(defaults.smoothScrollEnabled).toBe(true);
+
+    await page.keyboard.type('gg020l', { delay: 5 });
+    await page.waitForFunction(
+      () => window.__webnvim?.cursorRow() === 0 && window.__webnvim?.cursorCol() === 20,
+    );
+    const defaultMoved = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(defaultMoved.cursorAnimating).toBe(false);
+    expect(defaultMoved.cursorRect).toEqual(defaultMoved.cursorTargetRect);
+
+    // 2. Enable cursorAnimation in /settings -> same-line horizontal moves animate,
+    //    while cross-line vertical jumps snap immediately without trailing vertically.
+    await page.click('#nav-settings-link');
+    await page.waitForSelector('#settings-form');
+    await page.waitForFunction(
+      () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
+    );
+    await page.check('#setting-cursor-animation');
+    await page.click('#save-settings-btn');
+    await page.waitForSelector('#settings-status:not([hidden])');
+
+    await page.click('#nav-editor-link');
+    await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await page.waitForSelector('#editor-canvas');
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() => (window.__webnvim?.getRowText(0) ?? '').includes('row_01'));
+    await page.locator('#editor-canvas').click();
+
+    await page.keyboard.type('gg0', { delay: 5 });
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.cursorRow() === 0 &&
+        window.__webnvim?.cursorCol() === 0 &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+    );
+
+    // Same-line horizontal jump (0 -> 25) animates smoothly
+    const horizMidPromise = page.waitForFunction(
+      () => {
+        const a = window.__webnvim?.animationState();
+        if (!a || !a.cursorAnimating) return false;
+        return Math.abs(a.cursorRect.x - a.cursorTargetRect.x) >= 2 ? a : false;
+      },
+      undefined,
+      { polling: 'raf' },
+    );
+    await page.keyboard.type('25l', { delay: 5 });
+    const horizMid = await (await horizMidPromise).jsonValue();
+    expect(horizMid).toBeTruthy();
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+
+    // Cross-line vertical jump (row 0 -> row 10) snaps immediately
+    await page.keyboard.type('10j', { delay: 5 });
+    await page.waitForFunction(() => window.__webnvim?.cursorRow() === 10);
+    const afterVerticalJump = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(afterVerticalJump.cursorAnimating).toBe(false);
+    expect(afterVerticalJump.cursorRect).toEqual(afterVerticalJump.cursorTargetRect);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('cursor spring trail animates smoothly across Normal, Insert, Command modes and right-to-left splits without occlusion', async ({
   page,
 }) => {
@@ -144,6 +236,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
+    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
@@ -162,20 +255,19 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
         window.__webnvim?.animationState().hasActiveAnimations === false,
     );
 
-    // 1. Normal mode (Block shape = 0): jump 25 columns right and 10 rows down
+    // 1. Normal mode (Block shape = 0): same-line jump 25 columns right animates horizontally
     const normalMidPromise = page.waitForFunction(
       () => {
         const a = window.__webnvim?.animationState();
         if (!a || !a.cursorAnimating) return false;
         const dx = Math.abs(a.cursorRect.x - a.cursorTargetRect.x);
-        const dy = Math.abs(a.cursorRect.y - a.cursorTargetRect.y);
-        if (dx < 2 && dy < 2) return false;
+        if (dx < 2) return false;
         return a;
       },
       undefined,
       { polling: 'raf' },
     );
-    await page.keyboard.type('10j25l', { delay: 5 });
+    await page.keyboard.type('25l', { delay: 5 });
     const normalMid = await normalMidPromise;
     const normalSnap = await normalMid.jsonValue();
     expect(normalSnap).toBeTruthy();
@@ -221,29 +313,18 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
         window.__webnvim?.animationState().hasActiveAnimations === false,
     );
 
-    // 3. Enter Command mode (`:` -> Horizontal shape = 2 at bottom cmdline)
-    const cmdMidPromise = page.waitForFunction(
-      () => {
-        const a = window.__webnvim?.animationState();
-        if (!a || a.cursorShape !== 2) return false;
-        if (a.cursorAnimating && Math.abs(a.cursorRect.y - a.cursorTargetRect.y) > 2) {
-          return a;
-        }
-        return false;
-      },
-      undefined,
-      { polling: 'raf' },
-    );
+    // 3. Enter Command mode (`:` -> Horizontal shape = 2 at bottom cmdline): snaps vertically to cmdline
     await page.keyboard.type(':', { delay: 10 });
-    const cmdMid = await cmdMidPromise;
-    const cmdSnap = await cmdMid.jsonValue();
-    expect(cmdSnap).toBeTruthy();
-
-    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
-    const cmdSettled = await page.evaluate(() => window.__webnvim!.animationState());
-    expect(cmdSettled.cursorShape).toBe(2);
-    expect(cmdSettled.cursorRect.y).toBeCloseTo(cmdSettled.cursorTargetRect.y, 3);
-    expect(cmdSettled.cursorRect.h).toBeCloseTo(cmdSettled.cursorTargetRect.h, 3);
+    await page.waitForFunction(
+      () =>
+        (window.__webnvim?.mode() ?? '').startsWith('cmdline') &&
+        window.__webnvim?.animationState().cursorShape === 2,
+    );
+    const cmdSnapped = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(cmdSnapped.cursorShape).toBe(2);
+    expect(cmdSnapped.cursorAnimating).toBe(false);
+    expect(cmdSnapped.cursorRect.y).toBeCloseTo(cmdSnapped.cursorTargetRect.y, 3);
+    expect(cmdSnapped.cursorRect.h).toBeCloseTo(cmdSnapped.cursorTargetRect.h, 3);
 
     // Exit Command mode back to Normal
     await page.keyboard.press('Escape');
@@ -465,6 +546,7 @@ test('disabling animations in /settings or enabling prefers-reduced-motion switc
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
+    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
@@ -546,6 +628,7 @@ test('stalled rAF frame gap (> 2.0s) settles active scroll and cursor springs cl
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
+    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
@@ -628,4 +711,13 @@ test('computeAnimationStepDt clamps normal intervals to [0.0001, 0.10] and settl
   expect(computeAnimationStepDt(11000, 1000)).toBe(STALLED_FRAME_SETTLE_DT_SECS);
   expect(computeAnimationStepDt(Number.NaN, 1000)).toBe(0.0001);
   expect(computeAnimationStepDt(Number.POSITIVE_INFINITY, 1000)).toBe(0.0001);
+});
+
+test('computeInitialAnimationStepDt clamps Frame 1 elapsed interval to [0.0001, 0.05]', () => {
+  expect(computeInitialAnimationStepDt(1000, 1000)).toBe(0.0001);
+  expect(computeInitialAnimationStepDt(990, 1000)).toBe(0.0001);
+  expect(computeInitialAnimationStepDt(1012, 1000)).toBeCloseTo(0.012, 6);
+  expect(computeInitialAnimationStepDt(1050, 1000)).toBeCloseTo(0.05, 6);
+  expect(computeInitialAnimationStepDt(1250, 1000)).toBeCloseTo(0.05, 6);
+  expect(computeInitialAnimationStepDt(Number.NaN, 1000)).toBe(0.0001);
 });

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rustybuzz::UnicodeBuffer;
 
 use crate::animation::AnimationState;
@@ -74,6 +76,37 @@ pub struct HitTestCoords {
     pub is_floating: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShapeCacheKey {
+    row_gen: u64,
+    col_limit: usize,
+    cursor_col: Option<usize>,
+    cursor_draw_static_block: bool,
+    cursor_mode_attr_id: u64,
+    hl_version: u64,
+    atlas_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowGeomKey {
+    shape: ShapeCacheKey,
+    origin_x_bits: u32,
+    y_bits: u32,
+    paint_default_bg: bool,
+    cursor_overlay: Option<(CursorShape, u16)>,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    shape_key: Option<ShapeCacheKey>,
+    placements: Vec<ShapedPlacement>,
+    geom_key: Option<RowGeomKey>,
+    bg: Vec<f32>,
+    primitives: Vec<f32>,
+    overlays: Vec<f32>,
+    glyphs: Vec<f32>,
+}
+
 #[derive(Default)]
 pub struct InstanceBuffers {
     pub bg_instances: Vec<f32>,
@@ -81,9 +114,11 @@ pub struct InstanceBuffers {
     pub primitive_instances: Vec<f32>,
     pub overlay_instances: Vec<f32>,
     pub layers: Vec<RenderLayer>,
+    pub last_shaped_row_count: u32,
     anim_cursor_overlay_index: Option<usize>,
     built_with_cursor_animating: bool,
     built_with_block_cursor: bool,
+    row_cache: HashMap<(u64, usize), CachedRow>,
     #[cfg(test)]
     shaped_glyphs: Vec<ShapedPlacement>,
 }
@@ -105,7 +140,6 @@ struct RowEmitContext<'a> {
 #[derive(Default)]
 struct RowScratch {
     unicode_buf: Option<UnicodeBuffer>,
-    placements: Vec<ShapedPlacement>,
 }
 
 impl InstanceBuffers {
@@ -123,10 +157,13 @@ impl InstanceBuffers {
             self.overlay_instances.clear();
             self.layers.clear();
             self.anim_cursor_overlay_index = None;
+            self.last_shaped_row_count = 0;
             #[cfg(test)]
             self.shaped_glyphs.clear();
 
             if self.rebuild_pass(state, atlas, anim, start_gen) {
+                self.row_cache
+                    .retain(|&(gid, r), _| state.grid(gid).is_some_and(|g| r < g.rows));
                 return;
             }
         }
@@ -308,6 +345,52 @@ impl InstanceBuffers {
         } else {
             None
         };
+        let row_gen = ctx.grid.row_gens.get(row).copied().unwrap_or(0);
+        let cursor_mode_attr_id = if cursor_col.is_some() && ctx.cursor_draw_static_block {
+            ctx.mode.attr_id
+        } else {
+            0
+        };
+        let shape_key = ShapeCacheKey {
+            row_gen,
+            col_limit: ctx.col_limit,
+            cursor_col,
+            cursor_draw_static_block: ctx.cursor_draw_static_block,
+            cursor_mode_attr_id,
+            hl_version: state.hl_version,
+            atlas_gen: ctx.start_gen,
+        };
+        let cursor_overlay =
+            if cursor_col.is_some() && !ctx.is_block_cursor && !ctx.cursor_animating {
+                Some((ctx.mode.cursor_shape, ctx.mode.cell_percentage))
+            } else {
+                None
+            };
+        let geom_key = RowGeomKey {
+            shape: shape_key,
+            origin_x_bits: ctx.origin_x.to_bits(),
+            y_bits: y.to_bits(),
+            paint_default_bg,
+            cursor_overlay,
+        };
+
+        if let Some(cached) = self.row_cache.get(&(ctx.layer_grid_id, row)) {
+            if cached.geom_key == Some(geom_key) {
+                self.bg_instances.extend_from_slice(&cached.bg);
+                self.primitive_instances
+                    .extend_from_slice(&cached.primitives);
+                self.overlay_instances.extend_from_slice(&cached.overlays);
+                self.glyph_instances.extend_from_slice(&cached.glyphs);
+                #[cfg(test)]
+                self.shaped_glyphs.extend_from_slice(&cached.placements);
+                return true;
+            }
+        }
+
+        let bg_start = self.bg_instances.len();
+        let prim_start = self.primitive_instances.len();
+        let ovl_start = self.overlay_instances.len();
+        let glyph_start = self.glyph_instances.len();
 
         let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
         let mut strike_span: Option<(u32, usize, usize)> = None;
@@ -413,25 +496,33 @@ impl InstanceBuffers {
         self.flush_underline_span(ul_span, ctx.origin_x, y, cw, ctx.prim_metrics);
         self.flush_strikethrough_span(strike_span, ctx.origin_x, y, cw, ctx.prim_metrics);
 
-        scratch.placements.clear();
-        shape_grid_row(
-            ctx.grid,
-            row,
-            cw,
-            cursor_col,
-            ctx.cursor_draw_static_block,
-            |_col, hl_id, cursor_block| {
-                Self::resolve_cell_style(state, hl_id, cursor_block, ctx.mode.attr_id)
-            },
-            atlas,
-            &mut scratch.unicode_buf,
-            &mut scratch.placements,
-        );
+        let mut cached = self
+            .row_cache
+            .remove(&(ctx.layer_grid_id, row))
+            .unwrap_or_default();
+        if cached.shape_key != Some(shape_key) {
+            cached.placements.clear();
+            shape_grid_row(
+                ctx.grid,
+                row,
+                cw,
+                cursor_col,
+                ctx.cursor_draw_static_block,
+                |_col, hl_id, cursor_block| {
+                    Self::resolve_cell_style(state, hl_id, cursor_block, ctx.mode.attr_id)
+                },
+                atlas,
+                &mut scratch.unicode_buf,
+                &mut cached.placements,
+            );
+            cached.shape_key = Some(shape_key);
+            self.last_shaped_row_count += 1;
+        }
 
         #[cfg(test)]
-        self.shaped_glyphs.extend_from_slice(&scratch.placements);
+        self.shaped_glyphs.extend_from_slice(&cached.placements);
 
-        for p in scratch.placements.iter() {
+        for p in cached.placements.iter() {
             if p.col >= ctx.col_limit {
                 continue;
             }
@@ -456,6 +547,25 @@ impl InstanceBuffers {
                 ]);
             }
         }
+
+        cached.bg.clear();
+        cached
+            .bg
+            .extend_from_slice(&self.bg_instances[bg_start..]);
+        cached.primitives.clear();
+        cached
+            .primitives
+            .extend_from_slice(&self.primitive_instances[prim_start..]);
+        cached.overlays.clear();
+        cached
+            .overlays
+            .extend_from_slice(&self.overlay_instances[ovl_start..]);
+        cached.glyphs.clear();
+        cached
+            .glyphs
+            .extend_from_slice(&self.glyph_instances[glyph_start..]);
+        cached.geom_key = Some(geom_key);
+        self.row_cache.insert((ctx.layer_grid_id, row), cached);
         true
     }
 
