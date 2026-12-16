@@ -177,7 +177,11 @@ pub fn resolve_child_in_verified_dir(
     if !verified_canon_parent.starts_with(canon_base) {
         return Err(PathGuardError::OutsideRoot);
     }
-    if name.is_empty() || name.to_string_lossy().contains('\0') {
+    let name_lossy = name.to_string_lossy();
+    if name.is_empty()
+        || name_lossy.contains('\0')
+        || name_lossy.chars().any(std::path::is_separator)
+    {
         return Err(PathGuardError::InvalidPath);
     }
     let mut comps = Path::new(name).components();
@@ -422,6 +426,19 @@ mod tests {
         ));
         assert!(matches!(
             resolve_child_in_verified_dir(&canon_root, &sub, OsStr::new("a/b"), &ok_lmeta),
+            Err(PathGuardError::InvalidPath)
+        ));
+        assert!(matches!(
+            resolve_child_in_verified_dir(&canon_root, &sub, OsStr::new("escape_dir/"), &ok_lmeta),
+            Err(PathGuardError::InvalidPath)
+        ));
+        assert!(matches!(
+            resolve_child_in_verified_dir(
+                &canon_root,
+                &sub,
+                OsStr::new("escape_dir/."),
+                &ok_lmeta
+            ),
             Err(PathGuardError::InvalidPath)
         ));
         assert!(matches!(

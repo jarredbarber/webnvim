@@ -602,7 +602,7 @@ async fn run_ws_writer<S, E>(
             }
         }
 
-        if ws_tx.flush().await.is_err() || out_closed {
+        if ws_tx.flush().await.is_err() || out_closed || close_queued {
             return;
         }
     }
@@ -1805,27 +1805,70 @@ mod tests {
         drop(ping_tx2);
         writer_task.await.unwrap();
 
-        let guard2 = state2.lock().unwrap();
-        assert_eq!(
-            guard2.sent.len(),
-            total_binary + 2,
-            "expected all binaries + 1 Ping + 1 Close"
-        );
-        let ping_pos = guard2
-            .sent
-            .iter()
-            .position(|m| matches!(m, Message::Ping(_)))
-            .expect("ping frame present");
+        {
+            let guard2 = state2.lock().unwrap();
+            assert_eq!(
+                guard2.sent.len(),
+                total_binary + 2,
+                "expected all binaries + 1 Ping + 1 Close"
+            );
+            let ping_pos = guard2
+                .sent
+                .iter()
+                .position(|m| matches!(m, Message::Ping(_)))
+                .expect("ping frame present");
+            assert!(
+                ping_pos <= WS_WRITE_BATCH_MAX,
+                "ping frame should be emitted immediately after at most one batch ({WS_WRITE_BATCH_MAX}), got index {ping_pos}"
+            );
+            assert!(matches!(guard2.sent.last(), Some(Message::Close(None))));
+            assert!(
+                guard2.flush_calls >= 3,
+                "expected bounded batch flushes (>= 3), got {}",
+                guard2.flush_calls
+            );
+        }
+
+        // 3. `run_ws_writer` exits immediately after flushing `Message::Close` even if
+        // `ws_out_tx` and `ping_tx` remain open and contain a queued ping / trailing frame.
+        let state3 = Arc::new(Mutex::new(MockSinkState::default()));
+        let (out_tx3, out_rx3) = mpsc::channel(WS_OUTBOUND_QUEUE_CAP);
+        let (ping_tx3, ping_rx3) = mpsc::channel(1);
+        out_tx3
+            .try_send(Message::Binary(Bytes::from_static(b"before")))
+            .unwrap();
+        out_tx3.try_send(Message::Close(None)).unwrap();
+        out_tx3
+            .try_send(Message::Binary(Bytes::from_static(b"after-close")))
+            .unwrap();
+        ping_tx3.try_send(()).unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            run_ws_writer(
+                MockSink {
+                    state: Arc::clone(&state3),
+                },
+                out_rx3,
+                ping_rx3,
+            ),
+        )
+        .await
+        .expect("run_ws_writer must exit after flushing Close even with open channels");
+
+        let guard3 = state3.lock().unwrap();
+        assert_eq!(guard3.flush_calls, 1);
+        assert!(matches!(guard3.sent.last(), Some(Message::Close(None))));
         assert!(
-            ping_pos <= WS_WRITE_BATCH_MAX,
-            "ping frame should be emitted immediately after at most one batch ({WS_WRITE_BATCH_MAX}), got index {ping_pos}"
+            !guard3
+                .sent
+                .iter()
+                .any(|m| matches!(m, Message::Binary(b) if b.as_ref() == b"after-close")),
+            "must not send frames queued after Message::Close"
         );
-        assert!(matches!(guard2.sent.last(), Some(Message::Close(None))));
-        assert!(
-            guard2.flush_calls >= 3,
-            "expected bounded batch flushes (>= 3), got {}",
-            guard2.flush_calls
-        );
+        // Keep channels alive until after assertions to prove close_queued terminated the loop.
+        drop(out_tx3);
+        drop(ping_tx3);
     }
 
     #[tokio::test]
