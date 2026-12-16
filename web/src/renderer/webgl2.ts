@@ -801,6 +801,25 @@ export class WebGL2Renderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  private drawDeferredOverlay(
+    deferred: { start: number; count: number } | null,
+    overlayAll: Float32Array,
+    w: number,
+    h: number,
+  ): null {
+    if (deferred && deferred.count > 0) {
+      this.gl.disable(this.gl.SCISSOR_TEST);
+      this.drawQuads(
+        overlayAll.subarray(deferred.start * 8, (deferred.start + deferred.count) * 8),
+        w,
+        h,
+        deferred.count,
+        1.0,
+      );
+    }
+    return null;
+  }
+
   private drawLayerContents(
     core: WebNvimCore,
     idx: number,
@@ -812,7 +831,8 @@ export class WebGL2Renderer {
     h: number,
     bgAlphaScale: number,
     images?: readonly ResolvedLayerImage[],
-  ): void {
+    deferCursorOverlay = false,
+  ): { start: number; count: number } | null {
     const cx = core.layer_clip_x(idx);
     const cy = core.layer_clip_y(idx);
     const cw = core.layer_clip_w(idx);
@@ -854,6 +874,9 @@ export class WebGL2Renderer {
     const overlayStart = core.layer_overlay_start(idx);
     const overlayCount = core.layer_overlay_count(idx);
     if (overlayCount > 0) {
+      if (deferCursorOverlay) {
+        return { start: overlayStart, count: overlayCount };
+      }
       this.drawQuads(
         overlayAll.subarray(overlayStart * 8, (overlayStart + overlayCount) * 8),
         w,
@@ -862,6 +885,7 @@ export class WebGL2Renderer {
         1.0,
       );
     }
+    return null;
   }
 
   private blurSceneToOut(w: number, h: number): void {
@@ -967,6 +991,11 @@ export class WebGL2Renderer {
 
     const useBlur = hasFloats && this.isBackdropBlurEnabled() && this.ensureBlurTargets(w, h);
 
+    const cursorAnimating = core.is_cursor_animating();
+    const cursorGrid = core.cursor_grid();
+    let deferredNonFloatOverlay: { start: number; count: number } | null = null;
+    let deferredFloatOverlay: { start: number; count: number } | null = null;
+
     if (useBlur && this.sceneFbo) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
       gl.viewport(0, 0, w, h);
@@ -976,9 +1005,10 @@ export class WebGL2Renderer {
 
       for (let i = 0; i < layerCount; i += 1) {
         const layerImages = imageManager?.resolveForLayer(core, i, this.currentDpr);
+        const deferOverlay = cursorAnimating && core.layer_grid_id(i) === cursorGrid;
         if (core.layer_kind(i) !== LAYER_KIND_FLOAT) {
           this.drawLayerChromeBefore(core, i, w, h);
-          this.drawLayerContents(
+          const deferred = this.drawLayerContents(
             core,
             i,
             bgAll,
@@ -989,9 +1019,15 @@ export class WebGL2Renderer {
             h,
             1.0,
             layerImages,
+            deferOverlay,
           );
+          if (deferred) {
+            deferredNonFloatOverlay = deferred;
+          }
           continue;
         }
+
+        deferredNonFloatOverlay = this.drawDeferredOverlay(deferredNonFloatOverlay, overlayAll, w, h);
 
         const cx = core.layer_clip_x(i);
         const cy = core.layer_clip_y(i);
@@ -1002,7 +1038,7 @@ export class WebGL2Renderer {
         this.blurSceneToOut(w, h);
         this.drawFloatShadow(cx, cy, cw, ch, w, h);
         this.drawBlurredBackdropInRect(cx, cy, cw, ch, w, h);
-        this.drawLayerContents(
+        const deferred = this.drawLayerContents(
           core,
           i,
           bgAll,
@@ -1013,10 +1049,16 @@ export class WebGL2Renderer {
           h,
           this.floatingOpacity,
           layerImages,
+          deferOverlay,
         );
+        if (deferred) {
+          deferredFloatOverlay = deferred;
+        }
         this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
       }
 
+      this.drawDeferredOverlay(deferredNonFloatOverlay, overlayAll, w, h);
+      this.drawDeferredOverlay(deferredFloatOverlay, overlayAll, w, h);
       this.blitSceneToScreen(w, h);
     } else {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1032,13 +1074,15 @@ export class WebGL2Renderer {
         const cw = core.layer_clip_w(i);
         const ch = core.layer_clip_h(i);
         const layerImages = imageManager?.resolveForLayer(core, i, this.currentDpr);
+        const deferOverlay = cursorAnimating && core.layer_grid_id(i) === cursorGrid;
 
         if (isFloat) {
+          deferredNonFloatOverlay = this.drawDeferredOverlay(deferredNonFloatOverlay, overlayAll, w, h);
           this.drawFloatShadow(cx, cy, cw, ch, w, h);
         } else {
           this.drawLayerChromeBefore(core, i, w, h);
         }
-        this.drawLayerContents(
+        const deferred = this.drawLayerContents(
           core,
           i,
           bgAll,
@@ -1049,11 +1093,22 @@ export class WebGL2Renderer {
           h,
           1.0,
           layerImages,
+          deferOverlay,
         );
+        if (deferred) {
+          if (isFloat) {
+            deferredFloatOverlay = deferred;
+          } else {
+            deferredNonFloatOverlay = deferred;
+          }
+        }
         if (isFloat) {
           this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
         }
       }
+
+      this.drawDeferredOverlay(deferredNonFloatOverlay, overlayAll, w, h);
+      this.drawDeferredOverlay(deferredFloatOverlay, overlayAll, w, h);
     }
 
     gl.disable(gl.SCISSOR_TEST);

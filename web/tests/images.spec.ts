@@ -226,10 +226,12 @@ test.describe('inline images E2E', () => {
         return splitOrRoot !== undefined && splitOrRoot.viewportTopline >= 4;
       });
 
-      // Wait for animation frame render at new scroll offset
+      // Wait for smooth scroll animation to settle at the new scroll offset
       await page.waitForFunction(
         ({ id, oldY }) => {
-          const img = window.__webnvim?.getImages().find((i) => i.imageId === id);
+          const w = window.__webnvim;
+          if (!w || w.animationState().hasActiveAnimations) return false;
+          const img = w.getImages().find((i) => i.imageId === id);
           return img !== undefined && img.screenY < oldY - 10;
         },
         { id: 'jpeg1', oldY: prevJpegY },
