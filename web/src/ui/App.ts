@@ -61,13 +61,19 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   });
 
   const wasmExports = await initWasm();
-  if (disposed || !root.isConnected) {
+  if (disposed || !shell.isConnected) {
     return { dispose: () => {} };
   }
 
   const dpr = window.devicePixelRatio || 1;
   const core = new WebNvimCore(activeFontSize, DEFAULT_LINE_HEIGHT, dpr);
-  const renderer = new WebGL2Renderer(canvas, wasmExports.memory);
+  let renderer: WebGL2Renderer;
+  try {
+    renderer = new WebGL2Renderer(canvas, wasmExports.memory);
+  } catch (err) {
+    core.free();
+    throw err;
+  }
 
   let lastCols = 0;
   let lastRows = 0;
@@ -203,6 +209,8 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     keyboard.dispose();
     rpc.close();
     delete window.__webnvim;
+    renderer.dispose();
+    core.free();
   };
 
   window.addEventListener('beforeunload', dispose);

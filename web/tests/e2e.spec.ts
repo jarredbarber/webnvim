@@ -9,6 +9,7 @@ import { encodeKeyboardEvent } from '../src/input/keyEncode';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
+import { WebGL2Renderer } from '../src/renderer/webgl2';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
@@ -1419,6 +1420,535 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
       'PROTECTED_CLIPBOARD_DATA',
     );
     expect(await hasTextInGrid('PROTECTED_CLIPBOARD_DATA')).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idempotently', () => {
+  let nextId = 1;
+  const createdPrograms: Array<{ id: number }> = [];
+  const deletedPrograms: Array<{ id: number }> = [];
+  const createdVaos: Array<{ id: number }> = [];
+  const deletedVaos: Array<{ id: number }> = [];
+  const createdBuffers: Array<{ id: number }> = [];
+  const deletedBuffers: Array<{ id: number }> = [];
+  const createdTextures: Array<{ id: number }> = [];
+  const deletedTextures: Array<{ id: number }> = [];
+  let drawOrClearCalls = 0;
+
+  const mockGl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    COLOR_BUFFER_BIT: 0x4000,
+    R8: 0x8229,
+    RED: 0x1903,
+    UNSIGNED_BYTE: 0x1401,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    TRIANGLE_STRIP: 0x0005,
+    createShader: () => ({ id: nextId++ }),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    deleteShader: () => {},
+    createProgram: () => {
+      const prog = { id: nextId++ };
+      createdPrograms.push(prog);
+      return prog;
+    },
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getUniformLocation: () => ({ id: nextId++ }),
+    useProgram: () => {},
+    deleteProgram: (prog: { id: number } | null) => {
+      if (prog) deletedPrograms.push(prog);
+    },
+    createVertexArray: () => {
+      const vao = { id: nextId++ };
+      createdVaos.push(vao);
+      return vao;
+    },
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    deleteVertexArray: (vao: { id: number } | null) => {
+      if (vao) deletedVaos.push(vao);
+    },
+    createBuffer: () => {
+      const buf = { id: nextId++ };
+      createdBuffers.push(buf);
+      return buf;
+    },
+    bindBuffer: () => {},
+    bufferData: () => {},
+    deleteBuffer: (buf: { id: number } | null) => {
+      if (buf) deletedBuffers.push(buf);
+    },
+    createTexture: () => {
+      const tex = { id: nextId++ };
+      createdTextures.push(tex);
+      return tex;
+    },
+    activeTexture: () => {},
+    bindTexture: () => {},
+    texParameteri: () => {},
+    pixelStorei: () => {},
+    texImage2D: () => {},
+    deleteTexture: (tex: { id: number } | null) => {
+      if (tex) deletedTextures.push(tex);
+    },
+    enable: () => {},
+    blendFunc: () => {},
+    viewport: () => {},
+    clearColor: () => {},
+    clear: () => {
+      drawOrClearCalls += 1;
+    },
+    uniform2f: () => {},
+    uniform1i: () => {},
+    drawArraysInstanced: () => {
+      drawOrClearCalls += 1;
+    },
+  };
+
+  const mockCanvas = {
+    width: 800,
+    height: 600,
+    getContext: (kind: string) => (kind === 'webgl2' ? mockGl : null),
+  } as unknown as HTMLCanvasElement;
+
+  const renderer = new WebGL2Renderer(mockCanvas, new WebAssembly.Memory({ initial: 1 }));
+  expect(createdPrograms).toHaveLength(3);
+  expect(createdVaos).toHaveLength(3);
+  expect(createdBuffers).toHaveLength(4);
+  expect(createdTextures).toHaveLength(1);
+
+  renderer.dispose();
+  expect(deletedPrograms).toEqual(createdPrograms);
+  expect(deletedVaos).toEqual(createdVaos);
+  expect(deletedBuffers).toEqual(createdBuffers);
+  expect(deletedTextures).toEqual(createdTextures);
+
+  // Calling dispose() again must be a safe no-op
+  renderer.dispose();
+  expect(deletedPrograms).toHaveLength(3);
+  expect(deletedVaos).toHaveLength(3);
+  expect(deletedBuffers).toHaveLength(4);
+  expect(deletedTextures).toHaveLength(1);
+
+  // Calling render() after dispose() must not access deleted GL objects
+  const fakeCore = {
+    default_bg_r: () => 0,
+    default_bg_g: () => 0,
+    default_bg_b: () => 0,
+    atlas_dirty: () => false,
+    bg_count: () => 1,
+    glyph_count: () => 1,
+    primitive_count: () => 1,
+    overlay_count: () => 1,
+  } as unknown as Parameters<WebGL2Renderer['render']>[0];
+  renderer.render(fakeCore);
+  expect(drawOrClearCalls).toBe(0);
+});
+
+test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners when unmounted during initWasm', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  const wsUrls: string[] = [];
+
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('websocket', (ws) => wsUrls.push(ws.url()));
+
+  await page.addInitScript(() => {
+    const metrics = {
+      keydownAdded: 0,
+      webgl2Calls: 0,
+      wsCreated: 0,
+    };
+    (window as unknown as { __testRaceMetrics: typeof metrics }).__testRaceMetrics = metrics;
+
+    const origAddEventListener = window.addEventListener.bind(window) as (
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) => void;
+    window.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      options?: boolean | AddEventListenerOptions,
+    ) => {
+      if (type === 'keydown') {
+        metrics.keydownAdded += 1;
+      }
+      return origAddEventListener(type, listener, options);
+    }) as typeof window.addEventListener;
+
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (
+      this: HTMLCanvasElement,
+      contextId: string,
+      ...args: unknown[]
+    ) {
+      if (contextId === 'webgl2') {
+        metrics.webgl2Calls += 1;
+      }
+      return origGetContext.apply(this, [contextId, ...args] as Parameters<typeof origGetContext>);
+    } as typeof HTMLCanvasElement.prototype.getContext;
+
+    const OrigWebSocket = window.WebSocket;
+    window.WebSocket = class extends OrigWebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        metrics.wsCreated += 1;
+        super(url, protocols);
+      }
+    };
+  });
+
+  let releaseWasm!: () => Promise<void>;
+  const wasmRequested = new Promise<void>((resolve) => {
+    void page.route('**/*.wasm', async (route) => {
+      resolve();
+      await new Promise<void>((unblock) => {
+        releaseWasm = async () => {
+          const response = await route.fetch();
+          await route.fulfill({ response });
+          unblock();
+        };
+      });
+    });
+  });
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url, { waitUntil: 'commit' });
+
+    await page.locator('#nav-settings-link').waitFor({ state: 'visible' });
+    await wasmRequested;
+
+    // Navigate away to /settings while initWasm() is still in flight
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+
+    // Unblock WASM fetch so the superseded mountEditorView resumes after await initWasm()
+    await releaseWasm();
+    await page.waitForTimeout(200);
+
+    const raceState = await page.evaluate(() => ({
+      metrics: (
+        window as unknown as {
+          __testRaceMetrics: { keydownAdded: number; webgl2Calls: number; wsCreated: number };
+        }
+      ).__testRaceMetrics,
+      hasDebugApi: window.__webnvim !== undefined,
+    }));
+
+    expect(wsUrls).toEqual([]);
+    expect(raceState.metrics.wsCreated).toBe(0);
+    expect(raceState.metrics.keydownAdded).toBe(0);
+    expect(raceState.metrics.webgl2Calls).toBe(0);
+    expect(raceState.hasDebugApi).toBe(false);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+
+    // Navigating back to / mounts and connects normally
+    await page.locator('#nav-editor-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cleanly without leaks or context loss', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    const programs = new Set<WebGLProgram>();
+    const vaos = new Set<WebGLVertexArrayObject>();
+    const buffers = new Set<WebGLBuffer>();
+    const textures = new Set<WebGLTexture>();
+    const activeRafs = new Set<number>();
+    let totalDeletedPrograms = 0;
+    let contextLostCount = 0;
+    let drawAfterDisposeCount = 0;
+    let rafNotCancelledBeforeDelete = 0;
+    let wasmMemory: WebAssembly.Memory | null = null;
+
+    const origCreateProgram = WebGL2RenderingContext.prototype.createProgram;
+    WebGL2RenderingContext.prototype.createProgram = function () {
+      const p = origCreateProgram.call(this);
+      if (p) programs.add(p);
+      return p;
+    };
+    const origDeleteProgram = WebGL2RenderingContext.prototype.deleteProgram;
+    WebGL2RenderingContext.prototype.deleteProgram = function (p) {
+      if (p) {
+        if (activeRafs.size > 0) {
+          rafNotCancelledBeforeDelete += 1;
+        }
+        programs.delete(p);
+        totalDeletedPrograms += 1;
+      }
+      return origDeleteProgram.call(this, p);
+    };
+
+    const origCreateVao = WebGL2RenderingContext.prototype.createVertexArray;
+    WebGL2RenderingContext.prototype.createVertexArray = function () {
+      const v = origCreateVao.call(this);
+      if (v) vaos.add(v);
+      return v;
+    };
+    const origDeleteVao = WebGL2RenderingContext.prototype.deleteVertexArray;
+    WebGL2RenderingContext.prototype.deleteVertexArray = function (v) {
+      if (v) vaos.delete(v);
+      return origDeleteVao.call(this, v);
+    };
+
+    const origCreateBuffer = WebGL2RenderingContext.prototype.createBuffer;
+    WebGL2RenderingContext.prototype.createBuffer = function () {
+      const b = origCreateBuffer.call(this);
+      if (b) buffers.add(b);
+      return b;
+    };
+    const origDeleteBuffer = WebGL2RenderingContext.prototype.deleteBuffer;
+    WebGL2RenderingContext.prototype.deleteBuffer = function (b) {
+      if (b) buffers.delete(b);
+      return origDeleteBuffer.call(this, b);
+    };
+
+    const origCreateTexture = WebGL2RenderingContext.prototype.createTexture;
+    WebGL2RenderingContext.prototype.createTexture = function () {
+      const t = origCreateTexture.call(this);
+      if (t) textures.add(t);
+      return t;
+    };
+    const origDeleteTexture = WebGL2RenderingContext.prototype.deleteTexture;
+    WebGL2RenderingContext.prototype.deleteTexture = function (t) {
+      if (t) textures.delete(t);
+      return origDeleteTexture.call(this, t);
+    };
+
+    const origClear = WebGL2RenderingContext.prototype.clear;
+    WebGL2RenderingContext.prototype.clear = function (mask) {
+      if (programs.size === 0) {
+        drawAfterDisposeCount += 1;
+      }
+      return origClear.call(this, mask);
+    };
+
+    const origRaf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (cb) => {
+      const id = origRaf((ts) => {
+        activeRafs.delete(id);
+        cb(ts);
+      });
+      activeRafs.add(id);
+      return id;
+    };
+
+    const origCancelRaf = window.cancelAnimationFrame.bind(window);
+    window.cancelAnimationFrame = (id) => {
+      activeRafs.delete(id);
+      return origCancelRaf(id);
+    };
+
+    window.addEventListener(
+      'webglcontextlost',
+      () => {
+        contextLostCount += 1;
+      },
+      true,
+    );
+
+    const origInstantiateStreaming = WebAssembly.instantiateStreaming;
+    if (origInstantiateStreaming) {
+      WebAssembly.instantiateStreaming = async (source, importObject) => {
+        const res = await origInstantiateStreaming.call(WebAssembly, source, importObject);
+        const mem = res.instance.exports.memory;
+        if (mem instanceof WebAssembly.Memory) wasmMemory = mem;
+        return res;
+      };
+    }
+    const origInstantiate = WebAssembly.instantiate;
+    WebAssembly.instantiate = (async (
+      source: BufferSource | WebAssembly.Module,
+      importObject?: WebAssembly.Imports,
+    ) => {
+      const res = await origInstantiate.call(WebAssembly, source as BufferSource, importObject);
+      const instance = (
+        typeof res === 'object' && res !== null && 'instance' in res
+          ? (res as { instance: WebAssembly.Instance }).instance
+          : res
+      ) as WebAssembly.Instance;
+      const mem = instance.exports.memory;
+      if (mem instanceof WebAssembly.Memory) wasmMemory = mem;
+      return res;
+    }) as typeof WebAssembly.instantiate;
+
+    (
+      window as unknown as {
+        __resourceStats: () => {
+          livePrograms: number;
+          liveVaos: number;
+          liveBuffers: number;
+          liveTextures: number;
+          totalDeletedPrograms: number;
+          contextLostCount: number;
+          drawAfterDisposeCount: number;
+          rafNotCancelledBeforeDelete: number;
+          wasmBytes: number;
+        };
+      }
+    ).__resourceStats = () => ({
+      livePrograms: programs.size,
+      liveVaos: vaos.size,
+      liveBuffers: buffers.size,
+      liveTextures: textures.size,
+      totalDeletedPrograms,
+      contextLostCount,
+      drawAfterDisposeCount,
+      rafNotCancelledBeforeDelete,
+      wasmBytes: wasmMemory ? wasmMemory.buffer.byteLength : 0,
+    });
+  });
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    let baselineWasmBytes = 0;
+
+    for (let round = 1; round <= 10; round += 1) {
+      // Queue a resize/RAF right before unmounting on round 1 to verify cancelAnimationFrame ordering
+      if (round === 1) {
+        await page.setViewportSize({ width: 900, height: 650 });
+      }
+      await page.locator('#nav-settings-link').click();
+      await expect(page).toHaveURL(`${daemon.url}/settings`);
+      await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+
+      const statsOnSettings = await page.evaluate(() =>
+        (
+          window as unknown as {
+            __resourceStats: () => {
+              livePrograms: number;
+              liveVaos: number;
+              liveBuffers: number;
+              liveTextures: number;
+              totalDeletedPrograms: number;
+              contextLostCount: number;
+              drawAfterDisposeCount: number;
+              rafNotCancelledBeforeDelete: number;
+              wasmBytes: number;
+            };
+          }
+        ).__resourceStats(),
+      );
+
+      expect(await page.evaluate(() => window.__webnvim === undefined)).toBe(true);
+      expect(statsOnSettings.livePrograms).toBe(0);
+      expect(statsOnSettings.liveVaos).toBe(0);
+      expect(statsOnSettings.liveBuffers).toBe(0);
+      expect(statsOnSettings.liveTextures).toBe(0);
+      expect(statsOnSettings.totalDeletedPrograms).toBe(round * 3);
+      expect(statsOnSettings.contextLostCount).toBe(0);
+      expect(statsOnSettings.drawAfterDisposeCount).toBe(0);
+      expect(statsOnSettings.rafNotCancelledBeforeDelete).toBe(0);
+
+      if (round === 2) {
+        baselineWasmBytes = statsOnSettings.wasmBytes;
+      } else if (round === 10) {
+        expect(baselineWasmBytes).toBeGreaterThan(0);
+        expect(statsOnSettings.wasmBytes).toBeLessThanOrEqual(baselineWasmBytes);
+      }
+
+      await page.locator('#nav-editor-link').click();
+      await expect(page).toHaveURL(`${daemon.url}/`);
+      await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+      await page.waitForFunction(() =>
+        window.__webnvim?.getRowText(0).includes('hello world'),
+      );
+    }
+
+    // Verify WebGL2 rendering and Neovim editing remain functional after 10 round-trips
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('iroundtrip_ok ', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('roundtrip_ok hello world'),
+    );
+
+    const renderStats = await page.evaluate(() => {
+      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+      if (!canvas) throw new Error('missing canvas');
+      const gl = canvas.getContext('webgl2');
+      if (!gl) throw new Error('missing webgl2 context');
+      const w = Math.min(canvas.width, 400);
+      const h = Math.min(canvas.height, 200);
+      const buf = new Uint8Array(w * h * 4);
+      gl.readPixels(0, canvas.height - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      const uniqueColors = new Set<string>();
+      for (let i = 0; i < buf.length; i += 4) {
+        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
+        if (uniqueColors.size >= 8) break;
+      }
+      return {
+        glErr: gl.getError(),
+        uniqueColors: uniqueColors.size,
+      };
+    });
+
+    expect(renderStats.glErr).toBe(0);
+    expect(renderStats.uniqueColors).toBeGreaterThanOrEqual(2);
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
   } finally {
     await daemon.stop();
   }
