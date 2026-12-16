@@ -317,153 +317,90 @@ fn emit_box_arms(
         _ => hy_l + t_light,
     };
 
-    // Left arm
-    match l {
-        None => {}
-        Light | Heavy => {
-            let t = arm_thick(l);
-            let hy = if l == Heavy { hy_h } else { hy_l };
-            let end_x = if u != None || d != None {
-                v_span_right
-            } else {
-                cx
-            };
-            push_solid(out, x, hy, end_x - x, t, color);
+    let emit_arm = |out: &mut Vec<f32>,
+                    arm: Weight,
+                    is_horizontal: bool,
+                    is_leading: bool,
+                    edge_coord: f32,
+                    center: f32,
+                    cross_coords: [f32; 4], // [light, heavy, double0, double1]
+                    perp_weights: (Weight, Weight),
+                    perp_double: (f32, f32),
+                    perp_span: (f32, f32)| {
+        if arm == None {
+            return;
         }
-        Double => {
-            let top_end = if u == Double {
-                vx0 + t_light
-            } else if d == Double {
-                vx1 + t_light
-            } else if u != None || d != None {
-                v_span_right
-            } else {
-                cx
-            };
-            let bot_end = if d == Double {
-                vx0 + t_light
-            } else if u == Double {
-                vx1 + t_light
-            } else if u != None || d != None {
-                v_span_right
-            } else {
-                cx
-            };
-            push_solid(out, x, hy0, top_end - x, t_light, color);
-            push_solid(out, x, hy1, bot_end - x, t_light, color);
-        }
-    }
+        let (perp_near, perp_far) = perp_weights;
+        let has_perp = perp_near != None || perp_far != None;
+        let (perp0, perp1) = perp_double;
+        let (span_min, span_max) = perp_span;
 
-    // Right arm
-    match r {
-        None => {}
-        Light | Heavy => {
-            let t = arm_thick(r);
-            let hy = if r == Heavy { hy_h } else { hy_l };
-            let start_x = if u != None || d != None {
-                v_span_left
+        let emit_rect = |out: &mut Vec<f32>, along0: f32, along1: f32, cross: f32, thick: f32| {
+            if is_horizontal {
+                push_solid(out, along0, cross, along1 - along0, thick, color);
             } else {
-                cx
-            };
-            push_solid(out, start_x, hy, (x + cw) - start_x, t, color);
-        }
-        Double => {
-            let top_start = if u == Double {
-                vx1
-            } else if d == Double {
-                vx0
-            } else if u != None || d != None {
-                v_span_left
-            } else {
-                cx
-            };
-            let bot_start = if d == Double {
-                vx1
-            } else if u == Double {
-                vx0
-            } else if u != None || d != None {
-                v_span_left
-            } else {
-                cx
-            };
-            push_solid(out, top_start, hy0, (x + cw) - top_start, t_light, color);
-            push_solid(out, bot_start, hy1, (x + cw) - bot_start, t_light, color);
-        }
-    }
+                push_solid(out, cross, along0, thick, along1 - along0, color);
+            }
+        };
 
-    // Up arm
-    match u {
-        None => {}
-        Light | Heavy => {
-            let t = arm_thick(u);
-            let vx = if u == Heavy { vx_h } else { vx_l };
-            let end_y = if l != None || r != None {
-                h_span_bot
-            } else {
-                cy
-            };
-            push_solid(out, vx, y, t, end_y - y, color);
+        match arm {
+            None => {}
+            Light | Heavy => {
+                let t = arm_thick(arm);
+                let cross = if arm == Heavy {
+                    cross_coords[1]
+                } else {
+                    cross_coords[0]
+                };
+                if is_leading {
+                    let end = if has_perp { span_max } else { center };
+                    emit_rect(out, edge_coord, end, cross, t);
+                } else {
+                    let start = if has_perp { span_min } else { center };
+                    emit_rect(out, start, edge_coord, cross, t);
+                }
+            }
+            Double => {
+                let junction = |primary: Weight, secondary: Weight| -> f32 {
+                    if is_leading {
+                        if primary == Double {
+                            perp0 + t_light
+                        } else if secondary == Double {
+                            perp1 + t_light
+                        } else if has_perp {
+                            span_max
+                        } else {
+                            center
+                        }
+                    } else if primary == Double {
+                        perp1
+                    } else if secondary == Double {
+                        perp0
+                    } else if has_perp {
+                        span_min
+                    } else {
+                        center
+                    }
+                };
+                let j0 = junction(perp_near, perp_far);
+                let j1 = junction(perp_far, perp_near);
+                if is_leading {
+                    emit_rect(out, edge_coord, j0, cross_coords[2], t_light);
+                    emit_rect(out, edge_coord, j1, cross_coords[3], t_light);
+                } else {
+                    emit_rect(out, j0, edge_coord, cross_coords[2], t_light);
+                    emit_rect(out, j1, edge_coord, cross_coords[3], t_light);
+                }
+            }
         }
-        Double => {
-            let left_end = if l == Double {
-                hy0 + t_light
-            } else if r == Double {
-                hy1 + t_light
-            } else if l != None || r != None {
-                h_span_bot
-            } else {
-                cy
-            };
-            let right_end = if r == Double {
-                hy0 + t_light
-            } else if l == Double {
-                hy1 + t_light
-            } else if l != None || r != None {
-                h_span_bot
-            } else {
-                cy
-            };
-            push_solid(out, vx0, y, t_light, left_end - y, color);
-            push_solid(out, vx1, y, t_light, right_end - y, color);
-        }
-    }
+    };
 
-    // Down arm
-    match d {
-        None => {}
-        Light | Heavy => {
-            let t = arm_thick(d);
-            let vx = if d == Heavy { vx_h } else { vx_l };
-            let start_y = if l != None || r != None {
-                h_span_top
-            } else {
-                cy
-            };
-            push_solid(out, vx, start_y, t, (y + ch_px) - start_y, color);
-        }
-        Double => {
-            let left_start = if l == Double {
-                hy1
-            } else if r == Double {
-                hy0
-            } else if l != None || r != None {
-                h_span_top
-            } else {
-                cy
-            };
-            let right_start = if r == Double {
-                hy1
-            } else if l == Double {
-                hy0
-            } else if l != None || r != None {
-                h_span_top
-            } else {
-                cy
-            };
-            push_solid(out, vx0, left_start, t_light, (y + ch_px) - left_start, color);
-            push_solid(out, vx1, right_start, t_light, (y + ch_px) - right_start, color);
-        }
-    }
+    let h_cross = [hy_l, hy_h, hy0, hy1];
+    let v_cross = [vx_l, vx_h, vx0, vx1];
+    emit_arm(out, l, true, true, x, cx, h_cross, (u, d), (vx0, vx1), (v_span_left, v_span_right));
+    emit_arm(out, r, true, false, x + cw, cx, h_cross, (u, d), (vx0, vx1), (v_span_left, v_span_right));
+    emit_arm(out, u, false, true, y, cy, v_cross, (l, r), (hy0, hy1), (h_span_top, h_span_bot));
+    emit_arm(out, d, false, false, y + ch_px, cy, v_cross, (l, r), (hy0, hy1), (h_span_top, h_span_bot));
 }
 
 /// Maps `U+2500..=U+257F` (excluding dashed/arc/diagonal codes handled separately) to
@@ -714,5 +651,84 @@ mod tests {
             );
         }
         assert!(!is_box_or_block('A'));
+    }
+
+    #[test]
+    fn box_drawing_arms_join_flush_across_light_heavy_and_double_junctions() {
+        let color = [0.2, 0.4, 0.6, 1.0];
+        let m = PrimitiveMetrics {
+            cw: 10.0,
+            ch: 20.0,
+            baseline: 15.0,
+            font_size_px: 20.0, // t_light = 2, t_heavy = 4, gap = 3
+        };
+        let rect_of = |ch: char| -> Vec<[f32; 4]> {
+            let mut out = Vec::new();
+            emit_box_or_block(ch, 10.0, 20.0, &m, color, &mut out);
+            out.chunks_exact(PRIMITIVE_STRIDE_FLOATS)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect()
+        };
+        // cx=15, cy=30, vx_l=14, vx_h=13, hy_l=29, hy_h=28, vx0=12, vx1=17, hy0=27, hy1=32
+        // ╔ (U+2554): Right=Double, Down=Double
+        assert_eq!(
+            rect_of('\u{2554}'),
+            vec![
+                [12.0, 27.0, 8.0, 2.0],  // right top wraps outer corner vx0=12
+                [17.0, 32.0, 3.0, 2.0],  // right bot meets inner corner vx1=17
+                [12.0, 27.0, 2.0, 13.0], // down left wraps outer corner hy0=27
+                [17.0, 32.0, 2.0, 8.0],  // down right meets inner corner hy1=32
+            ]
+        );
+        // ╒ (U+2552): Right=Double, Down=Light
+        assert_eq!(
+            rect_of('\u{2552}'),
+            vec![
+                [14.0, 27.0, 6.0, 2.0],
+                [14.0, 32.0, 6.0, 2.0],
+                [14.0, 27.0, 2.0, 13.0],
+            ]
+        );
+        // ╓ (U+2553): Right=Light, Down=Double
+        assert_eq!(
+            rect_of('\u{2553}'),
+            vec![
+                [12.0, 29.0, 8.0, 2.0],
+                [12.0, 29.0, 2.0, 11.0],
+                [17.0, 29.0, 2.0, 11.0],
+            ]
+        );
+        // ╬ (U+256C): all Double (Left, Right, Up, Down)
+        assert_eq!(
+            rect_of('\u{256C}'),
+            vec![
+                [10.0, 27.0, 4.0, 2.0],
+                [10.0, 32.0, 4.0, 2.0],
+                [17.0, 27.0, 3.0, 2.0],
+                [17.0, 32.0, 3.0, 2.0],
+                [12.0, 20.0, 2.0, 9.0],
+                [17.0, 20.0, 2.0, 9.0],
+                [12.0, 32.0, 2.0, 8.0],
+                [17.0, 32.0, 2.0, 8.0],
+            ]
+        );
+        // ╄ (U+2544): Left=Light, Right=Heavy, Up=Heavy, Down=Light
+        assert_eq!(
+            rect_of('\u{2544}'),
+            vec![
+                [10.0, 29.0, 7.0, 2.0],
+                [13.0, 28.0, 7.0, 4.0],
+                [13.0, 20.0, 4.0, 12.0],
+                [14.0, 28.0, 2.0, 12.0],
+            ]
+        );
+        // ╼ (U+257C): Left=Light, Right=Heavy, Up=None, Down=None (no perpendicular arms -> stops at center)
+        assert_eq!(
+            rect_of('\u{257C}'),
+            vec![
+                [10.0, 29.0, 5.0, 2.0],
+                [15.0, 28.0, 5.0, 4.0],
+            ]
+        );
     }
 }

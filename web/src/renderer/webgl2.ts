@@ -937,6 +937,16 @@ export class WebGL2Renderer {
     gl.enable(gl.BLEND);
   }
 
+  private drawFullscreenBlit(tex: WebGLTexture): void {
+    const gl = this.gl;
+    gl.useProgram(this.blitProgram);
+    gl.uniform1i(this.blitTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.bindVertexArray(this.screenQuadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
   private blitSceneToScreen(w: number, h: number): void {
     const gl = this.gl;
     if (!this.sceneTex) return;
@@ -944,25 +954,18 @@ export class WebGL2Renderer {
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
-    gl.useProgram(this.blitProgram);
-    gl.uniform1i(this.blitTexLoc, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
-    gl.bindVertexArray(this.screenQuadVao);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.drawFullscreenBlit(this.sceneTex);
     gl.enable(gl.BLEND);
   }
 
   private drawBlurredBackdropInRect(x: number, y: number, bw: number, bh: number, w: number, h: number): void {
     if (!this.blurOutTex) return;
-    const gl = this.gl;
     this.setScissorTopLeft(x, y, bw, bh, w, h);
-    gl.useProgram(this.blitProgram);
-    gl.uniform1i(this.blitTexLoc, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.blurOutTex);
-    gl.bindVertexArray(this.screenQuadVao);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.drawFullscreenBlit(this.blurOutTex);
+  }
+
+  private wasmFloatSlice(ptr: number, len: number): Float32Array {
+    return len > 0 ? new Float32Array(this.memory.buffer, ptr, len) : new Float32Array(0);
   }
 
   render(core: WebNvimCore, imageManager?: ImageManager): void {
@@ -976,22 +979,10 @@ export class WebGL2Renderer {
     }
 
     const layerCount = core.layer_count();
-    const bgAll =
-      core.bg_len() > 0
-        ? new Float32Array(this.memory.buffer, core.bg_ptr(), core.bg_len())
-        : new Float32Array(0);
-    const glyphAll =
-      core.glyph_len() > 0
-        ? new Float32Array(this.memory.buffer, core.glyph_ptr(), core.glyph_len())
-        : new Float32Array(0);
-    const primitiveAll =
-      core.primitive_len() > 0
-        ? new Float32Array(this.memory.buffer, core.primitive_ptr(), core.primitive_len())
-        : new Float32Array(0);
-    const overlayAll =
-      core.overlay_len() > 0
-        ? new Float32Array(this.memory.buffer, core.overlay_ptr(), core.overlay_len())
-        : new Float32Array(0);
+    const bgAll = this.wasmFloatSlice(core.bg_ptr(), core.bg_len());
+    const glyphAll = this.wasmFloatSlice(core.glyph_ptr(), core.glyph_len());
+    const primitiveAll = this.wasmFloatSlice(core.primitive_ptr(), core.primitive_len());
+    const overlayAll = this.wasmFloatSlice(core.overlay_ptr(), core.overlay_len());
 
     let hasFloats = false;
     for (let i = 0; i < layerCount; i += 1) {
@@ -1028,55 +1019,55 @@ export class WebGL2Renderer {
         deferredOverlay = this.drawDeferredOverlay(deferredOverlay, overlayAll, w, h);
       }
 
-      if (isFloat) {
-        const cx = core.layer_clip_x(i);
-        const cy = core.layer_clip_y(i);
-        const cw = core.layer_clip_w(i);
-        const ch = core.layer_clip_h(i);
+      const floatClip = isFloat
+        ? {
+            x: core.layer_clip_x(i),
+            y: core.layer_clip_y(i),
+            w: core.layer_clip_w(i),
+            h: core.layer_clip_h(i),
+          }
+        : null;
 
+      if (floatClip) {
         if (useBlur) {
           // Blur the accumulated scene beneath this float (base layers + any lower overlays)
           this.blurSceneToOut(w, h);
         }
-        this.drawFloatShadow(cx, cy, cw, ch, w, h);
+        this.drawFloatShadow(floatClip.x, floatClip.y, floatClip.w, floatClip.h, w, h);
         if (useBlur) {
-          this.drawBlurredBackdropInRect(cx, cy, cw, ch, w, h);
+          this.drawBlurredBackdropInRect(floatClip.x, floatClip.y, floatClip.w, floatClip.h, w, h);
         }
-        const deferred = this.drawLayerContents(
-          core,
-          i,
-          bgAll,
-          glyphAll,
-          primitiveAll,
-          overlayAll,
-          w,
-          h,
-          useBlur ? this.floatingOpacity : 1.0,
-          layerImages,
-          deferOverlay,
-        );
-        if (deferred) {
-          deferredOverlay = deferred;
-        }
-        this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
       } else {
         this.drawLayerChromeBefore(core, i, w, h);
-        const deferred = this.drawLayerContents(
-          core,
-          i,
-          bgAll,
-          glyphAll,
-          primitiveAll,
-          overlayAll,
+      }
+
+      const deferred = this.drawLayerContents(
+        core,
+        i,
+        bgAll,
+        glyphAll,
+        primitiveAll,
+        overlayAll,
+        w,
+        h,
+        floatClip && useBlur ? this.floatingOpacity : 1.0,
+        layerImages,
+        deferOverlay,
+      );
+      if (deferred) {
+        deferredOverlay = deferred;
+      }
+
+      if (floatClip) {
+        this.drawBorderRect(
+          floatClip.x,
+          floatClip.y,
+          floatClip.w,
+          floatClip.h,
           w,
           h,
-          1.0,
-          layerImages,
-          deferOverlay,
+          [0.8, 0.84, 0.96, 0.22],
         );
-        if (deferred) {
-          deferredOverlay = deferred;
-        }
       }
     }
 
