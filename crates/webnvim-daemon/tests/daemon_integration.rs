@@ -2791,7 +2791,11 @@ async fn lua_image_api_adapters_temp_registration_and_teardown_autocmds() {
             vec![Value::from(format!(
                 "vsplit | lua local img = require('webnvim.image'); \
                  assert(img.adapters.image_nvim.is_supported()); \
+                 assert(img.adapters.snacks_image.is_supported()); \
                  assert(img.adapters.snacks_image.supported()); \
+                 assert(img.image_nvim.is_supported()); \
+                 assert(img.snacks_image.is_supported()); \
+                 assert(img.snacks_image.supported()); \
                  img.adapters.image_nvim.render({{ id = 'nvim_adp', path = '{ws_img_escaped}' }}, 1, 2, 8, 4)"
             ))],
         )

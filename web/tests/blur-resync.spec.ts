@@ -3,7 +3,7 @@ import { decode } from '@msgpack/msgpack';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MultigridResyncController } from '../src/ui/App';
-import { openEditor, startDaemon } from './helpers';
+import { openEditor, runNvimLua, sampleCanvasCellRects, startDaemon } from './helpers';
 
 test('overlapping floating windows composite cleanly with backdropBlur enabled', async ({
   page,
@@ -70,139 +70,64 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
       );
     });
 
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
-
-    const blurStats = await page.evaluate(() => {
+    const layerText = await page.evaluate(() => {
       const api = window.__webnvim!;
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-      const gl = canvas.getContext('webgl2')!;
-      const cw = api.cellWidth();
-      const ch = api.cellHeight();
-
-      const sampleCellRect = (colStart: number, rowStart: number, cols: number, rows: number) => {
-        const x = Math.max(0, Math.floor(colStart * cw) + 2);
-        const yTop = Math.max(0, Math.floor(rowStart * ch) + 2);
-        const w = Math.max(1, Math.min(canvas.width - x, Math.floor(cols * cw) - 4));
-        const h = Math.max(1, Math.min(canvas.height - yTop, Math.floor(rows * ch) - 4));
-        const yBottom = Math.max(0, canvas.height - (yTop + h));
-        const buf = new Uint8Array(w * h * 4);
-        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-
-        let sumR = 0;
-        let sumG = 0;
-        let sumB = 0;
-        let whitePixels = 0;
-        let greenBgPixels = 0;
-        const count = w * h;
-
-        for (let i = 0; i < buf.length; i += 4) {
-          const r = buf[i];
-          const g = buf[i + 1];
-          const b = buf[i + 2];
-          sumR += r;
-          sumG += g;
-          sumB += b;
-          if (r > 160 && g > 160 && b > 160) whitePixels += 1;
-          if (g > 150 && r < 40 && b < 40) greenBgPixels += 1;
-        }
-
-        return {
-          avgR: sumR / count,
-          avgG: sumG / count,
-          avgB: sumB / count,
-          whitePixels,
-          greenBgPixels,
-        };
-      };
-
       const layers = api.getLayers().filter((l) => l.isFloating);
       const lower = layers.find((l) => l.zindex === 50)!;
       const upper = layers.find((l) => l.zindex === 60)!;
 
       return {
-        glError: gl.getError(),
         lowerText: api.getGridRowText(lower.gridId, 1),
         upperText: api.getGridRowText(upper.gridId, 8),
-        lowerOnlyBg: sampleCellRect(10, 6, 5, 1),
-        lowerCrispText: sampleCellRect(8, 5, 11, 1),
-        upperOnlyBg: sampleCellRect(34, 14, 5, 1),
-        upperCrispText: sampleCellRect(31, 16, 11, 1),
-        overlapBg: sampleCellRect(22, 11, 6, 2),
-        overlapCrispText: sampleCellRect(18, 9, 13, 1),
       };
     });
 
-    expect(blurStats.glError).toBe(0);
-    expect(blurStats.lowerText).toContain('LOWER_CRISP');
-    expect(blurStats.upperText).toContain('UPPER_CRISP');
+    const blurSample = await sampleCanvasCellRects(page, {
+      lowerOnlyBg: { colStart: 10, rowStart: 6, cols: 5, rows: 1 },
+      lowerCrispText: { colStart: 8, rowStart: 5, cols: 11, rows: 1 },
+      upperOnlyBg: { colStart: 34, rowStart: 14, cols: 5, rows: 1 },
+      upperCrispText: { colStart: 31, rowStart: 16, cols: 11, rows: 1 },
+      overlapBg: { colStart: 22, rowStart: 11, cols: 6, rows: 2 },
+      overlapCrispText: { colStart: 18, rowStart: 9, cols: 13, rows: 1 },
+    });
+
+    expect(blurSample.glError).toBe(0);
+    expect(layerText.lowerText).toContain('LOWER_CRISP');
+    expect(layerText.upperText).toContain('UPPER_CRISP');
 
     // Lower float outside upper float stays bright green and crisp
-    expect(blurStats.lowerOnlyBg.avgG).toBeGreaterThan(150);
-    expect(blurStats.lowerOnlyBg.avgB).toBeLessThan(25);
-    expect(blurStats.lowerCrispText.whitePixels).toBeGreaterThan(10);
-    expect(blurStats.lowerCrispText.greenBgPixels).toBeGreaterThan(20);
+    expect(blurSample.rects.lowerOnlyBg.avgG).toBeGreaterThan(150);
+    expect(blurSample.rects.lowerOnlyBg.avgB).toBeLessThan(25);
+    expect(blurSample.rects.lowerCrispText.whitePixels).toBeGreaterThan(10);
+    expect(blurSample.rects.lowerCrispText.greenBgPixels).toBeGreaterThan(20);
 
     // Upper float outside lower float reflects dark base scene (#080818)
-    expect(blurStats.upperOnlyBg.avgG).toBeLessThan(15);
-    expect(blurStats.upperOnlyBg.avgB).toBeGreaterThan(15);
-    expect(blurStats.upperCrispText.whitePixels).toBeGreaterThan(10);
+    expect(blurSample.rects.upperOnlyBg.avgG).toBeLessThan(15);
+    expect(blurSample.rects.upperOnlyBg.avgB).toBeGreaterThan(15);
+    expect(blurSample.rects.upperCrispText.whitePixels).toBeGreaterThan(10);
 
     // Inside overlap region, upper float composites over blurred lower float (not base-only scene)
     // while keeping upper float's text crisp
-    expect(blurStats.overlapBg.avgG).toBeGreaterThanOrEqual(blurStats.upperOnlyBg.avgG + 20);
-    expect(blurStats.overlapBg.avgG).toBeLessThan(blurStats.lowerOnlyBg.avgG - 100);
-    expect(blurStats.overlapCrispText.whitePixels).toBeGreaterThan(10);
+    expect(blurSample.rects.overlapBg.avgG).toBeGreaterThanOrEqual(
+      blurSample.rects.upperOnlyBg.avgG + 20,
+    );
+    expect(blurSample.rects.overlapBg.avgG).toBeLessThan(blurSample.rects.lowerOnlyBg.avgG - 100);
+    expect(blurSample.rects.overlapCrispText.whitePixels).toBeGreaterThan(10);
 
     // Non-blurred fallback still renders cleanly with zero GL errors
     await page.evaluate(() => {
       window.__webnvim!.setBackdropBlur(false);
     });
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
 
-    const opaqueStats = await page.evaluate(() => {
-      const api = window.__webnvim!;
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-      const gl = canvas.getContext('webgl2')!;
-      const cw = api.cellWidth();
-      const ch = api.cellHeight();
-
-      const sampleAvg = (colStart: number, rowStart: number, cols: number, rows: number) => {
-        const x = Math.max(0, Math.floor(colStart * cw) + 2);
-        const yTop = Math.max(0, Math.floor(rowStart * ch) + 2);
-        const w = Math.max(1, Math.min(canvas.width - x, Math.floor(cols * cw) - 4));
-        const h = Math.max(1, Math.min(canvas.height - yTop, Math.floor(rows * ch) - 4));
-        const yBottom = Math.max(0, canvas.height - (yTop + h));
-        const buf = new Uint8Array(w * h * 4);
-        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        let sumG = 0;
-        const count = w * h;
-        for (let i = 0; i < buf.length; i += 4) {
-          sumG += buf[i + 1];
-        }
-        return { avgG: sumG / count };
-      };
-
-      return {
-        glError: gl.getError(),
-        lowerOnlyBg: sampleAvg(10, 6, 5, 1),
-        overlapBg: sampleAvg(22, 11, 6, 2),
-      };
+    const opaqueSample = await sampleCanvasCellRects(page, {
+      lowerOnlyBg: { colStart: 10, rowStart: 6, cols: 5, rows: 1 },
+      overlapBg: { colStart: 22, rowStart: 11, cols: 6, rows: 2 },
     });
 
-    expect(opaqueStats.glError).toBe(0);
-    expect(opaqueStats.lowerOnlyBg.avgG).toBeGreaterThan(180);
-    expect(opaqueStats.overlapBg.avgG).toBeLessThan(15);
+    expect(opaqueSample.glError).toBe(0);
+    expect(opaqueSample.rects.lowerOnlyBg.avgG).toBeGreaterThan(180);
+    expect(opaqueSample.rects.overlapBg.avgG).toBeLessThan(15);
   } finally {
     await daemon.stop();
   }
@@ -378,11 +303,10 @@ test('mid-session :vsplit and float creation do not trigger nvim_ui_detach resyn
       return splits.length >= 2;
     });
 
-    await page.keyboard.type(
-      ':lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{"FLOAT_OK"}); vim.api.nvim_open_win(b,false,{relative="editor",width=12,height=3,row=2,col=4})',
-      { delay: 2 },
+    await runNvimLua(
+      page,
+      'local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,false,{"FLOAT_OK"}); vim.api.nvim_open_win(b,false,{relative="editor",width=12,height=3,row=2,col=4})',
     );
-    await page.keyboard.press('Enter');
 
     await page.waitForFunction(() => {
       const layers = window.__webnvim?.getLayers() ?? [];

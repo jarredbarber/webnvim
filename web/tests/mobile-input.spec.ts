@@ -1,102 +1,10 @@
 import { test, expect, type Page } from '@playwright/test';
-import { spawn, type ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import {
   encodeAccessoryKey,
   encodeKeyboardEvent,
   encodeTextForNvim,
 } from '../src/input';
-import { installMockVisualViewport } from './helpers';
-
-const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
-const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
-const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
-
-interface DaemonHandle {
-  url: string;
-  workdir: string;
-  targetFile: string;
-  stop: () => Promise<void>;
-}
-
-async function startDaemon(initialContent = 'hello world\nsecond line\n'): Promise<DaemonHandle> {
-  if (!fs.existsSync(DAEMON_BIN)) {
-    throw new Error(`Daemon binary not found at ${DAEMON_BIN}; run cargo build -p webnvim-daemon`);
-  }
-  if (!fs.existsSync(path.join(STATIC_DIR, 'index.html'))) {
-    throw new Error(`Frontend dist not found at ${STATIC_DIR}; run npm run build`);
-  }
-
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-mobile-e2e-'));
-  const targetFile = path.join(workdir, 'note.txt');
-  fs.writeFileSync(targetFile, initialContent, 'utf8');
-  const configPath = path.join(workdir, 'webnvim-settings.json');
-
-  const child: ChildProcess = spawn(
-    DAEMON_BIN,
-    [
-      '--host',
-      '127.0.0.1',
-      '--port',
-      '0',
-      '--static-dir',
-      STATIC_DIR,
-      '--config',
-      configPath,
-      '--clean-nvim',
-      '--workdir',
-      workdir,
-      '--file',
-      targetFile,
-    ],
-    {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, RUST_LOG: 'info' },
-    },
-  );
-
-  const url = await new Promise<string>((resolve, reject) => {
-    let logs = '';
-    const timer = setTimeout(() => {
-      reject(new Error(`Timed out waiting for daemon startup. Logs:\n${logs}`));
-    }, 10_000);
-
-    const onData = (chunk: Buffer): void => {
-      logs += chunk.toString('utf8');
-      const match = logs.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
-      if (match) {
-        clearTimeout(timer);
-        resolve(match[1]);
-      }
-    };
-
-    child.stdout?.on('data', onData);
-    child.stderr?.on('data', onData);
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Daemon exited early (${code}). Logs:\n${logs}`));
-    });
-  });
-
-  return {
-    url,
-    workdir,
-    targetFile,
-    stop: async () => {
-      child.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-        setTimeout(() => {
-          child.kill('SIGKILL');
-          resolve();
-        }, 2000);
-      });
-      fs.rmSync(workdir, { recursive: true, force: true });
-    },
-  };
-}
+import { installMockVisualViewport, startDaemon } from './helpers';
 
 async function openDefaultSession(
   page: Page,
@@ -148,7 +56,7 @@ test('input encoding unit expectations for text, sticky modifiers, and accessory
 test('hidden textarea disables IME assistance, focuses on canvas tap, and handles keydown + beforeinput + compositionend without duplicates', async ({
   page,
 }) => {
-  const daemon = await startDaemon('alpha\n');
+  const daemon = await startDaemon({ initialContent: 'alpha\n' });
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await openDefaultSession(page, daemon.url, 'alpha');
@@ -279,7 +187,7 @@ test('hidden textarea disables IME assistance, focuses on canvas tap, and handle
 test('accessory bar docks above visualViewport soft keyboard, resizes grid, and hides on desktop and iPad hardware keyboard', async ({
   page,
 }) => {
-  const daemon = await startDaemon();
+  const daemon = await startDaemon({ initialContent: 'hello world\nsecond line\n' });
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await installMockVisualViewport(page, { width: 390, height: 844, offsetTop: 0, offsetLeft: 0 });
@@ -376,7 +284,7 @@ test('accessory bar docks above visualViewport soft keyboard, resizes grid, and 
 test('accessory bar swaps keys on mode_change, applies sticky Ctrl/Alt one-shot, preserves focus, and loads /settings macros', async ({
   page,
 }) => {
-  const daemon = await startDaemon('first line\n');
+  const daemon = await startDaemon({ initialContent: 'first line\n' });
   try {
     await page.setViewportSize({ width: 390, height: 844 });
     await installMockVisualViewport(page, { width: 390, height: 500, offsetTop: 0, offsetLeft: 0 });

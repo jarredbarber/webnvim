@@ -151,6 +151,144 @@ export async function assertMinTouchHeight(locator: Locator, minPx = 44): Promis
   }
 }
 
+export interface CellRect {
+  colStart: number;
+  rowStart: number;
+  cols: number;
+  rows: number;
+}
+
+export interface CanvasRectStats {
+  avgR: number;
+  avgG: number;
+  avgB: number;
+  whitePixels: number;
+  greenBgPixels: number;
+}
+
+type CanvasReadRequest =
+  | { kind: 'pixel'; px: number; py: number }
+  | { kind: 'cellRects'; rects: Record<string, CellRect> };
+
+async function readWebglCanvas(
+  page: Page,
+  request: CanvasReadRequest,
+): Promise<
+  | { kind: 'pixel'; rgba: [number, number, number, number] }
+  | { kind: 'cellRects'; glError: number; rects: Record<string, CanvasRectStats> }
+> {
+  return page.evaluate(async (req) => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+    if (!canvas) throw new Error('missing #editor-canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) throw new Error('missing webgl2 context');
+
+    const readTopLeftRect = (
+      topLeftX: number,
+      topLeftY: number,
+      w: number,
+      h: number,
+    ): Uint8Array => {
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(topLeftX)));
+      const yTop = Math.max(0, Math.min(canvas.height - 1, Math.floor(topLeftY)));
+      const clampedW = Math.max(1, Math.min(canvas.width - x, w));
+      const clampedH = Math.max(1, Math.min(canvas.height - yTop, h));
+      const yBottom = Math.max(0, canvas.height - (yTop + clampedH));
+      const buf = new Uint8Array(clampedW * clampedH * 4);
+      gl.readPixels(x, yBottom, clampedW, clampedH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      return buf;
+    };
+
+    if (req.kind === 'pixel') {
+      const buf = readTopLeftRect(req.px, req.py, 1, 1);
+      return {
+        kind: 'pixel' as const,
+        rgba: [buf[0], buf[1], buf[2], buf[3]] as [number, number, number, number],
+      };
+    }
+
+    const api = window.__webnvim;
+    if (!api) throw new Error('missing window.__webnvim');
+    const cw = api.cellWidth();
+    const ch = api.cellHeight();
+    const out: Record<string, CanvasRectStats> = {};
+
+    for (const [name, rect] of Object.entries(req.rects)) {
+      const x = Math.max(0, Math.floor(rect.colStart * cw) + 2);
+      const yTop = Math.max(0, Math.floor(rect.rowStart * ch) + 2);
+      const w = Math.max(1, Math.min(canvas.width - x, Math.floor(rect.cols * cw) - 4));
+      const h = Math.max(1, Math.min(canvas.height - yTop, Math.floor(rect.rows * ch) - 4));
+      const buf = readTopLeftRect(x, yTop, w, h);
+
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let whitePixels = 0;
+      let greenBgPixels = 0;
+      const count = buf.length / 4;
+
+      for (let i = 0; i < buf.length; i += 4) {
+        const r = buf[i];
+        const g = buf[i + 1];
+        const b = buf[i + 2];
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        if (r > 160 && g > 160 && b > 160) whitePixels += 1;
+        if (g > 150 && r < 40 && b < 40) greenBgPixels += 1;
+      }
+
+      out[name] = {
+        avgR: sumR / count,
+        avgG: sumG / count,
+        avgB: sumB / count,
+        whitePixels,
+        greenBgPixels,
+      };
+    }
+
+    return {
+      kind: 'cellRects' as const,
+      glError: gl.getError(),
+      rects: out,
+    };
+  }, request);
+}
+
+/** Execute a `:lua ...` command in the focused Neovim session. */
+export async function runNvimLua(page: Page, luaCode: string): Promise<void> {
+  const escaped = luaCode.replace(/\n/g, ' ');
+  await page.keyboard.type(`:lua ${escaped}`, { delay: 2 });
+  await page.keyboard.press('Enter');
+}
+
+/** Read a single RGBA pixel from `#editor-canvas` using top-left pixel coordinates. */
+export async function readCanvasPixel(
+  page: Page,
+  topLeftX: number,
+  topLeftY: number,
+): Promise<[number, number, number, number]> {
+  const res = await readWebglCanvas(page, { kind: 'pixel', px: topLeftX, py: topLeftY });
+  if (res.kind !== 'pixel') throw new Error('unexpected canvas read result');
+  return res.rgba;
+}
+
+/** Sample WebGL2 pixel stats for named cell rectangles on `#editor-canvas`. */
+export async function sampleCanvasCellRects<K extends string>(
+  page: Page,
+  rects: Record<K, CellRect>,
+): Promise<{ glError: number; rects: Record<K, CanvasRectStats> }> {
+  const res = await readWebglCanvas(page, { kind: 'cellRects', rects });
+  if (res.kind !== 'cellRects') throw new Error('unexpected canvas read result');
+  return {
+    glError: res.glError,
+    rects: res.rects as Record<K, CanvasRectStats>,
+  };
+}
+
 export async function installMockVisualViewport(
   page: Page,
   initial: { width: number; height: number; offsetTop?: number; offsetLeft?: number },
