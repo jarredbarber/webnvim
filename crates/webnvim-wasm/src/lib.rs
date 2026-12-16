@@ -35,6 +35,12 @@ impl WebNvimCore {
         self.buffers.rebuild(&self.state, &mut self.atlas);
     }
 
+    /// Marks the editor state to clear any stale cells/highlights when the next `redraw`
+    /// arrives after UI re-attach, avoiding a blank flash while reconnecting.
+    pub fn prepare_reattach(&mut self) {
+        self.state.pending_resync = true;
+    }
+
     /// Processes a single binary Msgpack-RPC frame. Returns `true` if a `redraw` flush occurred.
     pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
         match decode_rpc_frame(data, &mut self.state) {
@@ -373,5 +379,53 @@ mod tests {
         let mut huge = WebNvimCore::new(3000.0, 1.25, 1.0);
         let entry = huge.atlas.get_or_rasterize('M');
         assert_eq!(entry.width, 0);
+    }
+
+    #[test]
+    fn prepare_reattach_preserves_grid_until_redraw_then_clears_stale_cells() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let initial = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(30), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(3),
+                    Value::from(2),
+                    Value::Array(vec![Value::Array(vec![Value::from("OLD_GHOST")])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&initial));
+        assert!(core.row_text(3).contains("OLD_GHOST"));
+
+        // Preparing for re-attach must NOT blank out the current grid before fresh redraw arrives.
+        core.prepare_reattach();
+        assert!(core.row_text(3).contains("OLD_GHOST"));
+
+        // First incoming redraw after re-attach clears stale cells even without grid_clear.
+        let reattach_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(30), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("NEW_LIVE")])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&reattach_frame));
+        assert!(core.row_text(0).starts_with("NEW_LIVE"));
+        assert!(!core.row_text(3).contains("OLD_GHOST"));
     }
 }

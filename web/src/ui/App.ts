@@ -40,6 +40,7 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
   let lastRows = 0;
   let rafScheduled = false;
   let connected = false;
+  let attachGeneration = 0;
 
   const scheduleRender = (): void => {
     if (rafScheduled) return;
@@ -57,6 +58,7 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
   const rpc = new RpcClient({
     url: defaultWsUrl(),
     onOpen: () => {
+      const gen = ++attachGeneration;
       const currentDims = renderer.measureAndResizeCanvas(
         core,
         DEFAULT_FONT_SIZE,
@@ -64,13 +66,18 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
       );
       lastCols = currentDims.cols;
       lastRows = currentDims.rows;
+      core.prepare_reattach();
       void rpc
         .attachUi(lastCols, lastRows)
         .then(() => {
-          connected = true;
+          if (gen === attachGeneration && rpc.isOpen()) {
+            connected = true;
+          }
         })
         .catch(() => {
-          connected = false;
+          if (gen === attachGeneration) {
+            connected = false;
+          }
         });
     },
     onBinaryFrame: (bytes) => {
@@ -80,6 +87,7 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
       }
     },
     onClose: () => {
+      attachGeneration += 1;
       connected = false;
     },
   });
@@ -120,7 +128,7 @@ export async function mountWebNvim(root: HTMLElement): Promise<void> {
   });
 
   window.__webnvim = {
-    isConnected: () => connected,
+    isConnected: () => connected && rpc.isOpen(),
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorRow: () => core.cursor_row(),

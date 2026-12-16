@@ -21,6 +21,9 @@ pub const WS_SESSION_ROUTE: &str = "/ws/session/{id}";
 /// Prefix for session-scoped WebSocket URLs.
 pub const WS_SESSION_PREFIX: &str = "/ws/session";
 
+/// Default WebSocket Ping/Pong heartbeat interval in seconds (stays well under 100s tunnel timeouts).
+pub const DEFAULT_WS_HEARTBEAT_SECS: u64 = 25;
+
 /// Health check endpoint.
 pub const HEALTH_ROUTE: &str = "/api/health";
 

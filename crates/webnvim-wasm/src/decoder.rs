@@ -74,6 +74,10 @@ pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKi
                 });
             }
 
+            if state.pending_resync {
+                state.reset_for_resync();
+            }
+
             let events = arr[2]
                 .as_array()
                 .ok_or_else(|| "redraw params is not an array".to_string())?;
