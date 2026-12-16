@@ -73,6 +73,8 @@ function createToggleRow(
 export function mountSettingsView(root: HTMLElement): ViewHandle {
   let disposed = false;
   let serverLoaded = false;
+  let isLoadingServer = false;
+  let isSaving = false;
 
   const container = document.createElement('div');
   container.className = 'settings-view';
@@ -114,8 +116,19 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
   // Server settings section
   const serverSection = document.createElement('section');
   serverSection.className = 'settings-card';
+  const serverHeader = document.createElement('div');
+  serverHeader.className = 'settings-card-header';
   const serverTitle = document.createElement('h2');
   serverTitle.textContent = 'Server Settings';
+
+  const retryServerBtn = document.createElement('button');
+  retryServerBtn.type = 'button';
+  retryServerBtn.id = 'retry-server-settings-btn';
+  retryServerBtn.className = 'btn-secondary';
+  retryServerBtn.textContent = 'Retry';
+  retryServerBtn.hidden = true;
+
+  serverHeader.append(serverTitle, retryServerBtn);
 
   const baseDirField = createLabeledInputRow(
     'setting-default-base-dir',
@@ -133,7 +146,7 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
   );
   ttlField.input.disabled = true;
 
-  serverSection.append(serverTitle, baseDirField.row, ttlField.row);
+  serverSection.append(serverHeader, baseDirField.row, ttlField.row);
 
   // Device settings section
   const deviceSection = document.createElement('section');
@@ -286,21 +299,47 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
     statusBanner.textContent = '';
   };
 
-  void refreshServerSettings()
-    .then((serverSettings) => {
+  const loadServerSettings = async (clearExistingBanners: boolean): Promise<void> => {
+    if (disposed || isLoadingServer || isSaving) return;
+    isLoadingServer = true;
+    retryServerBtn.disabled = true;
+    if (clearExistingBanners) {
+      clearBanners();
+    }
+    try {
+      const serverSettings = await refreshServerSettings();
       if (disposed) return;
       serverLoaded = true;
       baseDirField.input.value = serverSettings.default_base_dir;
       ttlField.input.value = String(serverSettings.ephemeral_ttl_secs);
       baseDirField.input.disabled = false;
       ttlField.input.disabled = false;
-      saveBtn.disabled = false;
-    })
-    .catch((err: unknown) => {
+      retryServerBtn.hidden = true;
+      retryServerBtn.disabled = false;
+      errorBanner.hidden = true;
+      errorBanner.textContent = '';
+    } catch (err: unknown) {
       if (disposed) return;
+      serverLoaded = false;
+      baseDirField.input.disabled = true;
+      ttlField.input.disabled = true;
+      retryServerBtn.hidden = false;
+      retryServerBtn.disabled = false;
       const msg = err instanceof Error ? err.message : 'Failed to load server settings.';
       showError([msg]);
-    });
+    } finally {
+      isLoadingServer = false;
+      if (!disposed && !isSaving) {
+        saveBtn.disabled = false;
+      }
+    }
+  };
+
+  retryServerBtn.addEventListener('click', () => {
+    void loadServerSettings(true);
+  });
+
+  void loadServerSettings(false);
 
   const readAccessoryRows = (): AccessoryKeyConfig[] => {
     const rows = keysList.querySelectorAll('.accessory-key-row');
@@ -318,23 +357,26 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
 
   const onSubmit = async (event: SubmitEvent): Promise<void> => {
     event.preventDefault();
-    clearBanners();
-
-    if (!serverLoaded) {
-      showError(['Server settings have not finished loading.']);
+    if (disposed || isSaving) {
       return;
     }
+    clearBanners();
 
     const errors: string[] = [];
-    const defaultBaseDir = baseDirField.input.value.trim();
-    const ttlRaw = ttlField.input.value.trim();
-    const ttlValue = Number(ttlRaw);
+    let defaultBaseDir = '';
+    let ttlValue = 0;
 
-    if (defaultBaseDir.length === 0) {
-      errors.push('Default base directory must not be empty.');
-    }
-    if (ttlRaw.length === 0 || !Number.isInteger(ttlValue) || ttlValue <= 0) {
-      errors.push('Ephemeral session TTL must be a positive whole number of seconds.');
+    if (serverLoaded) {
+      defaultBaseDir = baseDirField.input.value.trim();
+      const ttlRaw = ttlField.input.value.trim();
+      ttlValue = Number(ttlRaw);
+
+      if (defaultBaseDir.length === 0) {
+        errors.push('Default base directory must not be empty.');
+      }
+      if (ttlRaw.length === 0 || !Number.isInteger(ttlValue) || ttlValue <= 0) {
+        errors.push('Ephemeral session TTL must be a positive whole number of seconds.');
+      }
     }
 
     const fontSizeRaw = fontSizeField.input.value.trim();
@@ -354,20 +396,28 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
       return;
     }
 
+    isSaving = true;
     saveBtn.disabled = true;
     try {
-      const savedServer = await updateServerSettings({
-        default_base_dir: defaultBaseDir,
-        ephemeral_ttl_secs: ttlValue,
-      });
+      let savedServer: Awaited<ReturnType<typeof updateServerSettings>> | null = null;
+      if (serverLoaded) {
+        savedServer = await updateServerSettings({
+          default_base_dir: defaultBaseDir,
+          ephemeral_ttl_secs: ttlValue,
+        });
+      }
       const savedDevice = saveDeviceSettings(normalizeDeviceSettings(nextDevice));
       if (disposed) return;
 
-      baseDirField.input.value = savedServer.default_base_dir;
-      ttlField.input.value = String(savedServer.ephemeral_ttl_secs);
+      if (savedServer) {
+        baseDirField.input.value = savedServer.default_base_dir;
+        ttlField.input.value = String(savedServer.ephemeral_ttl_secs);
+        showStatus('Settings saved.');
+      } else {
+        showStatus('Device settings saved (server settings unavailable).');
+      }
       fontFamilyField.input.value = savedDevice.fontFamily;
       fontSizeField.input.value = String(savedDevice.fontSize);
-      showStatus('Settings saved.');
     } catch (err: unknown) {
       if (disposed) return;
       const msg =
@@ -376,6 +426,7 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
           : 'Failed to save settings.';
       showError([msg]);
     } finally {
+      isSaving = false;
       if (!disposed) {
         saveBtn.disabled = false;
       }

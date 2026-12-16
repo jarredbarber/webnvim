@@ -815,3 +815,312 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
     await daemon.stop();
   }
 });
+
+test('KeyboardController ignores interactive UI controls outside #editor-canvas and allows Enter nav to /settings', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    // Mount temporary interactive controls outside #editor-canvas and record keydown defaultPrevented
+    await page.evaluate(() => {
+      const overlay = document.createElement('div');
+      overlay.id = 'test-ui-overlay';
+      overlay.style.cssText = 'position:fixed;top:60px;left:12px;z-index:20;display:flex;gap:8px;background:#222;padding:8px;';
+
+      const btn = document.createElement('button');
+      btn.id = 'test-btn';
+      btn.type = 'button';
+      btn.textContent = 'TestBtn';
+      (window as unknown as { __testBtnClicks: number }).__testBtnClicks = 0;
+      btn.addEventListener('click', () => {
+        (window as unknown as { __testBtnClicks: number }).__testBtnClicks += 1;
+      });
+
+      const input = document.createElement('input');
+      input.id = 'test-input';
+      input.type = 'text';
+
+      const textarea = document.createElement('textarea');
+      textarea.id = 'test-textarea';
+
+      const select = document.createElement('select');
+      select.id = 'test-select';
+      select.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+
+      const ce = document.createElement('div');
+      ce.id = 'test-contenteditable';
+      ce.setAttribute('contenteditable', 'true');
+      ce.tabIndex = 0;
+
+      const roleBtn = document.createElement('div');
+      roleBtn.id = 'test-role-btn';
+      roleBtn.setAttribute('role', 'button');
+      roleBtn.tabIndex = 0;
+      roleBtn.textContent = 'RoleBtn';
+
+      overlay.append(btn, input, textarea, select, ce, roleBtn);
+      document.body.append(overlay);
+
+      (window as unknown as { __preventedKeys: string[] }).__preventedKeys = [];
+      window.addEventListener('keydown', (ev) => {
+        if (ev.defaultPrevented && (ev.target as HTMLElement | null)?.closest('#test-ui-overlay')) {
+          (window as unknown as { __preventedKeys: string[] }).__preventedKeys.push(
+            `${(ev.target as HTMLElement).id}:${ev.key}`,
+          );
+        }
+      });
+    });
+
+    // <button>: Enter and Space trigger click without preventDefault
+    await page.locator('#test-btn').focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    expect(await page.evaluate(() => (window as unknown as { __testBtnClicks: number }).__testBtnClicks)).toBe(2);
+
+    // <input>: typing works normally
+    await page.locator('#test-input').focus();
+    await page.keyboard.type('ddi', { delay: 5 });
+    await expect(page.locator('#test-input')).toHaveValue('ddi');
+
+    // <textarea>: typing + Enter inserts newline
+    await page.locator('#test-textarea').focus();
+    await page.keyboard.type('ab', { delay: 5 });
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('cd', { delay: 5 });
+    await expect(page.locator('#test-textarea')).toHaveValue('ab\ncd');
+
+    // <select>: keyboard keydown is not intercepted
+    await page.locator('#test-select').focus();
+    await page.keyboard.press('ArrowDown');
+
+    // [contenteditable]: typing works normally
+    await page.locator('#test-contenteditable').focus();
+    await page.keyboard.type('ce', { delay: 5 });
+    await expect(page.locator('#test-contenteditable')).toHaveText('ce');
+
+    // [role="button"]: Enter and Space are not intercepted
+    await page.locator('#test-role-btn').focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+
+    const prevented = await page.evaluate(
+      () => (window as unknown as { __preventedKeys: string[] }).__preventedKeys,
+    );
+    expect(prevented).toEqual([]);
+
+    // Confirm none of those keys leaked to Neovim
+    expect(await page.evaluate(() => window.__webnvim?.getRowText(0))).toContain('hello world');
+
+    await page.evaluate(() => {
+      document.getElementById('test-ui-overlay')?.remove();
+    });
+
+    // Focus #editor-canvas and confirm canvas input still reaches Neovim
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('iZ', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('Zhello world'),
+    );
+
+    // Focus #nav-settings-link and press Enter -> navigates to /settings
+    await page.locator('#nav-settings-link').focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('AppRouter same-route navigation skips teardown/remount and preserves WebSocket and editor state', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    let wsCount = 0;
+    page.on('websocket', () => {
+      wsCount += 1;
+    });
+
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+    expect(wsCount).toBe(1);
+
+    // Make an unsaved edit and tag the active canvas DOM node
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('ounsaved_keep', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(1).includes('unsaved_keep'),
+    );
+
+    await page.evaluate(() => {
+      const canvas = document.getElementById('editor-canvas') as
+        | (HTMLCanvasElement & { __sameInstance?: boolean })
+        | null;
+      if (canvas) canvas.__sameInstance = true;
+
+      const link = document.createElement('a');
+      link.id = 'test-same-route-link';
+      link.href = '/';
+      link.dataset.link = 'true';
+      link.textContent = 'Same Route';
+      link.style.cssText = 'position:fixed;top:10px;left:12px;z-index:20;padding:8px;background:#333;color:#fff;';
+      document.body.append(link);
+    });
+
+    await page.locator('#test-same-route-link').click();
+    await page.waitForTimeout(150);
+
+    expect(wsCount).toBe(1);
+    const preserved = await page.evaluate(() => {
+      const canvas = document.getElementById('editor-canvas') as
+        | (HTMLCanvasElement & { __sameInstance?: boolean })
+        | null;
+      return {
+        connected: window.__webnvim?.isConnected() ?? false,
+        sameInstance: canvas?.__sameInstance === true,
+        row1: window.__webnvim?.getRowText(1) ?? '',
+      };
+    });
+    expect(preserved.connected).toBe(true);
+    expect(preserved.sameInstance).toBe(true);
+    expect(preserved.row1).toContain('unsaved_keep');
+
+    // Navigate to /settings and verify same-route click on /settings preserves unsaved form value
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+
+    await page.locator('#setting-font-size').fill('19');
+    await page.evaluate(() => {
+      const link = document.createElement('a');
+      link.id = 'test-same-settings-link';
+      link.href = '/settings';
+      link.dataset.link = 'true';
+      link.textContent = 'Same Settings';
+      document.querySelector('.settings-header')?.append(link);
+    });
+
+    await page.locator('#test-same-settings-link').click();
+    await page.waitForTimeout(100);
+    await expect(page.locator('#setting-font-size')).toHaveValue('19');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('/settings recovers from GET /api/settings failure with retry and local device save, and guards concurrent submits', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+
+    let failServerGet = true;
+    let putCount = 0;
+    let delayPutMs = 0;
+
+    await page.route('**/api/settings', async (route) => {
+      const method = route.request().method();
+      if (method === 'GET' && failServerGet) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'simulated settings outage' }),
+        });
+        return;
+      }
+      if (method === 'PUT') {
+        putCount += 1;
+        if (delayPutMs > 0) {
+          await new Promise((r) => setTimeout(r, delayPutMs));
+        }
+      }
+      await route.fallback();
+    });
+
+    await page.goto(`${daemon.url}/settings`);
+
+    const errorBanner = page.locator('#settings-error');
+    const statusBanner = page.locator('#settings-status');
+    const baseDirInput = page.locator('#setting-default-base-dir');
+    const ttlInput = page.locator('#setting-ephemeral-ttl');
+    const fontSizeInput = page.locator('#setting-font-size');
+    const clipboardInput = page.locator('#setting-clipboard-sync');
+    const saveBtn = page.locator('#save-settings-btn');
+    const retryBtn = page.getByRole('button', { name: /retry/i });
+
+    // Error shown, server fields disabled, retry & save available
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/simulated settings outage|500|Failed/i);
+    await expect(baseDirInput).toBeDisabled();
+    await expect(ttlInput).toBeDisabled();
+    await expect(retryBtn).toBeVisible();
+    await expect(retryBtn).toBeEnabled();
+    await expect(saveBtn).toBeEnabled();
+
+    // Save local Device Settings without issuing PUT /api/settings
+    await fontSizeInput.fill('20');
+    await clipboardInput.uncheck();
+    await saveBtn.click();
+
+    await expect(statusBanner).toBeVisible();
+    expect(putCount).toBe(0);
+
+    const stored = await page.evaluate(() =>
+      JSON.parse(window.localStorage.getItem('webnvim.device_settings.v1') ?? '{}'),
+    );
+    expect(stored.fontSize).toBe(20);
+    expect(stored.clipboardSync).toBe(false);
+
+    // Retry remains accessible and recovers Server Settings when backend comes back
+    await expect(retryBtn).toBeVisible();
+    failServerGet = false;
+    await retryBtn.click();
+
+    await expect(baseDirInput).toBeEnabled();
+    await expect(ttlInput).toHaveValue('1800');
+    await expect(errorBanner).toBeHidden();
+    await expect(retryBtn).toBeHidden();
+
+    // Concurrent submit guard: delay PUT and fire duplicate submits while first is in flight
+    delayPutMs = 300;
+    await ttlInput.fill('1200');
+    const firstSave = saveBtn.click();
+    await expect.poll(() => putCount).toBe(1);
+    await page.evaluate(() => {
+      const form = document.getElementById('settings-form') as HTMLFormElement | null;
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await ttlInput.press('Enter');
+    await firstSave;
+
+    await expect(statusBanner).toBeVisible();
+    await expect(statusBanner).toContainText('Settings saved.');
+    expect(putCount).toBe(1);
+
+    // Subsequent submit after completion works normally
+    delayPutMs = 0;
+    await ttlInput.fill('1500');
+    await saveBtn.click();
+    await expect(statusBanner).toContainText('Settings saved.');
+    expect(putCount).toBe(2);
+  } finally {
+    await daemon.stop();
+  }
+});
