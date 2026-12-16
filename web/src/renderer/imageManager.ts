@@ -1,6 +1,7 @@
 import {
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
+  IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
   NOTIFY_IMAGE,
   buildImageUrl,
@@ -193,40 +194,62 @@ export class ImageManager {
     return true;
   }
 
+  private upsertPlacement(payload: ImageNotificationPayload, explicitId?: string): void {
+    if (!payload.src) return;
+    const imageId = explicitId ?? payload.image_id ?? `webnvim_img_${this.nextOrder}`;
+    const url = buildImageUrl(payload.src, {
+      sessionId: this.sessionId,
+      hash: payload.hash,
+    });
+    const placement: ManagedImagePlacement = {
+      imageId,
+      src: payload.src,
+      hash: payload.hash,
+      gridId: payload.grid_id,
+      winId: payload.win_id,
+      bufnr: payload.bufnr,
+      row: payload.row ?? 0,
+      col: payload.col ?? 0,
+      width: payload.width,
+      height: payload.height,
+      pixelWidth: payload.pixel_width,
+      pixelHeight: payload.pixel_height,
+      zindex: payload.zindex ?? 0,
+      anchor: payload.anchor ?? 'buffer',
+      fit: payload.fit ?? 'contain',
+      topline: payload.topline ?? 0,
+      leftcol: payload.leftcol ?? 0,
+      textoff: payload.textoff ?? 0,
+      order: this.nextOrder++,
+      url,
+    };
+    this.placements.set(imageId, placement);
+    this.ensureAssetLoaded(url);
+  }
+
   applyPayload(payload: ImageNotificationPayload): void {
     if (this.disposed) return;
 
     if (payload.action === IMAGE_ACTION_PLACE) {
       if (!payload.src) return;
-      const imageId = payload.image_id ?? `webnvim_img_${this.nextOrder}`;
-      const url = buildImageUrl(payload.src, {
-        sessionId: this.sessionId,
-        hash: payload.hash,
-      });
-      const placement: ManagedImagePlacement = {
-        imageId,
-        src: payload.src,
-        hash: payload.hash,
-        gridId: payload.grid_id,
-        winId: payload.win_id,
-        bufnr: payload.bufnr,
-        row: payload.row ?? 0,
-        col: payload.col ?? 0,
-        width: payload.width,
-        height: payload.height,
-        pixelWidth: payload.pixel_width,
-        pixelHeight: payload.pixel_height,
-        zindex: payload.zindex ?? 0,
-        anchor: payload.anchor ?? 'buffer',
-        fit: payload.fit ?? 'contain',
-        topline: payload.topline ?? 0,
-        leftcol: payload.leftcol ?? 0,
-        textoff: payload.textoff ?? 0,
-        order: this.nextOrder++,
-        url,
-      };
-      this.placements.set(imageId, placement);
-      this.ensureAssetLoaded(url);
+      this.upsertPlacement(payload);
+      this.pruneUnusedAssets();
+      this.onChange?.();
+      return;
+    }
+
+    if (payload.action === IMAGE_ACTION_SYNC) {
+      const keepIds = new Set<string>();
+      for (const entry of payload.placements ?? []) {
+        if (!entry.src || !entry.image_id) continue;
+        keepIds.add(entry.image_id);
+        this.upsertPlacement(entry, entry.image_id);
+      }
+      for (const id of [...this.placements.keys()]) {
+        if (!keepIds.has(id)) {
+          this.placements.delete(id);
+        }
+      }
       this.pruneUnusedAssets();
       this.onChange?.();
       return;
@@ -242,7 +265,7 @@ export class ImageManager {
         }
         return;
       }
-      if (payload.src !== undefined) existing.src = payload.src;
+      if (payload.src) existing.src = payload.src;
       if (payload.hash !== undefined) existing.hash = payload.hash;
       if (payload.grid_id !== undefined) existing.gridId = payload.grid_id;
       if (payload.win_id !== undefined) existing.winId = payload.win_id;
@@ -282,10 +305,11 @@ export class ImageManager {
         payload.grid_id !== undefined
       ) {
         for (const [id, p] of this.placements) {
-          const bufMatch = payload.bufnr !== undefined && p.bufnr === payload.bufnr;
-          const winMatch = payload.win_id !== undefined && p.winId === payload.win_id;
-          const gridMatch = payload.grid_id !== undefined && p.gridId === payload.grid_id;
-          if (bufMatch || winMatch || gridMatch) {
+          const matches =
+            (payload.bufnr === undefined || p.bufnr === payload.bufnr) &&
+            (payload.win_id === undefined || p.winId === payload.win_id) &&
+            (payload.grid_id === undefined || p.gridId === payload.grid_id);
+          if (matches) {
             this.placements.delete(id);
           }
         }

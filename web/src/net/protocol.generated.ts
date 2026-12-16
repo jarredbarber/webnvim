@@ -21,13 +21,15 @@ export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
 export const IMAGE_ACTION_PLACE = 'place';
 export const IMAGE_ACTION_UPDATE = 'update';
 export const IMAGE_ACTION_CLEAR = 'clear';
+export const IMAGE_ACTION_SYNC = 'sync';
 export const PREVIEW_EVENT_CHANGE = 'change';
 export const PREVIEW_EVENT_SAVE = 'save';
 
 export type ImageAction =
   | typeof IMAGE_ACTION_PLACE
   | typeof IMAGE_ACTION_UPDATE
-  | typeof IMAGE_ACTION_CLEAR;
+  | typeof IMAGE_ACTION_CLEAR
+  | typeof IMAGE_ACTION_SYNC;
 
 export type PreviewEventKind =
   | typeof PREVIEW_EVENT_CHANGE
@@ -56,6 +58,7 @@ export interface ImageNotificationPayload {
   topline?: number;
   leftcol?: number;
   textoff?: number;
+  placements?: ImageNotificationPayload[];
 }
 
 export type FileEntryKind = 'directory' | 'file';

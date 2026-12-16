@@ -8,6 +8,7 @@ local next_seq = 0
 local next_order = 0
 local placements = {}
 local placement_order = {}
+local has_unreconciled_placements = false
 local setup_done = false
 
 function M.is_enabled()
@@ -19,6 +20,21 @@ local function normalize_src(raw)
     return nil
   end
   return vim.fn.fnamemodify(raw, ":p")
+end
+
+local function has_src_arg(opts)
+  return opts.src ~= nil or opts.path ~= nil or opts.file ~= nil
+end
+
+local function resolve_src_arg(opts)
+  local raw = opts.src
+  if raw == nil then
+    raw = opts.path
+  end
+  if raw == nil then
+    raw = opts.file
+  end
+  return normalize_src(raw)
 end
 
 local function get_win_view_info(win_id)
@@ -198,7 +214,7 @@ function M.place(opts)
     return nil, "opts table required"
   end
 
-  local src = normalize_src(opts.src or opts.path or opts.file)
+  local src = resolve_src_arg(opts)
   if not src then
     return nil, "image src/path is required"
   end
@@ -246,6 +262,7 @@ function M.place(opts)
   placements[image_id] = placement
   next_order = next_order + 1
   placement_order[image_id] = next_order
+  has_unreconciled_placements = true
 
   emit_image_event(rpc.image_actions.place, build_payload(rpc.image_actions.place, placement))
   return image_id
@@ -264,7 +281,10 @@ function M.update(id_or_opts, maybe_opts)
     image_id = opts.image_id or opts.id
   else
     image_id = id_or_opts
-    opts = maybe_opts or {}
+    opts = maybe_opts == nil and {} or maybe_opts
+  end
+  if type(opts) ~= "table" then
+    return nil, "opts table required"
   end
 
   if image_id == nil or tostring(image_id) == "" then
@@ -272,17 +292,23 @@ function M.update(id_or_opts, maybe_opts)
   end
   image_id = tostring(image_id)
 
+  local has_src = has_src_arg(opts)
+  local next_src = has_src and resolve_src_arg(opts) or nil
+  if has_src and not next_src then
+    return nil, "image src/path is required"
+  end
+
   local existing = placements[image_id]
   if not existing then
-    if opts.src or opts.path or opts.file then
+    if has_src then
       opts = vim.tbl_extend("force", opts, { image_id = image_id })
       return M.place(opts)
     end
     return nil, "unknown image_id: " .. image_id
   end
 
-  if opts.src or opts.path or opts.file then
-    existing.src = normalize_src(opts.src or opts.path or opts.file)
+  if next_src then
+    existing.src = next_src
   end
   if opts.grid_id ~= nil or opts.grid ~= nil then
     existing.grid_id = opts.grid_id or opts.grid
@@ -450,6 +476,7 @@ function M.resync(opts_or_chan)
   end)
 
   local view_cache = {}
+  local sync_placements = {}
   for _, p in ipairs(active) do
     refresh_extmark_row(p)
     local view_info = nil
@@ -461,7 +488,21 @@ function M.resync(opts_or_chan)
       end
     end
     refresh_view_info(p, view_info)
-    emit_image_event(rpc.image_actions.place, build_payload(rpc.image_actions.place, p), chan)
+    table.insert(sync_placements, build_payload(rpc.image_actions.place, p))
+  end
+
+  local target_chan = (type(chan) == "number" and chan > 0) and chan or rpc.active_ui_channel() or 0
+  if #sync_placements == 0 and not has_unreconciled_placements then
+    return 0
+  end
+
+  emit_image_event(rpc.image_actions.sync, {
+    action = rpc.image_actions.sync,
+    placements = sync_placements,
+  }, chan)
+
+  if #sync_placements == 0 and target_chan > 0 then
+    has_unreconciled_placements = false
   end
 
   return #active
@@ -627,14 +668,60 @@ function M.setup()
     end,
   })
 
-  vim.api.nvim_create_autocmd("BufWinLeave", {
+  vim.api.nvim_create_autocmd("BufWinEnter", {
     group = group,
     callback = function(args)
       local bufnr = args.buf
       local win_id = vim.api.nvim_get_current_win()
-      if type(bufnr) == "number" then
-        M.clear({ bufnr = bufnr, win_id = win_id })
+      if type(bufnr) ~= "number" or not vim.api.nvim_win_is_valid(win_id) then
+        return
       end
+      if vim.api.nvim_win_get_buf(win_id) ~= bufnr then
+        return
+      end
+      local stale_bufs = {}
+      for _, p in pairs(placements) do
+        if p.win_id == win_id and type(p.bufnr) == "number" and p.bufnr ~= bufnr then
+          stale_bufs[p.bufnr] = true
+        end
+      end
+      for stale_buf in pairs(stale_bufs) do
+        M.clear({ bufnr = stale_buf, win_id = win_id })
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWinLeave", {
+    group = group,
+    callback = function(args)
+      local bufnr = args.buf
+      if type(bufnr) ~= "number" then
+        return
+      end
+      -- Defer until Neovim finishes detaching the buffer from its window so we never
+      -- mistake the currently focused window for an unfocused split that closed or switched.
+      vim.schedule(function()
+        if not M.is_enabled() then
+          return
+        end
+        if not vim.api.nvim_buf_is_valid(bufnr) then
+          M.clear({ bufnr = bufnr })
+          return
+        end
+        local stale_wins = {}
+        for _, p in pairs(placements) do
+          if p.bufnr == bufnr and type(p.win_id) == "number" then
+            if not vim.api.nvim_win_is_valid(p.win_id)
+              or vim.api.nvim_win_get_buf(p.win_id) ~= bufnr
+            then
+              stale_wins[p.win_id] = true
+            end
+          end
+        end
+        for win_id in pairs(stale_wins) do
+          M.clear({ bufnr = bufnr, win_id = win_id })
+        end
+      end)
     end,
   })
 

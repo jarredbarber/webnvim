@@ -98,6 +98,7 @@ pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
 pub const IMAGE_ACTION_PLACE: &str = "place";
 pub const IMAGE_ACTION_UPDATE: &str = "update";
 pub const IMAGE_ACTION_CLEAR: &str = "clear";
+pub const IMAGE_ACTION_SYNC: &str = "sync";
 
 /// Preview event identifiers for `NOTIFY_PREVIEW` (`webnvim_preview`) notifications.
 pub const PREVIEW_EVENT_CHANGE: &str = "change";
@@ -118,6 +119,7 @@ pub enum ImageAction {
     Place,
     Update,
     Clear,
+    Sync,
 }
 
 /// Anchor coordinate system for an inline image placement.
@@ -178,6 +180,8 @@ pub struct ImageNotificationPayload {
     pub leftcol: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub textoff: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placements: Option<Vec<ImageNotificationPayload>>,
 }
 
 /// Renders the TypeScript constants and payload contracts consumed by `web/src/net/`
@@ -207,12 +211,14 @@ export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
 export const IMAGE_ACTION_PLACE = '{IMAGE_ACTION_PLACE}';\n\
 export const IMAGE_ACTION_UPDATE = '{IMAGE_ACTION_UPDATE}';\n\
 export const IMAGE_ACTION_CLEAR = '{IMAGE_ACTION_CLEAR}';\n\
+export const IMAGE_ACTION_SYNC = '{IMAGE_ACTION_SYNC}';\n\
 export const PREVIEW_EVENT_CHANGE = '{PREVIEW_EVENT_CHANGE}';\n\
 export const PREVIEW_EVENT_SAVE = '{PREVIEW_EVENT_SAVE}';\n\n\
 export type ImageAction =\n  \
   | typeof IMAGE_ACTION_PLACE\n  \
   | typeof IMAGE_ACTION_UPDATE\n  \
-  | typeof IMAGE_ACTION_CLEAR;\n\n\
+  | typeof IMAGE_ACTION_CLEAR\n  \
+  | typeof IMAGE_ACTION_SYNC;\n\n\
 export type PreviewEventKind =\n  \
   | typeof PREVIEW_EVENT_CHANGE\n  \
   | typeof PREVIEW_EVENT_SAVE;\n\n\
@@ -237,7 +243,8 @@ export interface ImageNotificationPayload {{\n  \
   fit?: ImageFit;\n  \
   topline?: number;\n  \
   leftcol?: number;\n  \
-  textoff?: number;\n\
+  textoff?: number;\n  \
+  placements?: ImageNotificationPayload[];\n\
 }}\n\n\
 export type FileEntryKind = 'directory' | 'file';\n\n\
 export interface FileBreadcrumb {{\n  \
@@ -679,6 +686,7 @@ mod tests {
             ("place", IMAGE_ACTION_PLACE),
             ("update", IMAGE_ACTION_UPDATE),
             ("clear", IMAGE_ACTION_CLEAR),
+            ("sync", IMAGE_ACTION_SYNC),
         ];
         for (key, value) in expected_image_actions {
             let needle = format!("{key} = \"{value}\"");
@@ -725,6 +733,7 @@ mod tests {
             topline: Some(0),
             leftcol: Some(0),
             textoff: Some(2),
+            placements: None,
         };
         let json = serde_json::to_string(&payload).expect("serialize image payload");
         let parsed: ImageNotificationPayload =

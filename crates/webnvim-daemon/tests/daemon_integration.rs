@@ -15,7 +15,8 @@ use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
     CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, FILES_ROUTE,
     FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse, FileSearchResponse, IMAGE_ACTION_CLEAR,
-    IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE, NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
+    IMAGE_ACTION_PLACE, IMAGE_ACTION_SYNC, IMAGE_ACTION_UPDATE, IMAGES_ROUTE,
+    NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
     NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
     NVIM_UI_TRY_RESIZE, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
     PREVIEW_CONTENT_ROUTE, PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE,
@@ -3592,7 +3593,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
                 if got_attach_resp
                     && reemitted
                         .iter()
-                        .any(|p| map_lookup(p, "action").and_then(|v| v.as_str()) == Some(IMAGE_ACTION_PLACE))
+                        .any(|p| map_lookup(p, "action").and_then(|v| v.as_str()) == Some(IMAGE_ACTION_SYNC))
                 {
                     break;
                 }
@@ -3600,7 +3601,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
         }
     })
     .await
-    .expect("UIEnter should re-emit active placement on re-attach");
+    .expect("UIEnter should emit sync notification on re-attach");
 
     // Allow a brief window to confirm no unexpected extra notifications arrive for pruned items
     let extra = tokio::time::timeout(Duration::from_millis(200), async {
@@ -3624,23 +3625,31 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
         "unexpected extra image notification after prune: {extra:?}"
     );
 
+    let syncs: Vec<&Value> = reemitted
+        .iter()
+        .filter(|p| map_lookup(p, "action").and_then(|v| v.as_str()) == Some(IMAGE_ACTION_SYNC))
+        .collect();
+    assert_eq!(
+        syncs.len(),
+        1,
+        "expected 1 reemitted sync notification, got: {reemitted:?}"
+    );
+    let placements = map_lookup(syncs[0], "placements")
+        .and_then(|v| v.as_array())
+        .expect("sync payload should contain placements array");
     assert!(
-        reemitted.iter().all(|p| {
+        placements.iter().all(|p| {
             let id = map_lookup(p, "image_id").and_then(|v| v.as_str());
             id != Some("stale_win_img") && id != Some("stale_buf_img")
         }),
-        "stale placements must not emit notifications: {reemitted:?}"
+        "stale placements must not appear in sync placements: {placements:?}"
     );
-    let places: Vec<&Value> = reemitted
-        .iter()
-        .filter(|p| map_lookup(p, "action").and_then(|v| v.as_str()) == Some(IMAGE_ACTION_PLACE))
-        .collect();
     assert_eq!(
-        places.len(),
+        placements.len(),
         1,
-        "expected 1 reemitted place notification, got: {reemitted:?}"
+        "expected 1 active placement in sync, got: {placements:?}"
     );
-    let place = places[0];
+    let place = &placements[0];
     assert_eq!(
         map_lookup(place, "image_id").and_then(|v| v.as_str()),
         Some("valid_img")
@@ -3661,7 +3670,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
         Some(1)
     );
 
-    // Calling resync() directly also re-emits valid active placements
+    // Calling resync() directly also emits sync with valid active placements
     ws2.send(Message::Binary(
         encode_rpc_request(
             14,
@@ -3675,10 +3684,14 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
     let direct_resync = next_image_notification(&mut ws2, &mut editor2).await;
     assert_eq!(
         map_lookup(&direct_resync, "action").and_then(|v| v.as_str()),
-        Some(IMAGE_ACTION_PLACE)
+        Some(IMAGE_ACTION_SYNC)
     );
+    let direct_placements = map_lookup(&direct_resync, "placements")
+        .and_then(|v| v.as_array())
+        .expect("direct resync placements array");
+    assert_eq!(direct_placements.len(), 1);
     assert_eq!(
-        map_lookup(&direct_resync, "image_id").and_then(|v| v.as_str()),
+        map_lookup(&direct_placements[0], "image_id").and_then(|v| v.as_str()),
         Some("valid_img")
     );
 
@@ -5419,6 +5432,544 @@ async fn special_filenames_and_leading_cli_tokens_open_literally_without_injecti
         bufs_after_switch.buffers
     );
 
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_image_shared_buffer_split_close_and_switch_preserves_surviving_split() {
+    let workdir = TempDir::new().unwrap();
+    let img_path = workdir.path().join("shared.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+    let target_file = workdir.path().join("shared.txt");
+    std::fs::write(&target_file, "line 1\nline 2\nline 3\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(target_file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+
+    // Two windows w1 (focused) and w2 (unfocused) showing the same buffer buf1
+    let img_escaped = img_path.to_string_lossy().replace('\'', "''");
+    let setup_cmd = format!(
+        "lua local img = require('webnvim.image'); \
+         vim.g.test_w1 = vim.api.nvim_get_current_win(); \
+         vim.g.test_b1 = vim.api.nvim_get_current_buf(); \
+         vim.cmd('vsplit'); \
+         vim.g.test_w2 = vim.api.nvim_get_current_win(); \
+         vim.g.test_b2 = vim.api.nvim_create_buf(false, true); \
+         vim.api.nvim_set_current_win(vim.g.test_w1); \
+         img.place({{ id = 'img_w1', path = '{img_escaped}', win = vim.g.test_w1, buf = vim.g.test_b1, row = 1, col = 1 }}); \
+         img.place({{ id = 'img_w2', path = '{img_escaped}', win = vim.g.test_w2, buf = vim.g.test_b1, row = 1, col = 1 }})"
+    );
+    ws.send(Message::Binary(
+        encode_rpc_request(2, NVIM_COMMAND, vec![Value::from(setup_cmd)]).into(),
+    ))
+    .await
+    .unwrap();
+
+    for expected_id in ["img_w1", "img_w2"] {
+        let p = next_image_notification(&mut ws, &mut editor).await;
+        assert_eq!(
+            map_lookup(&p, "action").and_then(|v| v.as_str()),
+            Some(IMAGE_ACTION_PLACE)
+        );
+        assert_eq!(
+            map_lookup(&p, "image_id").and_then(|v| v.as_str()),
+            Some(expected_id)
+        );
+    }
+
+    // 1. Switch unfocused w2 to another buffer while w1 stays focused -> clears ONLY img_w2
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_COMMAND,
+            vec![Value::from("lua vim.api.nvim_win_set_buf(vim.g.test_w2, vim.g.test_b2)")],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let switch_clear = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&switch_clear, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_CLEAR)
+    );
+    assert_eq!(
+        map_lookup(&switch_clear, "image_id").and_then(|v| v.as_str()),
+        Some("img_w2")
+    );
+    assert_eq!(
+        eval_nvim(
+            &mut ws,
+            4,
+            "luaeval(\"require('webnvim.image').get_placements().img_w1 ~= nil and require('webnvim.image').get_placements().img_w2 == nil\")"
+        )
+        .await
+        .as_bool(),
+        Some(true)
+    );
+
+    // 2. Switch w2 back to shared buf1, place img_w2_b on w2, then close unfocused w2 -> clears ONLY img_w2_b
+    let re_place_cmd = format!(
+        "lua vim.api.nvim_win_set_buf(vim.g.test_w2, vim.g.test_b1); \
+         require('webnvim.image').place({{ id = 'img_w2_b', path = '{img_escaped}', win = vim.g.test_w2, buf = vim.g.test_b1, row = 1, col = 1 }})"
+    );
+    ws.send(Message::Binary(
+        encode_rpc_request(5, NVIM_COMMAND, vec![Value::from(re_place_cmd)]).into(),
+    ))
+    .await
+    .unwrap();
+    let re_place = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&re_place, "image_id").and_then(|v| v.as_str()),
+        Some("img_w2_b")
+    );
+
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            6,
+            NVIM_COMMAND,
+            vec![Value::from("lua vim.api.nvim_win_close(vim.g.test_w2, true)")],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let close_clear = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&close_clear, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_CLEAR)
+    );
+    assert_eq!(
+        map_lookup(&close_clear, "image_id").and_then(|v| v.as_str()),
+        Some("img_w2_b")
+    );
+
+    assert_eq!(
+        eval_nvim(
+            &mut ws,
+            7,
+            "luaeval(\"require('webnvim.image').get_placements().img_w1 ~= nil and require('webnvim.image').get_placements().img_w2_b == nil\")"
+        )
+        .await
+        .as_bool(),
+        Some(true)
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_image_update_rejects_empty_and_invalid_src_without_mutating() {
+    let workdir = TempDir::new().unwrap();
+    let img_path = workdir.path().join("valid.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+
+    let img_escaped = img_path.to_string_lossy().replace('\'', "''");
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            2,
+            NVIM_COMMAND,
+            vec![Value::from(format!(
+                "lua require('webnvim.image').place({{ id = 'upd1', path = '{img_escaped}', row = 2, col = 3 }})"
+            ))],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let placed = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&placed, "image_id").and_then(|v| v.as_str()),
+        Some("upd1")
+    );
+
+    let check_expr = "luaeval(\"(function() \
+        local img = require('webnvim.image'); \
+        local before = img.get_placements().upd1; \
+        local id1, err1 = img.update('upd1', { src = '', row = 9 }); \
+        local id2, err2 = img.update('upd1', { path = '' }); \
+        local id3, err3 = img.update('upd1', { file = 123 }); \
+        local id4, err4 = img.update('missing', { src = '' }); \
+        local after = img.get_placements().upd1; \
+        return id1 == nil and type(err1) == 'string' \
+           and id2 == nil and type(err2) == 'string' \
+           and id3 == nil and type(err3) == 'string' \
+           and id4 == nil and type(err4) == 'string' \
+           and after.src == before.src and after.row == 2; \
+    end)()\")";
+    assert_eq!(eval_nvim(&mut ws, 3, check_expr).await.as_bool(), Some(true));
+
+    // Confirm no RPC update notification was emitted for the rejected calls
+    let unexpected = tokio::time::timeout(Duration::from_millis(150), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 3
+                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
+                    {
+                        return arr[2].as_array().and_then(|p| p.first()).cloned();
+                    }
+                }
+            }
+        }
+        None
+    })
+    .await;
+    assert!(
+        !matches!(unexpected, Ok(Some(_))),
+        "rejected M.update must not emit RPC notification: {unexpected:?}"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_on_reconnect() {
+    let workdir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let temp_cleared = outside.path().join("detached_cleared.png");
+    let temp_pruned = outside.path().join("detached_pruned.png");
+    let temp_valid = outside.path().join("detached_valid.png");
+    std::fs::write(&temp_cleared, b"\x89PNG\r\n\x1a\ncleared").unwrap();
+    std::fs::write(&temp_pruned, b"\x89PNG\r\n\x1a\npruned").unwrap();
+    std::fs::write(&temp_valid, b"\x89PNG\r\n\x1a\nvalid").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws1, _) = connect_async(&ws_url).await.expect("connect ws1");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws1.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts.clone()],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor1 = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws1.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor1)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+
+    let cleared_escaped = temp_cleared.to_string_lossy().replace('\'', "''");
+    let pruned_escaped = temp_pruned.to_string_lossy().replace('\'', "''");
+    let valid_escaped = temp_valid.to_string_lossy().replace('\'', "''");
+    let place_cmd = format!(
+        "lua local img = require('webnvim.image'); \
+         vim.g.det_main_win = vim.api.nvim_get_current_win(); \
+         img.place({{ id = 'det_valid', path = '{valid_escaped}', win = vim.g.det_main_win, row = 1, col = 1 }}); \
+         img.place({{ id = 'det_cleared', path = '{cleared_escaped}', win = vim.g.det_main_win, row = 2, col = 1 }}); \
+         vim.cmd('vsplit'); \
+         vim.g.det_stale_win = vim.api.nvim_get_current_win(); \
+         img.place({{ id = 'det_pruned', path = '{pruned_escaped}', win = vim.g.det_stale_win, row = 3, col = 1 }}); \
+         vim.api.nvim_set_current_win(vim.g.det_main_win)"
+    );
+    ws1.send(Message::Binary(
+        encode_rpc_request(2, NVIM_COMMAND, vec![Value::from(place_cmd)]).into(),
+    ))
+    .await
+    .unwrap();
+    for expected in ["det_valid", "det_cleared", "det_pruned"] {
+        let p = next_image_notification(&mut ws1, &mut editor1).await;
+        assert_eq!(
+            map_lookup(&p, "image_id").and_then(|v| v.as_str()),
+            Some(expected)
+        );
+    }
+
+    for path in [&temp_valid, &temp_cleared, &temp_pruned] {
+        let resp = client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", path.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+
+    // Disconnect ws1 -> UI detaches
+    drop(ws1);
+    let (mut ws2, _) = connect_async(&ws_url).await.expect("connect ws2");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if eval_nvim(&mut ws2, 10, "len(nvim_list_uis())")
+                .await
+                .as_u64()
+                == Some(0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon should detach UI on ws1 drop");
+
+    // While detached: clear det_cleared on channel 0 and close det_stale_win with noautocmd
+    let detached_cmd = "lua require('webnvim.image').clear('det_cleared'); \
+                        vim.cmd('noautocmd lua vim.api.nvim_win_close(vim.g.det_stale_win, true)')";
+    ws2.send(Message::Binary(
+        encode_rpc_request(11, NVIM_COMMAND, vec![Value::from(detached_cmd)]).into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = ws2.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some((11, err, _)) = decode_response(&bytes) {
+                    assert!(err.is_nil(), "detached_cmd failed: {err:?}");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("detached_cmd ack");
+
+    // Re-attach ws2 -> triggers UIEnter -> M.resync() -> sync notification reconciles registry
+    ws2.send(Message::Binary(
+        encode_rpc_request(
+            12,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts.clone()],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut editor2 = EditorState::default();
+    let sync_payload = next_image_notification(&mut ws2, &mut editor2).await;
+    assert_eq!(
+        map_lookup(&sync_payload, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_SYNC)
+    );
+
+    assert_eq!(
+        client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", temp_cleared.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "placement cleared while detached must be revoked on UIEnter resync"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", temp_pruned.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "placement pruned via noautocmd + resync must be revoked on UIEnter resync"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", temp_valid.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200,
+        "surviving active placement must stay authorized"
+    );
+
+    // Clear the final active placement while detached (zero active placements remain) and reconnect
+    drop(ws2);
+    let (mut ws3, _) = connect_async(&ws_url).await.expect("connect ws3");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if eval_nvim(&mut ws3, 20, "len(nvim_list_uis())")
+                .await
+                .as_u64()
+                == Some(0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon should detach UI on ws2 drop");
+
+    ws3.send(Message::Binary(
+        encode_rpc_request(
+            21,
+            NVIM_COMMAND,
+            vec![Value::from("lua require('webnvim.image').clear('det_valid')")],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = ws3.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some((21, err, _)) = decode_response(&bytes) {
+                    assert!(err.is_nil());
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("clear last placement while detached");
+
+    ws3.send(Message::Binary(
+        encode_rpc_request(
+            22,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut editor3 = EditorState::default();
+    let empty_sync = next_image_notification(&mut ws3, &mut editor3).await;
+    assert_eq!(
+        map_lookup(&empty_sync, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_SYNC)
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", temp_valid.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403,
+        "empty sync on reconnect must revoke the final placement"
+    );
+
+    let _ = ws3.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
 }

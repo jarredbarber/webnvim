@@ -11,7 +11,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use rmpv::Value;
 use serde::Deserialize;
-use webnvim_protocol::{IMAGE_ACTION_CLEAR, IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE};
+use webnvim_protocol::{
+    IMAGE_ACTION_CLEAR, IMAGE_ACTION_PLACE, IMAGE_ACTION_SYNC, IMAGE_ACTION_UPDATE,
+};
 
 use crate::AppState;
 use crate::path_guard::{
@@ -62,6 +64,24 @@ struct RegisteredPlacement {
     grid_id: Option<u64>,
 }
 
+fn build_registered_placement(
+    path: &Path,
+    bufnr: Option<u64>,
+    win_id: Option<u64>,
+    grid_id: Option<u64>,
+) -> Result<RegisteredPlacement, PathGuardError> {
+    let canonical_path = resolve_registered_regular_file(path)?;
+    if ImageFormat::from_path(&canonical_path).is_none() {
+        return Err(PathGuardError::InvalidPath);
+    }
+    Ok(RegisteredPlacement {
+        canonical_path,
+        bufnr,
+        win_id,
+        grid_id,
+    })
+}
+
 /// Session-scoped registry of explicitly placed non-workspace/temp image assets.
 #[derive(Debug, Default)]
 pub struct SessionImageRegistry {
@@ -77,20 +97,10 @@ impl SessionImageRegistry {
         win_id: Option<u64>,
         grid_id: Option<u64>,
     ) -> Result<PathBuf, PathGuardError> {
-        let canonical_path = resolve_registered_regular_file(path)?;
-        if ImageFormat::from_path(&canonical_path).is_none() {
-            return Err(PathGuardError::InvalidPath);
-        }
+        let entry = build_registered_placement(path, bufnr, win_id, grid_id)?;
+        let canonical_path = entry.canonical_path.clone();
         let mut guard = self.placements.write().expect("image registry write lock");
-        guard.insert(
-            image_id.into(),
-            RegisteredPlacement {
-                canonical_path: canonical_path.clone(),
-                bufnr,
-                win_id,
-                grid_id,
-            },
-        );
+        guard.insert(image_id.into(), entry);
         Ok(canonical_path)
     }
 
@@ -119,11 +129,13 @@ impl SessionImageRegistry {
         let Some(action) = map_str(payload, "action") else {
             return;
         };
-        let image_id = map_str(payload, "image_id").map(ToOwned::to_owned);
+        let image_id = map_str(payload, "image_id")
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let bufnr = map_u64(payload, "bufnr");
         let win_id = map_u64(payload, "win_id");
         let grid_id = map_u64(payload, "grid_id");
-        let src = map_str(payload, "src");
+        let src = map_str(payload, "src").filter(|s| !s.is_empty());
 
         match action {
             IMAGE_ACTION_PLACE => {
@@ -169,17 +181,51 @@ impl SessionImageRegistry {
                     guard.remove(&id);
                 } else if bufnr.is_some() || win_id.is_some() || grid_id.is_some() {
                     guard.retain(|_, p| {
-                        let buf_match = bufnr.is_some_and(|b| p.bufnr == Some(b));
-                        let win_match = win_id.is_some_and(|w| p.win_id == Some(w));
-                        let grid_match = grid_id.is_some_and(|g| p.grid_id == Some(g));
-                        !(buf_match || win_match || grid_match)
+                        let matches = bufnr.is_none_or(|b| p.bufnr == Some(b))
+                            && win_id.is_none_or(|w| p.win_id == Some(w))
+                            && grid_id.is_none_or(|g| p.grid_id == Some(g));
+                        !matches
                     });
                 } else {
                     guard.clear();
                 }
             }
+            IMAGE_ACTION_SYNC => {
+                let Some(items) = map_placements_slice(payload) else {
+                    return;
+                };
+                let mut next_placements = HashMap::with_capacity(items.len());
+                for item in items {
+                    let Some(id) = map_str(item, "image_id") else {
+                        continue;
+                    };
+                    let Some(src_path) = map_str(item, "src") else {
+                        continue;
+                    };
+                    if let Ok(entry) = build_registered_placement(
+                        Path::new(src_path),
+                        map_u64(item, "bufnr"),
+                        map_u64(item, "win_id"),
+                        map_u64(item, "grid_id"),
+                    ) {
+                        next_placements.insert(id.to_owned(), entry);
+                    }
+                }
+                let mut guard = self.placements.write().expect("image registry write lock");
+                *guard = next_placements;
+            }
             _ => {}
         }
+    }
+}
+
+fn map_placements_slice(val: &Value) -> Option<&[Value]> {
+    let field = map_lookup(val, "placements")?;
+    match field {
+        Value::Array(items) => Some(items.as_slice()),
+        // Lua `{}` can encode as an empty Msgpack map when treated as an empty dict.
+        Value::Map(entries) if entries.is_empty() => Some(&[]),
+        _ => None,
     }
 }
 
@@ -554,6 +600,120 @@ mod tests {
         ]);
         reg.handle_rpc_notification(&clear_id);
         assert_eq!(reg.placement_count(), 0);
+    }
+
+    #[test]
+    fn session_image_registry_multi_field_clear_uses_and_semantics() {
+        let dir = TempDir::new().unwrap();
+        let img1 = dir.path().join("one.png");
+        let img2 = dir.path().join("two.png");
+        let img3 = dir.path().join("three.png");
+        std::fs::write(&img1, b"png1").unwrap();
+        std::fs::write(&img2, b"png2").unwrap();
+        std::fs::write(&img3, b"png3").unwrap();
+
+        let reg = SessionImageRegistry::default();
+        for (id, path, bufnr, win_id, grid_id) in [
+            ("p1", &img1, 10_u64, 1000_u64, 1_u64),
+            ("p2", &img2, 10_u64, 1001_u64, 2_u64),
+            ("p3", &img3, 11_u64, 1000_u64, 2_u64),
+        ] {
+            reg.handle_rpc_notification(&Value::Map(vec![
+                (Value::from("action"), Value::from(IMAGE_ACTION_PLACE)),
+                (Value::from("image_id"), Value::from(id)),
+                (Value::from("src"), Value::from(path.to_string_lossy().as_ref())),
+                (Value::from("bufnr"), Value::from(bufnr)),
+                (Value::from("win_id"), Value::from(win_id)),
+                (Value::from("grid_id"), Value::from(grid_id)),
+            ]));
+        }
+        assert_eq!(reg.placement_count(), 3);
+
+        // Clear with both bufnr=10 AND win_id=1000 removes ONLY p1.
+        reg.handle_rpc_notification(&Value::Map(vec![
+            (Value::from("action"), Value::from(IMAGE_ACTION_CLEAR)),
+            (Value::from("bufnr"), Value::from(10_u64)),
+            (Value::from("win_id"), Value::from(1000_u64)),
+        ]));
+        assert_eq!(reg.placement_count(), 2);
+        assert!(reg.get_path_by_id("p1").is_none());
+        assert!(reg.get_path_by_id("p2").is_some());
+        assert!(reg.get_path_by_id("p3").is_some());
+
+        // Clear with both bufnr=10 AND grid_id=2 removes ONLY p2.
+        reg.handle_rpc_notification(&Value::Map(vec![
+            (Value::from("action"), Value::from(IMAGE_ACTION_CLEAR)),
+            (Value::from("bufnr"), Value::from(10_u64)),
+            (Value::from("grid_id"), Value::from(2_u64)),
+        ]));
+        assert_eq!(reg.placement_count(), 1);
+        assert!(reg.get_path_by_id("p2").is_none());
+        assert!(reg.get_path_by_id("p3").is_some());
+    }
+
+    #[test]
+    fn session_image_registry_sync_reconciles_stale_and_active_placements() {
+        let dir = TempDir::new().unwrap();
+        let stale = dir.path().join("stale.png");
+        let keep = dir.path().join("keep.png");
+        let added = dir.path().join("added.png");
+        std::fs::write(&stale, b"png-stale").unwrap();
+        std::fs::write(&keep, b"png-keep").unwrap();
+        std::fs::write(&added, b"png-added").unwrap();
+        let canon_stale = std::fs::canonicalize(&stale).unwrap();
+        let canon_keep = std::fs::canonicalize(&keep).unwrap();
+        let canon_added = std::fs::canonicalize(&added).unwrap();
+
+        let reg = SessionImageRegistry::default();
+        for (id, path) in [("stale_id", &stale), ("keep_id", &keep)] {
+            reg.handle_rpc_notification(&Value::Map(vec![
+                (Value::from("action"), Value::from(IMAGE_ACTION_PLACE)),
+                (Value::from("image_id"), Value::from(id)),
+                (Value::from("src"), Value::from(path.to_string_lossy().as_ref())),
+                (Value::from("bufnr"), Value::from(1_u64)),
+                (Value::from("win_id"), Value::from(1000_u64)),
+            ]));
+        }
+        assert_eq!(reg.placement_count(), 2);
+
+        // Sync payload replaces stale_id with keep_id + added_id atomically.
+        reg.handle_rpc_notification(&Value::Map(vec![
+            (Value::from("action"), Value::from(IMAGE_ACTION_SYNC)),
+            (
+                Value::from("placements"),
+                Value::Array(vec![
+                    Value::Map(vec![
+                        (Value::from("action"), Value::from(IMAGE_ACTION_PLACE)),
+                        (Value::from("image_id"), Value::from("keep_id")),
+                        (Value::from("src"), Value::from(keep.to_string_lossy().as_ref())),
+                        (Value::from("bufnr"), Value::from(1_u64)),
+                        (Value::from("win_id"), Value::from(1000_u64)),
+                    ]),
+                    Value::Map(vec![
+                        (Value::from("action"), Value::from(IMAGE_ACTION_PLACE)),
+                        (Value::from("image_id"), Value::from("added_id")),
+                        (Value::from("src"), Value::from(added.to_string_lossy().as_ref())),
+                        (Value::from("bufnr"), Value::from(2_u64)),
+                        (Value::from("win_id"), Value::from(1001_u64)),
+                    ]),
+                ]),
+            ),
+        ]));
+
+        assert_eq!(reg.placement_count(), 2);
+        assert!(reg.get_path_by_id("stale_id").is_none());
+        assert!(!reg.is_path_registered(&canon_stale));
+        assert!(reg.is_path_registered(&canon_keep));
+        assert!(reg.is_path_registered(&canon_added));
+
+        // Empty sync revokes all remaining placements.
+        reg.handle_rpc_notification(&Value::Map(vec![
+            (Value::from("action"), Value::from(IMAGE_ACTION_SYNC)),
+            (Value::from("placements"), Value::Array(vec![])),
+        ]));
+        assert_eq!(reg.placement_count(), 0);
+        assert!(!reg.is_path_registered(&canon_keep));
+        assert!(!reg.is_path_registered(&canon_added));
     }
 
     #[tokio::test]
