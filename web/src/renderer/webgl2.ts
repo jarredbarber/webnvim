@@ -172,41 +172,6 @@ void main() {
 }
 `;
 
-const SHADOW_VS = `#version 300 es
-layout(location = 0) in vec2 a_pos;
-uniform vec2 u_resolution;
-uniform vec4 u_quad_rect;
-out vec2 v_px;
-
-void main() {
-  vec2 px = u_quad_rect.xy + a_pos * u_quad_rect.zw;
-  vec2 clip = (px / u_resolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  v_px = px;
-}
-`;
-
-const SHADOW_FS = `#version 300 es
-precision mediump float;
-uniform vec4 u_box_rect;
-uniform float u_blur;
-uniform vec4 u_color;
-in vec2 v_px;
-out vec4 outColor;
-
-void main() {
-  vec2 center = u_box_rect.xy + u_box_rect.zw * 0.5;
-  vec2 halfSize = u_box_rect.zw * 0.5;
-  vec2 d = abs(v_px - center) - halfSize;
-  float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
-  float sigma = max(u_blur, 1.0);
-  float dPos = max(dist, 0.0);
-  float alpha = u_color.a * exp(-(dPos * dPos) / (2.0 * sigma * sigma));
-  alpha *= smoothstep(sigma * 2.6, 0.0, dPos);
-  outColor = vec4(u_color.rgb, alpha);
-}
-`;
-
 const FULLSCREEN_VS = `#version 300 es
 layout(location = 0) in vec2 a_pos;
 out vec2 v_uv;
@@ -415,13 +380,6 @@ export class WebGL2Renderer {
   private readonly primitiveInstanceVbo: WebGLBuffer;
   private primitiveVboCapacityBytes = 0;
 
-  private readonly shadowProgram: WebGLProgram;
-  private readonly shadowResolutionLoc: WebGLUniformLocation | null;
-  private readonly shadowQuadRectLoc: WebGLUniformLocation | null;
-  private readonly shadowBoxRectLoc: WebGLUniformLocation | null;
-  private readonly shadowBlurLoc: WebGLUniformLocation | null;
-  private readonly shadowColorLoc: WebGLUniformLocation | null;
-
   private readonly blurProgram: WebGLProgram;
   private readonly blurTexLoc: WebGLUniformLocation | null;
   private readonly blurTexelDirLoc: WebGLUniformLocation | null;
@@ -443,7 +401,6 @@ export class WebGL2Renderer {
   private disposed = false;
 
   private readonly emptyFloat32 = new Float32Array(0);
-  private readonly borderQuadScratch = new Float32Array(4 * 8);
   private readonly chromeQuadScratch = new Float32Array(2 * 8);
 
   private backdropBlurExplicit: boolean | undefined;
@@ -477,7 +434,7 @@ export class WebGL2Renderer {
     this.canvas = canvas;
     this.memory = memory;
     this.backdropBlurExplicit = options.backdropBlur;
-    this.floatingOpacity = options.floatingOpacity ?? 0.85;
+    this.floatingOpacity = options.floatingOpacity ?? 1.0;
 
     const gl = canvas.getContext('webgl2', {
       alpha: false,
@@ -499,13 +456,6 @@ export class WebGL2Renderer {
 
     this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
     this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
-
-    this.shadowProgram = createProgram(gl, SHADOW_VS, SHADOW_FS);
-    this.shadowResolutionLoc = gl.getUniformLocation(this.shadowProgram, 'u_resolution');
-    this.shadowQuadRectLoc = gl.getUniformLocation(this.shadowProgram, 'u_quad_rect');
-    this.shadowBoxRectLoc = gl.getUniformLocation(this.shadowProgram, 'u_box_rect');
-    this.shadowBlurLoc = gl.getUniformLocation(this.shadowProgram, 'u_blur');
-    this.shadowColorLoc = gl.getUniformLocation(this.shadowProgram, 'u_color');
 
     this.blurProgram = createProgram(gl, FULLSCREEN_VS, BLUR_FS);
     this.blurTexLoc = gl.getUniformLocation(this.blurProgram, 'u_tex');
@@ -793,22 +743,6 @@ export class WebGL2Renderer {
     );
   }
 
-  private drawFloatShadow(x: number, y: number, bw: number, bh: number, w: number, h: number): void {
-    const gl = this.gl;
-    const blur = 12.0 * this.currentDpr;
-    const offsetY = 4.0 * this.currentDpr;
-    const pad = blur * 2.6;
-    gl.disable(gl.SCISSOR_TEST);
-    gl.useProgram(this.shadowProgram);
-    gl.uniform2f(this.shadowResolutionLoc, w, h);
-    gl.uniform4f(this.shadowQuadRectLoc, x - pad, y + offsetY - pad, bw + pad * 2, bh + pad * 2);
-    gl.uniform4f(this.shadowBoxRectLoc, x, y + offsetY, bw, bh);
-    gl.uniform1f(this.shadowBlurLoc, blur);
-    gl.uniform4f(this.shadowColorLoc, 0.0, 0.0, 0.0, 0.45);
-    gl.bindVertexArray(this.screenQuadVao);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  }
-
   private writeScratchQuad(
     buf: Float32Array,
     quadIdx: number,
@@ -830,26 +764,6 @@ export class WebGL2Renderer {
     buf[off + 5] = g;
     buf[off + 6] = b;
     buf[off + 7] = a;
-  }
-
-  private drawBorderRect(
-    x: number,
-    y: number,
-    bw: number,
-    bh: number,
-    w: number,
-    h: number,
-    rgba: [number, number, number, number],
-  ): void {
-    const t = Math.max(1, Math.round(this.currentDpr));
-    const [r, g, b, a] = rgba;
-    const q = this.borderQuadScratch;
-    this.writeScratchQuad(q, 0, x - t, y - t, bw + t * 2, t, r, g, b, a);
-    this.writeScratchQuad(q, 1, x - t, y + bh, bw + t * 2, t, r, g, b, a);
-    this.writeScratchQuad(q, 2, x - t, y, t, bh, r, g, b, a);
-    this.writeScratchQuad(q, 3, x + bw, y, t, bh, r, g, b, a);
-    this.gl.disable(this.gl.SCISSOR_TEST);
-    this.drawQuads(q, w, h, 4, 1.0);
   }
 
   private drawLayerChromeBefore(core: WebNvimCore, idx: number, w: number, h: number): void {
@@ -1163,15 +1077,20 @@ export class WebGL2Renderer {
     const primitiveAll = this.wasmFloatSlice(core.primitive_ptr(), core.primitive_len());
     const overlayAll = this.wasmFloatSlice(core.overlay_ptr(), core.overlay_len());
 
-    let hasFloats = false;
+    const isTranslucentFloat = (i: number): boolean =>
+      core.layer_kind(i) === LAYER_KIND_FLOAT &&
+      (this.floatingOpacity < 1.0 || core.layer_has_blend(i));
+
+    let hasTranslucentFloats = false;
     for (let i = 0; i < layerCount; i += 1) {
-      if (core.layer_kind(i) === LAYER_KIND_FLOAT) {
-        hasFloats = true;
+      if (isTranslucentFloat(i)) {
+        hasTranslucentFloats = true;
         break;
       }
     }
 
-    const useBlur = hasFloats && this.isBackdropBlurEnabled() && this.ensureBlurTargets(w, h);
+    const useBlur =
+      hasTranslucentFloats && this.isBackdropBlurEnabled() && this.ensureBlurTargets(w, h);
 
     const cursorAnimating = core.is_cursor_animating();
     const cursorGrid = core.cursor_grid();
@@ -1206,14 +1125,12 @@ export class WebGL2Renderer {
             h: core.layer_clip_h(i),
           }
         : null;
+      const translucentFloat = floatClip !== null && isTranslucentFloat(i);
 
       if (floatClip) {
-        if (useBlur) {
+        if (translucentFloat && useBlur) {
           // Blur the accumulated scene beneath this float (base layers + any lower overlays)
           this.blurSceneToOut(w, h, floatClip.x, floatClip.y, floatClip.w, floatClip.h);
-        }
-        this.drawFloatShadow(floatClip.x, floatClip.y, floatClip.w, floatClip.h, w, h);
-        if (useBlur) {
           this.drawBlurredBackdropInRect(floatClip.x, floatClip.y, floatClip.w, floatClip.h, w, h);
         }
       } else {
@@ -1229,24 +1146,12 @@ export class WebGL2Renderer {
         overlayAll,
         w,
         h,
-        floatClip && useBlur ? this.floatingOpacity : 1.0,
+        translucentFloat && useBlur ? this.floatingOpacity : 1.0,
         layerImages,
         deferOverlay,
       );
       if (deferred) {
         deferredOverlay = deferred;
-      }
-
-      if (floatClip) {
-        this.drawBorderRect(
-          floatClip.x,
-          floatClip.y,
-          floatClip.w,
-          floatClip.h,
-          w,
-          h,
-          [0.8, 0.84, 0.96, 0.22],
-        );
       }
     }
 
@@ -1302,7 +1207,6 @@ export class WebGL2Renderer {
       this.quadProgram,
       this.glyphProgram,
       this.primitiveProgram,
-      this.shadowProgram,
       this.blurProgram,
       this.blitProgram,
     ]) {

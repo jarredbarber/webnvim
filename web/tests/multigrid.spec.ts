@@ -5,12 +5,13 @@ import { WebGL2Renderer } from '../src/renderer/webgl2';
 import {
   openEditor,
   runNvimCommand,
+  runNvimLua,
   startDaemon,
   waitForAnimationsSettled,
 } from './helpers';
 
 interface RecordedDraw {
-  kind: 'quads' | 'blur' | 'shadow' | 'blit';
+  kind: 'quads' | 'blur' | 'blit';
   alphaScale?: number;
   count?: number;
   firstRectX?: number;
@@ -276,6 +277,7 @@ test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and dispos
     is_cursor_animating: () => false,
     cursor_grid: () => 1,
     layer_kind: (i: number) => (i === 0 ? 0 : 3),
+    layer_has_blend: (i: number) => i === 1,
     layer_grid_id: (i: number) => (i === 0 ? 1 : 5),
     layer_clip_x: (i: number) => (i === 0 ? 0 : 10),
     layer_clip_y: (i: number) => (i === 0 ? 0 : 10),
@@ -357,6 +359,17 @@ test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and dispos
     expect(internal.fboHeight).toBe(0);
     expect(internal.blurWidth).toBe(0);
     expect(internal.blurHeight).toBe(0);
+
+    // Opaque float (layer_has_blend = false, default floatingOpacity = 1.0) runs zero blur passes
+    const opaqueRenderer = new WebGL2Renderer(canvas, memory, { backdropBlur: true });
+    const opaqueCore = {
+      ...fakeCore,
+      layer_has_blend: () => false,
+    } as unknown as Parameters<WebGL2Renderer['render']>[0];
+    draws.length = 0;
+    opaqueRenderer.render(opaqueCore);
+    expect(draws.filter((d) => d.kind === 'blur')).toHaveLength(0);
+    opaqueRenderer.dispose();
   } finally {
     (globalThis as { window?: unknown }).window = originalWindow;
   }
@@ -395,6 +408,7 @@ test('WebGL2Renderer.render composites interleaved Message and Float layers with
     is_cursor_animating: () => true,
     cursor_grid: () => 10, // cursor animating on Float(10, z=50)
     layer_kind: (i: number) => kinds[i],
+    layer_has_blend: () => false,
     layer_grid_id: (i: number) => gridIds[i],
     layer_clip_x: () => 0,
     layer_clip_y: () => 20,
@@ -419,7 +433,7 @@ test('WebGL2Renderer.render composites interleaved Message and Float layers with
 
   const quadDraws = draws.filter((d) => d.kind === 'quads');
   const markers = quadDraws.map((d) => `${d.firstRectX}:${d.alphaScale?.toFixed(2)}`);
-  // Root(10) -> Float50(20 @ 0.85) + Float50 border -> Float50 cursor(999) -> Msg200 sep + Msg200(30 @ 1.00) -> Float250(40 @ 0.85) + border
+  // Root(10) -> Float50(20 @ 0.85) -> Float50 cursor(999) -> Msg200 sep + Msg200(30 @ 1.00) -> Float250(40 @ 0.85)
   const cursorIdx = quadDraws.findIndex((d) => d.firstRectX === 999);
   const float50Idx = quadDraws.findIndex((d) => d.firstRectX === 20);
   const msg200Idx = quadDraws.findIndex((d) => d.firstRectX === 30);
@@ -468,7 +482,7 @@ test('WebGL2Renderer.measureAndResizeCanvas unifies sub-1x DPR clamping with MIN
   }
 });
 
-test('NormalFloat renders with uniform floatingOpacity and zero default_bg double-blending under backdropBlur', async ({
+test('NormalFloat renders opaque by default under backdropBlur and honors winblend translucency', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -503,6 +517,7 @@ test('NormalFloat renders with uniform floatingOpacity and zero default_bg doubl
         '  anchor = "NW", border = "none", zindex = 50,',
         '})',
         'vim.wo[fwin].winhighlight = "NormalFloat:BlueFloat"',
+        '_G.test_fwin = fwin',
       ].join('\n'),
       'utf8',
     );
@@ -521,75 +536,219 @@ test('NormalFloat renders with uniform floatingOpacity and zero default_bg doubl
     });
     await waitForAnimationsSettled(page);
 
-    const blurStats = await page.evaluate(() => {
-      const api = window.__webnvim!;
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-      const gl = canvas.getContext('webgl2')!;
-      const cw = api.cellWidth();
-      const ch = api.cellHeight();
-      const x = Math.floor(14 * cw);
-      const yTop = Math.floor(8 * ch);
-      const w = Math.max(1, Math.floor(8 * cw));
-      const h = Math.max(1, Math.floor(3 * ch));
-      const yBottom = Math.max(0, canvas.height - (yTop + h));
-      const buf = new Uint8Array(w * h * 4);
-      gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+    const sampleFloatRect = () =>
+      page.evaluate(() => {
+        const api = window.__webnvim!;
+        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+        const gl = canvas.getContext('webgl2')!;
+        const cw = api.cellWidth();
+        const ch = api.cellHeight();
+        const x = Math.floor(14 * cw);
+        const yTop = Math.floor(8 * ch);
+        const w = Math.max(1, Math.floor(8 * cw));
+        const h = Math.max(1, Math.floor(3 * ch));
+        const yBottom = Math.max(0, canvas.height - (yTop + h));
+        const buf = new Uint8Array(w * h * 4);
+        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
 
-      let sumR = 0;
-      let sumG = 0;
-      let sumB = 0;
-      const count = w * h;
-      for (let i = 0; i < buf.length; i += 4) {
-        sumR += buf[i];
-        sumG += buf[i + 1];
-        sumB += buf[i + 2];
-      }
-      return {
-        glError: gl.getError(),
-        avgR: sumR / count,
-        avgG: sumG / count,
-        avgB: sumB / count,
-      };
-    });
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        const count = w * h;
+        for (let i = 0; i < buf.length; i += 4) {
+          sumR += buf[i];
+          sumG += buf[i + 1];
+          sumB += buf[i + 2];
+        }
+        return {
+          glError: gl.getError(),
+          avgR: sumR / count,
+          avgG: sumG / count,
+          avgB: sumB / count,
+        };
+      });
 
+    // With winblend = 0 (default), NormalFloat renders fully opaque even with backdropBlur enabled
+    const defaultOpaqueStats = await sampleFloatRect();
+    expect(defaultOpaqueStats.glError).toBe(0);
+    expect(defaultOpaqueStats.avgR).toBeLessThan(10);
+    expect(defaultOpaqueStats.avgG).toBeLessThan(10);
+    expect(defaultOpaqueStats.avgB).toBeGreaterThan(205);
+
+    // Setting winblend = 15 yields single-pass (1 - 0.85) * 224 green bleed and 0.85 * 224 blue
+    await runNvimLua(page, 'vim.wo[_G.test_fwin].winblend = 15; vim.cmd("redraw")');
+    await waitForAnimationsSettled(page);
+    const blurStats = await sampleFloatRect();
     expect(blurStats.glError).toBe(0);
-    // Zero default_bg (#e00000) tinting behind NormalFloat
     expect(blurStats.avgR).toBeLessThan(10);
-    // True single-pass (1 - 0.85) * 224 = 33.6 green backdrop bleed (not double-blended 0.15^2 * 224 = 5.0)
     expect(blurStats.avgG).toBeGreaterThan(22);
     expect(blurStats.avgG).toBeLessThan(55);
-    // 0.85 * 224 = 190.4 blue NormalFloat contribution
     expect(blurStats.avgB).toBeGreaterThan(170);
     expect(blurStats.avgB).toBeLessThan(215);
 
-    // Without backdropBlur, NormalFloat is fully opaque blue
-    await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
-    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
+    // Resetting winblend = 0 restores opaque blue
+    await runNvimLua(page, 'vim.wo[_G.test_fwin].winblend = 0; vim.cmd("redraw")');
     await waitForAnimationsSettled(page);
-    const opaqueStats = await page.evaluate(() => {
+    const restoredOpaqueStats = await sampleFloatRect();
+    expect(restoredOpaqueStats.glError).toBe(0);
+    expect(restoredOpaqueStats.avgG).toBeLessThan(10);
+    expect(restoredOpaqueStats.avgB).toBeGreaterThan(205);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('ZenMode fullscreen backdrop + centered editor float render opaque with zero bleed, shadow, or synthetic border', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const luaPath = path.join(daemon.workdir, 'zenmode_floats.lua');
+    fs.writeFileSync(
+      luaPath,
+      [
+        'vim.opt.termguicolors = true',
+        'vim.opt.cursorline = false',
+        'vim.api.nvim_set_hl(0, "Normal", { bg = "#00e000", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "GreenRoot", { bg = "#00e000", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "ZenBgDark", { bg = "#1a1b26", fg = "#c0caf5" })',
+        'local root_buf = vim.api.nvim_get_current_buf()',
+        'local cols = vim.o.columns',
+        'local lines_count = vim.o.lines',
+        'local root_lines = {}',
+        'for i = 1, lines_count do',
+        '  root_lines[i] = string.rep("X", cols)',
+        'end',
+        'vim.api.nvim_buf_set_lines(root_buf, 0, -1, true, root_lines)',
+        'local ns = vim.api.nvim_create_namespace("green_root")',
+        'for r = 0, lines_count - 1 do',
+        '  vim.api.nvim_buf_add_highlight(root_buf, ns, "GreenRoot", r, 0, cols)',
+        'end',
+        'local bg_buf = vim.api.nvim_create_buf(false, true)',
+        'local bg_win = vim.api.nvim_open_win(bg_buf, false, {',
+        '  relative = "editor", width = cols, height = lines_count, row = 0, col = 0,',
+        '  anchor = "NW", border = "none", zindex = 40,',
+        '})',
+        'vim.wo[bg_win].winhighlight = "NormalFloat:ZenBgDark"',
+        'vim.wo[bg_win].winblend = 0',
+        'local zen_buf = vim.api.nvim_create_buf(false, true)',
+        'local zen_lines = {}',
+        'for i = 1, lines_count - 2 do',
+        '  zen_lines[i] = (i == 3) and "  ZEN_MODE_ACTIVE" or ""',
+        'end',
+        'vim.api.nvim_buf_set_lines(zen_buf, 0, -1, true, zen_lines)',
+        'local zen_col = math.floor((cols - 40) / 2)',
+        'local zen_win = vim.api.nvim_open_win(zen_buf, false, {',
+        '  relative = "editor", width = 40, height = lines_count - 2, row = 1, col = zen_col,',
+        '  anchor = "NW", border = "none", zindex = 50,',
+        '})',
+        'vim.wo[zen_win].winhighlight = "NormalFloat:ZenBgDark"',
+        'vim.wo[zen_win].winblend = 0',
+        '_G.test_zen_col = zen_col',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await openEditor(page, daemon.url);
+    await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
+    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
+
+    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await page.waitForFunction(() => {
+      const api = window.__webnvim;
+      if (!api) return false;
+      const bg = api.getLayers().find((l) => l.isFloating && l.zindex === 40);
+      const zen = api.getLayers().find((l) => l.isFloating && l.zindex === 50);
+      return (
+        bg !== undefined &&
+        zen !== undefined &&
+        api.getGridRowText(zen.gridId, 2).includes('ZEN_MODE_ACTIVE')
+      );
+    });
+    await waitForAnimationsSettled(page);
+
+    const stats = await page.evaluate(() => {
       const api = window.__webnvim!;
       const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
       const gl = canvas.getContext('webgl2')!;
+      const zen = api.getLayers().find((l) => l.isFloating && l.zindex === 50)!;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
       const cw = api.cellWidth();
       const ch = api.cellHeight();
-      const x = Math.floor(14 * cw);
-      const yTop = Math.floor(8 * ch);
-      const w = Math.max(1, Math.floor(8 * cw));
-      const h = Math.max(1, Math.floor(3 * ch));
-      const yBottom = Math.max(0, canvas.height - (yTop + h));
-      const buf = new Uint8Array(w * h * 4);
-      gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      let sumG = 0;
-      let sumB = 0;
-      const count = w * h;
-      for (let i = 0; i < buf.length; i += 4) {
-        sumG += buf[i + 1];
-        sumB += buf[i + 2];
-      }
-      return { avgG: sumG / count, avgB: sumB / count };
+
+      const sampleRect = (x: number, yTop: number, w: number, h: number) => {
+        const yBottom = Math.max(0, canvas.height - (yTop + h));
+        const buf = new Uint8Array(w * h * 4);
+        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        let maxR = 0;
+        let maxG = 0;
+        let maxB = 0;
+        let minB = 255;
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        const count = w * h;
+        for (let i = 0; i < buf.length; i += 4) {
+          sumR += buf[i];
+          sumG += buf[i + 1];
+          sumB += buf[i + 2];
+          if (buf[i] > maxR) maxR = buf[i];
+          if (buf[i + 1] > maxG) maxG = buf[i + 1];
+          if (buf[i + 2] > maxB) maxB = buf[i + 2];
+          if (buf[i + 2] < minB) minB = buf[i + 2];
+        }
+        return {
+          avgR: sumR / count,
+          avgG: sumG / count,
+          avgB: sumB / count,
+          maxR,
+          maxG,
+          maxB,
+          minB,
+        };
+      };
+
+      const margin = sampleRect(
+        Math.floor(2 * cw),
+        Math.floor(5 * ch),
+        Math.max(4, Math.floor(6 * cw)),
+        Math.max(4, Math.floor(4 * ch)),
+      );
+      const zenOriginX = Math.round(zen.clipX);
+      const zenOriginY = Math.round(zen.clipY);
+      const borderBand = Math.max(2, Math.round(dpr * 2));
+      const leftPerimeter = sampleRect(
+        Math.max(0, zenOriginX - borderBand),
+        zenOriginY + Math.floor(ch),
+        borderBand,
+        Math.max(4, Math.floor(4 * ch)),
+      );
+      const rightShadowBand = sampleRect(
+        Math.min(canvas.width - 8, zenOriginX + Math.round(zen.clipW)),
+        zenOriginY + Math.floor(2 * ch),
+        Math.max(4, Math.round(8 * dpr)),
+        Math.max(4, Math.floor(4 * ch)),
+      );
+      return { glError: gl.getError(), margin, leftPerimeter, rightShadowBand };
     });
-    expect(opaqueStats.avgG).toBeLessThan(10);
-    expect(opaqueStats.avgB).toBeGreaterThan(205);
+
+    expect(stats.glError).toBe(0);
+    // ZenBgDark is #1a1b26 -> rgb(26, 27, 38): zero blurred green (#00e000) bleed in outer margin
+    expect(stats.margin.avgR).toBeGreaterThan(22);
+    expect(stats.margin.avgR).toBeLessThan(31);
+    expect(stats.margin.avgG).toBeGreaterThan(23);
+    expect(stats.margin.avgG).toBeLessThan(32);
+    expect(stats.margin.avgB).toBeGreaterThan(34);
+    expect(stats.margin.avgB).toBeLessThan(43);
+
+    // No synthetic light border or dark shadow on centered ZenMode window perimeter
+    expect(stats.leftPerimeter.maxR).toBeLessThan(34);
+    expect(stats.leftPerimeter.maxG).toBeLessThan(35);
+    expect(stats.leftPerimeter.maxB).toBeLessThan(46);
+    expect(stats.leftPerimeter.minB).toBeGreaterThan(32);
+    expect(stats.rightShadowBand.minB).toBeGreaterThan(32);
+    expect(stats.rightShadowBand.maxB).toBeLessThan(46);
   } finally {
     await daemon.stop();
   }
@@ -748,6 +907,7 @@ test('backdrop blur spreads isotropically horizontally and vertically in Chromiu
         '  anchor = "NW", border = "none", zindex = 50,',
         '})',
         'vim.wo[fwin].winhighlight = "NormalFloat:BlackFloat"',
+        'vim.wo[fwin].winblend = 15',
       ].join('\n'),
       'utf8',
     );
@@ -922,6 +1082,7 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     is_cursor_animating: () => false,
     cursor_grid: () => 1,
     layer_kind: () => 0,
+    layer_has_blend: () => false,
     layer_grid_id: () => 1,
     layer_clip_x: () => 0,
     layer_clip_y: () => 0,

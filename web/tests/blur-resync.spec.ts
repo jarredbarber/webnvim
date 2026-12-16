@@ -53,6 +53,8 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
         '  anchor = "NW", border = "none", zindex = 60,',
         '})',
         'vim.wo[w2].winhighlight = "NormalFloat:UpperFloatBg"',
+        'vim.wo[w2].winblend = 15',
+        '_G.test_w2 = w2',
       ].join('\n'),
       'utf8',
     );
@@ -132,6 +134,17 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
     await waitForAnimationsSettled(page);
 
+    const noBlurSample = await sampleCanvasCellRects(page, {
+      lowerOnlyBg: { colStart: 10, rowStart: 6, cols: 5, rows: 1 },
+      overlapBg: { colStart: 22, rowStart: 11, cols: 6, rows: 2 },
+    });
+
+    expect(noBlurSample.glError).toBe(0);
+    expect(noBlurSample.rects.lowerOnlyBg.avgG).toBeGreaterThan(180);
+
+    // Setting winblend = 0 makes upper float opaque
+    await runNvimLua(page, 'vim.wo[_G.test_w2].winblend = 0; vim.cmd("redraw")');
+    await waitForAnimationsSettled(page);
     const opaqueSample = await sampleCanvasCellRects(page, {
       lowerOnlyBg: { colStart: 10, rowStart: 6, cols: 5, rows: 1 },
       overlapBg: { colStart: 22, rowStart: 11, cols: 6, rows: 2 },
@@ -178,6 +191,7 @@ test('resizing viewport with backdropBlur enabled reallocates FBO targets withou
         '  anchor = "NW", border = "none", zindex = 50,',
         '})',
         'vim.wo[fwin].winhighlight = "NormalFloat:ResizeFloatBg"',
+        'vim.wo[fwin].winblend = 15',
       ].join('\n'),
       'utf8',
     );

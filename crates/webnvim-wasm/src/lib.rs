@@ -397,6 +397,10 @@ impl WebNvimCore {
         self.layer(idx).is_some_and(|l| l.is_floating)
     }
 
+    pub fn layer_has_blend(&self, idx: u32) -> bool {
+        self.layer(idx).is_some_and(|l| l.has_blend)
+    }
+
     pub fn layer_focusable(&self, idx: u32) -> bool {
         self.layer(idx).is_some_and(|l| l.focusable)
     }
@@ -3517,5 +3521,168 @@ mod tests {
         assert!(core.process_rpc_frame_at(&esc_and_i, 2150.0));
         assert!(core.predict_input("z", 2160.0));
         assert_eq!(core.pending_prediction_count(), 1);
+    }
+
+    #[test]
+    fn hl_attr_blend_sets_float_bg_alpha_and_layer_has_blend_with_row_cache_and_non_float_guards() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        core.set_animation_prefs(false, false);
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(10),
+                    Value::Map(vec![
+                        (Value::from("background"), Value::from(0x00_00_E0)),
+                        (Value::from("blend"), Value::from(0)),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from(11),
+                    Value::Map(vec![
+                        (Value::from("background"), Value::from(0x00_00_E0)),
+                        (Value::from("blend"), Value::from(25)),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from(12),
+                    Value::Map(vec![
+                        (Value::from("background"), Value::from(0x00_00_E0)),
+                        (Value::from("blend"), Value::from(150)),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(6), Value::from(4)]),
+                Value::Array(vec![Value::from(2), Value::from(3), Value::from(2)]),
+                Value::Array(vec![Value::from(3), Value::from(3), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(100),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(0.0),
+                    Value::from(0.0),
+                    Value::from(true),
+                    Value::from(40),
+                ]),
+                Value::Array(vec![
+                    Value::from(3),
+                    Value::from(101),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(1.0),
+                    Value::from(1.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            // Root grid 1 uses blended hl 11 + hl 12 on margin/non-float rows: must ignore blend.
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("A"), Value::from(11)]),
+                        Value::Array(vec![Value::from("B"), Value::from(12)]),
+                    ]),
+                ]),
+                // Float grid 2 uses blend = 0 (opaque)
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("O"), Value::from(10), Value::from(3)]),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("P"), Value::from(10), Value::from(3)]),
+                    ]),
+                ]),
+                // Float grid 3 uses blend = 25 on col 0 and 150 (clamped to 100) on col 1,
+                // with static block cursor on grid 3 row 0 col 2.
+                Value::Array(vec![
+                    Value::from(3),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("X"), Value::from(11)]),
+                        Value::Array(vec![Value::from("Y"), Value::from(12)]),
+                        Value::Array(vec![Value::from("C"), Value::from(11)]),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from(3),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("Z"), Value::from(10), Value::from(3)]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(3), Value::from(0), Value::from(2)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&frame));
+        assert!(core.rebuild_if_dirty());
+
+        assert_eq!(core.layer_count(), 3);
+        // Layer 0: root grid 1 (non-float ignores blend)
+        assert_eq!(core.layer_grid_id(0), 1);
+        assert!(!core.layer_has_blend(0));
+        let root_bg_start = core.layer_bg_start(0) as usize * 8;
+        let root_bg_count = core.layer_bg_count(0) as usize;
+        for q in 0..root_bg_count {
+            assert!((core.buffers.bg_instances[root_bg_start + q * 8 + 7] - 1.0).abs() < 1e-6);
+        }
+
+        // Layer 1: float grid 2 (blend = 0)
+        assert_eq!(core.layer_grid_id(1), 2);
+        assert!(!core.layer_has_blend(1));
+        let f2_bg_start = core.layer_bg_start(1) as usize * 8;
+        let f2_bg_count = core.layer_bg_count(1) as usize;
+        for q in 0..f2_bg_count {
+            assert!((core.buffers.bg_instances[f2_bg_start + q * 8 + 7] - 1.0).abs() < 1e-6);
+        }
+
+        // Layer 2: float grid 3 (blend = 25, 100 clamped, static block cursor = 1.0)
+        assert_eq!(core.layer_grid_id(2), 3);
+        assert!(core.layer_has_blend(2));
+        let f3_bg_start = core.layer_bg_start(2) as usize * 8;
+        assert!((core.buffers.bg_instances[f3_bg_start + 7] - 0.75).abs() < 1e-6);
+        assert!((core.buffers.bg_instances[f3_bg_start + 8 + 7] - 0.0).abs() < 1e-6);
+        assert!((core.buffers.bg_instances[f3_bg_start + 16 + 7] - 1.0).abs() < 1e-6);
+
+        // Cached row rebuild preserves layer_has_blend == true on float grid 3
+        let unrelated_redraw = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("Q"), Value::from(10)])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&unrelated_redraw));
+        assert!(core.rebuild_if_dirty());
+        assert!(core.layer_has_blend(2));
     }
 }

@@ -2826,7 +2826,7 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
   } as unknown as HTMLCanvasElement;
 
   const renderer = new WebGL2Renderer(mockCanvas, new WebAssembly.Memory({ initial: 1 }));
-  expect(createdPrograms).toHaveLength(6);
+  expect(createdPrograms).toHaveLength(5);
   expect(createdVaos).toHaveLength(4);
   expect(createdBuffers).toHaveLength(4);
   expect(createdTextures).toHaveLength(1);
@@ -2843,7 +2843,7 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
 
   // Calling dispose() again must be a safe no-op
   renderer.dispose();
-  expect(deletedPrograms).toHaveLength(6);
+  expect(deletedPrograms).toHaveLength(5);
   expect(deletedVaos).toHaveLength(4);
   expect(deletedBuffers).toHaveLength(4);
   expect(deletedTextures).toHaveLength(1);
@@ -3187,7 +3187,7 @@ test('repeated / <-> /s/:id navigation disposes WebGL2 and WASM resources cleanl
       expect(statsOnSettings.liveVaos).toBe(0);
       expect(statsOnSettings.liveBuffers).toBe(0);
       expect(statsOnSettings.liveTextures).toBe(0);
-      expect(statsOnSettings.totalDeletedPrograms).toBe(round * 6);
+      expect(statsOnSettings.totalDeletedPrograms).toBe(round * 5);
       expect(statsOnSettings.contextLostCount).toBe(0);
       expect(statsOnSettings.drawAfterDisposeCount).toBe(0);
       expect(statsOnSettings.rafNotCancelledBeforeDelete).toBe(0);

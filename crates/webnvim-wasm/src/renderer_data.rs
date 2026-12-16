@@ -32,6 +32,7 @@ pub struct RenderLayer {
     pub win_id: u64,
     pub kind: LayerKind,
     pub is_floating: bool,
+    pub has_blend: bool,
     pub focusable: bool,
     pub zindex: i64,
     pub msg_scrolled: bool,
@@ -95,6 +96,7 @@ struct RowGeomKey {
     shape: ShapeCacheKey,
     origin_x_bits: u32,
     y_bits: u32,
+    is_float: bool,
     paint_default_bg: bool,
     cursor_overlay: Option<(CursorShape, u16)>,
     underline_unconfirmed: bool,
@@ -105,6 +107,7 @@ struct CachedRow {
     shape_key: Option<ShapeCacheKey>,
     placements: Vec<ShapedPlacement>,
     geom_key: Option<RowGeomKey>,
+    has_blend: bool,
     bg: Vec<f32>,
     primitives: Vec<f32>,
     overlays: Vec<f32>,
@@ -133,6 +136,7 @@ struct RowEmitContext<'a> {
     prediction: Option<&'a PredictionEngine>,
     effective_cursor: (u64, usize, usize),
     layer_grid_id: u64,
+    is_float: bool,
     origin_x: f32,
     col_limit: usize,
     is_block_cursor: bool,
@@ -146,6 +150,7 @@ struct RowEmitContext<'a> {
 #[derive(Default)]
 struct RowScratch {
     unicode_buf: Option<UnicodeBuffer>,
+    has_blend: bool,
 }
 
 impl InstanceBuffers {
@@ -398,6 +403,7 @@ impl InstanceBuffers {
             shape: shape_key,
             origin_x_bits: ctx.origin_x.to_bits(),
             y_bits: y.to_bits(),
+            is_float: ctx.is_float,
             paint_default_bg,
             cursor_overlay,
             underline_unconfirmed,
@@ -405,6 +411,7 @@ impl InstanceBuffers {
 
         if let Some(cached) = self.row_cache.get(&(ctx.layer_grid_id, row)) {
             if cached.geom_key == Some(geom_key) {
+                scratch.has_blend |= cached.has_blend;
                 self.bg_instances.extend_from_slice(&cached.bg);
                 self.primitive_instances
                     .extend_from_slice(&cached.primitives);
@@ -423,6 +430,7 @@ impl InstanceBuffers {
 
         let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
         let mut strike_span: Option<(u32, usize, usize)> = None;
+        let mut row_has_blend = false;
 
         for col in 0..ctx.col_limit {
             let Some(cell) = row_cells.get(col) else {
@@ -430,10 +438,11 @@ impl InstanceBuffers {
             };
             let x = ctx.origin_x + col as f32 * cw;
             let is_cursor = cursor_col == Some(col);
+            let is_static_block_cursor = is_cursor && ctx.cursor_draw_static_block;
             let mut style = Self::resolve_cell_style(
                 state,
                 cell.hl_id,
-                is_cursor && ctx.cursor_draw_static_block,
+                is_static_block_cursor,
                 ctx.mode.attr_id,
             );
             if underline_unconfirmed
@@ -442,13 +451,19 @@ impl InstanceBuffers {
                 style.underline = UnderlineStyle::Dotted;
             }
 
-            if paint_default_bg
-                || style.bg != default_bg
-                || (is_cursor && ctx.cursor_draw_static_block)
-            {
+            if paint_default_bg || style.bg != default_bg || is_static_block_cursor {
                 let c = rgb_to_rgba_f32(style.bg);
+                let blend = if ctx.is_float && !is_static_block_cursor {
+                    style.blend.min(100)
+                } else {
+                    0
+                };
+                if blend > 0 {
+                    row_has_blend = true;
+                }
+                let alpha = (100u8 - blend) as f32 / 100.0;
                 self.bg_instances
-                    .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], c[3]]);
+                    .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], alpha]);
             }
 
             if let Some(first_ch) = cell.text.chars().next() {
@@ -599,6 +614,8 @@ impl InstanceBuffers {
             .glyphs
             .extend_from_slice(&self.glyph_instances[glyph_start..]);
         cached.geom_key = Some(geom_key);
+        cached.has_blend = row_has_blend;
+        scratch.has_blend |= row_has_blend;
         self.row_cache.insert((ctx.layer_grid_id, row), cached);
         true
     }
@@ -655,7 +672,7 @@ impl InstanceBuffers {
 
             // Non-root opaque layers (splits and message grids) paint a backdrop quad first so
             // scrolling content does not expose gaps. Floating layers emit exactly one quad per
-            // covered cell so translucent floatingOpacity never double-blends.
+            // covered cell so winblend / float translucency never double-blends.
             let is_float = layer.kind == LayerKind::Float;
             if !is_float && layer.kind != LayerKind::Root {
                 self.bg_instances.extend_from_slice(&[
@@ -684,6 +701,7 @@ impl InstanceBuffers {
                 prediction,
                 effective_cursor,
                 layer_grid_id: layer.grid_id,
+                is_float,
                 origin_x,
                 col_limit,
                 is_block_cursor,
@@ -698,6 +716,7 @@ impl InstanceBuffers {
             let primitive_scroll_start =
                 (self.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32;
             let glyph_scroll_start = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
+            scratch.has_blend = false;
 
             if has_margins {
                 if !self.emit_rows(
@@ -767,6 +786,7 @@ impl InstanceBuffers {
                 win_id: layer.win_id,
                 kind: layer.kind,
                 is_floating: layer.kind == LayerKind::Float,
+                has_blend: scratch.has_blend,
                 focusable: layer.focusable,
                 zindex: layer.zindex,
                 msg_scrolled: layer.msg_scrolled,

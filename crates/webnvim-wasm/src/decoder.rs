@@ -498,6 +498,7 @@ fn apply_redraw_event(
                         "foreground" => attr.fg = read_rgb(c)?,
                         "background" => attr.bg = read_rgb(c)?,
                         "special" => attr.sp = read_rgb(c)?,
+                        "blend" => attr.blend = c.read_u64()?.unwrap_or(0).min(100) as u8,
                         "reverse" => attr.reverse = c.read_bool()?.unwrap_or(false),
                         "bold" => attr.bold = c.read_bool()?.unwrap_or(false),
                         "italic" => attr.italic = c.read_bool()?.unwrap_or(false),
