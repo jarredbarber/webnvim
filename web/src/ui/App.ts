@@ -24,7 +24,13 @@ import { createFileNavigator, type FileNavigatorHandle } from './FileNavigator';
 import { mountLandingView } from './LandingView';
 import { TouchContextMenu, type TouchMenuAction } from './TouchContextMenu';
 import { DeviceModeController, type DeviceLayoutState, type DeviceMode } from './deviceMode';
-import { AppRouter, buildFilesRoute, buildSettingsRoute, type ViewHandle } from './router';
+import {
+  AppRouter,
+  buildFilesRoute,
+  buildSettingsRoute,
+  isPlainPrimaryClick,
+  type ViewHandle,
+} from './router';
 import { mountSettingsForm, mountSettingsView } from './SettingsView';
 import {
   DEFAULT_LINE_HEIGHT,
@@ -710,14 +716,7 @@ export async function mountEditorView(
   };
 
   settingsLink.addEventListener('click', (event) => {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
+    if (!isPlainPrimaryClick(event)) {
       return;
     }
     event.preventDefault();
