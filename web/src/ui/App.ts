@@ -487,7 +487,7 @@ export async function mountEditorView(
 
     if (lastFrameTimeMs !== null && core.has_active_animations()) {
       const rawDt = (nowMs - lastFrameTimeMs) / 1000;
-      const dt = rawDt > 0.5 ? 0.05 : Math.min(0.10, Math.max(0.0001, rawDt));
+      const dt = rawDt > 2.0 ? 0.05 : Math.min(0.10, Math.max(0.0001, rawDt));
       if (core.step_animations(dt)) {
         shouldDraw = true;
       }

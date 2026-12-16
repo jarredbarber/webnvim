@@ -46,10 +46,7 @@ test('per-window smooth scrolling via keyboard and mouse wheel leaves neighborin
     //    while LEFT split remains at 0 offset with unchanged clip rect.
     const wheelX = (splitInfo.right.clipX + 4 * splitInfo.cw) / splitInfo.dpr;
     const wheelY = (splitInfo.right.clipY + 4 * splitInfo.ch) / splitInfo.dpr;
-    await page.mouse.move(wheelX, wheelY);
-    await page.mouse.wheel(0, 180);
-
-    const observedRightWheel = await page.waitForFunction(
+    const observedRightWheelPromise = page.waitForFunction(
       ({ leftGrid, rightGrid, ch }) => {
         const anim = window.__webnvim?.animationState();
         if (!anim) return false;
@@ -62,6 +59,9 @@ test('per-window smooth scrolling via keyboard and mouse wheel leaves neighborin
       { leftGrid: splitInfo.left.gridId, rightGrid: splitInfo.right.gridId, ch: splitInfo.ch },
       { polling: 'raf' },
     );
+    await page.mouse.move(wheelX, wheelY);
+    await page.mouse.wheel(0, 180);
+    const observedRightWheel = await observedRightWheelPromise;
     const wheelSnap = await observedRightWheel.jsonValue();
     expect(wheelSnap).toBeTruthy();
     if (wheelSnap && typeof wheelSnap === 'object') {
@@ -101,8 +101,7 @@ test('per-window smooth scrolling via keyboard and mouse wheel leaves neighborin
       splitInfo.left.gridId,
     );
 
-    await page.keyboard.press('Control+d');
-    const observedLeftKbd = await page.waitForFunction(
+    const observedLeftKbdPromise = page.waitForFunction(
       ({ leftGrid, rightGrid }) => {
         const anim = window.__webnvim?.animationState();
         if (!anim) return false;
@@ -114,6 +113,8 @@ test('per-window smooth scrolling via keyboard and mouse wheel leaves neighborin
       { leftGrid: splitInfo.left.gridId, rightGrid: splitInfo.right.gridId },
       { polling: 'raf' },
     );
+    await page.keyboard.press('Control+d');
+    const observedLeftKbd = await observedLeftKbdPromise;
     const kbdSnap = await observedLeftKbd.jsonValue();
     expect(kbdSnap).toBeTruthy();
     if (kbdSnap && typeof kbdSnap === 'object') {
@@ -161,8 +162,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
     );
 
     // 1. Normal mode (Block shape = 0): jump 25 columns right and 10 rows down
-    await page.keyboard.type('10j25l', { delay: 5 });
-    const normalMid = await page.waitForFunction(
+    const normalMidPromise = page.waitForFunction(
       () => {
         const a = window.__webnvim?.animationState();
         if (!a || !a.cursorAnimating) return false;
@@ -174,6 +174,8 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
       undefined,
       { polling: 'raf' },
     );
+    await page.keyboard.type('10j25l', { delay: 5 });
+    const normalMid = await normalMidPromise;
     const normalSnap = await normalMid.jsonValue();
     expect(normalSnap).toBeTruthy();
     if (normalSnap && typeof normalSnap === 'object') {
@@ -189,8 +191,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
     expect(normalSettled.cursorRect.h).toBeCloseTo(normalSettled.cursorTargetRect.h, 3);
 
     // 2. Enter Insert mode (Vertical shape = 1): cursor width animates down toward bar width
-    await page.keyboard.press('i');
-    const insertMid = await page.waitForFunction(
+    const insertMidPromise = page.waitForFunction(
       () => {
         const a = window.__webnvim?.animationState();
         if (!a || a.cursorShape !== 1) return false;
@@ -202,6 +203,8 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
       undefined,
       { polling: 'raf' },
     );
+    await page.keyboard.press('i');
+    const insertMid = await insertMidPromise;
     const insertSnap = await insertMid.jsonValue();
     expect(insertSnap).toBeTruthy();
     await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
@@ -218,8 +221,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
     );
 
     // 3. Enter Command mode (`:` -> Horizontal shape = 2 at bottom cmdline)
-    await page.keyboard.type(':', { delay: 10 });
-    const cmdMid = await page.waitForFunction(
+    const cmdMidPromise = page.waitForFunction(
       () => {
         const a = window.__webnvim?.animationState();
         if (!a || a.cursorShape !== 2) return false;
@@ -231,6 +233,8 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
       undefined,
       { polling: 'raf' },
     );
+    await page.keyboard.type(':', { delay: 10 });
+    const cmdMid = await cmdMidPromise;
     const cmdSnap = await cmdMid.jsonValue();
     expect(cmdSnap).toBeTruthy();
 

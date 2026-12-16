@@ -437,12 +437,12 @@ export class ImageManager {
       const natH = asset?.naturalHeight ?? 0;
 
       const effectiveTopline = hasVp ? vpTopline : p.topline;
-      const localRow =
-        p.anchor === 'buffer' ? mTop + (p.row - effectiveTopline) : mTop + p.row;
+      const isBufferAnchored = p.anchor === 'buffer';
+      const localRow = isBufferAnchored ? mTop + (p.row - effectiveTopline) : mTop + p.row;
       const localCol = mLeft + p.col + p.textoff - p.leftcol;
 
       const screenX = originX + localCol * cellW;
-      const screenY = originY + localRow * cellH + scrollOffsetY;
+      const screenY = originY + localRow * cellH + (isBufferAnchored ? scrollOffsetY : 0);
 
       let screenW: number;
       let screenH: number;
