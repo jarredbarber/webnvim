@@ -486,6 +486,39 @@ fn simulate_ops(
     Ok(sim)
 }
 
+#[inline]
+fn is_continuation(cells: &[Cell], col: usize) -> bool {
+    cells.get(col).is_some_and(|c| c.as_str().is_empty())
+}
+
+#[inline]
+fn snap_left_from_continuation(cells: &[Cell], mut col: usize, min_col: usize) -> usize {
+    while col > min_col && is_continuation(cells, col) {
+        col -= 1;
+    }
+    col.max(min_col)
+}
+
+#[inline]
+fn step_left_cell(cells: &[Cell], col: usize, min_col: usize) -> usize {
+    if col <= min_col {
+        return min_col;
+    }
+    snap_left_from_continuation(cells, col - 1, min_col)
+}
+
+#[inline]
+fn step_right_cell(cells: &[Cell], col: usize, max_col: usize) -> usize {
+    if col >= max_col {
+        return max_col;
+    }
+    let mut next = col + 1;
+    while next < max_col && is_continuation(cells, next) {
+        next += 1;
+    }
+    next.min(max_col)
+}
+
 fn apply_op(
     state: &EditorState,
     anchor: &AnchorState,
@@ -494,7 +527,7 @@ fn apply_op(
 ) -> Result<(), ()> {
     match kind {
         OpKind::InsertChar(ch) => {
-            if sim.col + 1 >= anchor.col_limit {
+            if sim.col + 1 >= anchor.col_limit || is_continuation(&sim.row_cells, sim.col) {
                 return Err(());
             }
             let hl_id = if sim.col > anchor.min_editable_col {
@@ -504,9 +537,15 @@ fn apply_op(
             } else {
                 0
             };
+            let pushed_off_continuation = is_continuation(&sim.row_cells, anchor.col_limit - 1);
             for c in (sim.col + 1..anchor.col_limit).rev() {
                 sim.row_cells[c] = sim.row_cells[c - 1].clone();
                 sim.unconfirmed[c] = sim.unconfirmed[c - 1];
+            }
+            if pushed_off_continuation {
+                // Lead cell shifted into `col_limit - 1` lost its `""` continuation partner.
+                sim.row_cells[anchor.col_limit - 1] = Cell::default();
+                sim.unconfirmed[anchor.col_limit - 1] = false;
             }
             let mut utf8 = [0_u8; 4];
             let s = ch.encode_utf8(&mut utf8);
@@ -532,26 +571,38 @@ fn apply_op(
                     .filter(|c| c.as_str() == " ")
                     .map_or(0, |c| c.hl_id);
                 let del_col = sim.col - 1;
-                for c in del_col..anchor.col_limit.saturating_sub(1) {
-                    sim.row_cells[c] = sim.row_cells[c + 1].clone();
-                    sim.unconfirmed[c] = sim.unconfirmed[c + 1];
+                let width = if is_continuation(&sim.row_cells, del_col) {
+                    if del_col == anchor.min_editable_col
+                        || is_continuation(&sim.row_cells, del_col - 1)
+                    {
+                        return Err(());
+                    }
+                    2
+                } else {
+                    1
+                };
+                let start_col = sim.col - width;
+                for c in start_col..anchor.col_limit.saturating_sub(width) {
+                    sim.row_cells[c] = sim.row_cells[c + width].clone();
+                    sim.unconfirmed[c] = sim.unconfirmed[c + width];
                 }
-                if anchor.col_limit > 0 {
-                    sim.row_cells[anchor.col_limit - 1] = Cell {
+                for c in anchor.col_limit.saturating_sub(width)..anchor.col_limit {
+                    sim.row_cells[c] = Cell {
                         text: CellText::SPACE,
                         hl_id: blank_hl,
                     };
-                    sim.unconfirmed[anchor.col_limit - 1] = false;
+                    sim.unconfirmed[c] = false;
                 }
                 if sim.col <= sim.trailing_ws_end {
-                    sim.trailing_ws_end = sim.trailing_ws_end.saturating_sub(1);
+                    sim.trailing_ws_end =
+                        sim.trailing_ws_end.saturating_sub(width).max(start_col);
                 }
-                sim.col = del_col;
+                sim.col = start_col;
                 sim.edited = true;
             }
         }
         OpKind::InsertLeft => {
-            sim.col = sim.col.saturating_sub(1).max(anchor.min_editable_col);
+            sim.col = step_left_cell(&sim.row_cells, sim.col, anchor.min_editable_col);
         }
         OpKind::InsertRight => {
             let last_content = (anchor.min_editable_col..anchor.col_limit)
@@ -559,12 +610,19 @@ fn apply_op(
             let content_end = last_content.map_or(anchor.min_editable_col, |c| {
                 (c + 1).min(anchor.col_limit.saturating_sub(1))
             });
-            let insert_limit = content_end
-                .max(sim.trailing_ws_end)
-                .min(anchor.col_limit.saturating_sub(1));
-            sim.col = (sim.col + 1)
-                .min(insert_limit)
-                .max(anchor.min_editable_col);
+            let insert_limit = snap_left_from_continuation(
+                &sim.row_cells,
+                content_end
+                    .max(sim.trailing_ws_end)
+                    .min(anchor.col_limit.saturating_sub(1)),
+                anchor.min_editable_col,
+            );
+            let next = step_right_cell(&sim.row_cells, sim.col, insert_limit);
+            sim.col = snap_left_from_continuation(
+                &sim.row_cells,
+                next.min(insert_limit).max(anchor.min_editable_col),
+                anchor.min_editable_col,
+            );
         }
         OpKind::NormalLeft | OpKind::NormalRight | OpKind::NormalDown | OpKind::NormalUp => {
             let grid = state.grid(anchor.grid_id).ok_or(())?;
@@ -588,28 +646,41 @@ fn apply_op(
 
             match kind {
                 OpKind::NormalLeft => {
-                    let min_col = row_min_editable_col(grid.row_cells(sim.row), margins, None)
-                        .min(col_limit - 1);
-                    sim.col = sim.col.saturating_sub(1).max(min_col);
+                    let cells = grid.row_cells(sim.row);
+                    let min_col = row_min_editable_col(cells, margins, None).min(col_limit - 1);
+                    sim.col = step_left_cell(cells, sim.col, min_col);
                     sim.curswant = sim.col;
                 }
                 OpKind::NormalRight => {
-                    let (min_col, end_col) =
-                        normal_row_bounds(grid.row_cells(sim.row), margins, col_limit);
-                    sim.col = (sim.col + 1).min(end_col).max(min_col);
+                    let cells = grid.row_cells(sim.row);
+                    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
+                    let next = step_right_cell(cells, sim.col, end_col);
+                    sim.col = snap_left_from_continuation(
+                        cells,
+                        next.min(end_col).max(min_col),
+                        min_col,
+                    );
                     sim.curswant = sim.col;
                 }
                 OpKind::NormalDown => {
                     sim.row = (sim.row + 1).min(max_row).max(row_top);
-                    let (min_col, end_col) =
-                        normal_row_bounds(grid.row_cells(sim.row), margins, col_limit);
-                    sim.col = sim.curswant.clamp(min_col, end_col);
+                    let cells = grid.row_cells(sim.row);
+                    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
+                    sim.col = snap_left_from_continuation(
+                        cells,
+                        sim.curswant.clamp(min_col, end_col),
+                        min_col,
+                    );
                 }
                 OpKind::NormalUp => {
                     sim.row = sim.row.saturating_sub(1).max(row_top).min(max_row);
-                    let (min_col, end_col) =
-                        normal_row_bounds(grid.row_cells(sim.row), margins, col_limit);
-                    sim.col = sim.curswant.clamp(min_col, end_col);
+                    let cells = grid.row_cells(sim.row);
+                    let (min_col, end_col) = normal_row_bounds(cells, margins, col_limit);
+                    sim.col = snap_left_from_continuation(
+                        cells,
+                        sim.curswant.clamp(min_col, end_col),
+                        min_col,
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -1122,5 +1193,128 @@ mod tests {
         assert!(engine.predict_input(&state, "y", 2100.0));
         assert!(engine.on_redraw_flush(&state, 3700.0));
         assert_eq!(engine.pending_count(), 0);
+    }
+
+    fn write_wide_cells(state: &mut EditorState, row: usize, start_col: usize, tokens: &[&str], hl_id: u64) {
+        let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+        for (i, tok) in tokens.iter().enumerate() {
+            grid.set_cell(row, start_col + i, *tok, hl_id);
+        }
+    }
+
+    #[test]
+    fn insert_double_width_backspace_arrows_clipping_and_prefix_confirm() {
+        // Row: `" 1 "` (LineNr gutter cols 0..3) + `["你", "", "好", "", "a", " ", " "]` (cols 3..10)
+        let mut engine = PredictionEngine::default();
+        let mut state = make_state(10, 2, "insert");
+        write_row(&mut state, 0, 0, " 1 ", 5);
+        write_wide_cells(&mut state, 0, 3, &["你", "", "好", "", "a"], 0);
+        state.cursor_col = 7; // right after "好" (`""` at col 6)
+
+        // <BS> deletes both "好" (col 5) and its `""` continuation (col 6), shifting "a" to col 5.
+        assert!(engine.predict_input(&state, "<BS>", 100.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 5));
+        let ov = engine.overlay().unwrap();
+        assert_eq!(crate::grid::Grid::cells_text(&ov.row_cells), " 1 你a    ");
+        assert_eq!(ov.row_cells[3].as_str(), "你");
+        assert_eq!(ov.row_cells[4].as_str(), "");
+        assert_eq!(ov.row_cells[5].as_str(), "a");
+        assert_eq!(ov.row_cells[6].as_str(), " ");
+
+        // <Left> from col 5 steps over `""` (col 4) to lead cell "你" (col 3), and stops at gutter.
+        assert!(engine.predict_input(&state, "<Left>", 110.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 3));
+        assert!(!engine.predict_input(&state, "<Left>", 120.0));
+
+        // <Right> from col 3 steps over `""` (col 4) to "a" (col 5), then to end (col 6).
+        assert!(engine.predict_input(&state, "<Right>", 130.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 5));
+        assert!(engine.predict_input(&state, "<Right>", 140.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 6));
+
+        // Second <BS> from col 6 deletes "a" (col 5) -> col 5, then third <BS> deletes "你" -> col 3.
+        assert!(engine.predict_input(&state, "<BS>", 150.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 5));
+        assert!(engine.predict_input(&state, "<BS>", 160.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 0, 3));
+        assert_eq!(
+            crate::grid::Grid::cells_text(&engine.overlay().unwrap().row_cells),
+            " 1        "
+        );
+        // Gutter guard still prevents deleting into `" 1 "`.
+        assert!(!engine.predict_input(&state, "<BS>", 170.0));
+
+        // Prefix batch confirmation when Neovim confirms deleting "好" (col 5, row=" 1 你a    ").
+        let mut engine2 = PredictionEngine::default();
+        assert!(engine2.predict_input(&state, "<BS>", 200.0));
+        assert!(engine2.predict_input(&state, "Z", 210.0));
+        write_wide_cells(&mut state, 0, 3, &["你", "", "a", " ", " ", " ", " "], 0);
+        state.cursor_col = 5;
+        assert!(engine2.on_redraw_flush(&state, 220.0));
+        assert_eq!(engine2.pending_count(), 1); // only "Z" remains
+        assert_eq!(engine2.effective_cursor(&state), (1, 0, 6));
+        assert_eq!(
+            crate::grid::Grid::cells_text(&engine2.overlay().unwrap().row_cells),
+            " 1 你Za   "
+        );
+
+        // InsertChar near col_limit must not strand a wide lead cell at `col_limit - 1`.
+        let mut clip_engine = PredictionEngine::default();
+        let mut clip_state = make_state(6, 1, "insert");
+        write_wide_cells(&mut clip_state, 0, 0, &["a", "b", " ", " ", "🦀", ""], 0);
+        clip_state.cursor_col = 2;
+        assert!(clip_engine.predict_input(&clip_state, "x", 300.0));
+        let clip_ov = clip_engine.overlay().unwrap();
+        assert_eq!(clip_ov.row_cells[5].as_str(), " ");
+        assert_eq!(crate::grid::Grid::cells_text(&clip_ov.row_cells), "abx   ");
+    }
+
+    #[test]
+    fn normal_double_width_hjkl_steps_and_snaps_off_continuation_cells() {
+        let mut engine = PredictionEngine::default();
+        let mut state = make_state(8, 3, "normal");
+        // Row 0: `["a", "b", "c", "d", "e"]`
+        // Row 1: `["你", "", "好", "", "z"]`
+        // Row 2: `["x", "🦀", ""]`
+        write_row(&mut state, 0, 0, "abcde", 0);
+        write_wide_cells(&mut state, 1, 0, &["你", "", "好", "", "z"], 0);
+        write_wide_cells(&mut state, 2, 0, &["x", "🦀", ""], 0);
+
+        state.cursor_row = 0;
+        state.cursor_col = 3; // 'd'
+
+        // 'j' from col 3 onto row 1 where col 3 is `""` snaps left to "好" (col 2), keeping curswant=3.
+        assert!(engine.predict_input(&state, "j", 10.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 2));
+
+        // 'j' onto row 2 where col 3 > end_col (1) clamps to "🦀" (col 1, not `""` at col 2!).
+        assert!(engine.predict_input(&state, "j", 20.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 2, 1));
+        assert!(!engine.predict_input(&state, "l", 30.0)); // clamped at lead cell of trailing wide char
+
+        // 'k' back to row 1 preserves curswant=3 -> snaps to "好" (col 2).
+        assert!(engine.predict_input(&state, "k", 40.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 2));
+
+        // 'l' from "好" (col 2) steps over `""` (col 3) to 'z' (col 4).
+        assert!(engine.predict_input(&state, "l", 50.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 4));
+
+        // 'h' from 'z' (col 4) steps to "好" (col 2), then over `""` (col 1) to "你" (col 0).
+        assert!(engine.predict_input(&state, "h", 60.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 2));
+        assert!(engine.predict_input(&state, "h", 70.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 0));
+
+        // 'l' from "你" (col 0) steps over `""` (col 1) to "好" (col 2).
+        assert!(engine.predict_input(&state, "l", 80.0));
+        assert_eq!(engine.effective_cursor(&state), (1, 1, 2));
+
+        // 'j' from col 1 on row 0 onto row 1 where col 1 is `""` snaps left to "你" (col 0).
+        let mut engine2 = PredictionEngine::default();
+        state.cursor_row = 0;
+        state.cursor_col = 1;
+        assert!(engine2.predict_input(&state, "j", 90.0));
+        assert_eq!(engine2.effective_cursor(&state), (1, 1, 0));
     }
 }
