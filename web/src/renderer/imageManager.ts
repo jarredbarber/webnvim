@@ -287,9 +287,12 @@ export class ImageManager {
         sessionId: this.sessionId,
         hash: existing.hash,
       });
-      if (nextUrl !== existing.url) {
+      const urlChanged = nextUrl !== existing.url;
+      if (urlChanged) {
         existing.url = nextUrl;
-        this.ensureAssetLoaded(nextUrl);
+      }
+      this.ensureAssetLoaded(nextUrl);
+      if (urlChanged) {
         this.pruneUnusedAssets();
       }
       this.onChange?.();
@@ -322,9 +325,15 @@ export class ImageManager {
   }
 
   private ensureAssetLoaded(url: string): void {
-    if (this.assets.has(url)) {
+    const existing = this.assets.get(url);
+    if (existing && existing.status !== 'error') {
       return;
     }
+    if (existing) {
+      disposeDrawable(existing.drawable);
+    }
+    this.controllers.get(url)?.abort();
+
     const asset: DecodedImageAsset = {
       key: url,
       url,
@@ -344,37 +353,30 @@ export class ImageManager {
     void (async () => {
       try {
         const blob = await fetchImageBlob(url, controller.signal);
-        if (this.disposed || controller.signal.aborted) return;
+        if (this.disposed || controller.signal.aborted || this.assets.get(url) !== asset) return;
 
         const decoded = isSvgMimeOrUrl(blob.type, url)
           ? await decodeSvgToCanvas(blob, 256 * scale, 256 * scale)
           : await decodeRasterBitmap(blob);
 
-        if (this.disposed || controller.signal.aborted) {
+        if (this.disposed || controller.signal.aborted || this.assets.get(url) !== asset) {
           disposeDrawable(decoded.drawable);
           return;
         }
 
-        const current = this.assets.get(url);
-        if (!current) {
-          disposeDrawable(decoded.drawable);
-          return;
-        }
-        disposeDrawable(current.drawable);
-        current.drawable = decoded.drawable;
-        current.naturalWidth = decoded.naturalWidth;
-        current.naturalHeight = decoded.naturalHeight;
-        current.status = 'ready';
-        current.version = this.assetVersion++;
+        disposeDrawable(asset.drawable);
+        asset.drawable = decoded.drawable;
+        asset.naturalWidth = decoded.naturalWidth;
+        asset.naturalHeight = decoded.naturalHeight;
+        asset.error = undefined;
+        asset.status = 'ready';
+        asset.version = this.assetVersion++;
         this.onChange?.();
       } catch (err) {
-        if (this.disposed || controller.signal.aborted) return;
-        const current = this.assets.get(url);
-        if (current) {
-          current.status = 'error';
-          current.error = err instanceof Error ? err.message : String(err);
-          this.onChange?.();
-        }
+        if (this.disposed || controller.signal.aborted || this.assets.get(url) !== asset) return;
+        asset.status = 'error';
+        asset.error = err instanceof Error ? err.message : String(err);
+        this.onChange?.();
       } finally {
         if (this.controllers.get(url) === controller) {
           this.controllers.delete(url);

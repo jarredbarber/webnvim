@@ -4,12 +4,13 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { openEditor, readCanvasPixel, runNvimLua, startDaemon } from './helpers';
-import { ImageManager } from '../src/renderer/imageManager';
+import { ImageManager, type DecodedImageAsset } from '../src/renderer/imageManager';
 import type { WebNvimCore } from '../src/wasm-pkg/webnvim_wasm';
 import {
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
   IMAGE_ACTION_SYNC,
+  IMAGE_ACTION_UPDATE,
   NOTIFY_IMAGE,
   parseImageNotificationPayload,
 } from '../src/net/protocol';
@@ -334,6 +335,423 @@ test('ImageManager sync reconciles placements without evicting active assets or 
   expect(manager.activeAssetKeys().size).toBe(0);
 
   manager.dispose();
+});
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+function createSimpleMockCore(): WebNvimCore {
+  return {
+    layer_grid_id: () => 1,
+    layer_win_id: () => 1000,
+    cell_width: () => 10,
+    cell_height: () => 20,
+    layer_clip_x: () => 0,
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 800,
+    layer_clip_h: () => 600,
+    layer_margin_top: () => 0,
+    layer_margin_bottom: () => 0,
+    layer_margin_left: () => 0,
+    layer_margin_right: () => 0,
+    layer_origin_x: () => 0,
+    layer_origin_y: () => 0,
+    layer_has_viewport: () => false,
+    layer_viewport_topline: () => 0,
+    layer_scroll_offset_y: () => 0,
+    grid_for_win: () => 1,
+  } as unknown as WebNvimCore;
+}
+
+test('ImageManager retries error assets on place, update with unchanged src/hash, and sync while deduplicating loading and ready', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateImageBitmap = globalThis.createImageBitmap;
+  const fetchQueues = new Map<string, Array<Deferred<Response>>>();
+  const fetchCounts = new Map<string, number>();
+  let closedBitmaps = 0;
+  let bitmapSeq = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    fetchCounts.set(url, (fetchCounts.get(url) ?? 0) + 1);
+    const deferred = createDeferred<Response>();
+    const queue = fetchQueues.get(url) ?? [];
+    queue.push(deferred);
+    fetchQueues.set(url, queue);
+    return deferred.promise;
+  }) as typeof fetch;
+
+  globalThis.createImageBitmap = (async () => {
+    bitmapSeq += 1;
+    return {
+      width: 64 + bitmapSeq,
+      height: 32 + bitmapSeq,
+      close: () => {
+        closedBitmaps += 1;
+      },
+    } as unknown as ImageBitmap;
+  }) as typeof createImageBitmap;
+
+  let changeCount = 0;
+  const manager = new ImageManager({
+    getTargetRasterScale: () => 1,
+    onChange: () => {
+      changeCount += 1;
+    },
+  });
+  const mockCore = createSimpleMockCore();
+  const internalAssets = (manager as unknown as { assets: Map<string, DecodedImageAsset> }).assets;
+
+  try {
+    const retryUrl = '/api/images?path=%2Ftmp%2Fretry.png&session=default&v=h1';
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'p1',
+      grid_id: 1,
+      row: 1,
+      col: 1,
+      width: 4,
+      height: 2,
+      src: '/tmp/retry.png',
+      hash: 'h1',
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(1);
+
+    // Concurrent place, update, and sync while status === 'loading' must not trigger duplicate fetches.
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'p1',
+      grid_id: 1,
+      row: 1,
+      col: 2,
+      width: 4,
+      height: 2,
+      src: '/tmp/retry.png',
+      hash: 'h1',
+    });
+    manager.applyPayload({
+      action: IMAGE_ACTION_UPDATE,
+      image_id: 'p1',
+      row: 2,
+    });
+    manager.applyPayload({
+      action: IMAGE_ACTION_SYNC,
+      placements: [
+        {
+          action: IMAGE_ACTION_PLACE,
+          image_id: 'p1',
+          grid_id: 1,
+          row: 2,
+          col: 2,
+          width: 4,
+          height: 2,
+          src: '/tmp/retry.png',
+          hash: 'h1',
+        },
+      ],
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(1);
+
+    // Fail the first fetch -> transitions to 'error'.
+    fetchQueues.get(retryUrl)!.shift()!.resolve(new Response('upstream error', { status: 500 }));
+    await waitFor(() => internalAssets.get(retryUrl)?.status === 'error');
+
+    const failed = manager.resolveForLayer(mockCore, 0, 1).find((i) => i.imageId === 'p1')!;
+    expect(failed.status).toBe('error');
+    expect(internalAssets.get(retryUrl)?.error).toBe('upstream error');
+    const failedVersion = failed.assetVersion;
+
+    // Update with unchanged src/hash must retry the failed asset.
+    changeCount = 0;
+    manager.applyPayload({
+      action: IMAGE_ACTION_UPDATE,
+      image_id: 'p1',
+      row: 3,
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(2);
+    expect(changeCount).toBe(1);
+    expect(internalAssets.get(retryUrl)?.status).toBe('loading');
+    expect(internalAssets.get(retryUrl)?.error).toBeUndefined();
+
+    // Another update while retry is in flight must be deduplicated.
+    manager.applyPayload({
+      action: IMAGE_ACTION_UPDATE,
+      image_id: 'p1',
+      src: '/tmp/retry.png',
+      hash: 'h1',
+      row: 4,
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(2);
+
+    // Fail the second attempt too, then recover via place.
+    fetchQueues.get(retryUrl)!.shift()!.reject(new Error('network down'));
+    await waitFor(() => internalAssets.get(retryUrl)?.status === 'error');
+    expect(internalAssets.get(retryUrl)?.status).toBe('error');
+    expect(internalAssets.get(retryUrl)?.error).toBe('network down');
+
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'p1',
+      grid_id: 1,
+      row: 4,
+      col: 2,
+      width: 4,
+      height: 2,
+      src: '/tmp/retry.png',
+      hash: 'h1',
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(3);
+
+    fetchQueues.get(retryUrl)!.shift()!.resolve(
+      new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200 }),
+    );
+    await waitFor(() => internalAssets.get(retryUrl)?.status === 'ready');
+
+    const recovered = manager.resolveForLayer(mockCore, 0, 1).find((i) => i.imageId === 'p1')!;
+    expect(recovered.status).toBe('ready');
+    expect(recovered.drawable).not.toBeNull();
+    expect(recovered.assetVersion).toBeGreaterThan(failedVersion);
+    expect(internalAssets.get(retryUrl)?.error).toBeUndefined();
+
+    // Repeated place, update, and sync while 'ready' must not refetch.
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'p1',
+      grid_id: 1,
+      row: 4,
+      col: 2,
+      src: '/tmp/retry.png',
+      hash: 'h1',
+    });
+    manager.applyPayload({
+      action: IMAGE_ACTION_UPDATE,
+      image_id: 'p1',
+      src: '/tmp/retry.png',
+      hash: 'h1',
+      row: 5,
+    });
+    manager.applyPayload({
+      action: IMAGE_ACTION_SYNC,
+      placements: [
+        {
+          action: IMAGE_ACTION_PLACE,
+          image_id: 'p1',
+          grid_id: 1,
+          row: 5,
+          col: 2,
+          src: '/tmp/retry.png',
+          hash: 'h1',
+        },
+      ],
+    });
+    expect(fetchCounts.get(retryUrl)).toBe(3);
+
+    // Sync retries a failed asset once even when multiple placements reference the same URL.
+    const syncUrl = '/api/images?path=%2Ftmp%2Fsync-retry.png&session=default';
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 's1',
+      grid_id: 1,
+      row: 1,
+      col: 1,
+      src: '/tmp/sync-retry.png',
+    });
+    fetchQueues.get(syncUrl)!.shift()!.resolve(new Response('fail', { status: 503 }));
+    await waitFor(() => internalAssets.get(syncUrl)?.status === 'error');
+    expect(internalAssets.get(syncUrl)?.status).toBe('error');
+
+    manager.applyPayload({
+      action: IMAGE_ACTION_SYNC,
+      placements: [
+        {
+          action: IMAGE_ACTION_PLACE,
+          image_id: 'p1',
+          grid_id: 1,
+          row: 5,
+          col: 2,
+          src: '/tmp/retry.png',
+          hash: 'h1',
+        },
+        {
+          action: IMAGE_ACTION_PLACE,
+          image_id: 's1',
+          grid_id: 1,
+          row: 1,
+          col: 1,
+          src: '/tmp/sync-retry.png',
+        },
+        {
+          action: IMAGE_ACTION_PLACE,
+          image_id: 's2',
+          grid_id: 1,
+          row: 6,
+          col: 1,
+          src: '/tmp/sync-retry.png',
+        },
+      ],
+    });
+    expect(fetchCounts.get(syncUrl)).toBe(2);
+    expect(fetchCounts.get(retryUrl)).toBe(3);
+    fetchQueues.get(syncUrl)!.shift()!.resolve(
+      new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200 }),
+    );
+    await waitFor(() => internalAssets.get(syncUrl)?.status === 'ready');
+
+    const resolvedAfterSync = manager.resolveForLayer(mockCore, 0, 1);
+    expect(resolvedAfterSync.find((i) => i.imageId === 's1')?.status).toBe('ready');
+    expect(resolvedAfterSync.find((i) => i.imageId === 's2')?.status).toBe('ready');
+
+    // Update with explicit unchanged src and hash recovers an error asset to ready.
+    const updateUrl = '/api/images?path=%2Ftmp%2Fupdate-retry.png&session=default&v=h2';
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'u1',
+      grid_id: 1,
+      row: 2,
+      col: 2,
+      src: '/tmp/update-retry.png',
+      hash: 'h2',
+    });
+    fetchQueues.get(updateUrl)!.shift()!.resolve(new Response('fail', { status: 502 }));
+    await waitFor(() => internalAssets.get(updateUrl)?.status === 'error');
+    expect(internalAssets.get(updateUrl)?.status).toBe('error');
+
+    manager.applyPayload({
+      action: IMAGE_ACTION_UPDATE,
+      image_id: 'u1',
+      src: '/tmp/update-retry.png',
+      hash: 'h2',
+    });
+    expect(fetchCounts.get(updateUrl)).toBe(2);
+    fetchQueues.get(updateUrl)!.shift()!.resolve(
+      new Response(new Blob(['png-bytes'], { type: 'image/png' }), { status: 200 }),
+    );
+    await waitFor(() => internalAssets.get(updateUrl)?.status === 'ready');
+    expect(manager.resolveForLayer(mockCore, 0, 1).find((i) => i.imageId === 'u1')?.status).toBe(
+      'ready',
+    );
+  } finally {
+    manager.dispose();
+    globalThis.fetch = origFetch;
+    globalThis.createImageBitmap = origCreateImageBitmap;
+  }
+
+  expect(closedBitmaps).toBe(3);
+});
+
+test('ImageManager ignores stale async completions and disposes superseded drawables', async () => {
+  const origFetch = globalThis.fetch;
+  const origCreateImageBitmap = globalThis.createImageBitmap;
+  const pendingFetches: Array<Deferred<Response>> = [];
+  const pendingDecodes: Array<Deferred<ImageBitmap>> = [];
+  const closedIds: number[] = [];
+
+  globalThis.fetch = (async () => {
+    const deferred = createDeferred<Response>();
+    pendingFetches.push(deferred);
+    return deferred.promise;
+  }) as typeof fetch;
+
+  globalThis.createImageBitmap = (async () => {
+    const deferred = createDeferred<ImageBitmap>();
+    pendingDecodes.push(deferred);
+    return deferred.promise;
+  }) as typeof createImageBitmap;
+
+  const manager = new ImageManager({ getTargetRasterScale: () => 1 });
+  const mockCore = createSimpleMockCore();
+
+  try {
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'stale-race',
+      grid_id: 1,
+      row: 1,
+      col: 1,
+      src: '/tmp/stale-race.png',
+    });
+    expect(pendingFetches).toHaveLength(1);
+
+    // Let fetch #1 resolve so decode #1 is in flight when the placement is cleared and re-placed.
+    pendingFetches[0].resolve(new Response(new Blob(['old'], { type: 'image/png' }), { status: 200 }));
+    await waitFor(() => pendingDecodes.length === 1);
+    expect(pendingDecodes).toHaveLength(1);
+
+    manager.applyPayload({ action: IMAGE_ACTION_CLEAR, image_id: 'stale-race' });
+    manager.applyPayload({
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'stale-race',
+      grid_id: 1,
+      row: 1,
+      col: 1,
+      src: '/tmp/stale-race.png',
+    });
+    expect(pendingFetches).toHaveLength(2);
+
+    pendingFetches[1].resolve(new Response(new Blob(['new'], { type: 'image/png' }), { status: 200 }));
+    await waitFor(() => pendingDecodes.length === 2);
+    expect(pendingDecodes).toHaveLength(2);
+
+    // Resolve decode #2 first so asset is ready with bitmap #2.
+    pendingDecodes[1].resolve({
+      width: 32,
+      height: 32,
+      close: () => {
+        closedIds.push(2);
+      },
+    } as unknown as ImageBitmap);
+    await waitFor(() => manager.resolveForLayer(mockCore, 0, 1)[0]?.status === 'ready');
+
+    const readyImg = manager.resolveForLayer(mockCore, 0, 1)[0];
+    expect(readyImg.status).toBe('ready');
+    const currentVersion = readyImg.assetVersion;
+    const currentDrawable = readyImg.drawable;
+
+    // Now let the superseded decode #1 resolve; it must be closed without overwriting the current asset.
+    pendingDecodes[0].resolve({
+      width: 16,
+      height: 16,
+      close: () => {
+        closedIds.push(1);
+      },
+    } as unknown as ImageBitmap);
+    await waitFor(() => closedIds.includes(1));
+
+    const afterImg = manager.resolveForLayer(mockCore, 0, 1)[0];
+    expect(afterImg.status).toBe('ready');
+    expect(afterImg.assetVersion).toBe(currentVersion);
+    expect(afterImg.drawable).toBe(currentDrawable);
+    expect(closedIds).toEqual([1]);
+  } finally {
+    manager.dispose();
+    globalThis.fetch = origFetch;
+    globalThis.createImageBitmap = origCreateImageBitmap;
+  }
+
+  expect(closedIds).toEqual([1, 2]);
 });
 
 test.describe('inline images E2E', () => {
@@ -862,6 +1280,131 @@ test.describe('inline images E2E', () => {
       sockets.clear();
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
       fs.rmSync(tempDir, { recursive: true, force: true });
+      await daemon.stop();
+    }
+  });
+
+  test('retries failed /api/images assets on subsequent update and resync until ready and rendered', async ({
+    page,
+  }) => {
+    const lines = Array.from({ length: 30 }, (_, i) => `retry_line_${String(i).padStart(2, '0')}`).join(
+      '\n',
+    );
+    const daemon = await startDaemon({ initialContent: `${lines}\n` });
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const assets = await createColorImageFiles(page, daemon.workdir);
+      const failPaths = new Set<string>([assets.png, assets.webp]);
+      const requestCounts = new Map<string, number>();
+
+      await page.route('**/api/images**', async (route) => {
+        const reqUrl = new URL(route.request().url());
+        const imgPath = reqUrl.searchParams.get('path') ?? '';
+        requestCounts.set(imgPath, (requestCounts.get(imgPath) ?? 0) + 1);
+        if (failPaths.has(imgPath)) {
+          await route.fulfill({
+            status: 500,
+            contentType: 'text/plain',
+            body: 'simulated transient failure',
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await openEditor(page, daemon.url, {
+        width: 1024,
+        height: 700,
+        expectedText: 'retry_line_00',
+      });
+
+      await runNvimLua(
+        page,
+        [
+          'vim.opt.ruler = false; vim.opt.showcmd = false; vim.opt.laststatus = 0;',
+          `require('webnvim.image').place({ id = 'retry_png', path = '${assets.png.replace(/'/g, "''")}', row = 2, col = 12, width = 8, height = 4 });`,
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const img = imgs.find((i) => i.imageId === 'retry_png');
+        return img !== undefined && img.status === 'error';
+      });
+      expect(requestCounts.get(assets.png)).toBe(1);
+
+      // Clear the simulated failure and recover via update with unchanged src/hash.
+      failPaths.delete(assets.png);
+      await runNvimLua(page, `require('webnvim.image').update('retry_png', { row = 3 })`);
+
+      await page.waitForFunction(() => {
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const img = w.getImages().find((i) => i.imageId === 'retry_png');
+        return img !== undefined && img.row === 3 && img.status === 'ready' && img.visible === true;
+      });
+      expect(requestCounts.get(assets.png)).toBe(2);
+
+      const recoveredPng = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'retry_png')!,
+      );
+      const pngPx = await readCanvasPixel(
+        page,
+        recoveredPng.screenX + recoveredPng.screenW * 0.5,
+        recoveredPng.screenY + recoveredPng.screenH * 0.5,
+      );
+      expect(pngPx[1]).toBeGreaterThan(190);
+      expect(pngPx[0]).toBeLessThan(40);
+
+      // Place a second image that initially fails, then recover via Lua resync().
+      await runNvimLua(
+        page,
+        `require('webnvim.image').place({ id = 'resync_webp', path = '${assets.webp.replace(/'/g, "''")}', row = 9, col = 12, width = 8, height = 4 });`,
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const img = imgs.find((i) => i.imageId === 'resync_webp');
+        return img !== undefined && img.status === 'error';
+      });
+      expect(requestCounts.get(assets.webp)).toBe(1);
+
+      failPaths.delete(assets.webp);
+      await runNvimLua(page, `require('webnvim.image').resync()`);
+
+      await page.waitForFunction(() => {
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const img = w.getImages().find((i) => i.imageId === 'resync_webp');
+        return img !== undefined && img.status === 'ready' && img.visible === true;
+      });
+      expect(requestCounts.get(assets.webp)).toBe(2);
+
+      const recoveredWebp = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'resync_webp')!,
+      );
+      const webpPx = await readCanvasPixel(
+        page,
+        recoveredWebp.screenX + recoveredWebp.screenW * 0.5,
+        recoveredWebp.screenY + recoveredWebp.screenH * 0.5,
+      );
+      expect(webpPx[0]).toBeGreaterThan(200);
+      expect(webpPx[1]).toBeGreaterThan(140);
+      expect(webpPx[2]).toBeLessThan(50);
+
+      // Calling resync() again while both assets are ready must not re-fetch either asset.
+      await runNvimLua(page, `require('webnvim.image').resync()`);
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        return imgs.length === 2 && imgs.every((i) => i.status === 'ready');
+      });
+      expect(requestCounts.get(assets.png)).toBe(2);
+      expect(requestCounts.get(assets.webp)).toBe(2);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
       await daemon.stop();
     }
   });
