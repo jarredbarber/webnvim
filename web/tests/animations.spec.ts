@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { computeAnimationStepDt, STALLED_FRAME_SETTLE_DT_SECS } from '../src/ui/App';
 import { openEditor, startDaemon } from './helpers';
 
 test('per-window smooth scrolling via keyboard and mouse wheel leaves neighboring splits stationary and stops rAF at rest', async ({
@@ -447,4 +448,97 @@ test('disabling animations in /settings or enabling prefers-reduced-motion switc
   } finally {
     await daemon.stop();
   }
+});
+
+test('stalled rAF frame gap (> 2.0s) settles active scroll and cursor springs cleanly in one step', async ({
+  page,
+}) => {
+  const lines = Array.from(
+    { length: 120 },
+    (_, i) => `line_${String(i + 1).padStart(3, '0')} stalled_frame_settle_regression_text_0123456789`,
+  );
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+  try {
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'line_001',
+    });
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    // Ensure no trailing rAF tick is still pending before installing the timestamp-jump hook.
+    await page.waitForTimeout(50);
+
+    await page.evaluate(() => {
+      const origRaf = window.requestAnimationFrame.bind(window);
+      const state = {
+        sawActiveFrame: false,
+        jumped: false,
+        offsetMs: 0,
+        afterStall: null as ReturnType<NonNullable<typeof window.__webnvim>['animationState']> | null,
+      };
+      (window as unknown as { __stalledRafTest: typeof state }).__stalledRafTest = state;
+
+      window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+        return origRaf((ts: number) => {
+          const before = window.__webnvim?.animationState();
+          if (before?.hasActiveAnimations && !state.sawActiveFrame) {
+            state.sawActiveFrame = true;
+            cb(ts + state.offsetMs);
+            return;
+          }
+          if (before?.hasActiveAnimations && state.sawActiveFrame && !state.jumped) {
+            state.jumped = true;
+            state.offsetMs += 2500;
+            cb(ts + state.offsetMs);
+            state.afterStall = window.__webnvim?.animationState() ?? null;
+            return;
+          }
+          cb(ts + state.offsetMs);
+        });
+      };
+    });
+
+    // Trigger both smooth scroll and cursor motion (<C-d> scrolls half a page and moves cursor).
+    await page.keyboard.press('Control+d');
+
+    await page.waitForFunction(() => {
+      const s = (window as unknown as {
+        __stalledRafTest?: {
+          jumped: boolean;
+          afterStall: ReturnType<NonNullable<typeof window.__webnvim>['animationState']> | null;
+        };
+      }).__stalledRafTest;
+      return s?.jumped === true && s.afterStall !== null;
+    });
+
+    const afterStall = await page.evaluate(() => {
+      return (window as unknown as {
+        __stalledRafTest: {
+          afterStall: ReturnType<NonNullable<typeof window.__webnvim>['animationState']>;
+        };
+      }).__stalledRafTest.afterStall;
+    });
+
+    expect(afterStall.hasActiveAnimations).toBe(false);
+    expect(afterStall.cursorAnimating).toBe(false);
+    expect(afterStall.cursorRect).toEqual(afterStall.cursorTargetRect);
+    for (const val of Object.values(afterStall.scrollOffsets)) {
+      expect(val).toBe(0);
+    }
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('computeAnimationStepDt clamps normal intervals to [0.0001, 0.10] and settles stalled gaps > 2.0s with 1.0s', () => {
+  expect(computeAnimationStepDt(1000, 1000)).toBe(0.0001);
+  expect(computeAnimationStepDt(900, 1000)).toBe(0.0001);
+  expect(computeAnimationStepDt(1016, 1000)).toBeCloseTo(0.016, 6);
+  expect(computeAnimationStepDt(1100, 1000)).toBeCloseTo(0.10, 6);
+  expect(computeAnimationStepDt(1500, 1000)).toBeCloseTo(0.10, 6);
+  expect(computeAnimationStepDt(3000, 1000)).toBeCloseTo(0.10, 6);
+  expect(computeAnimationStepDt(3001, 1000)).toBe(STALLED_FRAME_SETTLE_DT_SECS);
+  expect(computeAnimationStepDt(11000, 1000)).toBe(STALLED_FRAME_SETTLE_DT_SECS);
+  expect(computeAnimationStepDt(Number.NaN, 1000)).toBe(0.0001);
+  expect(computeAnimationStepDt(Number.POSITIVE_INFINITY, 1000)).toBe(0.0001);
 });
