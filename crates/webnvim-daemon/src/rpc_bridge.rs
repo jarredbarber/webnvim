@@ -13,10 +13,11 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
 use webnvim_protocol::{
-    DEFAULT_WS_HEARTBEAT_SECS, NVIM_UI_ATTACH, NVIM_UI_DETACH, NVIM_UI_TRY_RESIZE, RPC_REQUEST,
-    RPC_RESPONSE,
+    DEFAULT_WS_HEARTBEAT_SECS, NOTIFY_IMAGE, NVIM_UI_ATTACH, NVIM_UI_DETACH, NVIM_UI_TRY_RESIZE,
+    RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
 };
 
+use crate::image_service::SessionImageRegistry;
 use crate::session::NvimSession;
 
 const DETACH_MSGID: u64 = u32::MAX as u64;
@@ -45,11 +46,13 @@ impl Default for HeartbeatConfig {
 }
 
 /// Configuration for `rpc_bridge` heartbeats and Neovim-to-browser RPC request timeouts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BridgeConfig {
     pub heartbeat: HeartbeatConfig,
     /// Maximum time Neovim-originated `RPC_REQUEST` calls wait for a browser `RPC_RESPONSE`.
     pub client_request_timeout: Duration,
+    /// Optional session image placement registry for authorizing non-workspace temp assets.
+    pub image_registry: Option<Arc<SessionImageRegistry>>,
 }
 
 impl Default for BridgeConfig {
@@ -57,29 +60,40 @@ impl Default for BridgeConfig {
         Self {
             heartbeat: HeartbeatConfig::default(),
             client_request_timeout: Duration::from_secs(DEFAULT_CLIENT_RPC_TIMEOUT_SECS),
+            image_registry: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum RpcFrameHeader {
     Request { msgid: u64 },
     Response { msgid: u64 },
+    ImageNotification { payload: Value },
 }
 
-fn inspect_rpc_frame(frame: &[u8]) -> Option<RpcFrameHeader> {
+fn inspect_rpc_frame(frame: &[u8], inspect_images: bool) -> Option<RpcFrameHeader> {
     let mut cursor = Cursor::new(frame);
     let Value::Array(arr) = rmpv::decode::read_value(&mut cursor).ok()? else {
         return None;
     };
-    if arr.len() < 4 {
+    if arr.len() < 3 {
         return None;
     }
     let msg_type = arr[0].as_u64()?;
-    let msgid = arr[1].as_u64()?;
     match msg_type {
-        RPC_REQUEST => Some(RpcFrameHeader::Request { msgid }),
-        RPC_RESPONSE => Some(RpcFrameHeader::Response { msgid }),
+        RPC_REQUEST if arr.len() >= 4 => {
+            let msgid = arr[1].as_u64()?;
+            Some(RpcFrameHeader::Request { msgid })
+        }
+        RPC_RESPONSE if arr.len() >= 4 => {
+            let msgid = arr[1].as_u64()?;
+            Some(RpcFrameHeader::Response { msgid })
+        }
+        RPC_NOTIFICATION if inspect_images && arr[1].as_str() == Some(NOTIFY_IMAGE) => {
+            let payload = arr[2].as_array()?.first()?.clone();
+            Some(RpcFrameHeader::ImageNotification { payload })
+        }
         _ => None,
     }
 }
@@ -209,6 +223,7 @@ pub async fn bridge_websocket_with_heartbeat(
         unix,
         BridgeConfig {
             heartbeat,
+            image_registry: Some(Arc::clone(&session.image_registry)),
             ..Default::default()
         },
         Some(&session),
@@ -379,8 +394,17 @@ pub(crate) async fn bridge_streams_with_config(
                             match next_msgpack_frame_len(&read_buf) {
                                 Ok(Some(frame_len)) => {
                                     let frame = read_buf.split_to(frame_len).freeze();
-                                    if let Some(RpcFrameHeader::Request { msgid }) = inspect_rpc_frame(&frame) {
-                                        pending_nvim_requests.insert(msgid, Instant::now() + req_timeout_dur);
+                                    match inspect_rpc_frame(&frame, config.image_registry.is_some()) {
+                                        Some(RpcFrameHeader::Request { msgid }) => {
+                                            pending_nvim_requests
+                                                .insert(msgid, Instant::now() + req_timeout_dur);
+                                        }
+                                        Some(RpcFrameHeader::ImageNotification { payload }) => {
+                                            if let Some(reg) = &config.image_registry {
+                                                reg.handle_rpc_notification(&payload);
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     outbound_queue.push_back(Message::Binary(frame));
                                 }
@@ -420,7 +444,9 @@ pub(crate) async fn bridge_streams_with_config(
                                             sess.set_viewport(cols, rows);
                                         }
                                     }
-                                    if let Some(RpcFrameHeader::Response { msgid }) = inspect_rpc_frame(&frame) {
+                                    if let Some(RpcFrameHeader::Response { msgid }) =
+                                        inspect_rpc_frame(&frame, false)
+                                    {
                                         if pending_nvim_requests.remove(&msgid).is_none()
                                             && timed_out_msgids.contains(&msgid)
                                         {
@@ -872,6 +898,7 @@ mod tests {
                             BridgeConfig {
                                 heartbeat: HeartbeatConfig::default(),
                                 client_request_timeout: Duration::from_millis(80),
+                                image_registry: None,
                             },
                             None,
                         )
@@ -999,6 +1026,7 @@ mod tests {
                             BridgeConfig {
                                 heartbeat: HeartbeatConfig::default(),
                                 client_request_timeout: Duration::from_secs(10),
+                                image_registry: None,
                             },
                             None,
                         )

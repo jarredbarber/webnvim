@@ -14,9 +14,10 @@ use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
     CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS,
-    NOTIFY_CLIPBOARD_SET, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
-    NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
-    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode,
+    IMAGE_ACTION_CLEAR, IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE,
+    NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE,
+    NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST,
+    RPC_RESPONSE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode,
     UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
@@ -2293,4 +2294,461 @@ async fn reaper_respects_runtime_settings_ephemeral_ttl_secs() {
 
     state.sessions.shutdown_all().await;
     handle.abort();
+}
+
+async fn next_image_notification(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    editor: &mut EditorState,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 3
+                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
+                    {
+                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
+                    }
+                }
+            }
+        }
+        panic!("ws closed before NOTIFY_IMAGE");
+    })
+    .await
+    .expect("timeout waiting for NOTIFY_IMAGE")
+}
+
+#[tokio::test]
+async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_escapes() {
+    let workdir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let assets = workdir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 ";
+    let jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF";
+    let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
+
+    std::fs::write(assets.join("a.png"), png_bytes).unwrap();
+    std::fs::write(assets.join("b.webp"), webp_bytes).unwrap();
+    std::fs::write(assets.join("c.jpg"), jpg_bytes).unwrap();
+    std::fs::write(assets.join("d.svg"), svg_bytes).unwrap();
+    std::fs::write(assets.join("notes.txt"), b"not-an-image").unwrap();
+
+    let secret_outside = outside.path().join("secret.png");
+    std::fs::write(&secret_outside, png_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_outside, assets.join("escape.png")).unwrap();
+    }
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    for (rel, expected_mime, expected_body, expect_csp) in [
+        ("assets/a.png", "image/png", png_bytes.as_slice(), false),
+        ("assets/b.webp", "image/webp", webp_bytes.as_slice(), false),
+        ("assets/c.jpg", "image/jpeg", jpg_bytes.as_slice(), false),
+        ("assets/d.svg", "image/svg+xml", svg_bytes.as_slice(), true),
+    ] {
+        let url = format!("{base_url}{IMAGES_ROUTE}?path={rel}");
+        let resp1 = client.get(&url).send().await.unwrap();
+        assert_eq!(resp1.status(), 200, "GET {rel} should succeed");
+        assert_eq!(
+            resp1
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected_mime)
+        );
+        assert_eq!(
+            resp1
+                .headers()
+                .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(resp1.headers().contains_key(reqwest::header::CACHE_CONTROL));
+        let etag = resp1
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
+        if expect_csp {
+            let csp = resp1
+                .headers()
+                .get(reqwest::header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .expect("SVG must include restrictive CSP");
+            assert!(csp.contains("default-src 'none'"));
+            assert!(csp.contains("sandbox"));
+        } else {
+            assert!(!resp1.headers().contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
+        }
+        assert_eq!(resp1.bytes().await.unwrap().as_ref(), expected_body);
+
+        // Conditional If-None-Match -> 304 Not Modified
+        let resp304 = client
+            .get(&url)
+            .header(reqwest::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp304.status(), 304);
+        assert_eq!(
+            resp304
+                .headers()
+                .get("X-Webnvim-Cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+    }
+
+    // Security rejections: traversal, absolute out-of-root, symlink escape, non-image, missing
+    for bad_path in [
+        "../secret.png",
+        "assets/../../secret.png",
+        &secret_outside.to_string_lossy(),
+        "/etc/passwd",
+        "assets/notes.txt",
+        #[cfg(unix)]
+        "assets/escape.png",
+    ] {
+        let resp = client
+            .get(format!("{base_url}{IMAGES_ROUTE}"))
+            .query(&[("path", bad_path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "expected 403 Forbidden for {bad_path}, got {}",
+            resp.status()
+        );
+    }
+
+    let missing = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?path=assets/missing.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_image_api_adapters_temp_registration_and_teardown_autocmds() {
+    let workdir = TempDir::new().unwrap();
+    let temp_assets = TempDir::new().unwrap();
+    let workspace_img = workdir.path().join("logo.png");
+    let temp_diagram = temp_assets.path().join("diagram.svg");
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><circle cx="6" cy="6" r="5" fill="blue"/></svg>"#;
+    std::fs::write(&workspace_img, png_bytes).unwrap();
+    std::fs::write(&temp_diagram, svg_bytes).unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    // Unregistered non-workspace temp diagram MUST be rejected initially
+    let pre_resp = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", temp_diagram.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pre_resp.status(), 403);
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+
+    // 1. Place non-workspace temp diagram via require("webnvim.image").place()
+    let temp_escaped = temp_diagram.to_string_lossy().replace('\'', "''");
+    let place_cmd = format!(
+        "lua require('webnvim.image').place({{ id = 'diag1', path = '{temp_escaped}', row = 2, col = 3, width = 10, height = 5 }})"
+    );
+    ws.send(Message::Binary(
+        encode_rpc_request(2, NVIM_COMMAND, vec![Value::from(place_cmd)]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let place_payload = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&place_payload, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_PLACE)
+    );
+    assert_eq!(
+        map_lookup(&place_payload, "image_id").and_then(|v| v.as_str()),
+        Some("diag1")
+    );
+    assert_eq!(
+        map_lookup(&place_payload, "row").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        map_lookup(&place_payload, "col").and_then(|v| v.as_u64()),
+        Some(3)
+    );
+
+    // Now that the session placed the temp diagram, /api/images serves it with 200 + SVG CSP
+    let registered_resp = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", temp_diagram.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(registered_resp.status(), 200);
+    assert_eq!(
+        registered_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    assert!(registered_resp
+        .headers()
+        .contains_key(reqwest::header::CONTENT_SECURITY_POLICY));
+
+    // 2. Update placement
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_COMMAND,
+            vec![Value::from(
+                "lua require('webnvim.image').update('diag1', { row = 4, col = 6 })",
+            )],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let update_payload = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&update_payload, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_UPDATE)
+    );
+    assert_eq!(
+        map_lookup(&update_payload, "row").and_then(|v| v.as_u64()),
+        Some(4)
+    );
+
+    // 3. Clear placement -> revokes temp asset registration
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            4,
+            NVIM_COMMAND,
+            vec![Value::from("lua require('webnvim.image').clear('diag1')")],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let clear_payload = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&clear_payload, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_CLEAR)
+    );
+    assert_eq!(
+        map_lookup(&clear_payload, "image_id").and_then(|v| v.as_str()),
+        Some("diag1")
+    );
+
+    let revoked_resp = client
+        .get(format!("{base_url}{IMAGES_ROUTE}"))
+        .query(&[("path", temp_diagram.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_resp.status(), 403);
+
+    // 4. Adapter shims (image.nvim + snacks.image) + WinClosed / BufWinLeave autocmds
+    let ws_img_escaped = workspace_img.to_string_lossy().replace('\'', "''");
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            5,
+            NVIM_COMMAND,
+            vec![Value::from(format!(
+                "vsplit | lua local img = require('webnvim.image'); \
+                 assert(img.adapters.image_nvim.is_supported()); \
+                 assert(img.adapters.snacks_image.supported()); \
+                 img.adapters.image_nvim.render({{ id = 'nvim_adp', path = '{ws_img_escaped}' }}, 1, 2, 8, 4)"
+            ))],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let adp1 = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&adp1, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_PLACE)
+    );
+    assert_eq!(
+        map_lookup(&adp1, "image_id").and_then(|v| v.as_str()),
+        Some("nvim_adp")
+    );
+
+    // Closing split window automatically emits clear notification via WinClosed / BufWinLeave
+    ws.send(Message::Binary(
+        encode_rpc_request(6, NVIM_COMMAND, vec![Value::from("close")]).into(),
+    ))
+    .await
+    .unwrap();
+    let win_closed_clear = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&win_closed_clear, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_CLEAR)
+    );
+    assert_eq!(
+        map_lookup(&win_closed_clear, "image_id").and_then(|v| v.as_str()),
+        Some("nvim_adp")
+    );
+
+    // snacks.image adapter + buffer delete (:bd!)
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            7,
+            NVIM_COMMAND,
+            vec![Value::from(format!(
+                "enew | lua require('webnvim.image').adapters.snacks_image.place({{ id = 'snacks1', file = '{ws_img_escaped}', pos = {{ 1, 2 }}, width = 6, height = 3 }})"
+            ))],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let snacks_place = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&snacks_place, "image_id").and_then(|v| v.as_str()),
+        Some("snacks1")
+    );
+    assert_eq!(
+        map_lookup(&snacks_place, "row").and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert_eq!(
+        map_lookup(&snacks_place, "col").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+
+    ws.send(Message::Binary(
+        encode_rpc_request(8, NVIM_COMMAND, vec![Value::from("bdelete!")]).into(),
+    ))
+    .await
+    .unwrap();
+    let buf_clear = next_image_notification(&mut ws, &mut editor).await;
+    assert_eq!(
+        map_lookup(&buf_clear, "action").and_then(|v| v.as_str()),
+        Some(IMAGE_ACTION_CLEAR)
+    );
+    assert_eq!(
+        map_lookup(&buf_clear, "image_id").and_then(|v| v.as_str()),
+        Some("snacks1")
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+
+    // 5. Verify vim.g.webnvim_image = false opt-out in isolated XDG_CONFIG_HOME
+    let xdg_opt_out = TempDir::new().unwrap();
+    let nvim_dir = xdg_opt_out.path().join("nvim");
+    std::fs::create_dir_all(&nvim_dir).unwrap();
+    std::fs::write(nvim_dir.join("init.lua"), "vim.g.webnvim_image = false\n").unwrap();
+
+    let (opt_url, opt_state, opt_handle, _opt_cfg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: false,
+            xdg_config_home: Some(xdg_opt_out.path().to_path_buf()),
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let opt_ws_url = format!("{}/ws", opt_url.replace("http://", "ws://"));
+    let (mut opt_ws, _) = connect_async(&opt_ws_url).await.expect("connect opt-out ws");
+    assert_eq!(
+        eval_nvim(
+            &mut opt_ws,
+            1,
+            "luaeval(\"require('webnvim.image').is_enabled()\")"
+        )
+        .await
+        .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        eval_nvim(
+            &mut opt_ws,
+            2,
+            "luaeval(\"require('webnvim.image').place({ src = 'logo.png' }) == nil\")"
+        )
+        .await
+        .as_bool(),
+        Some(true)
+    );
+
+    let _ = opt_ws.close(None).await;
+    opt_state.sessions.shutdown_all().await;
+    opt_handle.abort();
 }

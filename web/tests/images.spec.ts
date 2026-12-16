@@ -1,0 +1,448 @@
+import { expect, test, type Page } from '@playwright/test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openEditor, startDaemon } from './helpers';
+import {
+  IMAGE_ACTION_PLACE,
+  NOTIFY_IMAGE,
+  parseImageNotificationPayload,
+} from '../src/net/protocol';
+
+async function createColorImageFiles(
+  page: Page,
+  dir: string,
+): Promise<{ png: string; webp: string; jpeg: string; svg: string }> {
+  await page.setContent('<canvas id="gen" width="128" height="128"></canvas>');
+
+  const encoded = await page.evaluate(() => {
+    const canvas = document.getElementById('gen') as HTMLCanvasElement;
+    const ctx = canvas.getContext('2d')!;
+
+    const renderSolid = (fill: string, mime: string): string => {
+      ctx.fillStyle = fill;
+      ctx.fillRect(0, 0, 128, 128);
+      return canvas.toDataURL(mime, 1.0).split(',')[1];
+    };
+
+    return {
+      pngB64: renderSolid('rgb(0, 220, 80)', 'image/png'),
+      webpB64: renderSolid('rgb(240, 180, 0)', 'image/webp'),
+      jpegB64: renderSolid('rgb(220, 40, 180)', 'image/jpeg'),
+    };
+  });
+
+  const png = path.join(dir, 'sample.png');
+  const webp = path.join(dir, 'sample.webp');
+  const jpeg = path.join(dir, 'sample.jpg');
+  const svg = path.join(dir, 'sample.svg');
+
+  fs.writeFileSync(png, Buffer.from(encoded.pngB64, 'base64'));
+  fs.writeFileSync(webp, Buffer.from(encoded.webpB64, 'base64'));
+  fs.writeFileSync(jpeg, Buffer.from(encoded.jpegB64, 'base64'));
+  fs.writeFileSync(
+    svg,
+    '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128"><rect width="128" height="128" fill="rgb(40,160,255)"/></svg>',
+    'utf8',
+  );
+
+  return { png, webp, jpeg, svg };
+}
+
+async function readCanvasPixel(
+  page: Page,
+  topLeftX: number,
+  topLeftY: number,
+): Promise<[number, number, number, number]> {
+  return page.evaluate(
+    async ({ px, py }) => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+      if (!canvas) throw new Error('missing #editor-canvas');
+      const gl = canvas.getContext('webgl2');
+      if (!gl) throw new Error('missing webgl2 context');
+      const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(px)));
+      const y = Math.max(0, Math.min(canvas.height - 1, canvas.height - 1 - Math.floor(py)));
+      const buf = new Uint8Array(4);
+      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      return [buf[0], buf[1], buf[2], buf[3]] as [number, number, number, number];
+    },
+    { px: topLeftX, py: topLeftY },
+  );
+}
+
+async function runNvimLua(page: Page, luaCode: string): Promise<void> {
+  const escaped = luaCode.replace(/\n/g, ' ');
+  await page.keyboard.type(`:lua ${escaped}`, { delay: 2 });
+  await page.keyboard.press('Enter');
+}
+
+test('parseImageNotificationPayload validates actions and normalizes fields', () => {
+  expect(NOTIFY_IMAGE).toBe('webnvim_image');
+  expect(parseImageNotificationPayload([])).toBeNull();
+  expect(parseImageNotificationPayload([{ action: 'unknown' }])).toBeNull();
+
+  const parsed = parseImageNotificationPayload([
+    {
+      action: IMAGE_ACTION_PLACE,
+      image_id: 'img-1',
+      win_id: 1000,
+      row: 3,
+      col: 5,
+      width: 12,
+      height: 6,
+      src: '/tmp/test.png',
+      anchor: 'buffer',
+      fit: 'contain',
+    },
+  ]);
+  expect(parsed).toEqual({
+    action: 'place',
+    image_id: 'img-1',
+    grid_id: undefined,
+    win_id: 1000,
+    bufnr: undefined,
+    row: 3,
+    col: 5,
+    width: 12,
+    height: 6,
+    pixel_width: undefined,
+    pixel_height: undefined,
+    zindex: undefined,
+    src: '/tmp/test.png',
+    hash: undefined,
+    anchor: 'buffer',
+    fit: 'contain',
+    topline: undefined,
+    leftcol: undefined,
+    textoff: undefined,
+  });
+});
+
+test.describe('inline images E2E', () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  test('renders retina PNG, WebP, JPEG, and SVG images, tracks scrolling, updates, and clears', async ({
+    page,
+  }) => {
+    const lines = Array.from({ length: 60 }, (_, i) => `line_${String(i).padStart(2, '0')}`).join(
+      '\n',
+    );
+    const daemon = await startDaemon({ initialContent: `${lines}\n` });
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-img-tmp-'));
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const assets = await createColorImageFiles(page, daemon.workdir);
+      const tempSvg = path.join(tempDir, 'temp-diagram.svg');
+      fs.copyFileSync(assets.svg, tempSvg);
+
+      await openEditor(page, daemon.url, { width: 1024, height: 700, expectedText: 'line_00' });
+
+      // Hide ruler/statusline so buffer rows map cleanly and cursor does not cover image centers
+      await runNvimLua(
+        page,
+        [
+          'vim.opt.ruler = false; vim.opt.showcmd = false; vim.opt.laststatus = 0;',
+          `local img = require('webnvim.image');`,
+          `img.place({ id = 'png1', path = '${assets.png.replace(/'/g, "''")}', row = 2, col = 12, width = 8, height = 4 });`,
+          `img.place({ id = 'webp1', path = '${assets.webp.replace(/'/g, "''")}', row = 2, col = 24, width = 8, height = 4 });`,
+          `img.place({ id = 'jpeg1', path = '${assets.jpeg.replace(/'/g, "''")}', row = 8, col = 12, width = 8, height = 4 });`,
+          `img.adapters.snacks_image.place({ id = 'svg1', file = '${tempSvg.replace(/'/g, "''")}', pos = { 9, 24 }, width = 8, height = 4 });`,
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        return (
+          imgs.length === 4 && imgs.every((i) => i.status === 'ready' && i.visible === true)
+        );
+      });
+
+      const initialImages = await page.evaluate(() => ({
+        images: window.__webnvim!.getImages(),
+        cellHeight: window.__webnvim!.cellHeight(),
+        cellWidth: window.__webnvim!.cellWidth(),
+      }));
+
+      const byId = new Map(initialImages.images.map((i) => [i.imageId, i]));
+      expect(byId.get('png1')!.naturalWidth).toBeGreaterThanOrEqual(128);
+      expect(byId.get('webp1')!.naturalWidth).toBeGreaterThanOrEqual(128);
+      expect(byId.get('jpeg1')!.naturalWidth).toBeGreaterThanOrEqual(128);
+      expect(byId.get('svg1')!.naturalWidth).toBeGreaterThanOrEqual(256);
+
+      // Verify PNG (green), WebP (amber), JPEG (magenta), SVG (cyan) pixels on WebGL2 canvas
+      const pngInfo = byId.get('png1')!;
+      const pngPx = await readCanvasPixel(
+        page,
+        pngInfo.screenX + pngInfo.screenW * 0.5,
+        pngInfo.screenY + pngInfo.screenH * 0.5,
+      );
+      expect(pngPx[1]).toBeGreaterThan(190);
+      expect(pngPx[0]).toBeLessThan(40);
+
+      const webpInfo = byId.get('webp1')!;
+      const webpPx = await readCanvasPixel(
+        page,
+        webpInfo.screenX + webpInfo.screenW * 0.5,
+        webpInfo.screenY + webpInfo.screenH * 0.5,
+      );
+      expect(webpPx[0]).toBeGreaterThan(200);
+      expect(webpPx[1]).toBeGreaterThan(140);
+      expect(webpPx[2]).toBeLessThan(50);
+
+      const jpegInfo = byId.get('jpeg1')!;
+      const jpegPx = await readCanvasPixel(
+        page,
+        jpegInfo.screenX + jpegInfo.screenW * 0.5,
+        jpegInfo.screenY + jpegInfo.screenH * 0.5,
+      );
+      expect(jpegPx[0]).toBeGreaterThan(180);
+      expect(jpegPx[1]).toBeLessThan(80);
+      expect(jpegPx[2]).toBeGreaterThan(140);
+
+      const svgInfo = byId.get('svg1')!;
+      const svgPx = await readCanvasPixel(
+        page,
+        svgInfo.screenX + svgInfo.screenW * 0.5,
+        svgInfo.screenY + svgInfo.screenH * 0.5,
+      );
+      expect(svgPx[0]).toBeLessThan(80);
+      expect(svgPx[1]).toBeGreaterThan(130);
+      expect(svgPx[2]).toBeGreaterThan(210);
+
+      // Scroll down 4 lines and verify images track viewport topline smoothly
+      const prevPngY = pngInfo.screenY;
+      const prevJpegY = jpegInfo.screenY;
+      await page.keyboard.press('4');
+      await page.keyboard.press('Control+e');
+      await page.waitForFunction(() => {
+        const layers = window.__webnvim?.getLayers() ?? [];
+        const splitOrRoot = layers.find((l) => l.gridId === 2) ?? layers[0];
+        return splitOrRoot !== undefined && splitOrRoot.viewportTopline >= 4;
+      });
+
+      // Wait for animation frame render at new scroll offset
+      await page.waitForFunction(
+        ({ id, oldY }) => {
+          const img = window.__webnvim?.getImages().find((i) => i.imageId === id);
+          return img !== undefined && img.screenY < oldY - 10;
+        },
+        { id: 'jpeg1', oldY: prevJpegY },
+      );
+
+      const scrolledImages = await page.evaluate(() => window.__webnvim!.getImages());
+      const scrolledJpeg = scrolledImages.find((i) => i.imageId === 'jpeg1')!;
+      const scrolledPng = scrolledImages.find((i) => i.imageId === 'png1')!;
+      expect(scrolledPng.screenY).toBeLessThan(prevPngY);
+      expect(scrolledJpeg.screenY).toBeLessThan(prevJpegY);
+
+      // Verify JPEG pixel moved to the new screenY and old bottom region no longer has magenta
+      const movedJpegPx = await readCanvasPixel(
+        page,
+        scrolledJpeg.screenX + scrolledJpeg.screenW * 0.5,
+        scrolledJpeg.screenY + scrolledJpeg.screenH * 0.5,
+      );
+      expect(movedJpegPx[0]).toBeGreaterThan(180);
+      expect(movedJpegPx[2]).toBeGreaterThan(140);
+
+      // Scroll further so png1 (row 2) scrolls completely off the top of the viewport
+      await page.keyboard.press('6');
+      await page.keyboard.press('Control+e');
+      await page.waitForFunction(() => {
+        const png = window.__webnvim?.getImages().find((i) => i.imageId === 'png1');
+        return png !== undefined && png.visible === false;
+      });
+
+      // Update placement position and confirm pixel rendering moves accordingly
+      await runNvimLua(page, `require('webnvim.image').update('jpeg1', { row = 14, col = 16 })`);
+      await page.waitForFunction(() => {
+        const j = window.__webnvim?.getImages().find((i) => i.imageId === 'jpeg1');
+        return j !== undefined && j.row === 14 && j.col === 16 && j.visible === true;
+      });
+      const updatedJpeg = await page.evaluate(
+        () => window.__webnvim!.getImages().find((i) => i.imageId === 'jpeg1')!,
+      );
+      const updatedJpegPx = await readCanvasPixel(
+        page,
+        updatedJpeg.screenX + updatedJpeg.screenW * 0.5,
+        updatedJpeg.screenY + updatedJpeg.screenH * 0.5,
+      );
+      expect(updatedJpegPx[0]).toBeGreaterThan(180);
+      expect(updatedJpegPx[2]).toBeGreaterThan(140);
+
+      // Clear individual image and confirm removal from canvas
+      await runNvimLua(page, `require('webnvim.image').clear('jpeg1')`);
+      await page.waitForFunction(
+        () => !window.__webnvim?.getImages().some((i) => i.imageId === 'jpeg1'),
+      );
+      const clearedSpot = await readCanvasPixel(
+        page,
+        updatedJpeg.screenX + updatedJpeg.screenW * 0.5,
+        updatedJpeg.screenY + updatedJpeg.screenH * 0.5,
+      );
+      expect(clearedSpot[2]).toBeLessThan(100);
+
+      // Buffer teardown (:enew + :bdelete!) automatically clears remaining images in that buffer
+      await page.keyboard.type(':bdelete!', { delay: 5 });
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => window.__webnvim?.imageCount() === 0);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      await daemon.stop();
+    }
+  });
+
+  test('clips images cleanly inside split boundaries and composites floating windows in z-order', async ({
+    page,
+  }) => {
+    const lines = Array.from({ length: 30 }, (_, i) => `split_line_${i}`).join('\n');
+    const daemon = await startDaemon({ initialContent: `${lines}\n` });
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const assets = await createColorImageFiles(page, daemon.workdir);
+      await openEditor(page, daemon.url, {
+        width: 1024,
+        height: 700,
+        expectedText: 'split_line_0',
+      });
+
+      // Disable backdrop blur for deterministic opaque float pixel check, and create a vertical split
+      await page.evaluate(() => window.__webnvim?.setBackdropBlur(false));
+      await runNvimLua(
+        page,
+        [
+          'vim.opt.ruler = false; vim.opt.showcmd = false; vim.opt.laststatus = 0;',
+          'vim.cmd("vsplit");',
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const layers = window.__webnvim?.getLayers() ?? [];
+        return layers.filter((l) => l.kind === 1).length >= 2;
+      });
+
+      // Focus left split (`wincmd h`) and place a wide green PNG that intentionally exceeds left split width
+      await runNvimLua(
+        page,
+        [
+          'vim.cmd("wincmd h");',
+          'local left_win = vim.api.nvim_get_current_win();',
+          'vim.g.test_left_win = left_win;',
+          'local left_w = vim.api.nvim_win_get_width(left_win);',
+          `require('webnvim.image').place({ id = 'wide_split', path = '${assets.png.replace(/'/g, "''")}', win = left_win, row = 2, col = math.max(0, left_w - 8), width = 20, height = 8, fit = 'fill' });`,
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        return imgs.length === 1 && imgs[0].status === 'ready' && imgs[0].visible === true;
+      });
+
+      const splitInfo = await page.evaluate(() => {
+        const layers = window.__webnvim!.getLayers().filter((l) => l.kind === 1);
+        layers.sort((a, b) => a.col - b.col);
+        const left = layers[0];
+        const right = layers[1];
+        const img = window.__webnvim!.getImages()[0];
+        return { left, right, img };
+      });
+
+      // Image extends past left split's clipX + clipW into right split
+      expect(splitInfo.img.screenX + splitInfo.img.screenW).toBeGreaterThan(
+        splitInfo.right.clipX + 20,
+      );
+
+      // Inside left split: green PNG pixel is rendered
+      const insideLeft = await readCanvasPixel(
+        page,
+        splitInfo.left.clipX + splitInfo.left.clipW - 10,
+        splitInfo.img.screenY + splitInfo.img.screenH * 0.5,
+      );
+      expect(insideLeft[1]).toBeGreaterThan(190);
+      expect(insideLeft[0]).toBeLessThan(40);
+
+      // Inside right split (over the clipped overflow region): MUST NOT bleed green PNG!
+      const insideRight = await readCanvasPixel(
+        page,
+        splitInfo.right.clipX + 12,
+        splitInfo.img.screenY + splitInfo.img.screenH * 0.5,
+      );
+      expect(insideRight[1]).toBeLessThan(120);
+
+      // Open a floating window overlapping the left half of `wide_split` and place an SVG inside the float
+      await runNvimLua(
+        page,
+        [
+          'local fbuf = vim.api.nvim_create_buf(false, true);',
+          'vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, {"FLOAT_TOP", "", "", "", "", ""});',
+          'local left_win = vim.g.test_left_win;',
+          'local left_w = vim.api.nvim_win_get_width(left_win);',
+          'local fwin = vim.api.nvim_open_win(fbuf, false, { relative = "win", win = left_win, row = 1, col = math.max(0, left_w - 10), width = 12, height = 6, zindex = 50 });',
+          'vim.g.test_float_win = fwin;',
+          `require('webnvim.image').place({ id = 'float_svg', path = '${assets.svg.replace(/'/g, "''")}', win = fwin, row = 2, col = 2, width = 8, height = 3, fit = 'fill' });`,
+        ].join(' '),
+      );
+
+      await page.waitForFunction(() => {
+        const imgs = window.__webnvim?.getImages() ?? [];
+        const floatLayer = window.__webnvim?.getLayers().find((l) => l.isFloating);
+        return (
+          floatLayer !== undefined &&
+          imgs.length === 2 &&
+          imgs.every((i) => i.status === 'ready' && i.visible === true)
+        );
+      });
+
+      const floatInfo = await page.evaluate(() => {
+        const imgs = window.__webnvim!.getImages();
+        const floatImg = imgs.find((i) => i.imageId === 'float_svg')!;
+        const splitImg = imgs.find((i) => i.imageId === 'wide_split')!;
+        return { floatImg, splitImg };
+      });
+
+      // Where float SVG overlaps the split PNG, blue/cyan SVG must win in z-order
+      const overFloat = await readCanvasPixel(
+        page,
+        floatInfo.floatImg.screenX + floatInfo.floatImg.screenW * 0.5,
+        floatInfo.floatImg.screenY + floatInfo.floatImg.screenH * 0.5,
+      );
+      expect(overFloat[2]).toBeGreaterThan(200);
+      expect(overFloat[0]).toBeLessThan(80);
+
+      // Below the floating window, the unoccluded part of the split's green PNG remains visible
+      const belowFloat = await readCanvasPixel(
+        page,
+        floatInfo.splitImg.clipX + floatInfo.splitImg.clipW - 10,
+        floatInfo.splitImg.screenY + floatInfo.splitImg.screenH - 6,
+      );
+      expect(belowFloat[1]).toBeGreaterThan(190);
+      expect(belowFloat[0]).toBeLessThan(40);
+
+      // Close floating window -> float image clears automatically and covered split region shows green PNG again
+      await runNvimLua(page, 'vim.api.nvim_win_close(vim.g.test_float_win, true)');
+      await page.waitForFunction(
+        () => !window.__webnvim?.getImages().some((i) => i.imageId === 'float_svg'),
+      );
+
+      const uncovered = await readCanvasPixel(
+        page,
+        floatInfo.floatImg.screenX + floatInfo.floatImg.screenW * 0.5,
+        floatInfo.floatImg.screenY + floatInfo.floatImg.screenH * 0.5,
+      );
+      expect(uncovered[1]).toBeGreaterThan(190);
+      expect(uncovered[0]).toBeLessThan(40);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});

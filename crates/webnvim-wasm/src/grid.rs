@@ -331,6 +331,7 @@ pub struct WinViewportMargins {
 #[derive(Debug, Clone)]
 pub struct ResolvedLayer {
     pub grid_id: u64,
+    pub win_id: u64,
     pub kind: LayerKind,
     pub row: f32,
     pub col: f32,
@@ -649,8 +650,10 @@ impl EditorState {
                     if grid.cols == 0 || grid.rows == 0 {
                         continue;
                     }
+                    let win_id = self.viewports.get(&grid_id).map_or(0, |v| v.win);
                     layers.push(ResolvedLayer {
                         grid_id,
+                        win_id,
                         kind: LayerKind::Root,
                         row: 0.0,
                         col: 0.0,
@@ -664,11 +667,11 @@ impl EditorState {
                     });
                 }
                 PlacementKind::Split {
+                    win,
                     start_row,
                     start_col,
                     width,
                     height,
-                    ..
                 } => {
                     let w = (*width)
                         .min(grid.cols)
@@ -679,8 +682,14 @@ impl EditorState {
                     if w == 0 || h == 0 {
                         continue;
                     }
+                    let win_id = if *win != 0 {
+                        *win
+                    } else {
+                        self.viewports.get(&grid_id).map_or(0, |v| v.win)
+                    };
                     layers.push(ResolvedLayer {
                         grid_id,
+                        win_id,
                         kind: LayerKind::Split,
                         row: *start_row as f32,
                         col: *start_col as f32,
@@ -707,6 +716,7 @@ impl EditorState {
                     }
                     layers.push(ResolvedLayer {
                         grid_id,
+                        win_id: 0,
                         kind: LayerKind::Message,
                         row: r as f32,
                         col: 0.0,
@@ -720,6 +730,7 @@ impl EditorState {
                     });
                 }
                 PlacementKind::Float {
+                    win,
                     focusable,
                     zindex,
                     compindex,
@@ -734,8 +745,14 @@ impl EditorState {
                     let (row_f, col_f) = self.resolve_origin(grid_id, 0);
                     let max_row = root_rows.saturating_sub(h) as f64;
                     let max_col = root_cols.saturating_sub(w) as f64;
+                    let win_id = if *win != 0 {
+                        *win
+                    } else {
+                        self.viewports.get(&grid_id).map_or(0, |v| v.win)
+                    };
                     layers.push(ResolvedLayer {
                         grid_id,
+                        win_id,
                         kind: LayerKind::Float,
                         row: row_f.clamp(0.0, max_row) as f32,
                         col: col_f.clamp(0.0, max_col) as f32,
@@ -771,6 +788,28 @@ impl EditorState {
         });
 
         layers
+    }
+
+    /// Resolves the `ext_multigrid` `grid_id` currently hosting `win_id`.
+    pub fn grid_for_win(&self, win_id: u64) -> Option<u64> {
+        if win_id == 0 {
+            return None;
+        }
+        for (&gid, placement) in &self.placements {
+            match placement.kind {
+                PlacementKind::Split { win, .. }
+                | PlacementKind::Float { win, .. }
+                | PlacementKind::External { win }
+                    if win == win_id =>
+                {
+                    return Some(gid);
+                }
+                _ => {}
+            }
+        }
+        self.viewports
+            .iter()
+            .find_map(|(&gid, vp)| (vp.win == win_id).then_some(gid))
     }
 
     /// Returns the composited visible text across all layers at root `row`.

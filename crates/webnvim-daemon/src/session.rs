@@ -20,6 +20,7 @@ use webnvim_protocol::{
     SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
 };
 
+use crate::image_service::SessionImageRegistry;
 use crate::lua_runtime::LuaRuntime;
 use crate::rpc_bridge::next_msgpack_frame_len;
 use crate::settings::SettingsStore;
@@ -123,6 +124,7 @@ pub struct NvimSession {
     pub workdir: PathBuf,
     canonical_initial_workdir: Option<PathBuf>,
     created_seq: u64,
+    pub image_registry: Arc<SessionImageRegistry>,
     _socket_dir: TempDir,
     _isolated_state_dir: Option<TempDir>,
     _lua_runtime: Arc<LuaRuntime>,
@@ -230,6 +232,7 @@ impl NvimSession {
             workdir,
             canonical_initial_workdir,
             created_seq,
+            image_registry: Arc::new(SessionImageRegistry::default()),
             _socket_dir: socket_dir,
             _isolated_state_dir: isolated_state_dir,
             _lua_runtime: lua_runtime,

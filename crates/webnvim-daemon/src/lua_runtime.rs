@@ -20,6 +20,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         "lua/webnvim/clipboard.lua",
         include_str!("../../../lua/webnvim/lua/webnvim/clipboard.lua"),
     ),
+    (
+        "lua/webnvim/image.lua",
+        include_str!("../../../lua/webnvim/lua/webnvim/image.lua"),
+    ),
 ];
 
 /// Managed runtime directory holding the extracted `lua/webnvim/` companion plugin.

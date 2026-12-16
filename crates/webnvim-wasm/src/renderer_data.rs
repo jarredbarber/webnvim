@@ -25,6 +25,7 @@ pub fn rgb_to_rgba_f32(rgb: u32) -> [f32; 4] {
 #[derive(Debug, Clone)]
 pub struct RenderLayer {
     pub grid_id: u64,
+    pub win_id: u64,
     pub kind: LayerKind,
     pub is_floating: bool,
     pub focusable: bool,
@@ -40,6 +41,16 @@ pub struct RenderLayer {
     pub clip_y: f32,
     pub clip_w: f32,
     pub clip_h: f32,
+    pub has_viewport: bool,
+    pub viewport_topline: u64,
+    pub viewport_botline: u64,
+    pub viewport_line_count: u64,
+    pub viewport_scroll_delta: i64,
+    pub margin_top: u16,
+    pub margin_bottom: u16,
+    pub margin_left: u16,
+    pub margin_right: u16,
+    pub scroll_offset_y: f32,
     pub bg_start: u32,
     pub bg_count: u32,
     pub primitive_start: u32,
@@ -368,8 +379,12 @@ impl InstanceBuffers {
             let glyph_end = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
             let overlay_end = (self.overlay_instances.len() / QUAD_STRIDE_FLOATS) as u32;
 
+            let vp = state.viewports.get(&layer.grid_id);
+            let margins = state.viewport_margins.get(&layer.grid_id);
+
             self.layers.push(RenderLayer {
                 grid_id: layer.grid_id,
+                win_id: layer.win_id,
                 kind: layer.kind,
                 is_floating: layer.kind == LayerKind::Float,
                 focusable: layer.focusable,
@@ -385,6 +400,16 @@ impl InstanceBuffers {
                 clip_y: origin_y,
                 clip_w,
                 clip_h,
+                has_viewport: vp.is_some(),
+                viewport_topline: vp.map_or(0, |v| v.topline),
+                viewport_botline: vp.map_or(0, |v| v.botline),
+                viewport_line_count: vp.map_or(0, |v| v.line_count),
+                viewport_scroll_delta: vp.map_or(0, |v| v.scroll_delta),
+                margin_top: margins.map_or(0, |m| m.top),
+                margin_bottom: margins.map_or(0, |m| m.bottom),
+                margin_left: margins.map_or(0, |m| m.left),
+                margin_right: margins.map_or(0, |m| m.right),
+                scroll_offset_y: 0.0,
                 bg_start,
                 bg_count: bg_end - bg_start,
                 primitive_start,

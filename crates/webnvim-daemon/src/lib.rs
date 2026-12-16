@@ -1,4 +1,6 @@
+pub mod image_service;
 pub mod lua_runtime;
+pub mod path_guard;
 pub mod rpc_bridge;
 pub mod session;
 pub mod settings;
@@ -15,10 +17,11 @@ use axum::{Json, Router};
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 use webnvim_protocol::{
-    CreateSessionRequest, HEALTH_ROUTE, SESSION_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE,
-    ServerSettings, UpdateSessionRequest, WS_ROUTE, WS_SESSION_ROUTE,
+    CreateSessionRequest, HEALTH_ROUTE, IMAGES_ROUTE, SESSION_ROUTE, SESSIONS_ROUTE,
+    SETTINGS_ROUTE, ServerSettings, UpdateSessionRequest, WS_ROUTE, WS_SESSION_ROUTE,
 };
 
+use crate::image_service::{ImageCache, get_image_handler};
 use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_heartbeat};
 use crate::session::{NvimSessionConfig, ReaperConfig, SessionError, SessionManager};
 use crate::settings::{SettingsError, SettingsStore};
@@ -27,6 +30,7 @@ use crate::settings::{SettingsError, SettingsStore};
 pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub settings: Arc<SettingsStore>,
+    pub image_cache: Arc<ImageCache>,
     pub static_dir: Option<PathBuf>,
     pub heartbeat: HeartbeatConfig,
 }
@@ -51,6 +55,7 @@ impl AppState {
         Ok(Self {
             sessions,
             settings,
+            image_cache: Arc::new(ImageCache::default()),
             static_dir,
             heartbeat: HeartbeatConfig::default(),
         })
@@ -67,6 +72,7 @@ pub fn build_router(state: AppState) -> Router {
         .route(WS_ROUTE, get(ws_default_handler))
         .route(WS_SESSION_ROUTE, get(ws_session_handler))
         .route(HEALTH_ROUTE, get(health_handler))
+        .route(IMAGES_ROUTE, get(get_image_handler))
         .route(
             SESSIONS_ROUTE,
             get(list_sessions_handler).post(create_session_handler),
