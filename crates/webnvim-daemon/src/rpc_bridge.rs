@@ -104,10 +104,36 @@ pub(crate) async fn bridge_streams(ws: WebSocket, unix: UnixStream, heartbeat: H
     let (mut unix_read, mut unix_write) = unix.into_split();
 
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<Message>(WS_OUTBOUND_QUEUE_CAP);
+    // Dedicated 1-slot control channel for heartbeat pings so Ping frames are never dropped
+    // or starved behind a saturated outbound data queue, while coalescing repeated ticks.
+    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
     let mut ws_writer = tokio::spawn(async move {
-        while let Some(msg) = ws_out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                return;
+        let mut ping_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                ping = ping_rx.recv(), if ping_open => {
+                    match ping {
+                        Some(()) => {
+                            if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => {
+                            ping_open = false;
+                        }
+                    }
+                }
+                msg = ws_out_rx.recv() => {
+                    match msg {
+                        Some(msg) => {
+                            if ws_tx.send(msg).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => return,
+                    }
+                }
             }
         }
     });
@@ -158,11 +184,15 @@ pub(crate) async fn bridge_streams(ws: WebSocket, unix: UnixStream, heartbeat: H
                 break;
             }
             _ = ping_ticker.tick() => {
-                if ws_out_tx.try_send(Message::Ping(Bytes::new())).is_err() && ws_out_tx.is_closed() {
-                    break;
-                }
-                if pong_deadline.is_none() {
-                    pong_deadline = Some(Instant::now() + timeout_dur);
+                match ping_tx.try_send(()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {
+                        if pong_deadline.is_none() {
+                            pong_deadline = Some(Instant::now() + timeout_dur);
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(())) => {
+                        break;
+                    }
                 }
             }
             Ok(permit) = ws_out_tx.reserve(), if has_queued => {
@@ -233,6 +263,7 @@ pub(crate) async fn bridge_streams(ws: WebSocket, unix: UnixStream, heartbeat: H
         }
     }
 
+    drop(ping_tx);
     drop(ws_out_tx);
     let _ = tokio::time::timeout(Duration::from_millis(50), &mut ws_writer).await;
     ws_writer.abort();
@@ -313,6 +344,56 @@ mod tests {
         );
     }
 
+    async fn spawn_ws_bridge_server(
+        sock_path: std::path::PathBuf,
+        heartbeat: HeartbeatConfig,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let path = sock_path.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let unix = UnixStream::connect(&path).await.unwrap();
+                        bridge_streams(socket, unix, heartbeat).await;
+                    })
+                }
+            }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(tcp, app).await;
+        });
+        (addr, http_task)
+    }
+
+    fn encode_redraw_frame(payload_len: usize) -> Vec<u8> {
+        let frame = Value::Array(vec![
+            Value::from(2_u64),
+            Value::from("redraw"),
+            Value::Array(vec![Value::from("x".repeat(payload_len))]),
+        ]);
+        let mut encoded = Vec::new();
+        rmpv::encode::write_value(&mut encoded, &frame).unwrap();
+        encoded
+    }
+
+    fn try_take_rpc_request(buf: &mut BytesMut) -> Option<(u64, String)> {
+        while let Ok(Some(len)) = next_msgpack_frame_len(buf) {
+            let frame = buf.split_to(len);
+            let mut cursor = Cursor::new(&frame[..]);
+            let val = rmpv::decode::read_value(&mut cursor).unwrap();
+            let arr = val.as_array().unwrap();
+            if arr[0].as_u64() == Some(RPC_REQUEST) {
+                let msgid = arr[1].as_u64().unwrap();
+                let method = arr[2].as_str().unwrap().to_string();
+                return Some((msgid, method));
+            }
+        }
+        None
+    }
+
     #[tokio::test]
     async fn bridge_sends_nvim_ui_detach_on_websocket_close() {
         let dir = TempDir::new().unwrap();
@@ -330,49 +411,24 @@ mod tests {
                     break;
                 }
                 buf.put_slice(&tmp[..n]);
-                if let Ok(Some(len)) = next_msgpack_frame_len(&buf) {
-                    let frame = buf.split_to(len);
-                    let mut cursor = Cursor::new(&frame[..]);
-                    let val = rmpv::decode::read_value(&mut cursor).unwrap();
-                    let arr = val.as_array().unwrap();
-                    if arr[0].as_u64() == Some(RPC_REQUEST) {
-                        let msgid = arr[1].as_u64().unwrap();
-                        let method = arr[2].as_str().unwrap().to_string();
-                        let resp = Value::Array(vec![
-                            Value::from(RPC_RESPONSE),
-                            Value::from(msgid),
-                            Value::Nil,
-                            Value::Nil,
-                        ]);
-                        let mut out = Vec::new();
-                        rmpv::encode::write_value(&mut out, &resp).unwrap();
-                        let _ = stream.write_all(&out).await;
-                        let _ = detach_tx.send(method);
-                        break;
-                    }
+                if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                    let resp = Value::Array(vec![
+                        Value::from(RPC_RESPONSE),
+                        Value::from(msgid),
+                        Value::Nil,
+                        Value::Nil,
+                    ]);
+                    let mut out = Vec::new();
+                    rmpv::encode::write_value(&mut out, &resp).unwrap();
+                    let _ = stream.write_all(&out).await;
+                    let _ = detach_tx.send(method);
+                    break;
                 }
             }
         });
 
-        let sock_for_ws = sock_path.clone();
-        let app = Router::new().route(
-            "/ws",
-            get(move |ws: WebSocketUpgrade| {
-                let path = sock_for_ws.clone();
-                async move {
-                    ws.on_upgrade(move |socket| async move {
-                        let unix = UnixStream::connect(&path).await.unwrap();
-                        bridge_streams(socket, unix, HeartbeatConfig::default()).await;
-                    })
-                }
-            }),
-        );
-
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = tcp.local_addr().unwrap();
-        let http_task = tokio::spawn(async move {
-            let _ = axum::serve(tcp, app).await;
-        });
+        let (addr, http_task) =
+            spawn_ws_bridge_server(sock_path, HeartbeatConfig::default()).await;
 
         let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
         let _ = ws.close(None).await;
@@ -380,6 +436,161 @@ mod tests {
         let method = tokio::time::timeout(Duration::from_secs(2), detach_rx)
             .await
             .expect("timeout waiting for detach frame")
+            .expect("detach channel closed");
+        assert_eq!(method, NVIM_UI_DETACH);
+
+        let _ = server_sock_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_delivers_ping_and_keeps_connection_alive_under_outbound_backpressure() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-backpressure.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_sock_task = tokio::spawn(async move {
+            let (stream, _) = unix_listener.accept().await.unwrap();
+            let (mut unix_r, mut unix_w) = stream.into_split();
+            let encoded = encode_redraw_frame(2000);
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = unix_w.write_all(&encoded) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    read_res = unix_r.read(&mut tmp) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.put_slice(&tmp[..n]);
+                                let _ = try_take_rpc_request(&mut buf);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (addr, http_task) = spawn_ws_bridge_server(
+            sock_path,
+            HeartbeatConfig {
+                interval: Duration::from_millis(80),
+                timeout: Duration::from_millis(60),
+            },
+        )
+        .await;
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+
+        let mut ping_count = 0_usize;
+        let mut binary_count = 0_usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(320);
+
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), ws.next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_)))) => {
+                    ping_count += 1;
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))) => {
+                    binary_count += 1;
+                    if binary_count.is_multiple_of(64) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
+                | Ok(None)
+                | Ok(Some(Err(_))) => {
+                    panic!(
+                        "healthy websocket closed under outbound backpressure (pings={ping_count}, binaries={binary_count})"
+                    );
+                }
+                Ok(Some(Ok(_))) | Err(_) => {}
+            }
+        }
+
+        assert!(
+            binary_count > WS_OUTBOUND_QUEUE_CAP,
+            "expected outbound queue saturation (> {WS_OUTBOUND_QUEUE_CAP} frames), got {binary_count}"
+        );
+        assert!(
+            ping_count >= 2,
+            "expected >= 2 Ping frames despite outbound backpressure, got {ping_count}"
+        );
+
+        let _ = stop_tx.send(());
+        let _ = ws.close(None).await;
+        let _ = server_sock_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_closes_dead_peer_even_under_outbound_backpressure() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-dead-backpressure.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (detach_tx, detach_rx) = tokio::sync::oneshot::channel::<String>();
+        let server_sock_task = tokio::spawn(async move {
+            let (stream, _) = unix_listener.accept().await.unwrap();
+            let (mut unix_r, mut unix_w) = stream.into_split();
+            let encoded = encode_redraw_frame(2000);
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+
+            loop {
+                tokio::select! {
+                    res = unix_w.write_all(&encoded) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    read_res = unix_r.read(&mut tmp) => {
+                        match read_res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.put_slice(&tmp[..n]);
+                                if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                                    let resp = Value::Array(vec![
+                                        Value::from(RPC_RESPONSE),
+                                        Value::from(msgid),
+                                        Value::Nil,
+                                        Value::Nil,
+                                    ]);
+                                    let mut out = Vec::new();
+                                    rmpv::encode::write_value(&mut out, &resp).unwrap();
+                                    let _ = unix_w.write_all(&out).await;
+                                    let _ = detach_tx.send(method);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (addr, http_task) = spawn_ws_bridge_server(
+            sock_path,
+            HeartbeatConfig {
+                interval: Duration::from_millis(40),
+                timeout: Duration::from_millis(80),
+            },
+        )
+        .await;
+
+        // Connect and intentionally stop polling `ws` to simulate a dead peer under heavy outbound traffic.
+        let (_dead_ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+
+        let method = tokio::time::timeout(Duration::from_secs(2), detach_rx)
+            .await
+            .expect("dead peer under outbound backpressure was not closed/detached")
             .expect("detach channel closed");
         assert_eq!(method, NVIM_UI_DETACH);
 
