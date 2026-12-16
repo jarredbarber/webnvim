@@ -2050,7 +2050,7 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
         },
         ReaperConfig {
             poll_interval: Duration::from_millis(25),
-            ttl_override: Some(Duration::from_millis(120)),
+            ttl_override: Some(Duration::from_millis(250)),
         },
     )
     .await;
@@ -2058,19 +2058,7 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
     let client = reqwest::Client::new();
     let sessions_url = format!("{base_url}{SESSIONS_ROUTE}");
 
-    let clean_s: SessionInfo = client
-        .post(&sessions_url)
-        .json(&CreateSessionRequest {
-            title: Some("Clean Ephemeral".to_string()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
+    // 1. Create dirty_s and immediately mark it modified before spawning subsequent sessions
     let dirty_s: SessionInfo = client
         .post(&sessions_url)
         .json(&CreateSessionRequest {
@@ -2085,34 +2073,6 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
         .await
         .unwrap();
 
-    let pinned_s: SessionInfo = client
-        .post(&sessions_url)
-        .json(&CreateSessionRequest {
-            title: Some("Pinned Keep".to_string()),
-            pinned: Some(true),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    let attached_s: SessionInfo = client
-        .post(&sessions_url)
-        .json(&CreateSessionRequest {
-            title: Some("Attached Ephemeral".to_string()),
-            ..Default::default()
-        })
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    // Make dirty_s modified without saving, then detach
     let dirty_ws_url = format!(
         "{}{}/{}",
         base_url.replace("http://", "ws://"),
@@ -2130,7 +2090,20 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
     assert_eq!(eval_nvim(&mut dirty_ws, 3, "&modified").await.as_u64(), Some(1));
     let _ = dirty_ws.close(None).await;
 
-    // Keep attached_s connected across TTL window
+    // 2. Create attached_s and immediately attach WS across TTL window
+    let attached_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Attached Ephemeral".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
     let attached_ws_url = format!(
         "{}{}/{}",
         base_url.replace("http://", "ws://"),
@@ -2140,8 +2113,36 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
     let (mut attached_ws, _) = connect_async(&attached_ws_url).await.unwrap();
     let _ = attach_ui(&mut attached_ws, 1, 80, 24).await;
 
+    // 3. Create pinned_s and clean_s
+    let pinned_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Pinned Keep".to_string()),
+            pinned: Some(true),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let clean_s: SessionInfo = client
+        .post(&sessions_url)
+        .json(&CreateSessionRequest {
+            title: Some("Clean Ephemeral".to_string()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
     // Wait past TTL + reaper ticks
-    tokio::time::sleep(Duration::from_millis(320)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
 
     let after_ttl: Vec<SessionInfo> = client
         .get(&sessions_url)
@@ -2172,7 +2173,7 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
 
     // Detach attached_s and verify it reaps after TTL
     let _ = attached_ws.close(None).await;
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
     let after_detach_ttl: Vec<SessionInfo> = client
         .get(&sessions_url)
         .send()
@@ -2197,7 +2198,7 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
     assert_eq!(eval_nvim(&mut dirty_ws2, 11, "&modified").await.as_u64(), Some(0));
     let _ = dirty_ws2.close(None).await;
 
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
     let after_save: Vec<SessionInfo> = client
         .get(&sessions_url)
         .send()
@@ -2222,7 +2223,7 @@ async fn ephemeral_ttl_reaps_clean_sessions_but_protects_dirty_and_pinned() {
         .await
         .unwrap();
     assert_eq!(unpin_resp.status(), 200);
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
     let after_unpin: Vec<SessionInfo> = client
         .get(&sessions_url)
         .send()

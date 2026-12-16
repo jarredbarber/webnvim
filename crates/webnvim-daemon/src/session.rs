@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -417,34 +417,6 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    pub async fn new_single(config: &NvimSessionConfig) -> Result<Self> {
-        let lua_runtime = Arc::new(LuaRuntime::extract()?);
-        let temp_settings_dir = TempDir::new()?;
-        let settings = Arc::new(SettingsStore::load_or_default(
-            temp_settings_dir.path().join("settings.json"),
-        )?);
-        let (shutdown_tx, _) = watch::channel(false);
-        let session = NvimSession::spawn_with_metadata(
-            DEFAULT_SESSION_ID,
-            "Neovim".to_string(),
-            false,
-            0,
-            config,
-            Arc::clone(&lua_runtime),
-        )
-        .await?;
-        let mut map = HashMap::new();
-        map.insert(DEFAULT_SESSION_ID.to_string(), Arc::new(session));
-        Ok(Self {
-            _lua_runtime: lua_runtime,
-            base_config: config.clone(),
-            settings,
-            sessions: RwLock::new(map),
-            next_seq: AtomicU64::new(1),
-            shutdown_tx,
-        })
-    }
-
     /// Initializes the multi-session manager with a `"default"` session and starts the TTL reaper.
     pub async fn new_with_default(
         config: &NvimSessionConfig,
@@ -486,7 +458,7 @@ impl SessionManager {
             shutdown_tx,
         });
 
-        spawn_reaper_task(Arc::clone(&manager), reaper, shutdown_rx);
+        spawn_reaper_task(Arc::downgrade(&manager), reaper, shutdown_rx);
         Ok(manager)
     }
 
@@ -697,7 +669,7 @@ impl SessionManager {
 }
 
 fn spawn_reaper_task(
-    manager: Arc<SessionManager>,
+    weak_manager: Weak<SessionManager>,
     reaper: ReaperConfig,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -713,6 +685,9 @@ fn spawn_reaper_task(
                     }
                 }
                 _ = ticker.tick() => {
+                    let Some(manager) = weak_manager.upgrade() else {
+                        break;
+                    };
                     let ttl = match reaper.ttl_override {
                         Some(d) => d,
                         None => Duration::from_secs(manager.settings.get().await.ephemeral_ttl_secs),

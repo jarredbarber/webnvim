@@ -30,7 +30,6 @@ export {
   SESSIONS_ROUTE,
   SETTINGS_ROUTE,
   createSession,
-  defaultWsUrl,
   deleteSession,
   fetchServerSettings,
   listSessions,

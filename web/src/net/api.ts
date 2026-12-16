@@ -51,11 +51,6 @@ export class ApiError extends Error {
   }
 }
 
-export function defaultWsUrl(): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
-}
-
 export function sessionRoute(id: string): string {
   return `${SESSIONS_ROUTE}/${encodeURIComponent(id)}`;
 }

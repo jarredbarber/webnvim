@@ -6,6 +6,7 @@ import {
   updateSession,
   type SessionInfo,
 } from '../net';
+import { createLabeledInputRow, createToggleRow } from './formControls';
 import { type ViewHandle } from './router';
 import { refreshServerSettings } from './settingsStore';
 
@@ -23,28 +24,6 @@ function formatLastActive(epochMs: number): string {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   return new Date(epochMs).toLocaleDateString();
-}
-
-function createField(
-  id: string,
-  labelText: string,
-  placeholder: string,
-): { row: HTMLDivElement; input: HTMLInputElement } {
-  const row = document.createElement('div');
-  row.className = 'settings-field';
-
-  const label = document.createElement('label');
-  label.htmlFor = id;
-  label.textContent = labelText;
-
-  const input = document.createElement('input');
-  input.id = id;
-  input.name = id;
-  input.type = 'text';
-  input.placeholder = placeholder;
-
-  row.append(label, input);
-  return { row, input };
 }
 
 export function mountLandingView(root: HTMLElement): ViewHandle {
@@ -115,38 +94,24 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
   const formGrid = document.createElement('div');
   formGrid.className = 'landing-form-grid';
 
-  const titleField = createField('new-session-title', 'Title', 'Optional session name');
-  const cwdField = createField(
-    'new-session-cwd',
-    'Working Directory',
-    'Defaults to server base directory',
-  );
-  const fileField = createField(
-    'new-session-file',
-    'Initial File',
-    'Optional file path relative to cwd',
-  );
+  const titleField = createLabeledInputRow('new-session-title', 'Title', 'text', {
+    placeholder: 'Optional session name',
+  });
+  const cwdField = createLabeledInputRow('new-session-cwd', 'Working Directory', 'text', {
+    placeholder: 'Defaults to server base directory',
+  });
+  const fileField = createLabeledInputRow('new-session-file', 'Initial File', 'text', {
+    placeholder: 'Optional file path relative to cwd',
+  });
   formGrid.append(titleField.row, cwdField.row, fileField.row);
 
-  const pinRow = document.createElement('label');
-  pinRow.className = 'settings-toggle';
-  pinRow.htmlFor = 'new-session-pinned';
-
-  const pinText = document.createElement('span');
-  pinText.className = 'settings-toggle-text';
-  const pinTitle = document.createElement('span');
-  pinTitle.className = 'settings-toggle-title';
-  pinTitle.textContent = 'Pin session';
-  const pinHint = document.createElement('span');
-  pinHint.className = 'settings-toggle-hint';
-  pinHint.textContent = 'Keep alive indefinitely across disconnects.';
-  pinText.append(pinTitle, pinHint);
-
-  const pinnedCheckbox = document.createElement('input');
-  pinnedCheckbox.id = 'new-session-pinned';
-  pinnedCheckbox.name = 'new-session-pinned';
-  pinnedCheckbox.type = 'checkbox';
-  pinRow.append(pinText, pinnedCheckbox);
+  const pinToggle = createToggleRow(
+    'new-session-pinned',
+    'Pin session',
+    'Keep alive indefinitely across disconnects.',
+  );
+  const pinRow = pinToggle.row;
+  const pinnedCheckbox = pinToggle.input;
 
   const createActions = document.createElement('div');
   createActions.className = 'settings-actions';
