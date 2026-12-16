@@ -499,12 +499,14 @@ end
 --- Adapter shims for `image.nvim` and `snacks.image`.
 M.adapters = {}
 
+local function is_supported()
+  return M.is_enabled() and vim.env.WEBNVIM == "1"
+end
+
 --- Adapter compatible with `3rd/image.nvim` backend interface.
 M.adapters.image_nvim = {
   name = "webnvim",
-  is_supported = function()
-    return M.is_enabled() and vim.env.WEBNVIM == "1"
-  end,
+  is_supported = is_supported,
   setup = function()
     M.setup()
   end,
@@ -540,12 +542,8 @@ M.adapters.image_nvim = {
 --- Adapter compatible with `folke/snacks.nvim` (`snacks.image`) placement API.
 M.adapters.snacks_image = {
   name = "webnvim",
-  is_supported = function()
-    return M.is_enabled() and vim.env.WEBNVIM == "1"
-  end,
-  supported = function()
-    return M.is_enabled() and vim.env.WEBNVIM == "1"
-  end,
+  is_supported = is_supported,
+  supported = is_supported,
   setup = function()
     M.setup()
   end,

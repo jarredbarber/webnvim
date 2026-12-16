@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { openEditor, startDaemon } from './helpers';
+import { openEditor, readCanvasPixel, runNvimLua, startDaemon } from './helpers';
 import { ImageManager } from '../src/renderer/imageManager';
 import type { WebNvimCore } from '../src/wasm-pkg/webnvim_wasm';
 import {
@@ -50,36 +50,6 @@ async function createColorImageFiles(
   );
 
   return { png, webp, jpeg, svg };
-}
-
-async function readCanvasPixel(
-  page: Page,
-  topLeftX: number,
-  topLeftY: number,
-): Promise<[number, number, number, number]> {
-  return page.evaluate(
-    async ({ px, py }) => {
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
-      if (!canvas) throw new Error('missing #editor-canvas');
-      const gl = canvas.getContext('webgl2');
-      if (!gl) throw new Error('missing webgl2 context');
-      const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(px)));
-      const y = Math.max(0, Math.min(canvas.height - 1, canvas.height - 1 - Math.floor(py)));
-      const buf = new Uint8Array(4);
-      gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      return [buf[0], buf[1], buf[2], buf[3]] as [number, number, number, number];
-    },
-    { px: topLeftX, py: topLeftY },
-  );
-}
-
-async function runNvimLua(page: Page, luaCode: string): Promise<void> {
-  const escaped = luaCode.replace(/\n/g, ' ');
-  await page.keyboard.type(`:lua ${escaped}`, { delay: 2 });
-  await page.keyboard.press('Enter');
 }
 
 test('parseImageNotificationPayload validates actions and normalizes fields', () => {
