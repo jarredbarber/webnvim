@@ -317,7 +317,13 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
   const daemon = await startDaemon();
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    const hasTextInGrid = async (needle: string): Promise<boolean> => {
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -719,7 +725,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(proxy.url);
+    await page.goto(`${proxy.url}/s/default`);
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -856,7 +862,7 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await page.setViewportSize({ width: 1024, height: 700 });
 
     // Record baseline grid dimensions at default 14px font size
-    await page.goto(daemon1.url);
+    await page.goto(`${daemon1.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     const baseline = await page.evaluate(() => ({
       cols: window.__webnvim!.cols(),
@@ -965,9 +971,11 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-label-input')).toHaveValue('Quit');
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-keys-input')).toHaveValue(':q<CR>');
 
-    // 4. Navigate back to / and confirm updated font size applies to WebGL2 editor grid
+    // 4. Navigate back to / Landing Page, open default session, and confirm updated font size applies to WebGL2 editor grid
     await page.locator('#nav-editor-link').click();
     await expect(page).toHaveURL(`${daemon1.url}/`);
+    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon1.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -984,10 +992,9 @@ test('/settings validates inputs, persists across reload and daemon restart, and
 
     // Browser history back/forward works cleanly
     await page.goBack();
-    await expect(page).toHaveURL(`${daemon1.url}/settings`);
-    await expect(baseDirInput).toBeEnabled();
-    await page.goForward();
     await expect(page).toHaveURL(`${daemon1.url}/`);
+    await page.goForward();
+    await expect(page).toHaveURL(`${daemon1.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
   } finally {
     await daemon1.stop();
@@ -1021,7 +1028,13 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    const hasTextInGrid = async (needle: string): Promise<boolean> => {
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -1099,8 +1112,7 @@ test('KeyboardController ignores interactive UI controls outside #editor-canvas 
   const daemon = await startDaemon();
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
-
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -1229,7 +1241,7 @@ test('AppRouter same-route navigation skips teardown/remount and preserves WebSo
     });
 
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -1253,7 +1265,7 @@ test('AppRouter same-route navigation skips teardown/remount and preserves WebSo
 
       const link = document.createElement('a');
       link.id = 'test-same-route-link';
-      link.href = '/';
+      link.href = '/s/default';
       link.dataset.link = 'true';
       link.textContent = 'Same Route';
       link.style.cssText = 'position:fixed;top:10px;left:12px;z-index:20;padding:8px;background:#333;color:#fff;';
@@ -1690,7 +1702,7 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -1742,6 +1754,8 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
 
     await page.locator('#nav-editor-link').click();
     await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -1762,6 +1776,170 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
       'PROTECTED_CLIPBOARD_DATA',
     );
     expect(await hasTextInGrid('PROTECTED_CLIPBOARD_DATA')).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('/ landing page manages session CRUD, /s/:id routing, and links to /f/ and /settings', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-proj-e2e-'));
+  const projectFile = path.join(projectDir, 'readme.txt');
+  fs.writeFileSync(projectFile, 'second session content\n', 'utf8');
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    // Landing page displays navigation links to /f/ and /settings and the initial default session
+    const filesLink = page.locator('#nav-files-link');
+    const settingsLink = page.locator('#nav-settings-link');
+    await expect(filesLink).toHaveAttribute('href', '/f/');
+    await expect(settingsLink).toHaveAttribute('href', '/settings');
+
+    const defaultCard = page.locator('[data-session-id="default"]');
+    await expect(defaultCard).toBeVisible();
+    await expect(defaultCard.locator('.session-cwd')).toContainText(daemon.workdir);
+    await expect(defaultCard.locator('.session-last-active')).not.toBeEmpty();
+
+    // Verify touch-friendly >= 44px controls
+    for (const locator of [
+      filesLink,
+      settingsLink,
+      page.locator('#new-session-title'),
+      page.locator('#new-session-cwd'),
+      page.locator('#create-session-btn'),
+      defaultCard.locator('.session-open-btn'),
+      defaultCard.locator('.session-rename-btn'),
+      defaultCard.locator('.session-pin-btn'),
+      defaultCard.locator('.session-kill-btn'),
+    ]) {
+      const box = await locator.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+    }
+
+    // Invalid cwd shows error banner and does not create a session
+    await page.locator('#new-session-title').fill('Broken');
+    await page.locator('#new-session-cwd').fill(path.join(projectDir, 'missing-dir'));
+    await page.locator('#create-session-btn').click();
+    await expect(page.locator('#landing-error')).toBeVisible();
+
+    // Create a valid session in projectDir opening projectFile
+    await page.locator('#new-session-title').fill('Docs Session');
+    await page.locator('#new-session-cwd').fill(projectDir);
+    await page.locator('#new-session-file').fill(projectFile);
+    await page.locator('#create-session-btn').click();
+    await expect(page.locator('#landing-error')).toBeHidden();
+
+    const createdCard = page.locator('.session-card', { hasText: 'Docs Session' });
+    await expect(createdCard).toBeVisible();
+    const createdId = await createdCard.getAttribute('data-session-id');
+    expect(createdId).toBeTruthy();
+    expect(createdId).not.toBe('default');
+
+    // Open created session at /s/:id and confirm it runs an isolated Neovim instance
+    await createdCard.locator('.session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/${createdId}`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('second session content'),
+    );
+
+    // Return to Landing Page via editor Sessions link
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+
+    // Rename and Pin the created session, then reload to verify persistence
+    const cardAfterReturn = page.locator(`[data-session-id="${createdId}"]`);
+    await cardAfterReturn.locator('.session-rename-btn').click();
+    await cardAfterReturn.locator('.session-rename-input').fill('Pinned Docs');
+    await cardAfterReturn.locator('.session-rename-save-btn').click();
+    await expect(cardAfterReturn.locator('.session-title')).toContainText('Pinned Docs');
+
+    await cardAfterReturn.locator('.session-pin-btn').click();
+    await expect(cardAfterReturn.locator('.session-pin-badge')).toContainText(/Pinned/i);
+
+    await page.reload();
+    const cardAfterReload = page.locator(`[data-session-id="${createdId}"]`);
+    await expect(cardAfterReload.locator('.session-title')).toContainText('Pinned Docs');
+    await expect(cardAfterReload.locator('.session-pin-badge')).toContainText(/Pinned/i);
+
+    // Kill the session and confirm /s/:id renders a clear missing-session error with link back to /
+    await cardAfterReload.locator('.session-kill-btn').click();
+    await expect(page.locator(`[data-session-id="${createdId}"]`)).toHaveCount(0);
+
+    await page.goto(`${daemon.url}/s/${createdId}`);
+    await expect(page.locator('#session-error')).toBeVisible();
+    await page.locator('#session-error-home-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+  } finally {
+    await daemon.stop();
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('TTL reaps clean ephemeral sessions while preserving dirty and pinned sessions on /', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    // Create clean ephemeral, dirty ephemeral, and pinned sessions
+    await page.locator('#new-session-title').fill('Ephemeral Clean');
+    await page.locator('#create-session-btn').click();
+    const cleanCard = page.locator('.session-card', { hasText: 'Ephemeral Clean' });
+    await expect(cleanCard).toBeVisible();
+    const cleanId = (await cleanCard.getAttribute('data-session-id'))!;
+
+    await page.locator('#new-session-title').fill('Ephemeral Dirty');
+    await page.locator('#create-session-btn').click();
+    const dirtyCard = page.locator('.session-card', { hasText: 'Ephemeral Dirty' });
+    await expect(dirtyCard).toBeVisible();
+    const dirtyId = (await dirtyCard.getAttribute('data-session-id'))!;
+
+    await page.locator('#new-session-title').fill('Pinned Survivor');
+    await page.locator('#new-session-pinned').check();
+    await page.locator('#create-session-btn').click();
+    const pinnedCard = page.locator('.session-card', { hasText: 'Pinned Survivor' });
+    await expect(pinnedCard).toBeVisible();
+    const pinnedId = (await pinnedCard.getAttribute('data-session-id'))!;
+
+    // Edit dirty session without saving, then navigate back to /
+    await dirtyCard.locator('.session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/${dirtyId}`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('iunsaved_buffer_marker', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+
+    // Configure ephemeral_ttl_secs = 1 via /settings UI
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#setting-ephemeral-ttl')).toBeEnabled();
+    await page.locator('#setting-ephemeral-ttl').fill('1');
+    await page.locator('#save-settings-btn').click();
+    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
+
+    await page.locator('#nav-editor-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+
+    // Wait for TTL reaping cycle to remove clean ephemeral sessions while keeping dirty and pinned
+    await expect(page.locator(`[data-session-id="${cleanId}"]`)).toHaveCount(0, {
+      timeout: 10_000,
+    });
+    const survivingDirty = page.locator(`[data-session-id="${dirtyId}"]`);
+    await expect(survivingDirty).toBeVisible();
+    await expect(survivingDirty.locator('.session-dirty-badge')).toBeVisible();
+    await expect(page.locator(`[data-session-id="${pinnedId}"]`)).toBeVisible();
   } finally {
     await daemon.stop();
   }
@@ -1996,7 +2174,7 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url, { waitUntil: 'commit' });
+    await page.goto(`${daemon.url}/s/default`, { waitUntil: 'commit' });
 
     await page.locator('#nav-settings-link').waitFor({ state: 'visible' });
     await wasmRequested;
@@ -2027,9 +2205,11 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
 
-    // Navigating back to / mounts and connects normally
+    // Navigating back to / -> open default session -> mounts and connects normally
     await page.locator('#nav-editor-link').click();
     await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -2205,7 +2385,7 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -2259,6 +2439,8 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
 
       await page.locator('#nav-editor-link').click();
       await expect(page).toHaveURL(`${daemon.url}/`);
+      await page.locator('[data-session-id="default"] .session-open-btn').click();
+      await expect(page).toHaveURL(`${daemon.url}/s/default`);
       await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
       await page.waitForFunction(() =>
         window.__webnvim?.getRowText(0).includes('hello world'),
@@ -2342,7 +2524,7 @@ test('serves valid PWA manifest, icons, iOS standalone metadata, and safe-area l
     }
 
     // 3. Verify iOS standalone metadata and icon/manifest links in <head>
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
 
     const headMeta = await page.evaluate(() => {
@@ -2482,7 +2664,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
       });
     });
 
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     const tabCalls = await page.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
@@ -2531,7 +2713,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     });
 
     await standalonePage.setViewportSize({ width: 1024, height: 700 });
-    await standalonePage.goto(daemon.url);
+    await standalonePage.goto(`${daemon.url}/s/default`);
     await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await standalonePage.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
@@ -2552,9 +2734,11 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     );
     expect(callsAfterSettings.some((c) => c.type === 'unlock')).toBe(true);
 
-    // Returning to / re-acquires keyboard lock
+    // Returning to / -> open default session -> re-acquires keyboard lock
     await standalonePage.locator('#nav-editor-link').click();
     await expect(standalonePage).toHaveURL(`${daemon.url}/`);
+    await standalonePage.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(standalonePage).toHaveURL(`${daemon.url}/s/default`);
     await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
     const lockCountAfterReturn = await standalonePage.evaluate(
       () =>
@@ -2640,7 +2824,7 @@ test('Keyboard Lock degrades safely when navigator.keyboard is unsupported or lo
       }, mode);
 
       await page.setViewportSize({ width: 800, height: 600 });
-      await page.goto(daemon.url);
+      await page.goto(`${daemon.url}/s/default`);
       await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
       await page.waitForFunction(() =>
         window.__webnvim?.getRowText(0).includes('hello world'),
@@ -2666,7 +2850,7 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
   const daemon = await startDaemon();
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
 
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.waitForFunction(() =>
@@ -2720,7 +2904,7 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
     fs.writeFileSync(daemon.targetFile, `${lines.join('\n')}\n`, 'utf8');
 
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url);
+    await page.goto(`${daemon.url}/s/default`);
     await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
     await page.keyboard.type(':e!', { delay: 10 });
     await page.keyboard.press('Enter');
@@ -3053,5 +3237,62 @@ test('KeyboardLockController unlocks when dispose() or visibilitychange(hidden) 
     } else {
       delete (globalThis as { navigator?: unknown }).navigator;
     }
+  }
+});
+
+test('desktop and mobile sessions maintain independent viewport grid dimensions', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon();
+  const desktopContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const desktopPage = await desktopContext.newPage();
+  const mobilePage = await mobileContext.newPage();
+
+  try {
+    await desktopPage.goto(daemon.url);
+    await desktopPage.locator('#new-session-title').fill('Desktop Session');
+    await desktopPage.locator('#create-session-btn').click();
+    const desktopCard = desktopPage.locator('.session-card', { hasText: 'Desktop Session' });
+    const desktopId = (await desktopCard.getAttribute('data-session-id'))!;
+
+    await desktopPage.locator('#new-session-title').fill('Mobile Session');
+    await desktopPage.locator('#create-session-btn').click();
+    const mobileCard = desktopPage.locator('.session-card', { hasText: 'Mobile Session' });
+    const mobileId = (await mobileCard.getAttribute('data-session-id'))!;
+
+    await desktopPage.goto(`${daemon.url}/s/${desktopId}`);
+    await mobilePage.goto(`${daemon.url}/s/${mobileId}`);
+
+    await desktopPage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await mobilePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+
+    const desktopDims = await desktopPage.evaluate(() => ({
+      cols: window.__webnvim!.cols(),
+      rows: window.__webnvim!.rows(),
+    }));
+    const mobileDims = await mobilePage.evaluate(() => ({
+      cols: window.__webnvim!.cols(),
+      rows: window.__webnvim!.rows(),
+    }));
+
+    expect(desktopDims.cols).toBeGreaterThan(mobileDims.cols * 2);
+    expect(desktopDims.rows).toBeGreaterThanOrEqual(mobileDims.rows - 2);
+
+    // Verify daemon REST state reflects independent dimensions with no clamping
+    const sessions = await desktopPage.evaluate(async () => {
+      const res = await fetch('/api/sessions');
+      return (await res.json()) as Array<{ id: string; cols: number; rows: number }>;
+    });
+    const dEntry = sessions.find((s) => s.id === desktopId)!;
+    const mEntry = sessions.find((s) => s.id === mobileId)!;
+    expect(dEntry.cols).toBe(desktopDims.cols);
+    expect(dEntry.rows).toBe(desktopDims.rows);
+    expect(mEntry.cols).toBe(mobileDims.cols);
+    expect(mEntry.rows).toBe(mobileDims.rows);
+  } finally {
+    await desktopContext.close();
+    await mobileContext.close();
+    await daemon.stop();
   }
 });

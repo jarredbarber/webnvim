@@ -12,7 +12,10 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, warn};
-use webnvim_protocol::{DEFAULT_WS_HEARTBEAT_SECS, NVIM_UI_DETACH, RPC_REQUEST, RPC_RESPONSE};
+use webnvim_protocol::{
+    DEFAULT_WS_HEARTBEAT_SECS, NVIM_UI_ATTACH, NVIM_UI_DETACH, NVIM_UI_TRY_RESIZE, RPC_REQUEST,
+    RPC_RESPONSE,
+};
 
 use crate::session::NvimSession;
 
@@ -127,6 +130,54 @@ pub fn next_msgpack_frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
     }
 }
 
+/// Extracts `(cols, rows)` from outbound `nvim_ui_attach` or `nvim_ui_try_resize` RPC frames.
+pub fn extract_viewport_from_rpc(buf: &[u8]) -> Option<(u16, u16)> {
+    let mut offset = 0;
+    let mut latest = None;
+    while offset < buf.len() {
+        let Ok(Some(frame_len)) = next_msgpack_frame_len(&buf[offset..]) else {
+            break;
+        };
+        let frame = &buf[offset..offset + frame_len];
+        offset += frame_len;
+
+        let mut cursor = Cursor::new(frame);
+        let Ok(Value::Array(arr)) = rmpv::decode::read_value(&mut cursor) else {
+            continue;
+        };
+        if arr.len() < 4 || arr[0].as_u64() != Some(RPC_REQUEST) {
+            continue;
+        }
+        let Some(method) = arr[2].as_str() else {
+            continue;
+        };
+        if method != NVIM_UI_ATTACH && method != NVIM_UI_TRY_RESIZE {
+            continue;
+        }
+        let Some(params) = arr[3].as_array() else {
+            continue;
+        };
+        if params.len() >= 2 {
+            if let (Some(cols), Some(rows)) = (params[0].as_u64(), params[1].as_u64()) {
+                let cols_u16 = cols.clamp(1, u16::MAX as u64) as u16;
+                let rows_u16 = rows.clamp(1, u16::MAX as u64) as u16;
+                latest = Some((cols_u16, rows_u16));
+            }
+        }
+    }
+    latest
+}
+
+struct AttachGuard {
+    session: Arc<NvimSession>,
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        self.session.on_client_detach();
+    }
+}
+
 /// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
 /// using the default 25-second heartbeat configuration.
 pub async fn bridge_websocket(ws: WebSocket, session: Arc<NvimSession>) {
@@ -148,6 +199,11 @@ pub async fn bridge_websocket_with_heartbeat(
         }
     };
 
+    session.on_client_attach();
+    let _guard = AttachGuard {
+        session: Arc::clone(&session),
+    };
+
     bridge_streams_with_config(
         ws,
         unix,
@@ -155,6 +211,7 @@ pub async fn bridge_websocket_with_heartbeat(
             heartbeat,
             ..Default::default()
         },
+        Some(&session),
     )
     .await;
 }
@@ -163,6 +220,7 @@ pub(crate) async fn bridge_streams_with_config(
     ws: WebSocket,
     unix: UnixStream,
     config: BridgeConfig,
+    session: Option<&NvimSession>,
 ) {
     let interval_dur = config.heartbeat.interval.max(Duration::from_millis(1));
     let timeout_dur = config.heartbeat.timeout.max(Duration::from_millis(1));
@@ -349,11 +407,19 @@ pub(crate) async fn bridge_streams_with_config(
                 match ws_msg {
                     Some(Ok(Message::Binary(data))) => {
                         pong_deadline = None;
+                        if let Some(sess) = session {
+                            sess.on_client_activity();
+                        }
                         ws_read_buf.put_slice(&data);
                         loop {
                             match next_msgpack_frame_len(&ws_read_buf) {
                                 Ok(Some(frame_len)) => {
                                     let frame = ws_read_buf.split_to(frame_len);
+                                    if let Some(sess) = session {
+                                        if let Some((cols, rows)) = extract_viewport_from_rpc(&frame) {
+                                            sess.set_viewport(cols, rows);
+                                        }
+                                    }
                                     if let Some(RpcFrameHeader::Response { msgid }) = inspect_rpc_frame(&frame) {
                                         if pending_nvim_requests.remove(&msgid).is_none()
                                             && timed_out_msgids.contains(&msgid)
@@ -507,6 +573,7 @@ mod tests {
                                 heartbeat,
                                 ..Default::default()
                             },
+                            None,
                         )
                         .await;
                     })
@@ -806,6 +873,7 @@ mod tests {
                                 heartbeat: HeartbeatConfig::default(),
                                 client_request_timeout: Duration::from_millis(80),
                             },
+                            None,
                         )
                         .await;
                     })
@@ -932,6 +1000,7 @@ mod tests {
                                 heartbeat: HeartbeatConfig::default(),
                                 client_request_timeout: Duration::from_secs(10),
                             },
+                            None,
                         )
                         .await;
                     })

@@ -93,7 +93,7 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
   backLink.dataset.link = 'true';
   backLink.id = 'nav-editor-link';
   backLink.className = 'btn-secondary nav-btn';
-  backLink.textContent = 'Back to Editor';
+  backLink.textContent = 'Back to Sessions';
 
   header.append(heading, backLink);
 

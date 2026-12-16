@@ -1,18 +1,41 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use bytes::{BufMut, BytesMut};
+use rmpv::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
-use tracing::debug;
-use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS, SessionInfo, SessionMode, WEBNVIM_ENV_VAR};
+use tokio::sync::{Mutex, RwLock, watch};
+use tracing::{debug, warn};
+use webnvim_protocol::{
+    CreateSessionRequest, DEFAULT_COLS, DEFAULT_ROWS, NVIM_EXEC_LUA, RPC_REQUEST, RPC_RESPONSE,
+    SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
+};
 
 use crate::lua_runtime::LuaRuntime;
+use crate::rpc_bridge::next_msgpack_frame_len;
+use crate::settings::SettingsStore;
+
+const DEFAULT_SESSION_ID: &str = "default";
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const LUA_STATE_PROBE: &str = r#"
+local dirty = false
+for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+  if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].modified then
+    dirty = true
+    break
+  end
+end
+return { dirty, vim.api.nvim_get_mode().mode, vim.fn.getcwd() }
+"#;
 
 #[derive(Debug, Clone)]
 pub struct NvimSessionConfig {
@@ -35,15 +58,76 @@ impl Default for NvimSessionConfig {
     }
 }
 
+/// Configuration for the background ephemeral session TTL reaper.
+#[derive(Debug, Clone, Copy)]
+pub struct ReaperConfig {
+    /// How frequently the reaper scans detached ephemeral sessions.
+    pub poll_interval: Duration,
+    /// Optional TTL override used by tests; when `None`, reads `ServerSettings.ephemeral_ttl_secs`.
+    pub ttl_override: Option<Duration>,
+}
+
+impl Default for ReaperConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: Duration::from_secs(1),
+            ttl_override: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    NotFound(String),
+    Validation(String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SessionError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Internal(err)
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+struct SessionRuntime {
+    title: String,
+    cwd: String,
+    mode: SessionMode,
+    cols: u16,
+    rows: u16,
+    pinned: bool,
+    active_clients: usize,
+    dirty: bool,
+    last_active_at: u64,
+    last_active_monotonic: Instant,
+}
+
+impl SessionRuntime {
+    fn touch(&mut self) {
+        self.last_active_at = now_epoch_ms();
+        self.last_active_monotonic = Instant::now();
+    }
+}
+
 pub struct NvimSession {
     pub id: String,
     pub socket_path: PathBuf,
     pub pid: u32,
     pub workdir: PathBuf,
+    canonical_initial_workdir: Option<PathBuf>,
+    created_seq: u64,
     _socket_dir: TempDir,
     _isolated_state_dir: Option<TempDir>,
     _lua_runtime: Arc<LuaRuntime>,
     child: Mutex<Child>,
+    runtime: StdMutex<SessionRuntime>,
 }
 
 impl NvimSession {
@@ -51,12 +135,14 @@ impl NvimSession {
     /// and waits until its RPC socket accepts connections.
     pub async fn spawn(id: impl Into<String>, config: &NvimSessionConfig) -> Result<Self> {
         let lua_runtime = Arc::new(LuaRuntime::extract()?);
-        Self::spawn_with_runtime(id, config, lua_runtime).await
+        Self::spawn_with_metadata(id, "Neovim".to_string(), false, 0, config, lua_runtime).await
     }
 
-    /// Spawns `nvim --headless --listen <unix_socket>` sharing a daemon-managed Lua runtime.
-    pub async fn spawn_with_runtime(
+    async fn spawn_with_metadata(
         id: impl Into<String>,
+        title: String,
+        pinned: bool,
+        created_seq: u64,
         config: &NvimSessionConfig,
         lua_runtime: Arc<LuaRuntime>,
     ) -> Result<Self> {
@@ -134,15 +220,32 @@ impl NvimSession {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        let canonical_initial_workdir = std::fs::canonicalize(&workdir).ok();
+        let cwd_display = workdir.display().to_string();
+
         Ok(Self {
             id,
             socket_path,
             pid,
             workdir,
+            canonical_initial_workdir,
+            created_seq,
             _socket_dir: socket_dir,
             _isolated_state_dir: isolated_state_dir,
             _lua_runtime: lua_runtime,
             child: Mutex::new(child),
+            runtime: StdMutex::new(SessionRuntime {
+                title,
+                cwd: cwd_display,
+                mode: SessionMode::Normal,
+                cols: DEFAULT_COLS,
+                rows: DEFAULT_ROWS,
+                pinned,
+                active_clients: 0,
+                dirty: false,
+                last_active_at: now_epoch_ms(),
+                last_active_monotonic: Instant::now(),
+            }),
         })
     }
 
@@ -152,17 +255,148 @@ impl NvimSession {
             .with_context(|| format!("connect to nvim socket {:?}", self.socket_path))
     }
 
+    pub fn on_client_attach(&self) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.active_clients += 1;
+        rt.touch();
+    }
+
+    pub fn on_client_activity(&self) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.touch();
+    }
+
+    pub fn on_client_detach(&self) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.active_clients = rt.active_clients.saturating_sub(1);
+        rt.touch();
+    }
+
+    pub fn set_viewport(&self, cols: u16, rows: u16) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.cols = cols;
+        rt.rows = rows;
+        rt.touch();
+    }
+
+    pub fn set_title(&self, title: String) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.title = title;
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        let mut rt = self.runtime.lock().unwrap();
+        rt.pinned = pinned;
+        if !pinned {
+            rt.touch();
+        }
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.runtime.lock().unwrap().pinned
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.runtime.lock().unwrap().active_clients > 0
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        self.runtime.lock().unwrap().last_active_monotonic.elapsed()
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Queries Neovim via its Unix RPC socket for unsaved modified buffers, active mode, and cwd.
+    pub async fn refresh_nvim_state(&self) -> Result<bool> {
+        let mut stream = self.connect().await?;
+        let req = Value::Array(vec![
+            Value::from(RPC_REQUEST),
+            Value::from(1_u64),
+            Value::from(NVIM_EXEC_LUA),
+            Value::Array(vec![Value::from(LUA_STATE_PROBE), Value::Array(vec![])]),
+        ]);
+        let mut encoded = Vec::new();
+        rmpv::encode::write_value(&mut encoded, &req).context("encode lua probe request")?;
+        stream.write_all(&encoded).await.context("write lua probe")?;
+        stream.flush().await.context("flush lua probe")?;
+
+        let result = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let mut buf = BytesMut::with_capacity(1024);
+            let mut tmp = [0_u8; 1024];
+            loop {
+                while let Some(frame_len) =
+                    next_msgpack_frame_len(&buf).map_err(|e| anyhow::anyhow!(e))?
+                {
+                    let frame = buf.split_to(frame_len);
+                    let mut cursor = Cursor::new(&frame[..]);
+                    let val = rmpv::decode::read_value(&mut cursor)
+                        .context("decode nvim probe msgpack")?;
+                    if let Some(arr) = val.as_array() {
+                        if arr.len() >= 4
+                            && arr[0].as_u64() == Some(RPC_RESPONSE)
+                            && arr[1].as_u64() == Some(1)
+                        {
+                            if !arr[2].is_nil() {
+                                bail!("nvim probe error: {:?}", arr[2]);
+                            }
+                            return Ok(arr[3].clone());
+                        }
+                    }
+                }
+                let n = stream.read(&mut tmp).await.context("read nvim probe")?;
+                if n == 0 {
+                    bail!("nvim socket closed during probe");
+                }
+                buf.put_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .context("timed out probing nvim session state")??;
+
+        let tuple = result
+            .as_array()
+            .context("expected array from nvim state probe")?;
+        if tuple.len() < 3 {
+            bail!("unexpected probe tuple length: {}", tuple.len());
+        }
+
+        let dirty = tuple[0].as_bool().unwrap_or(false);
+        let mode_str = tuple[1].as_str().unwrap_or("n");
+        let nvim_cwd = tuple[2].as_str().unwrap_or("");
+
+        let mut rt = self.runtime.lock().unwrap();
+        rt.dirty = dirty;
+        rt.mode = SessionMode::from_nvim_mode(mode_str);
+        if !nvim_cwd.is_empty() {
+            let same_initial = self.canonical_initial_workdir.as_ref().is_some_and(|init| {
+                std::fs::canonicalize(nvim_cwd)
+                    .ok()
+                    .is_some_and(|cur| &cur == init)
+            });
+            if !same_initial {
+                rt.cwd = nvim_cwd.to_string();
+            }
+        }
+        Ok(dirty)
+    }
+
     pub fn info(&self) -> SessionInfo {
+        let rt = self.runtime.lock().unwrap();
         SessionInfo {
             id: self.id.clone(),
-            title: "Neovim".to_string(),
-            cwd: self.workdir.display().to_string(),
-            mode: SessionMode::Normal,
+            title: rt.title.clone(),
+            cwd: rt.cwd.clone(),
+            mode: rt.mode.clone(),
             pid: Some(self.pid),
-            cols: DEFAULT_COLS,
-            rows: DEFAULT_ROWS,
-            pinned: false,
-            active: true,
+            cols: rt.cols,
+            rows: rt.rows,
+            pinned: rt.pinned,
+            active: rt.active_clients > 0,
+            dirty: rt.dirty,
+            last_active_at: rt.last_active_at,
         }
     }
 
@@ -175,37 +409,350 @@ impl NvimSession {
 
 pub struct SessionManager {
     _lua_runtime: Arc<LuaRuntime>,
-    default_session: Arc<NvimSession>,
+    base_config: NvimSessionConfig,
+    settings: Arc<SettingsStore>,
+    sessions: RwLock<HashMap<String, Arc<NvimSession>>>,
+    next_seq: AtomicU64,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl SessionManager {
     pub async fn new_single(config: &NvimSessionConfig) -> Result<Self> {
         let lua_runtime = Arc::new(LuaRuntime::extract()?);
-        let session =
-            NvimSession::spawn_with_runtime("default", config, Arc::clone(&lua_runtime)).await?;
+        let temp_settings_dir = TempDir::new()?;
+        let settings = Arc::new(SettingsStore::load_or_default(
+            temp_settings_dir.path().join("settings.json"),
+        )?);
+        let (shutdown_tx, _) = watch::channel(false);
+        let session = NvimSession::spawn_with_metadata(
+            DEFAULT_SESSION_ID,
+            "Neovim".to_string(),
+            false,
+            0,
+            config,
+            Arc::clone(&lua_runtime),
+        )
+        .await?;
+        let mut map = HashMap::new();
+        map.insert(DEFAULT_SESSION_ID.to_string(), Arc::new(session));
         Ok(Self {
             _lua_runtime: lua_runtime,
-            default_session: Arc::new(session),
+            base_config: config.clone(),
+            settings,
+            sessions: RwLock::new(map),
+            next_seq: AtomicU64::new(1),
+            shutdown_tx,
         })
     }
 
-    pub fn default_session(&self) -> Arc<NvimSession> {
-        Arc::clone(&self.default_session)
+    /// Initializes the multi-session manager with a `"default"` session and starts the TTL reaper.
+    pub async fn new_with_default(
+        config: &NvimSessionConfig,
+        settings: Arc<SettingsStore>,
+        reaper: ReaperConfig,
+    ) -> Result<Arc<Self>> {
+        let lua_runtime = Arc::new(LuaRuntime::extract()?);
+        let mut default_cfg = config.clone();
+        if default_cfg.workdir.is_none() {
+            let current_settings = settings.get().await;
+            default_cfg.workdir = Some(PathBuf::from(&current_settings.default_base_dir));
+        }
+
+        let default_title = derive_title(
+            None,
+            default_cfg.initial_file.as_deref(),
+            default_cfg.workdir.as_deref(),
+        );
+        let default_session = NvimSession::spawn_with_metadata(
+            DEFAULT_SESSION_ID,
+            default_title,
+            false,
+            0,
+            &default_cfg,
+            Arc::clone(&lua_runtime),
+        )
+        .await?;
+
+        let mut map = HashMap::new();
+        map.insert(DEFAULT_SESSION_ID.to_string(), Arc::new(default_session));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let manager = Arc::new(Self {
+            _lua_runtime: lua_runtime,
+            base_config: config.clone(),
+            settings,
+            sessions: RwLock::new(map),
+            next_seq: AtomicU64::new(1),
+            shutdown_tx,
+        });
+
+        spawn_reaper_task(Arc::clone(&manager), reaper, shutdown_rx);
+        Ok(manager)
     }
 
-    pub fn get_session(&self, id: &str) -> Option<Arc<NvimSession>> {
-        if id == self.default_session.id || id == "default" {
-            Some(Arc::clone(&self.default_session))
+    pub async fn default_session(&self) -> Option<Arc<NvimSession>> {
+        self.get_session(DEFAULT_SESSION_ID).await
+    }
+
+    pub async fn get_session(&self, id: &str) -> Option<Arc<NvimSession>> {
+        let candidate = {
+            let guard = self.sessions.read().await;
+            guard.get(id).cloned()
+        }?;
+
+        if candidate.is_alive().await {
+            Some(candidate)
         } else {
+            self.remove_if_same(id, &candidate).await;
             None
         }
     }
 
-    pub fn list_sessions(&self) -> Vec<SessionInfo> {
-        vec![self.default_session.info()]
+    pub async fn list_sessions(&self) -> Vec<SessionInfo> {
+        let mut snapshot: Vec<Arc<NvimSession>> = {
+            let guard = self.sessions.read().await;
+            guard.values().cloned().collect()
+        };
+        snapshot.sort_by_key(|s| s.created_seq);
+
+        let mut live = Vec::with_capacity(snapshot.len());
+        for session in snapshot {
+            if !session.is_alive().await {
+                self.remove_if_same(&session.id, &session).await;
+                continue;
+            }
+            if let Err(err) = session.refresh_nvim_state().await {
+                if !session.is_alive().await {
+                    self.remove_if_same(&session.id, &session).await;
+                    continue;
+                }
+                debug!(session_id = %session.id, error = %err, "failed to refresh nvim state");
+            }
+            live.push(session.info());
+        }
+        live
+    }
+
+    pub async fn create_session(
+        &self,
+        req: CreateSessionRequest,
+    ) -> Result<SessionInfo, SessionError> {
+        let current_settings = self.settings.get().await;
+        let cwd_str = match req.cwd.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => current_settings.default_base_dir,
+        };
+
+        let cwd_path = PathBuf::from(&cwd_str);
+        if !cwd_path.exists() {
+            return Err(SessionError::Validation(format!(
+                "cwd does not exist: {cwd_str}"
+            )));
+        }
+        if !cwd_path.is_dir() {
+            return Err(SessionError::Validation(format!(
+                "cwd is not a directory: {cwd_str}"
+            )));
+        }
+
+        let initial_file = req
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        let title = derive_title(
+            req.title.as_deref(),
+            initial_file.as_deref(),
+            Some(&cwd_path),
+        );
+        let pinned = req.pinned.unwrap_or(false);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let id = generate_session_id(seq);
+
+        let spawn_cfg = NvimSessionConfig {
+            nvim_bin: self.base_config.nvim_bin.clone(),
+            clean_nvim: self.base_config.clean_nvim,
+            xdg_config_home: self.base_config.xdg_config_home.clone(),
+            workdir: Some(cwd_path),
+            initial_file,
+        };
+
+        let session = Arc::new(
+            NvimSession::spawn_with_metadata(
+                &id,
+                title,
+                pinned,
+                seq,
+                &spawn_cfg,
+                Arc::clone(&self._lua_runtime),
+            )
+            .await?,
+        );
+        let info = session.info();
+        self.sessions.write().await.insert(id, session);
+        Ok(info)
+    }
+
+    pub async fn update_session(
+        &self,
+        id: &str,
+        req: UpdateSessionRequest,
+    ) -> Result<SessionInfo, SessionError> {
+        let session = self
+            .get_session(id)
+            .await
+            .ok_or_else(|| SessionError::NotFound(format!("unknown session: {id}")))?;
+
+        if let Some(ref raw_title) = req.title {
+            let trimmed = raw_title.trim();
+            if trimmed.is_empty() {
+                return Err(SessionError::Validation(
+                    "title must not be empty".to_string(),
+                ));
+            }
+            session.set_title(trimmed.to_string());
+        }
+
+        if let Some(pinned) = req.pinned {
+            session.set_pinned(pinned);
+        }
+
+        let _ = session.refresh_nvim_state().await;
+        Ok(session.info())
+    }
+
+    pub async fn delete_session(&self, id: &str) -> Result<(), SessionError> {
+        let removed = self.sessions.write().await.remove(id);
+        let Some(session) = removed else {
+            return Err(SessionError::NotFound(format!("unknown session: {id}")));
+        };
+        session.shutdown().await;
+        Ok(())
+    }
+
+    pub async fn reap_expired_once(&self, ttl: Duration) {
+        let snapshot: Vec<Arc<NvimSession>> = {
+            let guard = self.sessions.read().await;
+            guard.values().cloned().collect()
+        };
+
+        for session in snapshot {
+            if !session.is_alive().await {
+                self.remove_if_same(&session.id, &session).await;
+                continue;
+            }
+            if session.is_pinned() || session.is_active() || session.idle_duration() < ttl {
+                continue;
+            }
+
+            match session.refresh_nvim_state().await {
+                Ok(false) => {
+                    // Re-check after await so an attach/pin racing with the probe is never reaped.
+                    if !session.is_pinned()
+                        && !session.is_active()
+                        && session.idle_duration() >= ttl
+                        && self.remove_if_same(&session.id, &session).await
+                    {
+                        debug!(session_id = %session.id, "reaping clean expired ephemeral session");
+                        session.shutdown().await;
+                    }
+                }
+                Ok(true) => {
+                    debug!(session_id = %session.id, "preserving expired session with modified buffers");
+                }
+                Err(err) => {
+                    if !session.is_alive().await {
+                        self.remove_if_same(&session.id, &session).await;
+                    } else {
+                        warn!(session_id = %session.id, error = %err, "skipping reap due to state probe error");
+                    }
+                }
+            }
+        }
     }
 
     pub async fn shutdown_all(&self) {
-        self.default_session.shutdown().await;
+        let _ = self.shutdown_tx.send(true);
+        let drained: Vec<Arc<NvimSession>> = {
+            let mut guard = self.sessions.write().await;
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for session in drained {
+            session.shutdown().await;
+        }
     }
+
+    async fn remove_if_same(&self, id: &str, target: &Arc<NvimSession>) -> bool {
+        let mut guard = self.sessions.write().await;
+        if let Some(existing) = guard.get(id) {
+            if Arc::ptr_eq(existing, target) {
+                guard.remove(id);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn spawn_reaper_task(
+    manager: Arc<SessionManager>,
+    reaper: ReaperConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let interval_dur = reaper.poll_interval.max(Duration::from_millis(10));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval_dur);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let ttl = match reaper.ttl_override {
+                        Some(d) => d,
+                        None => Duration::from_secs(manager.settings.get().await.ephemeral_ttl_secs),
+                    };
+                    manager.reap_expired_once(ttl).await;
+                }
+            }
+        }
+    });
+}
+
+fn derive_title(
+    requested: Option<&str>,
+    file: Option<&Path>,
+    workdir: Option<&Path>,
+) -> String {
+    if let Some(raw) = requested {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(file_name) = file.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        if !file_name.is_empty() {
+            return file_name.to_string();
+        }
+    }
+    if let Some(dir_name) = workdir.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        if !dir_name.is_empty() {
+            return dir_name.to_string();
+        }
+    }
+    "Neovim".to_string()
+}
+
+fn generate_session_id(seq: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mixed = nanos ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    format!("s-{seq}-{:06x}", (mixed ^ (mixed >> 24)) & 0xFF_FFFF)
 }

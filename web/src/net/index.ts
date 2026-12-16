@@ -27,9 +27,20 @@ export {
 } from './protocol';
 export {
   ApiError,
+  SESSIONS_ROUTE,
   SETTINGS_ROUTE,
+  createSession,
   defaultWsUrl,
+  deleteSession,
   fetchServerSettings,
+  listSessions,
   saveServerSettings,
+  sessionRoute,
+  sessionWsUrl,
+  updateSession,
+  type CreateSessionRequest,
   type ServerSettings,
+  type SessionInfo,
+  type SessionMode,
+  type UpdateSessionRequest,
 } from './api';
