@@ -8,6 +8,7 @@ import {
   encodeKeyboardEvent,
   encodeTextForNvim,
 } from '../src/input';
+import { installMockVisualViewport } from './helpers';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
@@ -95,104 +96,6 @@ async function startDaemon(initialContent = 'hello world\nsecond line\n'): Promi
       fs.rmSync(workdir, { recursive: true, force: true });
     },
   };
-}
-
-/**
- * Installs a controllable `window.visualViewport` mock before page scripts run so tests
- * can simulate mobile soft keyboards opening/closing and `offsetTop` shifts cleanly.
- */
-async function installMockVisualViewport(
-  page: Page,
-  initial: { width: number; height: number; offsetTop?: number; offsetLeft?: number },
-): Promise<void> {
-  await page.addInitScript((init) => {
-    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
-    const state = {
-      width: init.width,
-      height: init.height,
-      offsetTop: init.offsetTop ?? 0,
-      offsetLeft: init.offsetLeft ?? 0,
-      pageTop: init.offsetTop ?? 0,
-      pageLeft: init.offsetLeft ?? 0,
-      scale: 1,
-    };
-
-    const mockVv = {
-      get width() {
-        return state.width;
-      },
-      get height() {
-        return state.height;
-      },
-      get offsetTop() {
-        return state.offsetTop;
-      },
-      get offsetLeft() {
-        return state.offsetLeft;
-      },
-      get pageTop() {
-        return state.pageTop;
-      },
-      get pageLeft() {
-        return state.pageLeft;
-      },
-      get scale() {
-        return state.scale;
-      },
-      addEventListener(type: string, cb: EventListenerOrEventListenerObject) {
-        let set = listeners.get(type);
-        if (!set) {
-          set = new Set();
-          listeners.set(type, set);
-        }
-        set.add(cb);
-      },
-      removeEventListener(type: string, cb: EventListenerOrEventListenerObject) {
-        listeners.get(type)?.delete(cb);
-      },
-      dispatchEvent(ev: Event) {
-        for (const cb of listeners.get(ev.type) ?? []) {
-          if (typeof cb === 'function') {
-            cb.call(mockVv, ev);
-          } else {
-            cb.handleEvent(ev);
-          }
-        }
-        return true;
-      },
-    };
-
-    Object.defineProperty(window, 'visualViewport', {
-      configurable: true,
-      get() {
-        return mockVv;
-      },
-    });
-
-    (
-      window as unknown as {
-        __setMockVisualViewport: (next: {
-          width?: number;
-          height?: number;
-          offsetTop?: number;
-          offsetLeft?: number;
-        }) => void;
-      }
-    ).__setMockVisualViewport = (next) => {
-      if (typeof next.width === 'number') state.width = next.width;
-      if (typeof next.height === 'number') state.height = next.height;
-      if (typeof next.offsetTop === 'number') {
-        state.offsetTop = next.offsetTop;
-        state.pageTop = next.offsetTop;
-      }
-      if (typeof next.offsetLeft === 'number') {
-        state.offsetLeft = next.offsetLeft;
-        state.pageLeft = next.offsetLeft;
-      }
-      mockVv.dispatchEvent(new Event('resize'));
-      mockVv.dispatchEvent(new Event('scroll'));
-    };
-  }, initial);
 }
 
 async function openDefaultSession(

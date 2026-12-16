@@ -215,6 +215,7 @@ export const PREVIEW_EVENTS_ROUTE = '{PREVIEW_EVENTS_ROUTE}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
 export const NOTIFY_PREVIEW = '{NOTIFY_PREVIEW}';\n\
+export const NOTIFY_SPLIT_ZOOM = '{NOTIFY_SPLIT_ZOOM}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
 export const IMAGE_ACTION_PLACE = '{IMAGE_ACTION_PLACE}';\n\
 export const IMAGE_ACTION_UPDATE = '{IMAGE_ACTION_UPDATE}';\n\
@@ -308,6 +309,11 @@ export interface SessionBuffersResponse {{\n  \
 export interface OpenInSessionRequest {{\n  \
   path?: string;\n  \
   bufnr?: number;\n\
+}}\n\n\
+export interface SplitZoomNotificationPayload {{\n  \
+  zoomed: boolean;\n  \
+  tabpage: number;\n  \
+  win_id: number;\n\
 }}\n"
     )
 }
@@ -546,6 +552,14 @@ pub struct SessionBuffersResponse {
 pub struct OpenInSessionRequest {
     pub path: Option<String>,
     pub bufnr: Option<u64>,
+}
+
+/// Structured RPC payload emitted by `lua/webnvim/split_zoom.lua` over `NOTIFY_SPLIT_ZOOM` (`webnvim_split_zoom`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitZoomNotificationPayload {
+    pub zoomed: bool,
+    pub tabpage: u64,
+    pub win_id: u64,
 }
 
 #[cfg(test)]
@@ -863,5 +877,18 @@ mod tests {
             serde_json::from_str::<OpenInSessionRequest>(&open_json).unwrap(),
             open_req
         );
+    }
+
+    #[test]
+    fn split_zoom_notification_payload_roundtrips() {
+        let payload = SplitZoomNotificationPayload {
+            zoomed: true,
+            tabpage: 1,
+            win_id: 1002,
+        };
+        let json = serde_json::to_string(&payload).expect("serialize split zoom payload");
+        let parsed: SplitZoomNotificationPayload =
+            serde_json::from_str(&json).expect("deserialize split zoom payload");
+        assert_eq!(payload, parsed);
     }
 }

@@ -1,6 +1,7 @@
 import type { MouseAction, MouseButton } from '../net';
 import {
   WheelAccumulator,
+  clientCoordsToCanvasPx,
   encodeMouseModifiers,
   mapPointerButton,
 } from './mouseEncode';
@@ -25,6 +26,7 @@ export interface MouseControllerOptions {
   ) => void;
   wheelStepPx?: number;
   onFocusEditor?: () => void;
+  shouldIgnoreClick?: () => boolean;
 }
 
 /**
@@ -37,6 +39,7 @@ export class MouseController {
   private readonly hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   private readonly onMouseInput: MouseControllerOptions['onMouseInput'];
   private readonly onFocusEditor?: () => void;
+  private readonly shouldIgnoreClick?: () => boolean;
   private readonly wheel: WheelAccumulator;
 
   private disposed = false;
@@ -51,6 +54,7 @@ export class MouseController {
     this.hitTestGrid = options.hitTestGrid;
     this.onMouseInput = options.onMouseInput;
     this.onFocusEditor = options.onFocusEditor;
+    this.shouldIgnoreClick = options.shouldIgnoreClick;
     this.wheel = new WheelAccumulator(options.wheelStepPx ?? 48);
 
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
@@ -63,15 +67,7 @@ export class MouseController {
   }
 
   private eventToCanvasPx(e: { clientX: number; clientY: number }): { xPx: number; yPx: number } {
-    const rect = this.canvas.getBoundingClientRect();
-    const scaleX =
-      rect.width > 0 ? this.canvas.width / rect.width : window.devicePixelRatio || 1;
-    const scaleY =
-      rect.height > 0 ? this.canvas.height / rect.height : window.devicePixelRatio || 1;
-    return {
-      xPx: (e.clientX - rect.left) * scaleX,
-      yPx: (e.clientY - rect.top) * scaleY,
-    };
+    return clientCoordsToCanvasPx(this.canvas, e.clientX, e.clientY);
   }
 
   private focusEditor(): void {
@@ -82,13 +78,16 @@ export class MouseController {
     this.canvas.focus();
   }
 
-  private handleClick = (): void => {
+  private handleClick = (e: MouseEvent): void => {
     if (this.disposed) return;
+    if ((e as PointerEvent).pointerType === 'touch' || this.shouldIgnoreClick?.()) {
+      return;
+    }
     this.focusEditor();
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || e.pointerType === 'touch') return;
     this.focusEditor();
     const button = mapPointerButton(e.button);
     if (!button) return;
@@ -118,7 +117,7 @@ export class MouseController {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || e.pointerType === 'touch') return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
@@ -144,7 +143,7 @@ export class MouseController {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || e.pointerType === 'touch') return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }

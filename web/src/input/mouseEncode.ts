@@ -42,6 +42,24 @@ export function mapPointerButton(button: number): MouseButton | null {
 }
 
 /**
+ * Converts browser viewport `clientX`/`clientY` coordinates into physical canvas pixels.
+ */
+export function clientCoordsToCanvasPx(
+  canvas: HTMLCanvasElement,
+  clientX: number,
+  clientY: number,
+): { xPx: number; yPx: number } {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+  const scaleX = rect.width > 0 ? canvas.width / rect.width : dpr;
+  const scaleY = rect.height > 0 ? canvas.height / rect.height : dpr;
+  return {
+    xPx: (clientX - rect.left) * scaleX,
+    yPx: (clientY - rect.top) * scaleY,
+  };
+}
+
+/**
  * Accumulates fractional trackpad/wheel pixel deltas and emits discrete Neovim wheel actions.
  */
 export class WheelAccumulator {

@@ -17,11 +17,11 @@ use webnvim_protocol::{
     FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse, FileSearchResponse, IMAGE_ACTION_CLEAR,
     IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE, NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
     NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
-    NVIM_UI_TRY_RESIZE, OpenInSessionRequest, PREVIEW_ASSET_ROUTE, PREVIEW_CONTENT_ROUTE,
-    PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE, PREVIEW_PAGE_PREFIX,
-    REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE,
-    SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo, SessionMode,
-    UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    NVIM_UI_TRY_RESIZE, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
+    PREVIEW_CONTENT_ROUTE, PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE,
+    PREVIEW_PAGE_PREFIX, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
+    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo,
+    SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -2299,11 +2299,12 @@ async fn reaper_respects_runtime_settings_ephemeral_ttl_secs() {
     handle.abort();
 }
 
-async fn next_image_notification(
+async fn next_custom_notification(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     editor: &mut EditorState,
+    method: &str,
 ) -> Value {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
@@ -2312,17 +2313,26 @@ async fn next_image_notification(
                 if let Some(arr) = decode_rpc_message(&bytes) {
                     if arr.len() >= 3
                         && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
+                        && arr[1].as_str() == Some(method)
                     {
                         return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
                     }
                 }
             }
         }
-        panic!("ws closed before NOTIFY_IMAGE");
+        panic!("ws closed before {method}");
     })
     .await
-    .expect("timeout waiting for NOTIFY_IMAGE")
+    .unwrap_or_else(|_| panic!("timeout waiting for {method}"))
+}
+
+async fn next_image_notification(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    editor: &mut EditorState,
+) -> Value {
+    next_custom_notification(ws, editor, NOTIFY_IMAGE).await
 }
 
 #[tokio::test]
@@ -4426,6 +4436,291 @@ async fn preview_live_reload_streams_nvim_buffer_edits_and_saves_via_sse() {
         "unexpected SSE chunk for out-of-root file"
     );
 
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close() {
+    let workdir = TempDir::new().unwrap();
+    let file_a = workdir.path().join("a.txt");
+    let file_b = workdir.path().join("b.txt");
+    let file_c = workdir.path().join("c.txt");
+    std::fs::write(&file_a, "alpha 1\nalpha 2\nalpha 3\n").unwrap();
+    std::fs::write(&file_b, "beta 1\nbeta 2\nbeta 3\n").unwrap();
+    std::fs::write(&file_c, "gamma 1\ngamma 2\ngamma 3\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_a.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(100), Value::from(40), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial attach flush");
+
+    // Create horizontal and vertical splits with custom non-equal dimensions and cursor positions
+    let setup_lua = format!(
+        "vim.cmd('vsplit ' .. vim.fn.fnameescape({:?})); \
+         local win_b = vim.api.nvim_get_current_win(); \
+         vim.cmd('split ' .. vim.fn.fnameescape({:?})); \
+         local win_c = vim.api.nvim_get_current_win(); \
+         vim.api.nvim_win_set_cursor(win_c, {{2, 1}}); \
+         vim.api.nvim_win_set_width(win_b, 34); \
+         vim.api.nvim_win_set_height(win_c, 12); \
+         local wins = vim.api.nvim_tabpage_list_wins(0); \
+         local dims = {{}}; \
+         for _, w in ipairs(wins) do \
+           dims[tostring(w)] = {{ vim.api.nvim_win_get_width(w), vim.api.nvim_win_get_height(w), vim.api.nvim_win_get_buf(w) }}; \
+         end; \
+         return {{ active = win_c, wins = wins, dims = dims }}",
+        file_b.to_string_lossy(),
+        file_c.to_string_lossy()
+    );
+
+    ws.send(Message::Binary(
+        encode_rpc_request(2, NVIM_EXEC_LUA, vec![Value::from(setup_lua), Value::Array(vec![])])
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let setup_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some((2, _, res)) = decode_response(&bytes) {
+                    return res;
+                }
+            }
+        }
+        panic!("ws closed before setup_res");
+    })
+    .await
+    .expect("setup_res");
+
+    let active_win = map_lookup(&setup_res, "active").and_then(|v| v.as_u64()).unwrap();
+    let initial_wins = map_lookup(&setup_res, "wins").and_then(|v| v.as_array()).unwrap().clone();
+    assert_eq!(initial_wins.len(), 3);
+    let initial_dims = map_lookup(&setup_res, "dims").unwrap().clone();
+
+    // 1. Toggle zoom -> maximizes active split without closing any windows or moving cursor
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("return require('webnvim.split_zoom').toggle()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let zoom_notif = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&zoom_notif, "zoomed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(map_lookup(&zoom_notif, "win_id").and_then(|v| v.as_u64()), Some(active_win));
+
+    let zoomed_state = eval_nvim(
+        &mut ws,
+        4,
+        "[len(nvim_tabpage_list_wins(0)), winwidth(0), winheight(0), line('.'), col('.'), luaeval('require(\"webnvim.split_zoom\").is_zoomed()')]",
+    )
+    .await;
+    let zs = zoomed_state.as_array().unwrap();
+    assert_eq!(zs[0].as_i64(), Some(3), "all 3 split windows remain open");
+    assert!(zs[1].as_i64().unwrap() >= 95, "active split width maximized: {:?}", zs[1]);
+    assert!(zs[2].as_i64().unwrap() >= 34, "active split height maximized: {:?}", zs[2]);
+    assert_eq!(zs[3].as_i64(), Some(2));
+    assert_eq!(zs[4].as_i64(), Some(2));
+    assert_eq!(zs[5].as_bool(), Some(true));
+
+    // 2. Toggle again -> restores exact prior split proportions
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            5,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("return require('webnvim.split_zoom').toggle()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let restore_notif = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&restore_notif, "zoomed").and_then(|v| v.as_bool()), Some(false));
+
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            6,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("local d = {}; for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do d[tostring(w)] = { vim.api.nvim_win_get_width(w), vim.api.nvim_win_get_height(w), vim.api.nvim_win_get_buf(w) } end; return d"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let restored_dims = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some((6, _, res)) = decode_response(&bytes) {
+                    return res;
+                }
+            }
+        }
+        panic!("ws closed before restored_dims");
+    })
+    .await
+    .expect("restored_dims");
+    assert_eq!(restored_dims, initial_dims);
+
+    // 3. Zoom again, close another split manually while zoomed, then restore gracefully
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            7,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("return require('webnvim.split_zoom').zoom()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let zoom2 = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&zoom2, "zoomed").and_then(|v| v.as_bool()), Some(true));
+
+    // Close the first non-active window manually
+    let victim_win = initial_wins
+        .iter()
+        .filter_map(|v| v.as_u64())
+        .find(|&id| id != active_win)
+        .unwrap();
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            8,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from(format!("vim.api.nvim_win_close({victim_win}, true); return require('webnvim.split_zoom').restore()")),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let restore2 = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&restore2, "zoomed").and_then(|v| v.as_bool()), Some(false));
+    let remaining_wins = eval_nvim(&mut ws, 9, "len(nvim_tabpage_list_wins(0))").await;
+    assert_eq!(remaining_wins.as_i64(), Some(2));
+
+    // 4. In a 3-split layout, closing the zoomed window itself clears zoom and equalizes remaining splits
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            10,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.cmd('split'); local z = vim.api.nvim_get_current_win(); vim.g.test_zoomed_win = z; return require('webnvim.split_zoom').zoom()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let zoom3 = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&zoom3, "zoomed").and_then(|v| v.as_bool()), Some(true));
+
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            11,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.api.nvim_win_close(vim.g.test_zoomed_win, true)"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let auto_unzoom = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&auto_unzoom, "zoomed").and_then(|v| v.as_bool()), Some(false));
+
+    let post_close_dims = eval_nvim(
+        &mut ws,
+        12,
+        "[luaeval('require(\"webnvim.split_zoom\").is_zoomed()'), len(nvim_tabpage_list_wins(0)), winwidth(0), winheight(0)]",
+    )
+    .await;
+    let pcd = post_close_dims.as_array().unwrap();
+    assert_eq!(pcd[0].as_bool(), Some(false));
+    assert_eq!(pcd[1].as_i64(), Some(2));
+    assert!(pcd[2].as_i64().unwrap() >= 10, "remaining split should be equalized, width: {:?}", pcd[2]);
+    assert!(pcd[3].as_i64().unwrap() >= 10, "remaining split should be equalized, height: {:?}", pcd[3]);
+
+    // 5. Single-window tabpage refuses to enter zoomed state
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            13,
+            NVIM_EXEC_LUA,
+            vec![
+                Value::from("vim.cmd('only'); return require('webnvim.split_zoom').zoom()"),
+                Value::Array(vec![]),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let single_zoom = next_custom_notification(&mut ws, &mut editor, NOTIFY_SPLIT_ZOOM).await;
+    assert_eq!(map_lookup(&single_zoom, "zoomed").and_then(|v| v.as_bool()), Some(false));
+
+    let _ = ws.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
 }

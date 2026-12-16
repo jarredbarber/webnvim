@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -136,4 +136,111 @@ export async function openEditor(
     }, options.expectedText);
   }
   await page.locator('#editor-canvas').click();
+}
+
+export async function assertMinTouchHeight(locator: Locator, minPx = 44): Promise<void> {
+  await expect(locator.first()).toBeVisible();
+  const count = await locator.count();
+  expect(count).toBeGreaterThan(0);
+  for (let i = 0; i < count; i += 1) {
+    const item = locator.nth(i);
+    await expect(item).toBeVisible();
+    const box = await item.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThanOrEqual(minPx);
+  }
+}
+
+export async function installMockVisualViewport(
+  page: Page,
+  initial: { width: number; height: number; offsetTop?: number; offsetLeft?: number },
+): Promise<void> {
+  await page.addInitScript((init) => {
+    const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+    const state = {
+      width: init.width,
+      height: init.height,
+      offsetTop: init.offsetTop ?? 0,
+      offsetLeft: init.offsetLeft ?? 0,
+      pageTop: init.offsetTop ?? 0,
+      pageLeft: init.offsetLeft ?? 0,
+      scale: 1,
+    };
+
+    const mockVv = {
+      get width() {
+        return state.width;
+      },
+      get height() {
+        return state.height;
+      },
+      get offsetTop() {
+        return state.offsetTop;
+      },
+      get offsetLeft() {
+        return state.offsetLeft;
+      },
+      get pageTop() {
+        return state.pageTop;
+      },
+      get pageLeft() {
+        return state.pageLeft;
+      },
+      get scale() {
+        return state.scale;
+      },
+      addEventListener(type: string, cb: EventListenerOrEventListenerObject) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: EventListenerOrEventListenerObject) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatchEvent(ev: Event) {
+        for (const cb of listeners.get(ev.type) ?? []) {
+          if (typeof cb === 'function') {
+            cb.call(mockVv, ev);
+          } else {
+            cb.handleEvent(ev);
+          }
+        }
+        return true;
+      },
+    };
+
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      get() {
+        return mockVv;
+      },
+    });
+
+    (
+      window as unknown as {
+        __setMockVisualViewport: (next: {
+          width?: number;
+          height?: number;
+          offsetTop?: number;
+          offsetLeft?: number;
+        }) => void;
+      }
+    ).__setMockVisualViewport = (next) => {
+      if (typeof next.width === 'number') state.width = next.width;
+      if (typeof next.height === 'number') state.height = next.height;
+      if (typeof next.offsetTop === 'number') {
+        state.offsetTop = next.offsetTop;
+        state.pageTop = next.offsetTop;
+      }
+      if (typeof next.offsetLeft === 'number') {
+        state.offsetLeft = next.offsetLeft;
+        state.pageLeft = next.offsetLeft;
+      }
+      mockVv.dispatchEvent(new Event('resize'));
+      mockVv.dispatchEvent(new Event('scroll'));
+    };
+  }, initial);
 }

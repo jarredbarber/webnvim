@@ -104,6 +104,8 @@ export interface AccessoryBarOptions {
   initialSettings?: DeviceSettings;
   leaderKeys?: string;
   keyboardThresholdPx?: number;
+  onOpenSheet?: () => void;
+  onVisibilityChange?: (visible: boolean) => void;
 }
 
 /**
@@ -116,8 +118,11 @@ export class AccessoryBar {
   private readonly keyboard: KeyboardController;
   private readonly bar: HTMLDivElement;
   private readonly keyboardThresholdPx: number;
+  private readonly onOpenSheet?: () => void;
+  private readonly onVisibilityChange?: (visible: boolean) => void;
 
   private disposed = false;
+  private lastVisible = false;
   private modeName: string;
   private modeGroup: AccessoryModeGroup;
   private leaderKeys: string;
@@ -137,6 +142,8 @@ export class AccessoryBar {
     this.customKeys = [...(options.initialSettings ?? getDeviceSettings()).accessoryKeys];
     this.keyboardThresholdPx =
       options.keyboardThresholdPx ?? DEFAULT_SOFT_KEYBOARD_THRESHOLD_PX;
+    this.onOpenSheet = options.onOpenSheet;
+    this.onVisibilityChange = options.onVisibilityChange;
 
     this.bar = document.createElement('div');
     this.bar.id = 'editor-accessory-bar';
@@ -207,6 +214,21 @@ export class AccessoryBar {
     this.stickyButtons = {};
 
     const fragment = document.createDocumentFragment();
+    if (this.onOpenSheet) {
+      const sheetBtn = document.createElement('button');
+      sheetBtn.type = 'button';
+      sheetBtn.id = 'accessory-sheet-btn';
+      sheetBtn.tabIndex = -1;
+      sheetBtn.className = 'accessory-key-btn accessory-sheet-btn';
+      sheetBtn.textContent = 'Menu';
+      sheetBtn.dataset.accessoryAction = 'sheet';
+      sheetBtn.setAttribute('aria-label', 'Open workspace menu');
+      sheetBtn.addEventListener('click', () => {
+        this.onOpenSheet?.();
+      });
+      fragment.append(sheetBtn);
+    }
+
     for (const spec of specs) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -298,6 +320,10 @@ export class AccessoryBar {
     this.shell.style.width = `${vv.width}px`;
     this.shell.style.height = `${shellHeight}px`;
     this.shell.style.paddingBottom = '0px';
+    if (!this.lastVisible) {
+      this.lastVisible = true;
+      this.onVisibilityChange?.(true);
+    }
   };
 
   private hideAndResetShell(): void {
@@ -312,6 +338,10 @@ export class AccessoryBar {
     this.shell.style.width = '';
     this.shell.style.height = '';
     this.shell.style.paddingBottom = '';
+    if (this.lastVisible) {
+      this.lastVisible = false;
+      this.onVisibilityChange?.(false);
+    }
   }
 
   dispose(): void {

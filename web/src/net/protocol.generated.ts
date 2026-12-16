@@ -16,6 +16,7 @@ export const PREVIEW_EVENTS_ROUTE = '/api/preview/events';
 export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
 export const NOTIFY_PREVIEW = 'webnvim_preview';
+export const NOTIFY_SPLIT_ZOOM = 'webnvim_split_zoom';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
 export const IMAGE_ACTION_PLACE = 'place';
 export const IMAGE_ACTION_UPDATE = 'update';
@@ -123,4 +124,10 @@ export interface SessionBuffersResponse {
 export interface OpenInSessionRequest {
   path?: string;
   bufnr?: number;
+}
+
+export interface SplitZoomNotificationPayload {
+  zoomed: boolean;
+  tabpage: number;
+  win_id: number;
 }

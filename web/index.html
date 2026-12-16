@@ -26,6 +26,10 @@
         --accent-text: #11111b;
         --danger: #f38ba8;
         --success: #a6e3a1;
+        --safe-area-top: env(safe-area-inset-top, 0px);
+        --safe-area-right: env(safe-area-inset-right, 0px);
+        --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+        --safe-area-left: env(safe-area-inset-left, 0px);
       }
       * {
         box-sizing: border-box;
@@ -66,6 +70,9 @@
         height: 100%;
         outline: none;
         touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+        -webkit-touch-callout: none;
       }
       .editor-hidden-input {
         position: fixed;
@@ -147,6 +154,78 @@
         display: flex;
         align-items: center;
         gap: 8px;
+      }
+      .editor-shell[data-device-mode='phone'] .editor-nav {
+        display: none;
+      }
+      .editor-sheet-pill {
+        position: fixed;
+        right: calc(14px + env(safe-area-inset-right, 0px));
+        bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+        z-index: 12;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0 16px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: rgba(37, 38, 55, 0.92);
+        color: var(--text);
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+        backdrop-filter: blur(8px);
+        touch-action: manipulation;
+      }
+      .editor-sheet-pill-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--muted);
+        flex-shrink: 0;
+      }
+      .editor-sheet-pill-dot.is-connected {
+        background: var(--success);
+      }
+      .touch-context-menu {
+        position: fixed;
+        z-index: 30;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-width: min(340px, calc(100vw - 16px));
+        padding: 8px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: rgba(37, 38, 55, 0.96);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+        backdrop-filter: blur(10px);
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .touch-menu-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        touch-action: manipulation;
+      }
+      .touch-menu-btn:active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-text);
       }
       .editor-nav-link {
         display: inline-flex;
@@ -726,19 +805,127 @@
           calc(16px + env(safe-area-inset-bottom, 0px))
           14px;
       }
-      @media (max-width: 639px) {
-        .editor-drawer {
-          top: auto;
-          left: 0;
+      .editor-shell[data-device-mode='phone'] .editor-drawer {
+        top: auto;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: 100%;
+        height: min(86dvh, 720px);
+        border-left: none;
+        border-top: 1px solid var(--border);
+        border-radius: 16px 16px 0 0;
+        padding-left: calc(14px + env(safe-area-inset-left, 0px));
+      }
+      .editor-drawer-handle {
+        display: none;
+        width: 40px;
+        height: 5px;
+        border-radius: 999px;
+        background: var(--border);
+        margin: 0 auto 10px;
+        flex-shrink: 0;
+        touch-action: none;
+      }
+      .editor-shell[data-device-mode='phone'] .editor-drawer-handle {
+        display: block;
+      }
+      @media (horizontal-viewport-segments: 2) {
+        .editor-shell[data-device-mode='tablet'] .editor-drawer {
+          left: auto;
           right: 0;
-          bottom: 0;
-          width: 100%;
-          height: min(84dvh, 700px);
-          border-left: none;
-          border-top: 1px solid var(--border);
-          border-radius: 16px 16px 0 0;
-          padding-left: calc(14px + env(safe-area-inset-left, 0px));
+          width: min(460px, env(viewport-segment-width 1 0, 94vw));
         }
+        .editor-shell[data-device-mode='tablet'] .editor-nav {
+          right: calc(12px + env(safe-area-inset-right, 0px));
+          max-width: calc(env(viewport-segment-width 1 0, 50vw) - 24px);
+        }
+      }
+      @media (vertical-viewport-segments: 2) {
+        .editor-shell[data-device-mode='tablet'] .editor-drawer {
+          top: env(viewport-segment-top 0 1, 0px);
+          height: env(viewport-segment-height 0 1, 100%);
+        }
+      }
+      .editor-sheet-controls {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding-bottom: 12px;
+        margin-bottom: 12px;
+        border-bottom: 1px solid var(--border);
+      }
+      .editor-sheet-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .editor-sheet-status {
+        display: inline-flex;
+        align-items: center;
+        min-height: 32px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+      }
+      .editor-sheet-status.is-connected {
+        border-color: var(--success);
+        color: var(--success);
+      }
+      .editor-sheet-btn {
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0 12px;
+        font-size: 13px;
+      }
+      .editor-sheet-btn.is-active {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-text);
+      }
+      .editor-sheet-label {
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--muted);
+      }
+      .editor-sheet-stepper {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .editor-sheet-step-btn {
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0 14px;
+        font-size: 18px;
+        font-weight: 700;
+      }
+      .editor-sheet-font-readout {
+        min-width: 46px;
+        text-align: center;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .editor-sheet-select {
+        flex: 1 1 160px;
+        min-height: 44px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        font-size: 14px;
+      }
+      .editor-sheet-nav-links {
+        display: flex;
+        align-items: center;
+        gap: 8px;
       }
       .editor-drawer-header {
         display: flex;
