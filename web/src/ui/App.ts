@@ -24,7 +24,7 @@ import { mountLandingView } from './LandingView';
 import { TouchContextMenu, type TouchMenuAction } from './TouchContextMenu';
 import { DeviceModeController, type DeviceLayoutState, type DeviceMode } from './deviceMode';
 import { AppRouter, buildFilesRoute, buildSettingsRoute, type ViewHandle } from './router';
-import { mountSettingsForm, mountSettingsView, type SettingsFormHandle } from './SettingsView';
+import { mountSettingsForm, mountSettingsView } from './SettingsView';
 import {
   DEFAULT_LINE_HEIGHT,
   MAX_FONT_SIZE,
@@ -393,7 +393,7 @@ export async function mountEditorView(
   let settingsModalOpen = false;
   let missingSessionShown = false;
   let fileNavigator: FileNavigatorHandle | null = null;
-  let settingsFormHandle: SettingsFormHandle | null = null;
+  let settingsFormHandle: ViewHandle | null = null;
   let editorInput: HTMLTextAreaElement | null = null;
   let keyboard: KeyboardController | null = null;
   let accessoryBar: AccessoryBar | null = null;
@@ -604,6 +604,54 @@ export async function mountEditorView(
     sheetPill.hidden = !showPill;
   };
 
+  const syncPhoneDrawerViewport = (): void => {
+    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
+      drawerPanel.style.top = '';
+      drawerPanel.style.bottom = '';
+      drawerPanel.style.left = '';
+      drawerPanel.style.right = '';
+      drawerPanel.style.width = '';
+      drawerPanel.style.height = '';
+      drawerPanel.style.maxHeight = '';
+      return;
+    }
+    const vv = window.visualViewport ?? null;
+    const vvLeft = vv ? vv.offsetLeft : 0;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vvWidth = vv ? vv.width : window.innerWidth;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
+    const sheetTop = vvTop + vvHeight - sheetHeight;
+    drawerPanel.style.top = `${sheetTop}px`;
+    drawerPanel.style.bottom = 'auto';
+    drawerPanel.style.left = `${vvLeft}px`;
+    drawerPanel.style.right = 'auto';
+    drawerPanel.style.width = `${vvWidth}px`;
+    drawerPanel.style.height = `${sheetHeight}px`;
+    drawerPanel.style.maxHeight = `${vvHeight}px`;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && drawerBody.contains(active)) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const closeDrawer = (refocusEditor = true): void => {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    drawerPanel.hidden = true;
+    drawerBackdrop.hidden = true;
+    drawerPanel.style.transform = '';
+    syncPhoneDrawerViewport();
+    syncBackgroundInert();
+    filesDrawerBtn.setAttribute('aria-expanded', 'false');
+    sheetPill.setAttribute('aria-expanded', 'false');
+    syncSheetPillVisibility();
+    if (refocusEditor && !disposed && !missingSessionShown) {
+      keyboard?.focus();
+    }
+    accessoryBar?.syncViewport();
+  };
+
   const onWindowModalKeyDown = (event: KeyboardEvent): void => {
     if (!settingsModalOpen) return;
     if (event.key === 'Escape') {
@@ -635,12 +683,7 @@ export async function mountEditorView(
     if (disposed || missingSessionShown || settingsModalOpen) return;
     touchMenu?.hide();
     if (drawerOpen) {
-      drawerOpen = false;
-      drawerPanel.hidden = true;
-      drawerBackdrop.hidden = true;
-      drawerPanel.style.transform = '';
-      filesDrawerBtn.setAttribute('aria-expanded', 'false');
-      sheetPill.setAttribute('aria-expanded', 'false');
+      closeDrawer(false);
     }
     settingsModalOpen = true;
     syncBackgroundInert();
@@ -1078,54 +1121,6 @@ export async function mountEditorView(
       }
     },
   });
-
-  const syncPhoneDrawerViewport = (): void => {
-    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
-      drawerPanel.style.top = '';
-      drawerPanel.style.bottom = '';
-      drawerPanel.style.left = '';
-      drawerPanel.style.right = '';
-      drawerPanel.style.width = '';
-      drawerPanel.style.height = '';
-      drawerPanel.style.maxHeight = '';
-      return;
-    }
-    const vv = window.visualViewport ?? null;
-    const vvLeft = vv ? vv.offsetLeft : 0;
-    const vvTop = vv ? vv.offsetTop : 0;
-    const vvWidth = vv ? vv.width : window.innerWidth;
-    const vvHeight = vv ? vv.height : window.innerHeight;
-    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
-    const sheetTop = vvTop + vvHeight - sheetHeight;
-    drawerPanel.style.top = `${sheetTop}px`;
-    drawerPanel.style.bottom = 'auto';
-    drawerPanel.style.left = `${vvLeft}px`;
-    drawerPanel.style.right = 'auto';
-    drawerPanel.style.width = `${vvWidth}px`;
-    drawerPanel.style.height = `${sheetHeight}px`;
-    drawerPanel.style.maxHeight = `${vvHeight}px`;
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && drawerBody.contains(active)) {
-      active.scrollIntoView({ block: 'nearest' });
-    }
-  };
-
-  const closeDrawer = (refocusEditor = true): void => {
-    if (!drawerOpen) return;
-    drawerOpen = false;
-    drawerPanel.hidden = true;
-    drawerBackdrop.hidden = true;
-    drawerPanel.style.transform = '';
-    syncPhoneDrawerViewport();
-    syncBackgroundInert();
-    filesDrawerBtn.setAttribute('aria-expanded', 'false');
-    sheetPill.setAttribute('aria-expanded', 'false');
-    syncSheetPillVisibility();
-    if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard?.focus();
-    }
-    accessoryBar?.syncViewport();
-  };
 
   const openDrawer = (): void => {
     if (disposed || missingSessionShown) return;

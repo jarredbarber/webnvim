@@ -16,22 +16,11 @@ import {
   type DeviceSettings,
 } from './settingsStore';
 
-export interface SettingsFormOptions {
-  onSaved?: (result: { device: DeviceSettings; server: ServerSettings | null }) => void;
-}
-
-export interface SettingsFormHandle extends ViewHandle {
-  reload: () => void;
-}
-
 export interface SettingsViewOptions {
   sessionId?: string;
 }
 
-export function mountSettingsForm(
-  container: HTMLElement,
-  options?: SettingsFormOptions,
-): SettingsFormHandle {
+export function mountSettingsForm(container: HTMLElement): ViewHandle {
   let disposed = false;
   let serverLoaded = false;
   let isLoadingServer = false;
@@ -183,14 +172,9 @@ export function mountSettingsForm(
     keysList.append(row);
   };
 
-  const renderAccessoryRows = (entries: readonly AccessoryKeyConfig[]): void => {
-    keysList.replaceChildren();
-    for (const entry of entries) {
-      appendAccessoryRow(entry);
-    }
-  };
-
-  renderAccessoryRows(initialDevice.accessoryKeys);
+  for (const entry of initialDevice.accessoryKeys) {
+    appendAccessoryRow(entry);
+  }
 
   addKeyBtn.addEventListener('click', () => {
     appendAccessoryRow({ label: '', keys: '' });
@@ -337,7 +321,6 @@ export function mountSettingsForm(
       }
       fontFamilyField.input.value = savedDevice.fontFamily;
       fontSizeField.input.value = String(savedDevice.fontSize);
-      options?.onSaved?.({ device: savedDevice, server: savedServer });
     } catch (err: unknown) {
       if (disposed) return;
       const msg =
@@ -358,18 +341,6 @@ export function mountSettingsForm(
   });
 
   return {
-    reload: () => {
-      if (disposed || isSaving) return;
-      clearBanners();
-      const latestDevice = loadDeviceSettings();
-      clipboardToggle.input.checked = latestDevice.clipboardSync;
-      fontFamilyField.input.value = latestDevice.fontFamily;
-      fontSizeField.input.value = String(latestDevice.fontSize);
-      smoothScrollToggle.input.checked = latestDevice.smoothScroll;
-      cursorAnimToggle.input.checked = latestDevice.cursorAnimation;
-      renderAccessoryRows(latestDevice.accessoryKeys);
-      void loadServerSettings(true);
-    },
     dispose: () => {
       disposed = true;
     },

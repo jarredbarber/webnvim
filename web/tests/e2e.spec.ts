@@ -1041,6 +1041,13 @@ test('in-session Settings modal preserves WS/buffer/cursor, traps background ine
     await page.keyboard.type('dd');
     expect(await page.evaluate(() => window.__webnvim!.getRowText(1))).toContain('modified_in_session');
 
+    // Tab and Shift+Tab wrap focus within #editor-settings-modal
+    await page.locator('#editor-settings-modal-close').focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('#save-settings-btn')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#editor-settings-modal-close')).toBeFocused();
+
     // 2. Save device settings in modal and confirm live application without reload
     await page.locator('#setting-font-size').fill('20');
     await page.locator('#setting-smooth-scroll').uncheck();

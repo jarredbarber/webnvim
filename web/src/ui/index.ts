@@ -22,7 +22,7 @@ export {
 } from './EditorSheetControls';
 export { mountLandingView } from './LandingView';
 export { mountPreviewView } from './PreviewView';
-export { mountSettingsForm, mountSettingsView, type SettingsFormHandle, type SettingsFormOptions, type SettingsViewOptions } from './SettingsView';
+export { mountSettingsForm, mountSettingsView, type SettingsViewOptions } from './SettingsView';
 export {
   TouchContextMenu,
   type TouchContextMenuOptions,
