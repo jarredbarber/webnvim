@@ -118,7 +118,11 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   let lastSearchFetchedAt = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
-  let selectedIndex = -1;
+  const selectedIndexByTab: Record<FileNavigatorTab, number> = {
+    files: -1,
+    buffers: -1,
+    search: -1,
+  };
 
   const container = document.createElement('div');
   container.className = 'file-navigator';
@@ -141,6 +145,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     btn.dataset.tab = tab;
     btn.setAttribute('role', 'tab');
     btn.textContent = label;
+    btn.addEventListener('mousedown', (event) => event.preventDefault());
     btn.addEventListener('click', () => setTab(tab));
     return btn;
   };
@@ -394,31 +399,40 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     return row;
   };
 
-  const getActiveListEl = (): HTMLElement => {
-    if (activeTab === 'buffers') return buffersListEl;
-    if (activeTab === 'search') return searchListEl;
+  const getListElForTab = (tab: FileNavigatorTab): HTMLElement => {
+    if (tab === 'buffers') return buffersListEl;
+    if (tab === 'search') return searchListEl;
     return filesListEl;
   };
 
-  const getSelectableRows = (): HTMLElement[] => {
-    return Array.from(getActiveListEl().querySelectorAll<HTMLElement>('.file-row'));
+  const getSelectableRows = (tab: FileNavigatorTab = activeTab): HTMLElement[] => {
+    return Array.from(getListElForTab(tab).querySelectorAll<HTMLElement>('.file-row'));
   };
 
-  const applySelection = (index: number, scrollIntoView = false): void => {
-    const rows = getSelectableRows();
+  const applySelectionForTab = (
+    tab: FileNavigatorTab,
+    index: number,
+    scrollIntoView = false,
+  ): void => {
+    const rows = getSelectableRows(tab);
     for (const row of rows) {
       row.classList.remove('is-selected');
     }
     if (rows.length === 0) {
-      selectedIndex = -1;
+      selectedIndexByTab[tab] = -1;
       return;
     }
-    selectedIndex = Math.max(0, Math.min(index, rows.length - 1));
-    const selectedRow = rows[selectedIndex];
+    const clamped = Math.max(0, Math.min(index, rows.length - 1));
+    selectedIndexByTab[tab] = clamped;
+    const selectedRow = rows[clamped];
     selectedRow.classList.add('is-selected');
-    if (scrollIntoView) {
+    if (scrollIntoView && tab === activeTab) {
       selectedRow.scrollIntoView({ block: 'nearest' });
     }
+  };
+
+  const applySelection = (index: number, scrollIntoView = false): void => {
+    applySelectionForTab(activeTab, index, scrollIntoView);
   };
 
   const activateRow = (row: HTMLElement): void => {
@@ -482,7 +496,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       empty.className = 'sessions-empty file-empty';
       empty.textContent = 'Directory is empty.';
       filesListEl.append(empty);
-      applySelection(-1);
+      applySelectionForTab('files', -1);
       return;
     }
 
@@ -517,12 +531,13 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
         );
       }
     }
-    applySelection(0);
+    applySelectionForTab('files', 0);
   };
 
   const loadFiles = async (force = false): Promise<void> => {
     const canKeepExisting = hasRenderedFiles && lastFilesPath === currentPath;
     if (!force && canKeepExisting && Date.now() - lastFilesFetchedAt < SWR_CACHE_TTL_MS) {
+      applySelectionForTab('files', selectedIndexByTab.files);
       return;
     }
     const seq = ++filesSeq;
@@ -535,7 +550,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       lastFilesPath = '';
       lastFilesFetchedAt = 0;
       filesListEl.replaceChildren();
-      applySelection(-1);
+      applySelectionForTab('files', -1);
       const loading = document.createElement('p');
       loading.className = 'sessions-empty';
       loading.textContent = 'Loading files...';
@@ -571,7 +586,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       empty.className = 'sessions-empty file-empty';
       empty.textContent = 'No open buffers.';
       buffersListEl.append(empty);
-      applySelection(-1);
+      applySelectionForTab('buffers', -1);
       return;
     }
 
@@ -612,7 +627,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       });
       buffersListEl.append(btn);
     }
-    applySelection(0);
+    applySelectionForTab('buffers', 0);
   };
 
   const loadBuffers = async (force = false): Promise<void> => {
@@ -623,11 +638,12 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       lastBuffersFetchedAt = 0;
       buffersSummary.textContent = 'No target session selected.';
       buffersListEl.replaceChildren();
-      applySelection(-1);
+      applySelectionForTab('buffers', -1);
       return;
     }
     const canKeepExisting = hasRenderedBuffers && lastBuffersSessionId === sid;
     if (!force && canKeepExisting && Date.now() - lastBuffersFetchedAt < SWR_CACHE_TTL_MS) {
+      applySelectionForTab('buffers', selectedIndexByTab.buffers);
       return;
     }
     const seq = ++buffersSeq;
@@ -641,7 +657,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       lastBuffersFetchedAt = 0;
       buffersSummary.textContent = `Loading buffers for ${sid}...`;
       buffersListEl.replaceChildren();
-      applySelection(-1);
+      applySelectionForTab('buffers', -1);
     }
     try {
       const res = await listSessionBuffers(sid, controller.signal);
@@ -679,7 +695,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
         ),
       );
     }
-    applySelection(0);
+    applySelectionForTab('search', 0);
   };
 
   const runSearch = async (query: string, force = false): Promise<void> => {
@@ -688,6 +704,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       lastSearchQuery === query &&
       searchPanel.dataset.searchState === 'ready';
     if (!force && canKeepExisting && Date.now() - lastSearchFetchedAt < SWR_CACHE_TTL_MS) {
+      applySelectionForTab('search', selectedIndexByTab.search);
       return;
     }
     const seq = ++searchSeq;
@@ -734,7 +751,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     delete searchPanel.dataset.searchQuery;
     searchStatus.textContent = 'Searching...';
     searchListEl.replaceChildren();
-    applySelection(-1);
+    applySelectionForTab('search', -1);
     const q = searchInput.value;
     searchTimer = setTimeout(() => {
       searchTimer = null;
@@ -822,13 +839,13 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     if (!row) return;
     const rows = getSelectableRows();
     const idx = rows.indexOf(row);
-    if (idx !== -1 && idx !== selectedIndex) {
+    if (idx !== -1 && idx !== selectedIndexByTab[activeTab]) {
       applySelection(idx);
     }
   };
 
   const activateSelectedRow = (): void => {
-    const row = getSelectableRows()[selectedIndex];
+    const row = getSelectableRows()[selectedIndexByTab[activeTab]];
     if (row) {
       activateRow(row);
     }
@@ -862,15 +879,18 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
     switch (event.key) {
       case 'j':
-      case 'ArrowDown': {
-        event.preventDefault();
-        applySelection(selectedIndex + 1, true);
-        break;
-      }
+      case 'ArrowDown':
       case 'k':
       case 'ArrowUp': {
         event.preventDefault();
-        applySelection(selectedIndex - 1, true);
+        if (
+          target instanceof HTMLElement &&
+          target.closest('.file-tab-btn, .file-breadcrumb-btn')
+        ) {
+          target.blur();
+        }
+        const delta = event.key === 'j' || event.key === 'ArrowDown' ? 1 : -1;
+        applySelection(selectedIndexByTab[activeTab] + delta, true);
         break;
       }
       case 'Enter':
@@ -884,7 +904,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
             return;
           }
         }
-        if (getSelectableRows()[selectedIndex]) {
+        if (getSelectableRows()[selectedIndexByTab[activeTab]]) {
           event.preventDefault();
           activateSelectedRow();
         }

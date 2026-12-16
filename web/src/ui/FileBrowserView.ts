@@ -1,6 +1,6 @@
 import { createSession, openInSession } from '../net';
 import { createFileNavigator } from './FileNavigator';
-import { buildFilesRoute, type ViewHandle } from './router';
+import { buildFilesRoute, buildSettingsRoute, type ViewHandle } from './router';
 
 export interface FileBrowserViewOptions {
   initialPath: string;
@@ -49,7 +49,7 @@ export function mountFileBrowserView(
 
   const settingsLink = document.createElement('a');
   settingsLink.id = 'nav-settings-link';
-  settingsLink.href = '/settings';
+  settingsLink.href = buildSettingsRoute(options.targetSessionId);
   settingsLink.dataset.link = 'true';
   settingsLink.className = 'files-topbar-link';
   settingsLink.textContent = 'Settings';
@@ -62,6 +62,7 @@ export function mountFileBrowserView(
     initialPath: options.initialPath,
     targetSessionId: options.targetSessionId,
     onPathChange: (nextPath, sid) => {
+      settingsLink.href = buildSettingsRoute(sid);
       const nextUrl = buildFilesRoute(nextPath, sid);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
       if (nextUrl !== currentUrl) {
