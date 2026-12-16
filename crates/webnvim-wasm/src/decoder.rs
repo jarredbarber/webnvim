@@ -421,6 +421,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 let scrolled = args[2].as_bool().unwrap_or(false);
                 let sep_char = args[3].as_str().unwrap_or(" ").to_string();
                 let zindex = args.get(4).and_then(value_to_i64).unwrap_or(200);
+                let order = state.next_seq();
                 state.ensure_grid(grid_id);
                 state.pending_placements.remove(&grid_id);
                 state.placements.insert(
@@ -431,6 +432,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                             scrolled,
                             sep_char,
                             zindex,
+                            order,
                         },
                         hidden: false,
                     },

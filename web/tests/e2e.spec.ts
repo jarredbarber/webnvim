@@ -2913,7 +2913,7 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
 
     const floatLayer = await page.evaluate(() => {
       const layers = window.__webnvim!.getLayers();
-      const floatL = layers[layers.length - 1];
+      const floatL = layers.find((l) => l.isFloating)!;
       return {
         ...floatL,
         cw: window.__webnvim!.cellWidth(),

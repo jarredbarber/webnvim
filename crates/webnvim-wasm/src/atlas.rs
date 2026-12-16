@@ -12,6 +12,16 @@ pub const FONT_NERD_SYMBOLS: u8 = 1;
 const INITIAL_ATLAS_SIZE: u32 = 1024;
 const MAX_ATLAS_SIZE: u32 = 2048;
 const GLYPH_PADDING: u32 = 1;
+pub const MIN_DPR: f32 = 0.25;
+
+#[inline]
+pub fn clamp_dpr(dpr: f32) -> f32 {
+    if dpr.is_finite() && dpr > 0.0 {
+        dpr.max(MIN_DPR)
+    } else {
+        1.0
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphKey {
@@ -148,7 +158,8 @@ impl GlyphAtlas {
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
-        let px = (font_size_css.max(6.0) * dpr.max(1.0)).round();
+        let clamped_dpr = clamp_dpr(dpr);
+        let px = (font_size_css.max(6.0) * clamped_dpr).round().max(2.0);
         let lh = line_height.clamp(0.8, 3.0);
         if (self.font_size_px - px).abs() < 0.01
             && (self.line_height - lh).abs() < 0.001
@@ -176,7 +187,7 @@ impl GlyphAtlas {
         let nerd_gid = nerd_font.charmap().map('\u{f121}');
         let nerd_adv = nerd_font.glyph_metrics(&[]).scale(px).advance_width(nerd_gid);
         self.nerd_font_size_px = if nerd_adv > self.cell_width && nerd_adv > 0.0 {
-            (px * (self.cell_width / nerd_adv)).max(6.0)
+            (px * (self.cell_width / nerd_adv)).max(1.0)
         } else {
             px
         };
@@ -321,5 +332,41 @@ impl GlyphAtlas {
         };
         self.entries.insert(key, entry);
         entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_metrics_supports_sub_1x_dpr_down_to_quarter() {
+        let mut atlas_1x = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut atlas_half = GlyphAtlas::new(14.0, 1.25, 0.5);
+        let mut atlas_quarter = GlyphAtlas::new(14.0, 1.25, 0.25);
+        let atlas_below_min = GlyphAtlas::new(14.0, 1.25, 0.1);
+        let atlas_invalid = GlyphAtlas::new(14.0, 1.25, f32::NAN);
+
+        assert!((atlas_1x.font_size_px - 14.0).abs() < 0.01);
+        assert!((atlas_half.font_size_px - 7.0).abs() < 0.01);
+        assert!((atlas_quarter.font_size_px - 4.0).abs() < 0.01);
+        assert!((atlas_below_min.font_size_px - atlas_quarter.font_size_px).abs() < 0.01);
+        assert!((atlas_invalid.font_size_px - atlas_1x.font_size_px).abs() < 0.01);
+
+        assert!(atlas_half.cell_width > 0.0 && atlas_half.cell_width < atlas_1x.cell_width);
+        assert!(atlas_half.cell_height > 0.0 && atlas_half.cell_height < atlas_1x.cell_height);
+        assert!(atlas_quarter.cell_width > 0.0 && atlas_quarter.cell_width < atlas_half.cell_width);
+        assert!(atlas_quarter.cell_height > 0.0 && atlas_quarter.cell_height < atlas_half.cell_height);
+        assert!(atlas_quarter.nerd_font_size_px <= atlas_quarter.font_size_px + 0.01);
+
+        let g_half = atlas_half.get_or_rasterize('M');
+        assert!(g_half.width > 0 && g_half.height > 0);
+        let g_quarter = atlas_quarter.get_or_rasterize('M');
+        assert!(g_quarter.width > 0 && g_quarter.height > 0);
+
+        // Rescaling an existing atlas from 1.0 down to 0.5 updates cell metrics and rasterizes cleanly
+        atlas_1x.set_metrics(14.0, 1.25, 0.5);
+        assert_eq!(atlas_1x.cell_width, atlas_half.cell_width);
+        assert_eq!(atlas_1x.cell_height, atlas_half.cell_height);
     }
 }

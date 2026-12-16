@@ -475,8 +475,11 @@ impl InstanceBuffers {
             let clip_w = layer.width as f32 * cw;
             let clip_h = layer.height as f32 * ch;
 
-            // Non-root layers paint an opaque backdrop quad first so underlying layers do not bleed through.
-            if layer.kind != LayerKind::Root {
+            // Non-root opaque layers (splits and message grids) paint a backdrop quad first so
+            // scrolling content does not expose gaps. Floating layers emit exactly one quad per
+            // covered cell so translucent floatingOpacity never double-blends.
+            let is_float = layer.kind == LayerKind::Float;
+            if !is_float && layer.kind != LayerKind::Root {
                 self.bg_instances.extend_from_slice(&[
                     origin_x,
                     origin_y,
@@ -520,7 +523,7 @@ impl InstanceBuffers {
                         is_block_cursor,
                         cursor_draw_static_block,
                         cursor_animating,
-                        false,
+                        is_float,
                         &mode,
                         &prim_metrics,
                         start_gen,
@@ -573,7 +576,7 @@ impl InstanceBuffers {
                         is_block_cursor,
                         cursor_draw_static_block,
                         cursor_animating,
-                        false,
+                        is_float,
                         &mode,
                         &prim_metrics,
                         start_gen,
