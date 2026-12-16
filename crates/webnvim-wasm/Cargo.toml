@@ -1,0 +1,17 @@
+[package]
+name = "webnvim-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+webnvim-protocol = { path = "../webnvim-protocol" }
+wasm-bindgen = "0.2"
+rmpv = "1.3"
+swash = "0.1"
+
+[dev-dependencies]
+rmpv = "1.3"

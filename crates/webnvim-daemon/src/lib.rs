@@ -1,0 +1,119 @@
+pub mod rpc_bridge;
+pub mod session;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Path, State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use tower_http::services::{ServeDir, ServeFile};
+use webnvim_protocol::{
+    HEALTH_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, WS_ROUTE, WS_SESSION_ROUTE,
+};
+
+use crate::rpc_bridge::bridge_websocket;
+use crate::session::{NvimSessionConfig, SessionManager};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub sessions: Arc<SessionManager>,
+    pub settings: ServerSettings,
+    pub static_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    pub async fn new(
+        nvim_config: NvimSessionConfig,
+        static_dir: Option<PathBuf>,
+        settings: ServerSettings,
+    ) -> anyhow::Result<Self> {
+        let sessions = SessionManager::new_single(&nvim_config).await?;
+        Ok(Self {
+            sessions: Arc::new(sessions),
+            settings,
+            static_dir,
+        })
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let mut router = Router::new()
+        .route(WS_ROUTE, get(ws_default_handler))
+        .route(WS_SESSION_ROUTE, get(ws_session_handler))
+        .route(HEALTH_ROUTE, get(health_handler))
+        .route(SESSIONS_ROUTE, get(sessions_handler))
+        .route(SETTINGS_ROUTE, get(settings_handler));
+
+    if let Some(dir) = resolve_static_dir(state.static_dir.as_ref()) {
+        let index_file = dir.join("index.html");
+        let serve = ServeDir::new(&dir).fallback(ServeFile::new(index_file));
+        router = router.fallback_service(serve);
+    } else {
+        router = router.fallback(missing_static_handler);
+    }
+
+    router.with_state(state)
+}
+
+fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = configured {
+        if dir.exists() {
+            return Some(dir.clone());
+        }
+        return None;
+    }
+    let default_dist = PathBuf::from("web/dist");
+    if default_dist.exists() {
+        Some(default_dist)
+    } else {
+        None
+    }
+}
+
+async fn ws_default_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    let session = state.sessions.default_session();
+    ws.on_upgrade(move |socket| bridge_websocket(socket, session))
+}
+
+async fn ws_session_handler(
+    ws: WebSocketUpgrade,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(session) = state.sessions.get_session(&id) else {
+        return (StatusCode::NOT_FOUND, format!("unknown session: {id}")).into_response();
+    };
+    ws.on_upgrade(move |socket| bridge_websocket(socket, session))
+        .into_response()
+}
+
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let session = state.sessions.default_session();
+    Json(json!({
+        "status": "ok",
+        "nvim_pid": session.pid,
+        "session_id": session.id,
+    }))
+}
+
+async fn sessions_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.sessions.list_sessions())
+}
+
+async fn settings_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.settings.clone())
+}
+
+async fn missing_static_handler() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        "webnvim frontend assets not found; pass --static-dir <path> or build web/dist",
+    )
+}
