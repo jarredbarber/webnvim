@@ -113,13 +113,6 @@ impl SessionImageRegistry {
             .len()
     }
 
-    pub fn clear_all(&self) {
-        self.placements
-            .write()
-            .expect("image registry write lock")
-            .clear();
-    }
-
     /// Updates session-scoped registered assets from an outgoing `webnvim_image` Msgpack-RPC
     /// notification map.
     pub fn handle_rpc_notification(&self, payload: &Value) {
@@ -248,12 +241,9 @@ impl ImageCache {
         }
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.inner.lock().expect("image cache lock").entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     async fn load_or_get(
@@ -387,6 +377,24 @@ fn map_guard_error_status(err: &PathGuardError) -> StatusCode {
     }
 }
 
+fn apply_common_image_headers(headers: &mut HeaderMap, etag: &str, cache_hit: bool) {
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        headers.insert(header::ETAG, v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(IMAGE_CACHE_CONTROL),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "X-Webnvim-Cache",
+        HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }),
+    );
+}
+
 /// Axum handler for `GET /api/images`.
 pub async fn get_image_handler(
     State(state): State<AppState>,
@@ -444,24 +452,10 @@ pub async fn get_image_handler(
         Err(status) => return (status, "failed to load image").into_response(),
     };
 
-    let cache_status = if cache_hit { "HIT" } else { "MISS" };
-
     if etag_matches(&headers, &entry.etag) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        let h = resp.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&entry.etag) {
-            h.insert(header::ETAG, v);
-        }
-        h.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(IMAGE_CACHE_CONTROL),
-        );
-        h.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        h.insert("X-Webnvim-Cache", HeaderValue::from_static(cache_status));
+        apply_common_image_headers(resp.headers_mut(), &entry.etag, cache_hit);
         return resp;
     }
 
@@ -472,18 +466,7 @@ pub async fn get_image_handler(
         header::CONTENT_TYPE,
         HeaderValue::from_static(entry.format.mime_type()),
     );
-    if let Ok(v) = HeaderValue::from_str(&entry.etag) {
-        h.insert(header::ETAG, v);
-    }
-    h.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(IMAGE_CACHE_CONTROL),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.insert("X-Webnvim-Cache", HeaderValue::from_static(cache_status));
+    apply_common_image_headers(h, &entry.etag, cache_hit);
     if entry.format == ImageFormat::Svg {
         h.insert(
             header::CONTENT_SECURITY_POLICY,
@@ -557,5 +540,134 @@ mod tests {
         ]);
         reg.handle_rpc_notification(&clear_id);
         assert_eq!(reg.placement_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn image_cache_evicts_lru_on_max_entries_and_refreshes_last_used_on_hit() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let c = dir.path().join("c.png");
+        std::fs::write(&a, b"aaaa").unwrap();
+        std::fs::write(&b, b"bbbb").unwrap();
+        std::fs::write(&c, b"cccc").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+
+        let cache = ImageCache::new(1024, 2);
+
+        let (_, hit_a1) = cache.load_or_get(&a, ImageFormat::Png).await.unwrap();
+        assert!(!hit_a1);
+        assert_eq!(cache.len(), 1);
+
+        let (_, hit_b1) = cache.load_or_get(&b, ImageFormat::Png).await.unwrap();
+        assert!(!hit_b1);
+        assert_eq!(cache.len(), 2);
+
+        // Hitting `a` refreshes its `last_used`, making `b` the least recently used entry.
+        let (_, hit_a2) = cache.load_or_get(&a, ImageFormat::Png).await.unwrap();
+        assert!(hit_a2);
+
+        // Inserting `c` evicts `b` while retaining `a` and `c`.
+        let (_, hit_c1) = cache.load_or_get(&c, ImageFormat::Png).await.unwrap();
+        assert!(!hit_c1);
+        assert_eq!(cache.len(), 2);
+
+        let (_, hit_a3) = cache.load_or_get(&a, ImageFormat::Png).await.unwrap();
+        assert!(hit_a3, "recently hit entry `a` should still be cached");
+        let (_, hit_c2) = cache.load_or_get(&c, ImageFormat::Png).await.unwrap();
+        assert!(hit_c2, "newly inserted entry `c` should still be cached");
+
+        let (_, hit_b2) = cache.load_or_get(&b, ImageFormat::Png).await.unwrap();
+        assert!(!hit_b2, "evicted LRU entry `b` should miss on reload");
+    }
+
+    #[tokio::test]
+    async fn image_cache_evicts_lru_for_max_bytes_and_bypasses_oversized_entries() {
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let c = dir.path().join("c.png");
+        let d = dir.path().join("d.png");
+        let huge = dir.path().join("huge.png");
+        std::fs::write(&a, b"aaaaaa").unwrap(); // 6 bytes
+        std::fs::write(&b, b"bbbb").unwrap(); // 4 bytes
+        std::fs::write(&c, b"cccc").unwrap(); // 4 bytes
+        std::fs::write(&d, b"ddddd").unwrap(); // 5 bytes
+        std::fs::write(&huge, b"0123456789a").unwrap(); // 11 bytes (> max_bytes)
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+        let d = std::fs::canonicalize(d).unwrap();
+        let huge = std::fs::canonicalize(huge).unwrap();
+
+        let cache = ImageCache::new(10, 10);
+
+        let (_, hit_a1) = cache.load_or_get(&a, ImageFormat::Png).await.unwrap();
+        assert!(!hit_a1);
+        let (_, hit_b1) = cache.load_or_get(&b, ImageFormat::Png).await.unwrap();
+        assert!(!hit_b1);
+        assert_eq!(cache.len(), 2); // 6 + 4 = 10 bytes
+
+        // Refresh `a` so `b` is the LRU entry.
+        assert!(cache.load_or_get(&a, ImageFormat::Png).await.unwrap().1);
+
+        // Inserting `c` (4B) exceeds 10B (6 + 4 + 4 = 14) and evicts `b` (4B), leaving `a` + `c` (10B).
+        assert!(!cache.load_or_get(&c, ImageFormat::Png).await.unwrap().1);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.load_or_get(&a, ImageFormat::Png).await.unwrap().1);
+        assert!(cache.load_or_get(&c, ImageFormat::Png).await.unwrap().1);
+
+        // Oversized entry bypasses cache without evicting `a` or `c`.
+        let (huge_entry, hit_huge1) = cache.load_or_get(&huge, ImageFormat::Png).await.unwrap();
+        assert!(!hit_huge1);
+        assert_eq!(huge_entry.bytes.len(), 11);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.load_or_get(&huge, ImageFormat::Png).await.unwrap().1);
+        // Check `c` first then `a`, so `c` (4B) becomes LRU and `a` (6B) is MRU.
+        assert!(cache.load_or_get(&c, ImageFormat::Png).await.unwrap().1);
+        assert!(cache.load_or_get(&a, ImageFormat::Png).await.unwrap().1);
+
+        // Inserting `d` (5B) evicts `c` (4B -> 11B > 10B) and then `a` (6B -> 5B <= 10B).
+        assert!(!cache.load_or_get(&d, ImageFormat::Png).await.unwrap().1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.load_or_get(&d, ImageFormat::Png).await.unwrap().1);
+    }
+
+    #[tokio::test]
+    async fn image_cache_invalidates_on_file_metadata_change() {
+        let dir = TempDir::new().unwrap();
+        let img = dir.path().join("mutable.png");
+        std::fs::write(&img, b"png-v1").unwrap();
+        let img = std::fs::canonicalize(img).unwrap();
+
+        let cache = ImageCache::default();
+        let (entry1, hit1) = cache.load_or_get(&img, ImageFormat::Png).await.unwrap();
+        assert!(!hit1);
+        let (entry2, hit2) = cache.load_or_get(&img, ImageFormat::Png).await.unwrap();
+        assert!(hit2);
+        assert_eq!(entry2.etag, entry1.etag);
+
+        // Length + content change invalidates cached entry.
+        std::fs::write(&img, b"png-version-2").unwrap();
+        let (entry3, hit3) = cache.load_or_get(&img, ImageFormat::Png).await.unwrap();
+        assert!(!hit3, "modified file size must produce a cache MISS");
+        assert_ne!(entry3.etag, entry1.etag);
+        assert_eq!(entry3.bytes.as_ref(), b"png-version-2");
+
+        // Same-length rewrite with updated mtime also invalidates cached entry.
+        let prev_mtime = std::fs::metadata(&img).unwrap().modified().unwrap();
+        std::fs::write(&img, b"png-version-3").unwrap();
+        let file = std::fs::File::options().write(true).open(&img).unwrap();
+        file.set_modified(prev_mtime + std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(file);
+
+        let (entry4, hit4) = cache.load_or_get(&img, ImageFormat::Png).await.unwrap();
+        assert!(!hit4, "modified mtime must produce a cache MISS");
+        assert_ne!(entry4.etag, entry3.etag);
+        assert_eq!(entry4.bytes.as_ref(), b"png-version-3");
+        assert!(cache.load_or_get(&img, ImageFormat::Png).await.unwrap().1);
     }
 }

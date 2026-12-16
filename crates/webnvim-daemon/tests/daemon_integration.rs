@@ -2352,6 +2352,7 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
     std::fs::write(assets.join("c.jpg"), jpg_bytes).unwrap();
     std::fs::write(assets.join("d.svg"), svg_bytes).unwrap();
     std::fs::write(assets.join("notes.txt"), b"not-an-image").unwrap();
+    std::fs::create_dir_all(assets.join("dir.png")).unwrap();
 
     let secret_outside = outside.path().join("secret.png");
     std::fs::write(&secret_outside, png_bytes).unwrap();
@@ -2397,6 +2398,13 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
             Some("nosniff")
         );
         assert!(resp1.headers().contains_key(reqwest::header::CACHE_CONTROL));
+        assert_eq!(
+            resp1
+                .headers()
+                .get("X-Webnvim-Cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
         let etag = resp1
             .headers()
             .get(reqwest::header::ETAG)
@@ -2427,6 +2435,27 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         assert_eq!(
             resp304
                 .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            resp304
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=60, must-revalidate")
+        );
+        assert_eq!(
+            resp304
+                .headers()
+                .get(reqwest::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp304
+                .headers()
                 .get("X-Webnvim-Cache")
                 .and_then(|v| v.to_str().ok()),
             Some("HIT")
@@ -2445,6 +2474,8 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         "/etc/passwd",
         "/etc/passwd/sub.png",
         "assets/notes.txt",
+        "assets/dir.png",
+        "assets/dir.png/",
         #[cfg(unix)]
         "assets/escape.png",
     ] {
@@ -2483,7 +2514,7 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         "out-of-workspace 403 body must not distinguish existing vs nonexistent paths"
     );
 
-    // Absolute path inside workspace still serves 200 OK
+    // Absolute path inside workspace still serves 200 OK (and hits the warm cache)
     let abs_inside_resp = client
         .get(format!("{base_url}{IMAGES_ROUTE}"))
         .query(&[("path", assets.join("a.png").to_string_lossy().as_ref())])
@@ -2491,6 +2522,45 @@ async fn images_endpoint_serves_formats_caching_etag_and_rejects_traversal_and_e
         .await
         .unwrap();
     assert_eq!(abs_inside_resp.status(), 200);
+    assert_eq!(
+        abs_inside_resp
+            .headers()
+            .get("X-Webnvim-Cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("HIT")
+    );
+    let old_a_etag = abs_inside_resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+
+    // Modifying the file invalidates ImageCache, returning 200 + fresh ETag + X-Webnvim-Cache: MISS
+    let updated_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-updated";
+    std::fs::write(assets.join("a.png"), updated_png).unwrap();
+    let invalidated_resp = client
+        .get(format!("{base_url}{IMAGES_ROUTE}?path=assets/a.png"))
+        .header(reqwest::header::IF_NONE_MATCH, &old_a_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalidated_resp.status(), 200);
+    assert_eq!(
+        invalidated_resp
+            .headers()
+            .get("X-Webnvim-Cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("MISS")
+    );
+    assert_ne!(
+        invalidated_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(old_a_etag.as_str())
+    );
+    assert_eq!(invalidated_resp.bytes().await.unwrap().as_ref(), updated_png);
 
     let missing = client
         .get(format!("{base_url}{IMAGES_ROUTE}?path=assets/missing.png"))
