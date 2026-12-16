@@ -1,2 +1,9 @@
 export { RpcClient, type RpcClientOptions } from './rpcClient';
-export { defaultWsUrl } from './api';
+export {
+  ApiError,
+  SETTINGS_ROUTE,
+  defaultWsUrl,
+  fetchServerSettings,
+  saveServerSettings,
+  type ServerSettings,
+} from './api';

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -8,10 +10,11 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use webnvim_daemon::rpc_bridge::HeartbeatConfig;
 use webnvim_daemon::session::NvimSessionConfig;
+use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, RPC_REQUEST,
-    RPC_RESPONSE, ServerSettings,
+    DEFAULT_EPHEMERAL_TTL_SECS, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_UI_ATTACH,
+    NVIM_UI_TRY_RESIZE, RPC_REQUEST, RPC_RESPONSE, SETTINGS_ROUTE, ServerSettings,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -39,11 +42,15 @@ fn decode_response(bytes: &[u8]) -> Option<(u64, Value, Value)> {
     }
 }
 
-async fn spawn_test_server(
+async fn spawn_test_server_with_config(
     nvim_config: NvimSessionConfig,
-    static_dir: Option<std::path::PathBuf>,
+    static_dir: Option<PathBuf>,
+    config_path: PathBuf,
 ) -> (String, AppState, tokio::task::JoinHandle<()>) {
-    let state = AppState::new(nvim_config, static_dir, ServerSettings::default())
+    let settings = Arc::new(
+        SettingsStore::load_or_default(config_path).expect("load settings store for test"),
+    );
+    let state = AppState::new(nvim_config, static_dir, settings)
         .await
         .expect("start AppState with real nvim");
     let app = build_router(state.clone());
@@ -57,13 +64,24 @@ async fn spawn_test_server(
     (format!("http://{addr}"), state, handle)
 }
 
+async fn spawn_test_server(
+    nvim_config: NvimSessionConfig,
+    static_dir: Option<PathBuf>,
+) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    let (url, state, handle) =
+        spawn_test_server_with_config(nvim_config, static_dir, config_path).await;
+    (url, state, handle, config_dir)
+}
+
 #[tokio::test]
 async fn serves_static_assets_and_health_endpoint() {
     let static_dir = TempDir::new().unwrap();
     std::fs::write(static_dir.path().join("index.html"), "<html><body>webnvim-ok</body></html>")
         .unwrap();
 
-    let (base_url, state, handle) = spawn_test_server(
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
         NvimSessionConfig {
             clean_nvim: true,
             ..Default::default()
@@ -102,7 +120,7 @@ async fn loads_custom_init_lua_via_isolated_xdg_config_home() {
     )
     .unwrap();
 
-    let (base_url, state, handle) = spawn_test_server(
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
         NvimSessionConfig {
             clean_nvim: false,
             xdg_config_home: Some(xdg_dir.path().to_path_buf()),
@@ -149,7 +167,7 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
     let target_file = workdir.path().join("hello.txt");
     std::fs::write(&target_file, "initial\n").unwrap();
 
-    let (base_url, state, handle) = spawn_test_server(
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
         NvimSessionConfig {
             clean_nvim: true,
             workdir: Some(workdir.path().to_path_buf()),
@@ -274,8 +292,13 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
 async fn spawn_test_server_with_heartbeat(
     nvim_config: NvimSessionConfig,
     heartbeat: HeartbeatConfig,
-) -> (String, AppState, tokio::task::JoinHandle<()>) {
-    let state = AppState::new(nvim_config, None, ServerSettings::default())
+) -> (String, AppState, tokio::task::JoinHandle<()>, TempDir) {
+    let config_dir = TempDir::new().unwrap();
+    let settings = Arc::new(
+        SettingsStore::load_or_default(config_dir.path().join("settings.json"))
+            .expect("load settings store for test"),
+    );
+    let state = AppState::new(nvim_config, None, settings)
         .await
         .expect("start AppState with real nvim")
         .with_heartbeat(heartbeat);
@@ -287,7 +310,7 @@ async fn spawn_test_server_with_heartbeat(
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}"), state, handle)
+    (format!("http://{addr}"), state, handle, config_dir)
 }
 
 async fn eval_nvim(
@@ -322,7 +345,7 @@ fn grid_contains_text(editor: &EditorState, needle: &str) -> bool {
 
 #[tokio::test]
 async fn websocket_heartbeat_exchanges_pings_and_closes_dead_peer() {
-    let (base_url, state, handle) = spawn_test_server_with_heartbeat(
+    let (base_url, state, handle, _config_dir) = spawn_test_server_with_heartbeat(
         NvimSessionConfig {
             clean_nvim: true,
             ..Default::default()
@@ -383,7 +406,7 @@ async fn disconnect_detaches_ui_and_preserves_unsaved_buffer_undo_and_terminal()
     let target_file = workdir.path().join("notes.txt");
     std::fs::write(&target_file, "base line\n").unwrap();
 
-    let (base_url, state, handle) = spawn_test_server(
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
         NvimSessionConfig {
             clean_nvim: true,
             workdir: Some(workdir.path().to_path_buf()),
@@ -618,4 +641,156 @@ async fn disconnect_detaches_ui_and_preserves_unsaved_buffer_undo_and_terminal()
     let _ = ws2.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
+}
+
+#[tokio::test]
+async fn settings_api_defaults_persists_across_reload_and_rejects_invalid_inputs() {
+    let config_root = TempDir::new().unwrap();
+    let config_path = config_root.path().join("nested").join("settings.json");
+    let workspace_dir = TempDir::new().unwrap();
+    let other_file = config_root.path().join("not_a_dir.txt");
+    std::fs::write(&other_file, "hello").unwrap();
+
+    // 1. Missing config file falls back to defaults
+    let (base_url, state, handle) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+        config_path.clone(),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let settings_url = format!("{base_url}{SETTINGS_ROUTE}");
+
+    let get_resp = client.get(&settings_url).send().await.unwrap();
+    assert_eq!(get_resp.status(), 200);
+    let initial: ServerSettings = get_resp.json().await.unwrap();
+    assert_eq!(initial.ephemeral_ttl_secs, DEFAULT_EPHEMERAL_TTL_SECS);
+    assert!(!initial.default_base_dir.is_empty());
+
+    // 2. PUT valid settings persists atomically (creating parent dir) and updates GET
+    let updated_payload = ServerSettings {
+        default_base_dir: workspace_dir.path().to_string_lossy().into_owned(),
+        ephemeral_ttl_secs: 420,
+    };
+    let put_resp = client
+        .put(&settings_url)
+        .json(&updated_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+    let saved: ServerSettings = put_resp.json().await.unwrap();
+    assert_eq!(saved, updated_payload);
+    assert!(config_path.exists(), "config file should be persisted on disk");
+
+    let live_after_save: ServerSettings = client
+        .get(&settings_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_after_save, updated_payload);
+
+    // 3. Invalid inputs return 400 Bad Request and leave live state & disk unchanged
+    let invalid_cases = vec![
+        serde_json::json!({
+            "default_base_dir": workspace_dir.path().to_string_lossy(),
+            "ephemeral_ttl_secs": 0,
+        }),
+        serde_json::json!({
+            "default_base_dir": config_root.path().join("does-not-exist").to_string_lossy(),
+            "ephemeral_ttl_secs": 300,
+        }),
+        serde_json::json!({
+            "default_base_dir": other_file.to_string_lossy(),
+            "ephemeral_ttl_secs": 300,
+        }),
+        serde_json::json!({
+            "default_base_dir": "   ",
+            "ephemeral_ttl_secs": 300,
+        }),
+        serde_json::json!({
+            "default_base_dir": workspace_dir.path().to_string_lossy(),
+            "ephemeral_ttl_secs": -10,
+        }),
+    ];
+
+    for bad_body in invalid_cases {
+        let bad_resp = client
+            .put(&settings_url)
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            400,
+            "expected 400 Bad Request for payload: {bad_body}"
+        );
+        let err_json: serde_json::Value = bad_resp.json().await.unwrap();
+        assert!(
+            err_json["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected descriptive error message in {err_json}"
+        );
+    }
+
+    let after_invalid: ServerSettings = client
+        .get(&settings_url)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_invalid, updated_payload);
+
+    // Shut down first server instance and start a new one against the same config file
+    state.sessions.shutdown_all().await;
+    handle.abort();
+
+    let (base_url_2, state_2, handle_2) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+        config_path,
+    )
+    .await;
+
+    let reloaded: ServerSettings = client
+        .get(format!("{base_url_2}{SETTINGS_ROUTE}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reloaded, updated_payload);
+
+    state_2.sessions.shutdown_all().await;
+    handle_2.abort();
+}
+
+#[test]
+fn settings_store_fails_fast_on_malformed_or_invalid_existing_config() {
+    let dir = TempDir::new().unwrap();
+
+    let malformed_path = dir.path().join("malformed.json");
+    std::fs::write(&malformed_path, "{ not valid json").unwrap();
+    assert!(SettingsStore::load_or_default(&malformed_path).is_err());
+
+    let invalid_path = dir.path().join("invalid.json");
+    std::fs::write(
+        &invalid_path,
+        r#"{"default_base_dir": "/tmp", "ephemeral_ttl_secs": 0}"#,
+    )
+    .unwrap();
+    assert!(SettingsStore::load_or_default(&invalid_path).is_err());
 }

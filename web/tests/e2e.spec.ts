@@ -11,14 +11,21 @@ const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
 const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
+interface DaemonOptions {
+  extraArgs?: string[];
+  configPath?: string;
+  keepWorkdirOnStop?: boolean;
+}
+
 interface DaemonHandle {
   url: string;
   workdir: string;
   targetFile: string;
+  configPath: string;
   stop: () => Promise<void>;
 }
 
-async function startDaemon(extraArgs: string[] = []): Promise<DaemonHandle> {
+async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
   if (!fs.existsSync(DAEMON_BIN)) {
     throw new Error(`Daemon binary not found at ${DAEMON_BIN}; run cargo build -p webnvim-daemon`);
   }
@@ -29,6 +36,7 @@ async function startDaemon(extraArgs: string[] = []): Promise<DaemonHandle> {
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-e2e-'));
   const targetFile = path.join(workdir, 'note.txt');
   fs.writeFileSync(targetFile, 'hello world\n', 'utf8');
+  const configPath = options.configPath ?? path.join(workdir, 'webnvim-settings.json');
 
   const child: ChildProcess = spawn(
     DAEMON_BIN,
@@ -39,12 +47,14 @@ async function startDaemon(extraArgs: string[] = []): Promise<DaemonHandle> {
       '0',
       '--static-dir',
       STATIC_DIR,
+      '--config',
+      configPath,
       '--clean-nvim',
       '--workdir',
       workdir,
       '--file',
       targetFile,
-      ...extraArgs,
+      ...(options.extraArgs ?? []),
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -79,6 +89,7 @@ async function startDaemon(extraArgs: string[] = []): Promise<DaemonHandle> {
     url,
     workdir,
     targetFile,
+    configPath,
     stop: async () => {
       child.kill('SIGTERM');
       await new Promise<void>((resolve) => {
@@ -88,7 +99,9 @@ async function startDaemon(extraArgs: string[] = []): Promise<DaemonHandle> {
           resolve();
         }, 2000);
       });
-      fs.rmSync(workdir, { recursive: true, force: true });
+      if (!options.keepWorkdirOnStop) {
+        fs.rmSync(workdir, { recursive: true, force: true });
+      }
     },
   };
 }
@@ -551,5 +564,168 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
   } finally {
     await proxy.stop();
     await daemon.stop();
+  }
+});
+
+test('/settings validates inputs, persists across reload and daemon restart, and applies font size to editor', async ({
+  page,
+}) => {
+  const sharedTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-settings-e2e-'));
+  const sharedConfigPath = path.join(sharedTemp, 'config', 'settings.json');
+  const altWorkspaceDir = path.join(sharedTemp, 'workspace');
+  fs.mkdirSync(altWorkspaceDir, { recursive: true });
+
+  const daemon1 = await startDaemon({ configPath: sharedConfigPath });
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+
+    // Record baseline grid dimensions at default 14px font size
+    await page.goto(daemon1.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    const baseline = await page.evaluate(() => ({
+      cols: window.__webnvim!.cols(),
+      fontSize: window.__webnvim!.fontSize(),
+      cellWidth: window.__webnvim!.cellWidth(),
+    }));
+    expect(baseline.fontSize).toBe(14);
+
+    // Navigate to /settings via link
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon1.url}/settings`);
+
+    // Wait for server settings form inputs to enable after GET /api/settings
+    const baseDirInput = page.locator('#setting-default-base-dir');
+    const ttlInput = page.locator('#setting-ephemeral-ttl');
+    const clipboardInput = page.locator('#setting-clipboard-sync');
+    const fontFamilyInput = page.locator('#setting-font-family');
+    const fontSizeInput = page.locator('#setting-font-size');
+    const smoothScrollInput = page.locator('#setting-smooth-scroll');
+    const cursorAnimInput = page.locator('#setting-cursor-animation');
+    const saveBtn = page.locator('#save-settings-btn');
+    const errorBanner = page.locator('#settings-error');
+    const statusBanner = page.locator('#settings-status');
+
+    await expect(baseDirInput).toBeEnabled();
+    await expect(ttlInput).toHaveValue('1800');
+    await expect(fontSizeInput).toHaveValue('14');
+
+    // Verify touch-friendly minimum 44px target sizes
+    for (const locator of [baseDirInput, ttlInput, fontSizeInput, saveBtn, page.locator('#nav-editor-link')]) {
+      const box = await locator.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.height).toBeGreaterThanOrEqual(44);
+    }
+
+    const initialServerBaseDir = await baseDirInput.inputValue();
+
+    // 1. Validation rejections block saving
+    await ttlInput.fill('0');
+    await saveBtn.click();
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/TTL|positive/i);
+    await expect(statusBanner).toBeHidden();
+
+    await ttlInput.fill('1800');
+    await fontSizeInput.fill('4');
+    await saveBtn.click();
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/Font size/i);
+
+    await fontSizeInput.fill('14');
+    await fontFamilyInput.fill('   ');
+    await saveBtn.click();
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/Font family/i);
+
+    await fontFamilyInput.fill('JetBrains Mono');
+    await page.locator('#add-accessory-key-btn').click();
+    await saveBtn.click();
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/Accessory key/i);
+
+    // Fill the newly added accessory key row cleanly, then test server-side 400 validation
+    const rows = page.locator('.accessory-key-row');
+    const lastRow = rows.last();
+    await lastRow.locator('.accessory-label-input').fill('Quit');
+    await lastRow.locator('.accessory-keys-input').fill(':q<CR>');
+
+    await baseDirInput.fill(path.join(sharedTemp, 'missing-workspace-dir'));
+    await saveBtn.click();
+    await expect(errorBanner).toBeVisible();
+    await expect(errorBanner).toContainText(/does not exist/i);
+
+    // Confirm failed saves left persisted server settings untouched
+    const serverAfterReject = await page.evaluate(async () => {
+      const res = await fetch('/api/settings');
+      return (await res.json()) as { default_base_dir: string; ephemeral_ttl_secs: number };
+    });
+    expect(serverAfterReject.default_base_dir).toBe(initialServerBaseDir);
+    expect(serverAfterReject.ephemeral_ttl_secs).toBe(1800);
+
+    // 2. Save valid server-side and device-local settings
+    await baseDirInput.fill(altWorkspaceDir);
+    await ttlInput.fill('900');
+    await clipboardInput.uncheck();
+    await fontFamilyInput.fill('Fira Code');
+    await fontSizeInput.fill('22');
+    await smoothScrollInput.uncheck();
+    await cursorAnimInput.uncheck();
+
+    await saveBtn.click();
+    await expect(errorBanner).toBeHidden();
+    await expect(statusBanner).toBeVisible();
+    await expect(statusBanner).toContainText('Settings saved.');
+
+    // 3. Reload /settings directly and confirm both server & device settings persisted
+    await page.reload();
+    await expect(baseDirInput).toBeEnabled();
+    await expect(baseDirInput).toHaveValue(altWorkspaceDir);
+    await expect(ttlInput).toHaveValue('900');
+    await expect(clipboardInput).not.toBeChecked();
+    await expect(fontFamilyInput).toHaveValue('Fira Code');
+    await expect(fontSizeInput).toHaveValue('22');
+    await expect(smoothScrollInput).not.toBeChecked();
+    await expect(cursorAnimInput).not.toBeChecked();
+    await expect(page.locator('.accessory-key-row').last().locator('.accessory-label-input')).toHaveValue('Quit');
+    await expect(page.locator('.accessory-key-row').last().locator('.accessory-keys-input')).toHaveValue(':q<CR>');
+
+    // 4. Navigate back to / and confirm updated font size applies to WebGL2 editor grid
+    await page.locator('#nav-editor-link').click();
+    await expect(page).toHaveURL(`${daemon1.url}/`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    const updated = await page.evaluate(() => ({
+      cols: window.__webnvim!.cols(),
+      fontSize: window.__webnvim!.fontSize(),
+      cellWidth: window.__webnvim!.cellWidth(),
+    }));
+    expect(updated.fontSize).toBe(22);
+    expect(updated.cellWidth).toBeGreaterThan(baseline.cellWidth);
+    expect(updated.cols).toBeLessThan(baseline.cols);
+
+    // Browser history back/forward works cleanly
+    await page.goBack();
+    await expect(page).toHaveURL(`${daemon1.url}/settings`);
+    await expect(baseDirInput).toBeEnabled();
+    await page.goForward();
+    await expect(page).toHaveURL(`${daemon1.url}/`);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+  } finally {
+    await daemon1.stop();
+  }
+
+  // 5. Start a fresh daemon against the same --config file and verify server settings survive restart
+  const daemon2 = await startDaemon({ configPath: sharedConfigPath });
+  try {
+    await page.goto(`${daemon2.url}/settings`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+    await expect(page.locator('#setting-default-base-dir')).toHaveValue(altWorkspaceDir);
+    await expect(page.locator('#setting-ephemeral-ttl')).toHaveValue('900');
+  } finally {
+    await daemon2.stop();
+    fs.rmSync(sharedTemp, { recursive: true, force: true });
   }
 });

@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use webnvim_daemon::session::NvimSessionConfig;
-use webnvim_daemon::{build_router, AppState};
-use webnvim_protocol::{DEFAULT_HOST, DEFAULT_PORT, ServerSettings};
+use webnvim_daemon::settings::{SettingsStore, default_config_path};
+use webnvim_daemon::{AppState, build_router};
+use webnvim_protocol::{DEFAULT_HOST, DEFAULT_PORT};
 
 #[derive(Debug, Parser)]
 #[command(name = "webnvim-daemon", about = "WebSocket + HTTP daemon for webnvim")]
@@ -20,6 +22,9 @@ struct Cli {
 
     #[arg(long, env = "WEBNVIM_STATIC_DIR")]
     static_dir: Option<PathBuf>,
+
+    #[arg(long, env = "WEBNVIM_CONFIG")]
+    config: Option<PathBuf>,
 
     #[arg(long, env = "WEBNVIM_NVIM_BIN", default_value = "nvim")]
     nvim_bin: PathBuf,
@@ -43,15 +48,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let settings_store = Arc::new(SettingsStore::load_or_default(&config_path)?);
+    let initial_settings = settings_store.get().await;
+
     let nvim_config = NvimSessionConfig {
         nvim_bin: cli.nvim_bin,
         clean_nvim: cli.clean_nvim,
         xdg_config_home: None,
-        workdir: cli.workdir,
+        workdir: cli
+            .workdir
+            .or_else(|| Some(PathBuf::from(&initial_settings.default_base_dir))),
         initial_file: cli.file,
     };
 
-    let state = AppState::new(nvim_config, cli.static_dir, ServerSettings::default()).await?;
+    let state = AppState::new(nvim_config, cli.static_dir, settings_store).await?;
     let sessions = state.sessions.clone();
     let app = build_router(state);
 
@@ -90,5 +101,21 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_config_flag() {
+        let cli = Cli::try_parse_from([
+            "webnvim-daemon",
+            "--config",
+            "/tmp/custom-settings.json",
+        ])
+        .expect("parse --config");
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/custom-settings.json")));
     }
 }
