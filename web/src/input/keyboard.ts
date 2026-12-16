@@ -188,6 +188,7 @@ export interface KeyboardControllerOptions {
   inputElement?: HTMLTextAreaElement;
   onInput: (keys: string) => void;
   keyboardLock?: boolean;
+  isPaused?: () => boolean;
 }
 
 const INTERACTIVE_CONTROL_SELECTOR =
@@ -232,6 +233,7 @@ export class KeyboardController {
   private readonly target: HTMLElement | Window;
   private readonly inputElement: HTMLTextAreaElement | null;
   private readonly onInput: (keys: string) => void;
+  private readonly isPaused?: () => boolean;
   private readonly keyboardLock: KeyboardLockController | null;
   private disposed = false;
 
@@ -249,6 +251,7 @@ export class KeyboardController {
     this.target = options.target;
     this.inputElement = options.inputElement ?? null;
     this.onInput = options.onInput;
+    this.isPaused = options.isPaused;
     this.keyboardLock = options.keyboardLock === false ? null : new KeyboardLockController();
 
     this.target.addEventListener('keydown', this.handleKeyDown as EventListener);
@@ -273,7 +276,7 @@ export class KeyboardController {
   }
 
   focus(): void {
-    if (this.disposed) {
+    if (this.disposed || this.isPaused?.()) {
       return;
     }
     if (this.inputElement) {
@@ -440,7 +443,7 @@ export class KeyboardController {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
-    if (this.disposed) {
+    if (this.disposed || this.isPaused?.()) {
       return;
     }
     if (isInteractiveControlOutsideCanvas(event.target, this.inputElement ?? undefined)) {

@@ -1,4 +1,6 @@
 export {
+  FILES_ROUTE,
+  FILES_SEARCH_ROUTE,
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
   IMAGE_ACTION_UPDATE,
@@ -11,10 +13,21 @@ export {
   RPC_NOTIFICATION,
   RPC_REQUEST,
   RPC_RESPONSE,
+  SESSIONS_ROUTE,
+  SETTINGS_ROUTE,
+  type FileBreadcrumb,
+  type FileEntry,
+  type FileEntryKind,
+  type FileListResponse,
+  type FileSearchHit,
+  type FileSearchResponse,
   type ImageAction,
   type ImageAnchor,
   type ImageFit,
   type ImageNotificationPayload,
+  type OpenInSessionRequest,
+  type SessionBufferInfo,
+  type SessionBuffersResponse,
 } from './protocol.generated';
 import {
   IMAGE_ACTION_CLEAR,

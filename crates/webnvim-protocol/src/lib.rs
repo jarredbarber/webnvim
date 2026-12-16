@@ -39,6 +39,18 @@ pub const SESSION_ROUTE: &str = "/api/sessions/{id}";
 /// Inline images REST endpoint.
 pub const IMAGES_ROUTE: &str = "/api/images";
 
+/// Directory listing REST endpoint.
+pub const FILES_ROUTE: &str = "/api/files";
+
+/// Fuzzy file search REST endpoint.
+pub const FILES_SEARCH_ROUTE: &str = "/api/files/search";
+
+/// Session buffers REST endpoint (Axum route pattern).
+pub const SESSION_BUFFERS_ROUTE: &str = "/api/sessions/{id}/buffers";
+
+/// Open file or switch buffer in an existing session REST endpoint (Axum route pattern).
+pub const SESSION_OPEN_ROUTE: &str = "/api/sessions/{id}/open";
+
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;
 pub const RPC_RESPONSE: u64 = 1;
@@ -153,7 +165,11 @@ export const RPC_RESPONSE = {RPC_RESPONSE};\n\
 export const RPC_NOTIFICATION = {RPC_NOTIFICATION};\n\
 export const NVIM_INPUT_MOUSE = '{NVIM_INPUT_MOUSE}';\n\
 export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
+export const SETTINGS_ROUTE = '{SETTINGS_ROUTE}';\n\
+export const SESSIONS_ROUTE = '{SESSIONS_ROUTE}';\n\
 export const IMAGES_ROUTE = '{IMAGES_ROUTE}';\n\
+export const FILES_ROUTE = '{FILES_ROUTE}';\n\
+export const FILES_SEARCH_ROUTE = '{FILES_SEARCH_ROUTE}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
@@ -186,6 +202,57 @@ export interface ImageNotificationPayload {{\n  \
   topline?: number;\n  \
   leftcol?: number;\n  \
   textoff?: number;\n\
+}}\n\n\
+export type FileEntryKind = 'directory' | 'file';\n\n\
+export interface FileBreadcrumb {{\n  \
+  name: string;\n  \
+  path: string;\n\
+}}\n\n\
+export interface FileEntry {{\n  \
+  name: string;\n  \
+  path: string;\n  \
+  kind: FileEntryKind;\n  \
+  is_dir: boolean;\n  \
+  size?: number;\n  \
+  modified_at?: number;\n\
+}}\n\n\
+export interface FileListResponse {{\n  \
+  root: string;\n  \
+  path: string;\n  \
+  breadcrumbs: FileBreadcrumb[];\n  \
+  entries: FileEntry[];\n\
+}}\n\n\
+export interface FileSearchHit {{\n  \
+  name: string;\n  \
+  path: string;\n  \
+  score: number;\n  \
+  positions: number[];\n  \
+  size?: number;\n  \
+  modified_at?: number;\n\
+}}\n\n\
+export interface FileSearchResponse {{\n  \
+  root: string;\n  \
+  query: string;\n  \
+  truncated: boolean;\n  \
+  hits: FileSearchHit[];\n\
+}}\n\n\
+export interface SessionBufferInfo {{\n  \
+  bufnr: number;\n  \
+  name: string;\n  \
+  display_path: string;\n  \
+  rel_path?: string;\n  \
+  listed: boolean;\n  \
+  loaded: boolean;\n  \
+  modified: boolean;\n  \
+  current: boolean;\n\
+}}\n\n\
+export interface SessionBuffersResponse {{\n  \
+  session_id: string;\n  \
+  buffers: SessionBufferInfo[];\n\
+}}\n\n\
+export interface OpenInSessionRequest {{\n  \
+  path?: string;\n  \
+  bufnr?: number;\n\
 }}\n"
     )
 }
@@ -336,6 +403,94 @@ pub struct CreateSessionRequest {
 pub struct UpdateSessionRequest {
     pub title: Option<String>,
     pub pinned: Option<bool>,
+}
+
+/// Entry kind returned by `GET /api/files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileEntryKind {
+    Directory,
+    File,
+}
+
+/// Clickable breadcrumb segment for directory navigation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBreadcrumb {
+    pub name: String,
+    pub path: String,
+}
+
+/// Single directory or file entry returned by `GET /api/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: FileEntryKind,
+    pub is_dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<u64>,
+}
+
+/// Directory listing payload returned by `GET /api/files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListResponse {
+    pub root: String,
+    pub path: String,
+    pub breadcrumbs: Vec<FileBreadcrumb>,
+    pub entries: Vec<FileEntry>,
+}
+
+/// Single fuzzy-matched file hit returned by `GET /api/files/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchHit {
+    pub name: String,
+    pub path: String,
+    pub score: i64,
+    pub positions: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<u64>,
+}
+
+/// Fuzzy search response payload returned by `GET /api/files/search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchResponse {
+    pub root: String,
+    pub query: String,
+    pub truncated: bool,
+    pub hits: Vec<FileSearchHit>,
+}
+
+/// Metadata for an open Neovim buffer returned by `GET /api/sessions/:id/buffers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBufferInfo {
+    pub bufnr: u64,
+    pub name: String,
+    pub display_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+    pub listed: bool,
+    pub loaded: bool,
+    pub modified: bool,
+    pub current: bool,
+}
+
+/// Open buffers response payload returned by `GET /api/sessions/:id/buffers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBuffersResponse {
+    pub session_id: String,
+    pub buffers: Vec<SessionBufferInfo>,
+}
+
+/// Request payload for `POST /api/sessions/:id/open`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenInSessionRequest {
+    pub path: Option<String>,
+    pub bufnr: Option<u64>,
 }
 
 #[cfg(test)]
@@ -541,6 +696,89 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<UpdateSessionRequest>(&update_json).unwrap(),
             update
+        );
+    }
+
+    #[test]
+    fn file_browser_and_buffer_dtos_roundtrip() {
+        let list_resp = FileListResponse {
+            root: "/srv/repo".to_string(),
+            path: "src/ui".to_string(),
+            breadcrumbs: vec![
+                FileBreadcrumb {
+                    name: "repo".to_string(),
+                    path: "".to_string(),
+                },
+                FileBreadcrumb {
+                    name: "src".to_string(),
+                    path: "src".to_string(),
+                },
+                FileBreadcrumb {
+                    name: "ui".to_string(),
+                    path: "src/ui".to_string(),
+                },
+            ],
+            entries: vec![FileEntry {
+                name: "App.ts".to_string(),
+                path: "src/ui/App.ts".to_string(),
+                kind: FileEntryKind::File,
+                is_dir: false,
+                size: Some(1234),
+                modified_at: Some(1_700_000_000_000),
+            }],
+        };
+        let list_json = serde_json::to_string(&list_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FileListResponse>(&list_json).unwrap(),
+            list_resp
+        );
+
+        let search_resp = FileSearchResponse {
+            root: "/srv/repo".to_string(),
+            query: "app".to_string(),
+            truncated: false,
+            hits: vec![FileSearchHit {
+                name: "App.ts".to_string(),
+                path: "src/ui/App.ts".to_string(),
+                score: 42,
+                positions: vec![7, 8, 9],
+                size: Some(1234),
+                modified_at: Some(1_700_000_000_000),
+            }],
+        };
+        let search_json = serde_json::to_string(&search_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FileSearchResponse>(&search_json).unwrap(),
+            search_resp
+        );
+
+        let buffers_resp = SessionBuffersResponse {
+            session_id: "default".to_string(),
+            buffers: vec![SessionBufferInfo {
+                bufnr: 1,
+                name: "/srv/repo/src/ui/App.ts".to_string(),
+                display_path: "src/ui/App.ts".to_string(),
+                rel_path: Some("src/ui/App.ts".to_string()),
+                listed: true,
+                loaded: true,
+                modified: false,
+                current: true,
+            }],
+        };
+        let buffers_json = serde_json::to_string(&buffers_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SessionBuffersResponse>(&buffers_json).unwrap(),
+            buffers_resp
+        );
+
+        let open_req = OpenInSessionRequest {
+            path: Some("src/ui/App.ts".to_string()),
+            bufnr: None,
+        };
+        let open_json = serde_json::to_string(&open_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OpenInSessionRequest>(&open_json).unwrap(),
+            open_req
         );
     }
 }

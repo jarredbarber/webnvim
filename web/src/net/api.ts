@@ -1,7 +1,16 @@
-import { IMAGES_ROUTE } from './protocol';
+import {
+  FILES_ROUTE,
+  FILES_SEARCH_ROUTE,
+  IMAGES_ROUTE,
+  SESSIONS_ROUTE,
+  SETTINGS_ROUTE,
+  type FileListResponse,
+  type FileSearchResponse,
+  type OpenInSessionRequest,
+  type SessionBuffersResponse,
+} from './protocol';
 
-export const SETTINGS_ROUTE = '/api/settings';
-export const SESSIONS_ROUTE = '/api/sessions';
+export { FILES_ROUTE, FILES_SEARCH_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE };
 
 export interface ServerSettings {
   default_base_dir: string;
@@ -55,6 +64,14 @@ export class ApiError extends Error {
 
 export function sessionRoute(id: string): string {
   return `${SESSIONS_ROUTE}/${encodeURIComponent(id)}`;
+}
+
+export function sessionBuffersRoute(id: string): string {
+  return `${sessionRoute(id)}/buffers`;
+}
+
+export function sessionOpenRoute(id: string): string {
+  return `${sessionRoute(id)}/open`;
 }
 
 export function sessionWsUrl(id: string): string {
@@ -166,4 +183,60 @@ export async function fetchImageBlob(url: string, signal?: AbortSignal): Promise
     throw new ApiError(response.status, text || `Image request failed (${response.status})`);
   }
   return response.blob();
+}
+
+export function listFiles(path?: string, signal?: AbortSignal): Promise<FileListResponse> {
+  const params = new URLSearchParams();
+  if (path && path.length > 0) {
+    params.set('path', path);
+  }
+  const qs = params.toString();
+  const url = qs.length > 0 ? `${FILES_ROUTE}?${qs}` : FILES_ROUTE;
+  return requestJson<FileListResponse>(url, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+}
+
+export function searchFiles(
+  query: string,
+  limit?: number,
+  signal?: AbortSignal,
+): Promise<FileSearchResponse> {
+  const params = new URLSearchParams();
+  params.set('q', query);
+  if (limit !== undefined) {
+    params.set('limit', String(limit));
+  }
+  return requestJson<FileSearchResponse>(`${FILES_SEARCH_ROUTE}?${params.toString()}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+}
+
+export function listSessionBuffers(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionBuffersResponse> {
+  return requestJson<SessionBuffersResponse>(sessionBuffersRoute(sessionId), {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    signal,
+  });
+}
+
+export function openInSession(
+  sessionId: string,
+  req: OpenInSessionRequest,
+): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>(sessionOpenRoute(sessionId), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(req),
+  });
 }

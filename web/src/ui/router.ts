@@ -1,6 +1,7 @@
 export type AppRoute =
   | { kind: 'landing' }
   | { kind: 'editor'; sessionId: string }
+  | { kind: 'files'; path: string; sessionId?: string }
   | { kind: 'settings' };
 
 export interface ViewHandle {
@@ -18,10 +19,39 @@ export function normalizePathname(pathname: string): string {
   return trimmed.length === 0 ? '/' : trimmed;
 }
 
-export function matchRoute(pathname: string): AppRoute {
+export function buildFilesRoute(relPath = '', sessionId?: string): string {
+  const encodedSegments = relPath
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg));
+  const base = encodedSegments.length > 0 ? `/f/${encodedSegments.join('/')}` : '/f/';
+  if (sessionId && sessionId.trim().length > 0) {
+    return `${base}?session=${encodeURIComponent(sessionId.trim())}`;
+  }
+  return base;
+}
+
+export function matchRoute(pathname: string, search = ''): AppRoute {
   const normalized = normalizePathname(pathname);
   if (normalized === '/settings') {
     return { kind: 'settings' };
+  }
+  if (normalized === '/f' || normalized.startsWith('/f/')) {
+    const rawRel = normalized === '/f' ? '' : normalized.slice('/f/'.length);
+    const decodedPath = rawRel
+      .split('/')
+      .filter((seg) => seg.length > 0)
+      .map((seg) => {
+        try {
+          return decodeURIComponent(seg);
+        } catch {
+          return seg;
+        }
+      })
+      .join('/');
+    const params = new URLSearchParams(search);
+    const sessionId = params.get('session')?.trim() || undefined;
+    return { kind: 'files', path: decodedPath, sessionId };
   }
   if (normalized.startsWith('/s/')) {
     const rawId = normalized.slice('/s/'.length);
@@ -85,17 +115,23 @@ export class AppRouter {
 
   navigate(path: string): void {
     const resolved = new URL(path, window.location.origin);
-    const nextPath = normalizePathname(resolved.pathname);
-    const currentPath = normalizePathname(window.location.pathname);
+    const nextPathname = normalizePathname(resolved.pathname);
+    const nextSearch = resolved.search ?? '';
+    const nextLocation = `${nextPathname}${nextSearch}`;
+    const currentSearch = window.location.search ?? '';
+    const currentLocation = `${normalizePathname(window.location.pathname)}${currentSearch}`;
 
-    if (nextPath === currentPath && (this.activeView !== null || this.renderingPath === nextPath)) {
+    if (
+      nextLocation === currentLocation &&
+      (this.activeView !== null || this.renderingPath === nextLocation)
+    ) {
       return;
     }
 
-    if (nextPath !== currentPath) {
-      window.history.pushState(null, '', nextPath);
+    if (nextLocation !== currentLocation) {
+      window.history.pushState(null, '', `${resolved.pathname}${nextSearch}`);
     }
-    void this.renderRoute(matchRoute(nextPath), nextPath);
+    void this.renderRoute(matchRoute(nextPathname, nextSearch), nextLocation);
   }
 
   dispose(): void {
@@ -114,8 +150,12 @@ export class AppRouter {
   }
 
   private renderCurrentLocation(): Promise<void> {
-    const currentPath = normalizePathname(window.location.pathname);
-    return this.renderRoute(matchRoute(currentPath), currentPath);
+    const currentPathname = normalizePathname(window.location.pathname);
+    const currentSearch = window.location.search ?? '';
+    return this.renderRoute(
+      matchRoute(currentPathname, currentSearch),
+      `${currentPathname}${currentSearch}`,
+    );
   }
 
   private async renderRoute(route: AppRoute, path: string): Promise<void> {

@@ -4,7 +4,11 @@ export const RPC_RESPONSE = 1;
 export const RPC_NOTIFICATION = 2;
 export const NVIM_INPUT_MOUSE = 'nvim_input_mouse';
 export const REDRAW_METHOD = 'redraw';
+export const SETTINGS_ROUTE = '/api/settings';
+export const SESSIONS_ROUTE = '/api/sessions';
 export const IMAGES_ROUTE = '/api/images';
+export const FILES_ROUTE = '/api/files';
+export const FILES_SEARCH_ROUTE = '/api/files/search';
 export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
@@ -40,4 +44,64 @@ export interface ImageNotificationPayload {
   topline?: number;
   leftcol?: number;
   textoff?: number;
+}
+
+export type FileEntryKind = 'directory' | 'file';
+
+export interface FileBreadcrumb {
+  name: string;
+  path: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  kind: FileEntryKind;
+  is_dir: boolean;
+  size?: number;
+  modified_at?: number;
+}
+
+export interface FileListResponse {
+  root: string;
+  path: string;
+  breadcrumbs: FileBreadcrumb[];
+  entries: FileEntry[];
+}
+
+export interface FileSearchHit {
+  name: string;
+  path: string;
+  score: number;
+  positions: number[];
+  size?: number;
+  modified_at?: number;
+}
+
+export interface FileSearchResponse {
+  root: string;
+  query: string;
+  truncated: boolean;
+  hits: FileSearchHit[];
+}
+
+export interface SessionBufferInfo {
+  bufnr: number;
+  name: string;
+  display_path: string;
+  rel_path?: string;
+  listed: boolean;
+  loaded: boolean;
+  modified: boolean;
+  current: boolean;
+}
+
+export interface SessionBuffersResponse {
+  session_id: string;
+  buffers: SessionBufferInfo[];
+}
+
+export interface OpenInSessionRequest {
+  path?: string;
+  bufnr?: number;
 }

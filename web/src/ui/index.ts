@@ -12,10 +12,18 @@ export {
   type MountEditorOptions,
   type WebNvimDebugApi,
 } from './App';
+export { mountFileBrowserView, type FileBrowserViewOptions } from './FileBrowserView';
+export {
+  createFileNavigator,
+  type FileNavigatorHandle,
+  type FileNavigatorOptions,
+  type FileNavigatorTab,
+} from './FileNavigator';
 export { mountLandingView } from './LandingView';
 export { mountSettingsView } from './SettingsView';
 export {
   AppRouter,
+  buildFilesRoute,
   matchRoute,
   normalizePathname,
   type AppRoute,
