@@ -263,6 +263,7 @@ export class WebGL2Renderer {
 
   private readonly unitQuadVbo: WebGLBuffer;
   private readonly atlasTexture: WebGLTexture;
+  private disposed = false;
 
   constructor(canvas: HTMLCanvasElement, memory: WebAssembly.Memory) {
     this.canvas = canvas;
@@ -336,6 +337,7 @@ export class WebGL2Renderer {
   }
 
   render(core: WebNvimCore): void {
+    if (this.disposed) return;
     const gl = this.gl;
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -423,5 +425,32 @@ export class WebGL2Renderer {
     }
 
     gl.bindVertexArray(null);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    const gl = this.gl;
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.useProgram(null);
+
+    for (const vao of [this.quadVao, this.glyphVao, this.primitiveVao]) {
+      gl.deleteVertexArray(vao);
+    }
+    for (const buffer of [
+      this.unitQuadVbo,
+      this.quadInstanceVbo,
+      this.glyphInstanceVbo,
+      this.primitiveInstanceVbo,
+    ]) {
+      gl.deleteBuffer(buffer);
+    }
+    gl.deleteTexture(this.atlasTexture);
+    for (const program of [this.quadProgram, this.glyphProgram, this.primitiveProgram]) {
+      gl.deleteProgram(program);
+    }
   }
 }
