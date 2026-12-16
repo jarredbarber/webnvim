@@ -1707,10 +1707,13 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
     });
     rpc.connect();
     void rpc.attachUi(80, 24).catch(() => {});
+    rpc.sendInput('jj');
     rpc.sendMouseInput('left', 'press', 'C', 4, 3, 7);
+    rpc.sendNotification('custom_notify', [{ ok: true }]);
 
     const { decode } = await import('@msgpack/msgpack');
     const attachReq = decode(sentFrames[0]) as unknown[];
+    expect(attachReq[0]).toBe(0);
     expect(attachReq[2]).toBe('nvim_ui_attach');
     expect((attachReq[3] as unknown[])[2]).toEqual({
       ext_linegrid: true,
@@ -1718,10 +1721,21 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
       rgb: true,
     });
 
-    const mouseReq = decode(sentFrames[1]) as unknown[];
-    expect(mouseReq[2]).toBe('nvim_input_mouse');
-    expect(mouseReq[3]).toEqual(['left', 'press', 'C', 4, 3, 7]);
+    const inputNotif = decode(sentFrames[1]) as unknown[];
+    expect(inputNotif).toEqual([2, 'nvim_input', ['jj']]);
+
+    const mouseNotif = decode(sentFrames[2]) as unknown[];
+    expect(mouseNotif).toEqual([2, 'nvim_input_mouse', ['left', 'press', 'C', 4, 3, 7]]);
+
+    const customNotif = decode(sentFrames[3]) as unknown[];
+    expect(customNotif).toEqual([2, 'custom_notify', [{ ok: true }]]);
     rpc.close();
+
+    // Notifications sent while closed are ignored cleanly without throwing
+    rpc.sendInput('x');
+    rpc.sendMouseInput('left', 'release', '', 1, 0, 0);
+    rpc.sendNotification('ignored', []);
+    expect(sentFrames).toHaveLength(4);
   } finally {
     (globalThis as { WebSocket: unknown }).WebSocket = origWs;
   }
