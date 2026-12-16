@@ -483,3 +483,48 @@ test('Standalone /f/ supports keyboard navigation (j/k/Arrows, Enter/l, -/Backsp
     await daemon.stop();
   }
 });
+
+test('In-editor file drawer Escape clears/blurs #file-search-input before closing drawer', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'DRAWER_ESCAPE_NOTE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'docs', 'guide.md'), 'GUIDE\n');
+
+    await openEditor(page, daemon.url, {
+      width: 1280,
+      height: 800,
+      expectedText: 'DRAWER_ESCAPE_NOTE',
+    });
+
+    await page.locator('#editor-files-drawer-btn').click();
+    const drawer = page.locator('#editor-file-drawer');
+    await expect(drawer).toBeVisible();
+
+    await drawer.locator('.file-tab-btn[data-tab="search"]').click();
+    const searchInput = drawer.locator('#file-search-input');
+    await expect(searchInput).toBeFocused();
+
+    await page.keyboard.type('guide');
+    await expect(searchInput).toHaveValue('guide');
+
+    // First Escape clears query without closing drawer
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(searchInput).toHaveValue('');
+    await expect(searchInput).toBeFocused();
+
+    // Second Escape blurs search input without closing drawer
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(searchInput).not.toBeFocused();
+
+    // Third Escape (now outside search input) closes drawer cleanly
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+  } finally {
+    await daemon.stop();
+  }
+});

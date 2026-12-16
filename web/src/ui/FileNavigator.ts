@@ -504,6 +504,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     filesAbort = controller;
 
     filesListEl.replaceChildren();
+    applySelection(-1);
     const loading = document.createElement('p');
     loading.className = 'sessions-empty';
     loading.textContent = 'Loading files...';
@@ -582,6 +583,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     if (!sid) {
       buffersSummary.textContent = 'No target session selected.';
       buffersListEl.replaceChildren();
+      applySelection(-1);
       return;
     }
     const seq = ++buffersSeq;
@@ -590,6 +592,8 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     buffersAbort = controller;
 
     buffersSummary.textContent = `Loading buffers for ${sid}...`;
+    buffersListEl.replaceChildren();
+    applySelection(-1);
     try {
       const res = await listSessionBuffers(sid, controller.signal);
       if (disposed || seq !== buffersSeq) return;
@@ -657,6 +661,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     delete searchPanel.dataset.searchQuery;
     searchStatus.textContent = 'Searching...';
     searchListEl.replaceChildren();
+    applySelection(-1);
     const q = searchInput.value;
     searchTimer = setTimeout(() => {
       searchTimer = null;
@@ -769,6 +774,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
           clearSearchQuery();
         } else {
           searchInput.blur();
+          container.closest<HTMLElement>('[role="dialog"]')?.focus();
         }
         return;
       }
@@ -839,8 +845,16 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     }
   };
 
+  const onDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (event.target instanceof Node && container.contains(event.target)) {
+      return;
+    }
+    onKeyDown(event);
+  };
+
   container.addEventListener('focusin', onFocusIn);
-  document.addEventListener('keydown', onKeyDown);
+  container.addEventListener('keydown', onKeyDown);
+  document.addEventListener('keydown', onDocumentKeyDown);
 
   syncTabVisibility();
   void loadSessionsList();
@@ -854,7 +868,8 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     dispose: () => {
       disposed = true;
       container.removeEventListener('focusin', onFocusIn);
-      document.removeEventListener('keydown', onKeyDown);
+      container.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onDocumentKeyDown);
       filesAbort?.abort();
       buffersAbort?.abort();
       searchAbort?.abort();

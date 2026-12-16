@@ -650,6 +650,23 @@
         justify-content: flex-end;
       }
       .file-navigator {
+        --file-control-height: 26px;
+        --file-control-min-width: auto;
+        --file-control-pad-x: 8px;
+        --file-control-font-size: 12px;
+        --file-input-height: 30px;
+        --file-input-font-size: 13px;
+        --file-row-height: 30px;
+        --file-row-font-size: 13px;
+        --file-row-pad-y: 3px;
+        --file-row-file-pad: 0 8px 0 0;
+        --file-action-height: 22px;
+        --file-action-pad-x: 7px;
+        --file-action-font-size: 11px;
+        --file-action-opacity: 0.35;
+        --file-action-bg: transparent;
+        --file-action-border: transparent;
+        --file-action-color: var(--muted);
         display: flex;
         flex-direction: column;
         gap: 0;
@@ -687,7 +704,7 @@
         color: var(--muted);
       }
       .file-session-select {
-        min-height: 26px;
+        min-height: var(--file-control-height);
         max-width: 240px;
         padding: 2px 8px;
         border-radius: 4px;
@@ -695,7 +712,7 @@
         background: var(--surface-2);
         color: var(--text);
         font-family: var(--font-mono);
-        font-size: 12px;
+        font-size: var(--file-control-font-size);
       }
       .file-tabs {
         display: inline-flex;
@@ -707,14 +724,14 @@
         background: var(--bg);
       }
       .file-tab-btn {
-        min-height: 24px;
-        padding: 0 10px;
+        min-height: var(--file-control-height);
+        padding: 0 var(--file-control-pad-x);
         border-radius: 3px;
         border: 1px solid transparent;
         background: transparent;
         color: var(--muted);
         font-family: var(--font-mono);
-        font-size: 12px;
+        font-size: var(--file-control-font-size);
         font-weight: 600;
         cursor: pointer;
       }
@@ -762,12 +779,12 @@
         padding: 4px 0;
       }
       .file-refresh-btn {
-        min-height: 24px;
-        min-width: auto;
-        padding: 0 8px;
+        min-height: var(--file-control-height);
+        min-width: var(--file-control-min-width);
+        padding: 0 var(--file-control-pad-x);
         border-radius: 4px;
         font-family: var(--font-mono);
-        font-size: 12px;
+        font-size: var(--file-control-font-size);
       }
       .file-breadcrumbs {
         display: flex;
@@ -782,14 +799,15 @@
         padding: 0 1px;
       }
       .file-breadcrumb-btn {
-        min-height: 24px;
-        padding: 0 6px;
+        min-height: var(--file-control-height);
+        min-width: var(--file-control-min-width);
+        padding: 0 var(--file-control-pad-x);
         border-radius: 3px;
         border: 1px solid transparent;
         background: transparent;
         color: var(--muted);
         font-family: var(--font-mono);
-        font-size: 12px;
+        font-size: var(--file-control-font-size);
         font-weight: 500;
         cursor: pointer;
       }
@@ -815,14 +833,14 @@
       }
       .file-search-input {
         width: 100%;
-        min-height: 30px;
+        min-height: var(--file-input-height);
         padding: 4px 10px;
         border-radius: 4px;
         border: 1px solid var(--border);
         background: var(--surface-2);
         color: var(--text);
         font-family: var(--font-mono);
-        font-size: 13px;
+        font-size: var(--file-input-font-size);
       }
       .file-entries-list {
         display: flex;
@@ -843,28 +861,28 @@
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        min-height: 30px;
+        min-height: var(--file-row-height);
         border: none;
         border-bottom: 1px solid rgba(69, 71, 90, 0.45);
         border-radius: 0;
         background: transparent;
         color: var(--text);
         font-family: var(--font-mono);
-        font-size: 13px;
+        font-size: var(--file-row-font-size);
         overflow: hidden;
       }
       .file-row-dir,
       .buffer-row {
         width: 100%;
-        min-height: 30px;
-        padding: 4px 12px;
+        min-height: var(--file-row-height);
+        padding: var(--file-row-pad-y) 12px;
         text-align: left;
-        font-size: 13px;
+        font-size: var(--file-row-font-size);
         cursor: pointer;
       }
       .file-row-file {
         flex-wrap: nowrap;
-        padding: 0 8px 0 0;
+        padding: var(--file-row-file-pad);
       }
       .file-row-main {
         flex: 1 1 auto;
@@ -873,14 +891,14 @@
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        min-height: 29px;
-        padding: 3px 8px 3px 12px;
+        min-height: var(--file-row-height);
+        padding: var(--file-row-pad-y) 8px var(--file-row-pad-y) 12px;
         border: none;
         border-radius: 0;
         background: transparent;
         color: var(--text);
         font-family: var(--font-mono);
-        font-size: 13px;
+        font-size: var(--file-row-font-size);
         text-align: left;
         cursor: pointer;
       }
@@ -912,19 +930,19 @@
         flex-shrink: 0;
       }
       .file-row-secondary-btn {
-        min-height: 22px;
-        min-width: auto;
-        padding: 0 7px;
+        min-height: var(--file-action-height);
+        min-width: var(--file-control-min-width);
+        padding: 0 var(--file-action-pad-x);
         border-radius: 3px;
         font-family: var(--font-mono);
-        font-size: 11px;
+        font-size: var(--file-action-font-size);
         font-weight: 600;
         line-height: 20px;
         white-space: nowrap;
-        opacity: 0.35;
-        background: transparent;
-        border-color: transparent;
-        color: var(--muted);
+        opacity: var(--file-action-opacity);
+        background: var(--file-action-bg);
+        border-color: var(--file-action-border);
+        color: var(--file-action-color);
         transition: opacity 0.1s ease, background-color 0.1s ease, border-color 0.1s ease;
       }
       .file-row:hover .file-row-secondary-btn,
@@ -983,59 +1001,28 @@
           min-width: 44px;
           padding: 0 12px;
         }
-        .file-tab-btn {
-          min-height: 44px;
-          padding: 0 12px;
-          font-size: 13px;
-        }
-        .file-breadcrumb-btn {
-          min-height: 44px;
-          min-width: 44px;
-          padding: 0 10px;
-          font-size: 13px;
-        }
         .file-session-select {
-          min-height: 44px;
           max-width: none;
           flex: 1 1 180px;
-          font-size: 14px;
         }
-        .file-refresh-btn {
-          min-height: 44px;
-          min-width: 44px;
-          padding: 0 12px;
-        }
-        .file-search-input {
-          min-height: 44px;
-          font-size: 15px;
-        }
-        .file-row {
-          min-height: 44px;
-          font-size: 14px;
-        }
-        .file-row-dir,
-        .buffer-row {
-          min-height: 44px;
-          padding: 8px 12px;
-          font-size: 14px;
-        }
-        .file-row-file {
-          padding: 2px 6px 2px 0;
-        }
-        .file-row-main {
-          min-height: 44px;
-          padding: 8px 10px 8px 12px;
-          font-size: 14px;
-        }
-        .file-row-secondary-btn {
-          min-height: 44px;
-          min-width: 44px;
-          padding: 0 12px;
-          font-size: 13px;
-          opacity: 1;
-          background: var(--surface-2);
-          border-color: var(--border);
-          color: var(--text);
+        .file-navigator {
+          --file-control-height: 44px;
+          --file-control-min-width: 44px;
+          --file-control-pad-x: 11px;
+          --file-control-font-size: 13px;
+          --file-input-height: 44px;
+          --file-input-font-size: 15px;
+          --file-row-height: 44px;
+          --file-row-font-size: 14px;
+          --file-row-pad-y: 8px;
+          --file-row-file-pad: 2px 6px 2px 0;
+          --file-action-height: 44px;
+          --file-action-pad-x: 12px;
+          --file-action-font-size: 13px;
+          --file-action-opacity: 1;
+          --file-action-bg: var(--surface-2);
+          --file-action-border: var(--border);
+          --file-action-color: var(--text);
         }
       }
       @media (max-width: 639px) {
@@ -1050,63 +1037,25 @@
           width: 100%;
         }
       }
-      .editor-shell[data-device-mode='phone'] .file-tab-btn,
-      .editor-shell[data-device-mode='tablet'] .file-tab-btn {
-        min-height: 44px;
-        padding: 0 12px;
-        font-size: 13px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-breadcrumb-btn,
-      .editor-shell[data-device-mode='tablet'] .file-breadcrumb-btn {
-        min-height: 44px;
-        min-width: 44px;
-        padding: 0 10px;
-        font-size: 13px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-refresh-btn,
-      .editor-shell[data-device-mode='tablet'] .file-refresh-btn {
-        min-height: 44px;
-        min-width: 44px;
-        padding: 0 12px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-search-input,
-      .editor-shell[data-device-mode='tablet'] .file-search-input {
-        min-height: 44px;
-        font-size: 15px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-row,
-      .editor-shell[data-device-mode='tablet'] .file-row {
-        min-height: 44px;
-        font-size: 14px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-row-dir,
-      .editor-shell[data-device-mode='phone'] .buffer-row,
-      .editor-shell[data-device-mode='tablet'] .file-row-dir,
-      .editor-shell[data-device-mode='tablet'] .buffer-row {
-        min-height: 44px;
-        padding: 8px 12px;
-        font-size: 14px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-row-file,
-      .editor-shell[data-device-mode='tablet'] .file-row-file {
-        padding: 2px 6px 2px 0;
-      }
-      .editor-shell[data-device-mode='phone'] .file-row-main,
-      .editor-shell[data-device-mode='tablet'] .file-row-main {
-        min-height: 44px;
-        padding: 8px 10px 8px 12px;
-        font-size: 14px;
-      }
-      .editor-shell[data-device-mode='phone'] .file-row-secondary-btn,
-      .editor-shell[data-device-mode='tablet'] .file-row-secondary-btn {
-        min-height: 44px;
-        min-width: 44px;
-        padding: 0 12px;
-        font-size: 13px;
-        opacity: 1;
-        background: var(--surface-2);
-        border-color: var(--border);
-        color: var(--text);
+      .editor-shell[data-device-mode='phone'] .file-navigator,
+      .editor-shell[data-device-mode='tablet'] .file-navigator {
+        --file-control-height: 44px;
+        --file-control-min-width: 44px;
+        --file-control-pad-x: 11px;
+        --file-control-font-size: 13px;
+        --file-input-height: 44px;
+        --file-input-font-size: 15px;
+        --file-row-height: 44px;
+        --file-row-font-size: 14px;
+        --file-row-pad-y: 8px;
+        --file-row-file-pad: 2px 6px 2px 0;
+        --file-action-height: 44px;
+        --file-action-pad-x: 12px;
+        --file-action-font-size: 13px;
+        --file-action-opacity: 1;
+        --file-action-bg: var(--surface-2);
+        --file-action-border: var(--border);
+        --file-action-color: var(--text);
       }
       .editor-drawer-backdrop {
         position: fixed;
