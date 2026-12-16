@@ -188,6 +188,71 @@ function computeLatencyPercentile(sortedSamples: number[], quantile: number): nu
   return sortedSamples[idx];
 }
 
+/**
+ * Tracks input-to-redraw latency across Neovim redraw flushes, draining queued
+ * timestamps on each flush so coalesced input bursts never leave stale timestamps.
+ */
+export class InputLatencyTracker {
+  private readonly pendingSentAtMs: number[] = [];
+  private readonly samples: number[] = [];
+  private lastInputToRedrawMs = 0;
+  private lastWasmMs = 0;
+  private lastRenderMs = 0;
+  private readonly maxPending: number;
+  private readonly maxSamples: number;
+
+  constructor(options: { maxPending?: number; maxSamples?: number } = {}) {
+    this.maxPending = options.maxPending ?? 64;
+    this.maxSamples = options.maxSamples ?? 512;
+  }
+
+  recordInput(sentAtMs: number): void {
+    if (this.pendingSentAtMs.length >= this.maxPending) {
+      this.pendingSentAtMs.shift();
+    }
+    this.pendingSentAtMs.push(sentAtMs);
+  }
+
+  recordRedrawFlush(wasmStartMs: number, wasmEndMs: number): void {
+    this.lastWasmMs = Math.max(0, wasmEndMs - wasmStartMs);
+    if (this.pendingSentAtMs.length === 0) {
+      return;
+    }
+    const oldestSentAtMs = this.pendingSentAtMs[0];
+    this.pendingSentAtMs.length = 0;
+    const elapsed = Math.max(0, wasmEndMs - oldestSentAtMs);
+    this.lastInputToRedrawMs = elapsed;
+    this.samples.push(elapsed);
+    if (this.samples.length > this.maxSamples) {
+      this.samples.shift();
+    }
+  }
+
+  recordRender(renderMs: number): void {
+    this.lastRenderMs = Math.max(0, renderMs);
+  }
+
+  clearPending(): void {
+    this.pendingSentAtMs.length = 0;
+  }
+
+  pendingCount(): number {
+    return this.pendingSentAtMs.length;
+  }
+
+  stats(): WebNvimLatencyStats {
+    const sorted = [...this.samples].sort((a, b) => a - b);
+    return {
+      sampleCount: this.samples.length,
+      lastInputToRedrawMs: this.lastInputToRedrawMs,
+      lastWasmMs: this.lastWasmMs,
+      lastRenderMs: this.lastRenderMs,
+      p50InputToRedrawMs: computeLatencyPercentile(sorted, 0.5),
+      p95InputToRedrawMs: computeLatencyPercentile(sorted, 0.95),
+    };
+  }
+}
+
 export interface MultigridResyncOptions {
   settleDelayMs?: number;
 }
@@ -817,13 +882,7 @@ export async function mountEditorView(
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
   let pendingAnimStartMs: number | null = null;
-  const MAX_PENDING_INPUT_SAMPLES = 64;
-  const pendingInputSentAtMs: number[] = [];
-  let lastInputToRedrawMs = 0;
-  let lastWasmMs = 0;
-  let lastRenderMs = 0;
-  const MAX_LATENCY_SAMPLES = 512;
-  const inputToRedrawSamples: number[] = [];
+  const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
   let connected = false;
   let splitZoomed = false;
@@ -867,7 +926,7 @@ export async function mountEditorView(
     if (shouldDraw) {
       const renderStartMs = performance.now();
       renderer.render(core, imageManager);
-      lastRenderMs = Math.max(0, performance.now() - renderStartMs);
+      latencyTracker.recordRender(performance.now() - renderStartMs);
       renderCount += 1;
     }
 
@@ -997,7 +1056,7 @@ export async function mountEditorView(
     onOpen: () => {
       if (disposed || missingSessionShown) return;
       sessionErrorBox.hidden = true;
-      pendingInputSentAtMs.length = 0;
+      latencyTracker.clearPending();
       const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
         core,
@@ -1060,16 +1119,7 @@ export async function mountEditorView(
         notifyModeChange(core.mode_name());
       }
       if (flushed) {
-        lastWasmMs = Math.max(0, wasmEndMs - wasmStartMs);
-        const sentAtMs = pendingInputSentAtMs.shift();
-        if (sentAtMs !== undefined) {
-          const elapsed = Math.max(0, wasmEndMs - sentAtMs);
-          lastInputToRedrawMs = elapsed;
-          inputToRedrawSamples.push(elapsed);
-          if (inputToRedrawSamples.length > MAX_LATENCY_SAMPLES) {
-            inputToRedrawSamples.shift();
-          }
-        }
+        latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
         const started = resync.onRedrawFlush(
           core.needs_multigrid_resync(),
           rpc.isOpen(),
@@ -1144,7 +1194,7 @@ export async function mountEditorView(
     },
     onClose: () => {
       resync.onClose();
-      pendingInputSentAtMs.length = 0;
+      latencyTracker.clearPending();
       setConnectedState(false);
       if (!disposed) {
         verifySessionExistsOrShowError();
@@ -1313,10 +1363,7 @@ export async function mountEditorView(
 
   const sendTrackedInput = (keys: string): void => {
     if (rpc.isOpen()) {
-      if (pendingInputSentAtMs.length >= MAX_PENDING_INPUT_SAMPLES) {
-        pendingInputSentAtMs.shift();
-      }
-      pendingInputSentAtMs.push(performance.now());
+      latencyTracker.recordInput(performance.now());
     }
     rpc.sendInput(keys);
   };
@@ -1699,17 +1746,7 @@ export async function mountEditorView(
         renderCount,
       };
     },
-    latencyStats: () => {
-      const sorted = [...inputToRedrawSamples].sort((a, b) => a - b);
-      return {
-        sampleCount: inputToRedrawSamples.length,
-        lastInputToRedrawMs,
-        lastWasmMs,
-        lastRenderMs,
-        p50InputToRedrawMs: computeLatencyPercentile(sorted, 0.5),
-        p95InputToRedrawMs: computeLatencyPercentile(sorted, 0.95),
-      };
-    },
+    latencyStats: () => latencyTracker.stats(),
   };
 
   if (!drawerOpen && !settingsModalOpen) {

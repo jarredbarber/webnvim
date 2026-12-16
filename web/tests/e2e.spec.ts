@@ -40,6 +40,7 @@ import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
+import { InputLatencyTracker } from '../src/ui/App';
 import { createAlertBanner } from '../src/ui/formControls';
 import { matchRoute, normalizePathname } from '../src/ui/router';
 import {
@@ -133,6 +134,59 @@ test('keyEncode unit expectations', () => {
       isComposing: true,
     }),
   ).toBeNull();
+});
+
+test('InputLatencyTracker drains coalesced input timestamps on flush without skewing later samples', () => {
+  const tracker = new InputLatencyTracker({ maxPending: 4, maxSamples: 4 });
+
+  // Paced inputs each get 1 flush
+  tracker.recordInput(100);
+  tracker.recordRedrawFlush(110, 112);
+  tracker.recordInput(200);
+  tracker.recordRedrawFlush(213, 215);
+  expect(tracker.pendingCount()).toBe(0);
+  expect(tracker.stats()).toMatchObject({
+    sampleCount: 2,
+    lastInputToRedrawMs: 15,
+    lastWasmMs: 2,
+  });
+
+  // Burst of 5 inputs coalesced into a single redraw flush: oldest is 302 (since maxPending=4 drops 300)
+  tracker.recordInput(300);
+  tracker.recordInput(302);
+  tracker.recordInput(304);
+  tracker.recordInput(306);
+  tracker.recordInput(308);
+  expect(tracker.pendingCount()).toBe(4);
+  tracker.recordRedrawFlush(318, 320);
+  expect(tracker.pendingCount()).toBe(0);
+  expect(tracker.stats().sampleCount).toBe(3);
+  expect(tracker.stats().lastInputToRedrawMs).toBe(18);
+
+  // Later single input after a 5s idle gap must NOT inherit orphaned timestamps from the burst
+  tracker.recordInput(5320);
+  tracker.recordRedrawFlush(5329, 5331);
+  expect(tracker.pendingCount()).toBe(0);
+  expect(tracker.stats().sampleCount).toBe(4);
+  expect(tracker.stats().lastInputToRedrawMs).toBe(11);
+
+  // Flush with no pending inputs updates lastWasmMs without adding a sample
+  tracker.recordRedrawFlush(6000, 6003);
+  tracker.recordRender(4);
+  expect(tracker.stats()).toMatchObject({
+    sampleCount: 4,
+    lastInputToRedrawMs: 11,
+    lastWasmMs: 3,
+    lastRenderMs: 4,
+    p50InputToRedrawMs: 12,
+    p95InputToRedrawMs: 18,
+  });
+
+  // clearPending drops un-flushed inputs on disconnect/reconnect
+  tracker.recordInput(7000);
+  expect(tracker.pendingCount()).toBe(1);
+  tracker.clearPending();
+  expect(tracker.pendingCount()).toBe(0);
 });
 
 test('AppRouter normalizePathname and matchRoute handle trailing slashes, empty paths, and unknown fallback', () => {
@@ -507,23 +561,54 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
       window.__webnvim?.getRowText(1).includes('from playwright'),
     );
 
-    const latencyBeforeBurst = await page.evaluate(() => window.__webnvim!.latencyStats());
-    expect(latencyBeforeBurst.sampleCount).toBeGreaterThan(0);
-    expect(latencyBeforeBurst.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
-    expect(latencyBeforeBurst.lastWasmMs).toBeGreaterThanOrEqual(0);
-    expect(latencyBeforeBurst.lastRenderMs).toBeGreaterThanOrEqual(0);
-    expect(latencyBeforeBurst.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
-    expect(latencyBeforeBurst.p95InputToRedrawMs).toBeGreaterThanOrEqual(
-      latencyBeforeBurst.p50InputToRedrawMs,
+    const latencyBeforePaced = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latencyBeforePaced.sampleCount).toBeGreaterThan(0);
+    expect(latencyBeforePaced.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.lastWasmMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.lastRenderMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.p95InputToRedrawMs).toBeGreaterThanOrEqual(
+      latencyBeforePaced.p50InputToRedrawMs,
     );
 
-    // Burst typing (delay: 0) queues every keystroke sample rather than dropping to 1 scalar
+    // Paced keystrokes (waiting for each redraw flush) reliably increment sampleCount
     await page.keyboard.press('o');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+    for (const [ch, expected] of [
+      ['p', 'p'],
+      ['a', 'pa'],
+      ['c', 'pac'],
+    ] as const) {
+      await page.keyboard.press(ch);
+      await page.waitForFunction(
+        (needle) => window.__webnvim?.getRowText(2).includes(needle),
+        expected,
+      );
+    }
+    const latencyAfterPaced = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latencyAfterPaced.sampleCount - latencyBeforePaced.sampleCount).toBeGreaterThanOrEqual(4);
+
+    // Burst typing (delay: 0) coalesces in Neovim; draining pending timestamps keeps later samples clean
     await page.keyboard.type('burst_123456', { delay: 0 });
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() => window.__webnvim?.getRowText(2).includes('burst_123456'));
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await page.waitForFunction(() => window.__webnvim?.getRowText(2).includes('pacburst_123456'));
     const latencyAfterBurst = await page.evaluate(() => window.__webnvim!.latencyStats());
-    expect(latencyAfterBurst.sampleCount - latencyBeforeBurst.sampleCount).toBeGreaterThanOrEqual(5);
+    expect(latencyAfterBurst.sampleCount).toBeGreaterThan(latencyAfterPaced.sampleCount);
+
+    // Wait past burst so any orphaned timestamp would visibly inflate the next single keystroke
+    await page.waitForTimeout(300);
+    const singleKeyStartMs = await page.evaluate(() => performance.now());
+    await page.keyboard.press('k');
+    await page.waitForFunction(() => window.__webnvim?.cursorRow() === 1);
+    const singleKeyEndMs = await page.evaluate(() => performance.now());
+    const singleKeyWallMs = Math.max(0, singleKeyEndMs - singleKeyStartMs);
+
+    const latencyAfterSingle = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latencyAfterSingle.sampleCount).toBeGreaterThan(latencyAfterBurst.sampleCount);
+    expect(latencyAfterSingle.lastInputToRedrawMs).toBeLessThanOrEqual(singleKeyWallMs + 10);
+
+    await page.keyboard.press('j');
     await page.keyboard.type('dd:w', { delay: 10 });
     await page.keyboard.press('Enter');
 
