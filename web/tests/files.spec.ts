@@ -78,6 +78,8 @@ test('Standalone /f/ and /f/<path> browser navigates breadcrumbs, fuzzy-searches
 
     await searchInput.fill('space');
     const searchPanel = page.locator('[data-panel="search"]');
+    await expect(searchPanel).toHaveAttribute('data-search-state', 'ready');
+    await expect(searchPanel).toHaveAttribute('data-search-query', 'space');
     const hitRow = searchPanel.locator('.file-row-file[data-entry-path="my folder/space file.txt"]');
     await expect(hitRow).toBeVisible();
     await expect(hitRow.locator('mark.file-search-match')).toHaveCount(1);
@@ -145,11 +147,15 @@ for (const viewport of [
 
       // Switch to Fuzzy Find, ensure typing inside input does NOT mutate Neovim buffer
       await drawer.locator('.file-tab-btn[data-tab="search"]').click();
+      const searchPanel = drawer.locator('[data-panel="search"]');
       const searchInput = drawer.locator('#file-search-input');
       await searchInput.fill('guide');
+      await expect(searchPanel).toHaveAttribute('data-search-state', 'ready');
+      await expect(searchPanel).toHaveAttribute('data-search-query', 'guide');
 
-      const guideRow = drawer.locator('.file-row-file[data-entry-path="docs/guide.md"]');
+      const guideRow = searchPanel.locator('.file-row-file[data-entry-path="docs/guide.md"]');
       await expect(guideRow).toBeVisible();
+      await expect(guideRow.locator('mark.file-search-match')).toHaveCount(1);
       await guideRow.locator('.file-row-main').click();
 
       // Drawer closes and active session loads docs/guide.md via :edit
@@ -198,6 +204,72 @@ test('Standalone /f/<path> shows an error banner for invalid traversal paths', a
     await expect(errBanner).toBeVisible();
     await expect(errBanner).toHaveAttribute('role', 'alert');
     await expect(errBanner).toContainText('traversal');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('In-editor file drawer search aborts stale empty-query response and exposes settled search state before clicking', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'INITIAL_NOTE_TEXT\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'docs', 'guide.md'), 'GUIDE_RACE_TEXT\n');
+
+    let emptyQuerySeen = 0;
+    let resolveEmptyQuery!: () => void;
+    const emptyQueryReleased = new Promise<void>((resolve) => {
+      resolveEmptyQuery = resolve;
+    });
+
+    await page.route('**/api/files/search**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      const q = reqUrl.searchParams.get('q') ?? '';
+      if (q === '') {
+        emptyQuerySeen += 1;
+        await emptyQueryReleased;
+      }
+      await route.continue();
+    });
+
+    await openEditor(page, daemon.url, {
+      width: 1280,
+      height: 800,
+      expectedText: 'INITIAL_NOTE_TEXT',
+    });
+
+    await page.locator('#editor-files-drawer-btn').click();
+    const drawer = page.locator('#editor-file-drawer');
+    await expect(drawer).toBeVisible();
+
+    await drawer.locator('.file-tab-btn[data-tab="search"]').click();
+    await expect.poll(() => emptyQuerySeen).toBe(1);
+
+    const searchPanel = drawer.locator('[data-panel="search"]');
+    const searchInput = drawer.locator('#file-search-input');
+    await searchInput.fill('guide');
+    await expect(searchPanel).toHaveAttribute('data-search-state', 'pending');
+
+    // Release the stale q="" response while 'guide' is debouncing; it must be ignored/aborted
+    resolveEmptyQuery();
+    await page.waitForTimeout(30);
+    await expect(searchPanel.locator('.file-row-file[data-entry-path="docs/guide.md"]')).toHaveCount(
+      0,
+    );
+
+    // Wait for the debounced 'guide' search to settle
+    await expect(searchPanel).toHaveAttribute('data-search-state', 'ready');
+    await expect(searchPanel).toHaveAttribute('data-search-query', 'guide');
+
+    const guideRow = searchPanel.locator('.file-row-file[data-entry-path="docs/guide.md"]');
+    await expect(guideRow).toBeVisible();
+    await expect(guideRow.locator('mark.file-search-match')).toHaveCount(1);
+    await guideRow.locator('.file-row-main').click();
+
+    await expect(drawer).toBeHidden();
+    await waitForCanvasText(page, 'GUIDE_RACE_TEXT');
   } finally {
     await daemon.stop();
   }

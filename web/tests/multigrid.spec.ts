@@ -2,7 +2,12 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
-import { openEditor, startDaemon } from './helpers';
+import {
+  openEditor,
+  runNvimCommand,
+  startDaemon,
+  waitForAnimationsSettled,
+} from './helpers';
 
 interface RecordedDraw {
   kind: 'quads' | 'blur' | 'shadow' | 'blit';
@@ -423,17 +428,14 @@ test('NormalFloat renders with uniform floatingOpacity and zero default_bg doubl
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
-    await page.waitForFunction(() =>
-      (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 50),
-    );
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
+    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await page.waitForFunction(() => {
+      const api = window.__webnvim;
+      if (!api) return false;
+      const f = api.getLayers().find((l) => l.isFloating && l.zindex === 50);
+      return f !== undefined && api.getGridRowText(f.gridId, 1).includes('FLOAT_TEXT');
+    });
+    await waitForAnimationsSettled(page);
 
     const blurStats = await page.evaluate(() => {
       const api = window.__webnvim!;
@@ -479,12 +481,7 @@ test('NormalFloat renders with uniform floatingOpacity and zero default_bg doubl
     // Without backdropBlur, NormalFloat is fully opaque blue
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
+    await waitForAnimationsSettled(page);
     const opaqueStats = await page.evaluate(() => {
       const api = window.__webnvim!;
       const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
@@ -558,8 +555,7 @@ test('msg_set_pos (zindex=200) renders and hit-tests above a zindex=50 float and
     await page.setViewportSize({ width: 1024, height: 700 });
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
+    await runNvimCommand(page, `:luafile ${luaPath}`);
 
     await page.waitForFunction(() => {
       const layers = window.__webnvim?.getLayers() ?? [];
@@ -569,12 +565,7 @@ test('msg_set_pos (zindex=200) renders and hit-tests above a zindex=50 float and
         layers.some((l) => l.kind === 3 && l.zindex === 250)
       );
     });
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
+    await waitForAnimationsSettled(page);
 
     const result = await page.evaluate(() => {
       const api = window.__webnvim!;
@@ -681,17 +672,11 @@ test('backdrop blur spreads isotropically horizontally and vertically in Chromiu
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
+    await runNvimCommand(page, `:luafile ${luaPath}`);
     await page.waitForFunction(() =>
       (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 50),
     );
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
+    await waitForAnimationsSettled(page);
 
     const spread = await page.evaluate(() => {
       const api = window.__webnvim!;
@@ -746,6 +731,7 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
   try {
     const p1 = await ctx1x.newPage();
     await openEditor(p1, daemon.url);
+    await waitForAnimationsSettled(p1);
     const metrics1x = await p1.evaluate(() => {
       const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
       return {
@@ -761,6 +747,7 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
 
     const pHalf = await ctxHalf.newPage();
     await openEditor(pHalf, daemon.url);
+    await waitForAnimationsSettled(pHalf);
     const metricsHalf = await pHalf.evaluate(() => {
       const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
       return {

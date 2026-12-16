@@ -10,9 +10,12 @@ import { createDefaultDeviceSettings, saveDeviceSettings } from '../src/ui/setti
 import {
   installMockVisualViewport,
   openEditor,
+  runNvimCommand,
+  runNvimLua,
   setMockVisualViewport,
   startDaemon,
   waitForCanvasText,
+  waitForEditorConnected,
 } from './helpers';
 
 test('input encoding unit expectations for text, sticky modifiers, and accessory keys', () => {
@@ -983,19 +986,21 @@ test('E2E: AccessoryBar switches to insert group in cmdline and terminal modes, 
     await page.keyboard.press('Control+Backslash');
     await page.keyboard.press('Control+n');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
-    await page.keyboard.type(':b1 | bd! #');
-    await page.keyboard.press('Enter');
+    await runNvimCommand(page, ':b1 | bd! #');
     await waitForCanvasText(page, 'alpha line', { row: 0 });
 
     // 3. Custom vim.g.mapleader (',') queried on RpcClient onOpen and dispatched by Leader button
-    await page.keyboard.type(":lua vim.g.mapleader = ','; vim.keymap.set('n', '<Leader>z', 'A_LEADER<Esc>')");
-    await page.keyboard.press('Enter');
-    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await runNvimLua(
+      page,
+      "vim.g.mapleader = ','; vim.keymap.set('n', '<Leader>z', 'A_LEADER<Esc>')",
+    );
 
     await page.reload();
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForEditorConnected(page);
     await waitForCanvasText(page, 'alpha line', { row: 0 });
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-input').focus();
+    await expect(page.locator('#editor-input')).toBeFocused();
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
 
     const leaderBtn = bar.locator('button[data-key-label="Leader"]');
     await expect(leaderBtn).toBeVisible();

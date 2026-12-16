@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { openEditor, readCanvasPixel, runNvimLua, startDaemon } from './helpers';
+import {
+  openEditor,
+  readCanvasPixel,
+  runNvimLua,
+  startDaemon,
+  waitForAnimationsSettled,
+} from './helpers';
 import { ImageManager, type DecodedImageAsset } from '../src/renderer/imageManager';
 import type { WebNvimCore } from '../src/wasm-pkg/webnvim_wasm';
 import {
@@ -920,6 +926,7 @@ test.describe('inline images E2E', () => {
       await page.waitForFunction(
         () => !window.__webnvim?.getImages().some((i) => i.imageId === 'jpeg1'),
       );
+      await waitForAnimationsSettled(page);
       const clearedSpot = await readCanvasPixel(
         page,
         updatedJpeg.screenX + updatedJpeg.screenW * 0.5,
@@ -1076,6 +1083,7 @@ test.describe('inline images E2E', () => {
       await page.waitForFunction(
         () => !window.__webnvim?.getImages().some((i) => i.imageId === 'float_svg'),
       );
+      await waitForAnimationsSettled(page);
 
       const uncovered = await readCanvasPixel(
         page,
