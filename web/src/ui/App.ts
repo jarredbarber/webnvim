@@ -147,6 +147,9 @@ export interface WebNvimDebugApi {
   isBackdropBlurEnabled: () => boolean;
   animationState: () => WebNvimAnimationState;
   latencyStats: () => WebNvimLatencyStats;
+  localEchoEnabled: () => boolean;
+  localEchoUnderline: () => boolean;
+  pendingPredictionCount: () => number;
 }
 
 declare global {
@@ -156,6 +159,7 @@ declare global {
 }
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
+export const PREDICTION_EXPIRY_TIMER_MS = 1550;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
 
@@ -881,6 +885,7 @@ export async function mountEditorView(
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
   let pendingAnimStartMs: number | null = null;
+  let predictionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
   let connected = false;
@@ -952,6 +957,30 @@ export async function mountEditorView(
       ? window.matchMedia('(prefers-reduced-motion: reduce)')
       : null;
 
+  const clearPredictionExpiry = (): void => {
+    if (predictionExpiryTimer !== null) {
+      clearTimeout(predictionExpiryTimer);
+      predictionExpiryTimer = null;
+    }
+  };
+
+  const schedulePredictionExpiry = (): void => {
+    clearPredictionExpiry();
+    if (disposed || core.pending_prediction_count() === 0) {
+      return;
+    }
+    predictionExpiryTimer = setTimeout(() => {
+      predictionExpiryTimer = null;
+      if (disposed) return;
+      if (core.expire_predictions(performance.now())) {
+        scheduleRender();
+      }
+      if (core.pending_prediction_count() > 0) {
+        schedulePredictionExpiry();
+      }
+    }, PREDICTION_EXPIRY_TIMER_MS);
+  };
+
   const syncAnimationPrefs = (): void => {
     if (disposed) return;
     const reducedMotion = reducedMotionQuery?.matches ?? false;
@@ -959,6 +988,15 @@ export async function mountEditorView(
       activeSettings.smoothScroll && !reducedMotion,
       activeSettings.cursorAnimation && !reducedMotion,
     );
+    scheduleRender();
+  };
+
+  const syncLocalEchoPrefs = (): void => {
+    if (disposed) return;
+    core.set_local_echo_prefs(activeSettings.localEcho, activeSettings.localEchoUnderline);
+    if (core.pending_prediction_count() === 0) {
+      clearPredictionExpiry();
+    }
     scheduleRender();
   };
 
@@ -989,6 +1027,7 @@ export async function mountEditorView(
   lastCols = dims.cols;
   lastRows = dims.rows;
   syncAnimationPrefs();
+  syncLocalEchoPrefs();
 
   let verifyingSession = false;
 
@@ -1056,6 +1095,7 @@ export async function mountEditorView(
       if (disposed || missingSessionShown) return;
       sessionErrorBox.hidden = true;
       latencyTracker.clearPending();
+      clearPredictionExpiry();
       const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
         core,
@@ -1119,6 +1159,9 @@ export async function mountEditorView(
       }
       if (flushed) {
         latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
+        if (core.pending_prediction_count() === 0) {
+          clearPredictionExpiry();
+        }
         const started = resync.onRedrawFlush(
           core.needs_multigrid_resync(),
           rpc.isOpen(),
@@ -1194,6 +1237,7 @@ export async function mountEditorView(
     onClose: () => {
       resync.onClose();
       latencyTracker.clearPending();
+      clearPredictionExpiry();
       setConnectedState(false);
       if (!disposed) {
         verifySessionExistsOrShowError();
@@ -1361,10 +1405,15 @@ export async function mountEditorView(
   window.addEventListener('pointercancel', onSheetSwipeEnd);
 
   const sendTrackedInput = (keys: string): void => {
-    if (rpc.isOpen()) {
+    const isOpen = rpc.isOpen();
+    if (isOpen) {
       latencyTracker.recordInput(performance.now());
     }
     rpc.sendInput(keys);
+    if (isOpen && core.predict_input(keys, performance.now())) {
+      scheduleRender();
+      schedulePredictionExpiry();
+    }
   };
 
   keyboard = new KeyboardController({
@@ -1569,11 +1618,13 @@ export async function mountEditorView(
       applyCanvasMetrics(true);
     }
     syncAnimationPrefs();
+    syncLocalEchoPrefs();
   });
 
   const teardownSessionResources = (): void => {
     if (resourcesTornDown) return;
     resourcesTornDown = true;
+    clearPredictionExpiry();
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -1746,6 +1797,9 @@ export async function mountEditorView(
       };
     },
     latencyStats: () => latencyTracker.stats(),
+    localEchoEnabled: () => core.local_echo_enabled(),
+    localEchoUnderline: () => core.local_echo_underline(),
+    pendingPredictionCount: () => core.pending_prediction_count(),
   };
 
   if (!drawerOpen && !settingsModalOpen) {

@@ -21,6 +21,8 @@ export interface DeviceSettings {
   fontSize: number;
   smoothScroll: boolean;
   cursorAnimation: boolean;
+  localEcho: boolean;
+  localEchoUnderline: boolean;
   accessoryKeys: AccessoryKeyConfig[];
 }
 
@@ -38,6 +40,8 @@ export function createDefaultDeviceSettings(): DeviceSettings {
     fontSize: DEFAULT_FONT_SIZE,
     smoothScroll: true,
     cursorAnimation: false,
+    localEcho: true,
+    localEchoUnderline: false,
     accessoryKeys: DEFAULT_ACCESSORY_KEYS.map((entry) => ({ ...entry })),
   };
 }
@@ -107,6 +111,8 @@ export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSetting
     fontSize: Number(settings.fontSize),
     smoothScroll: Boolean(settings.smoothScroll),
     cursorAnimation: Boolean(settings.cursorAnimation),
+    localEcho: Boolean(settings.localEcho),
+    localEchoUnderline: Boolean(settings.localEchoUnderline),
     accessoryKeys: settings.accessoryKeys.map((entry) => ({
       label: entry.label.trim(),
       keys: entry.keys,
@@ -196,6 +202,12 @@ function coerceStoredDeviceSettings(raw: unknown): DeviceSettings {
       typeof record.cursorAnimation === 'boolean'
         ? record.cursorAnimation
         : defaults.cursorAnimation,
+    localEcho:
+      typeof record.localEcho === 'boolean' ? record.localEcho : defaults.localEcho,
+    localEchoUnderline:
+      typeof record.localEchoUnderline === 'boolean'
+        ? record.localEchoUnderline
+        : defaults.localEchoUnderline,
     accessoryKeys,
   };
 }
