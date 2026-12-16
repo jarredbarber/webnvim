@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use webnvim_daemon::rpc_bridge::HeartbeatConfig;
+use webnvim_daemon::rpc_bridge::{HeartbeatConfig, encode_rpc_response};
 use webnvim_daemon::session::NvimSessionConfig;
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
@@ -794,18 +794,6 @@ fn settings_store_fails_fast_on_malformed_or_invalid_existing_config() {
     )
     .unwrap();
     assert!(SettingsStore::load_or_default(&invalid_path).is_err());
-}
-
-fn encode_rpc_response(msgid: u64, error: Value, result: Value) -> Vec<u8> {
-    let resp = Value::Array(vec![
-        Value::from(RPC_RESPONSE),
-        Value::from(msgid),
-        error,
-        result,
-    ]);
-    let mut buf = Vec::new();
-    rmpv::encode::write_value(&mut buf, &resp).expect("encode rpc response");
-    buf
 }
 
 fn decode_rpc_message(bytes: &[u8]) -> Option<Vec<Value>> {

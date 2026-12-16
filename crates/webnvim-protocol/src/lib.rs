@@ -61,124 +61,18 @@ pub const NOTIFY_SPLIT_ZOOM: &str = "webnvim_split_zoom";
 /// Custom webnvim RPC request identifiers (shared contract with Lua companion).
 pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
 
-/// Neovim clipboard register names synchronized with the browser OS clipboard.
-pub const CLIPBOARD_REGISTER_PLUS: &str = "+";
-pub const CLIPBOARD_REGISTER_STAR: &str = "*";
-
-/// Returns `true` for supported clipboard registers (`+` or `*`).
-pub fn is_valid_clipboard_register(register: &str) -> bool {
-    register == CLIPBOARD_REGISTER_PLUS || register == CLIPBOARD_REGISTER_STAR
-}
-
-/// Shared catalog of custom Lua-to-browser Msgpack-RPC methods.
-///
-/// Reserving all companion notification/request methods in one enum keeps
-/// clipboard (#14), inline images (#15), live previews (#19), and mode/split-zoom
-/// (#22) aligned on the same RPC channel and naming convention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CustomRpcMethod {
-    ClipboardSet,
-    ClipboardGet,
-    Image,
-    Preview,
-    Mode,
-    SplitZoom,
-}
-
-impl CustomRpcMethod {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ClipboardSet => NOTIFY_CLIPBOARD_SET,
-            Self::ClipboardGet => REQUEST_CLIPBOARD_GET,
-            Self::Image => NOTIFY_IMAGE,
-            Self::Preview => NOTIFY_PREVIEW,
-            Self::Mode => NOTIFY_MODE,
-            Self::SplitZoom => NOTIFY_SPLIT_ZOOM,
-        }
-    }
-
-    pub fn from_method(method: &str) -> Option<Self> {
-        match method {
-            NOTIFY_CLIPBOARD_SET => Some(Self::ClipboardSet),
-            REQUEST_CLIPBOARD_GET => Some(Self::ClipboardGet),
-            NOTIFY_IMAGE => Some(Self::Image),
-            NOTIFY_PREVIEW => Some(Self::Preview),
-            NOTIFY_MODE => Some(Self::Mode),
-            NOTIFY_SPLIT_ZOOM => Some(Self::SplitZoom),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` when the method uses `RPC_REQUEST` (expects an `RPC_RESPONSE`),
-    /// or `false` when it is a fire-and-forget `RPC_NOTIFICATION`.
-    pub const fn is_request(self) -> bool {
-        matches!(self, Self::ClipboardGet)
-    }
-}
-
-/// Shared trait implemented by typed custom webnvim RPC payload structs.
-pub trait CustomRpcPayload {
-    const METHOD: CustomRpcMethod;
-}
-
-/// Payload emitted with `NOTIFY_CLIPBOARD_SET` when Neovim yanks/writes to `+` or `*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardSetPayload {
-    pub register: String,
-    pub lines: Vec<String>,
-    pub regtype: String,
-}
-
-impl CustomRpcPayload for ClipboardSetPayload {
-    const METHOD: CustomRpcMethod = CustomRpcMethod::ClipboardSet;
-}
-
-impl ClipboardSetPayload {
-    /// Joins Neovim clipboard lines into plain text for `navigator.clipboard.writeText`.
-    pub fn to_text(&self) -> String {
-        self.lines.join("\n")
-    }
-}
-
-/// Request payload emitted with `REQUEST_CLIPBOARD_GET` when Neovim reads `+` or `*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardGetRequest {
-    pub register: String,
-}
-
-impl CustomRpcPayload for ClipboardGetRequest {
-    const METHOD: CustomRpcMethod = CustomRpcMethod::ClipboardGet;
-}
-
-/// Msgpack-RPC result tuple `[lines, regtype]` returned in `RPC_RESPONSE` for `REQUEST_CLIPBOARD_GET`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClipboardGetResponse(pub Vec<String>, pub String);
-
-impl ClipboardGetResponse {
-    /// Empty clipboard fallback (`[[], "v"]`) when clipboard sync is disabled or unavailable.
-    pub fn empty() -> Self {
-        Self(Vec::new(), "v".to_string())
-    }
-
-    /// Converts plain text from `navigator.clipboard.readText()` into `[lines, regtype]`,
-    /// preserving linewise (`"V"`) vs charwise (`"v"`) semantics.
-    pub fn from_text(text: &str) -> Self {
-        let normalized = text.replace("\r\n", "\n");
-        if normalized.is_empty() {
-            return Self::empty();
-        }
-        let regtype = if normalized.ends_with('\n') { "V" } else { "v" };
-        let lines = normalized.split('\n').map(str::to_string).collect();
-        Self(lines, regtype.to_string())
-    }
-
-    pub fn lines(&self) -> &[String] {
-        &self.0
-    }
-
-    pub fn regtype(&self) -> &str {
-        &self.1
-    }
+/// Renders the TypeScript constants module consumed by `web/src/net/` from this crate's
+/// single source of truth.
+pub fn render_ts_protocol_constants() -> String {
+    format!(
+        "// Generated from crates/webnvim-protocol/src/lib.rs; verified by `cargo test -p webnvim-protocol`.\n\
+         export const RPC_REQUEST = {RPC_REQUEST};\n\
+         export const RPC_RESPONSE = {RPC_RESPONSE};\n\
+         export const RPC_NOTIFICATION = {RPC_NOTIFICATION};\n\
+         export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
+         export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
+         export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"
+    )
 }
 
 /// Default idle timeout in seconds for ephemeral Neovim sessions (30 minutes).
@@ -407,49 +301,36 @@ mod tests {
     }
 
     #[test]
-    fn custom_rpc_method_catalog_maps_all_methods() {
-        let methods = [
-            (CustomRpcMethod::ClipboardSet, NOTIFY_CLIPBOARD_SET, false),
-            (CustomRpcMethod::ClipboardGet, REQUEST_CLIPBOARD_GET, true),
-            (CustomRpcMethod::Image, NOTIFY_IMAGE, false),
-            (CustomRpcMethod::Preview, NOTIFY_PREVIEW, false),
-            (CustomRpcMethod::Mode, NOTIFY_MODE, false),
-            (CustomRpcMethod::SplitZoom, NOTIFY_SPLIT_ZOOM, false),
-        ];
-        for (variant, wire, is_req) in methods {
-            assert_eq!(variant.as_str(), wire);
-            assert_eq!(CustomRpcMethod::from_method(wire), Some(variant));
-            assert_eq!(variant.is_request(), is_req);
-        }
-        assert_eq!(CustomRpcMethod::from_method("unknown"), None);
+    fn ts_protocol_constants_match_rust_source_of_truth() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let ts_path = root.join("web/src/net/protocol.generated.ts");
+        let actual = std::fs::read_to_string(&ts_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", ts_path.display()));
+        assert_eq!(actual, render_ts_protocol_constants());
     }
 
     #[test]
-    fn clipboard_payloads_and_text_roundtrip() {
-        assert!(is_valid_clipboard_register("+"));
-        assert!(is_valid_clipboard_register("*"));
-        assert!(!is_valid_clipboard_register("\""));
+    fn lua_rpc_methods_match_rust_source_of_truth() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let lua_path = root.join("lua/webnvim/lua/webnvim/rpc.lua");
+        let lua_src = std::fs::read_to_string(&lua_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", lua_path.display()));
 
-        let set_payload = ClipboardSetPayload {
-            register: "+".to_string(),
-            lines: vec!["line one".to_string(), "".to_string()],
-            regtype: "V".to_string(),
-        };
-        assert_eq!(set_payload.to_text(), "line one\n");
-
-        let resp_linewise = ClipboardGetResponse::from_text("line one\r\nline two\r\n");
-        assert_eq!(resp_linewise.lines(), &["line one", "line two", ""]);
-        assert_eq!(resp_linewise.regtype(), "V");
-        let json = serde_json::to_string(&resp_linewise).unwrap();
-        assert_eq!(json, r#"[["line one","line two",""],"V"]"#);
-
-        let resp_charwise = ClipboardGetResponse::from_text("inline text");
-        assert_eq!(resp_charwise.lines(), &["inline text"]);
-        assert_eq!(resp_charwise.regtype(), "v");
-
-        let empty = ClipboardGetResponse::from_text("");
-        assert_eq!(empty, ClipboardGetResponse::empty());
-        assert!(empty.lines().is_empty());
-        assert_eq!(empty.regtype(), "v");
+        let expected_entries = [
+            ("clipboard_set", NOTIFY_CLIPBOARD_SET),
+            ("clipboard_get", REQUEST_CLIPBOARD_GET),
+            ("image", NOTIFY_IMAGE),
+            ("preview", NOTIFY_PREVIEW),
+            ("mode", NOTIFY_MODE),
+            ("split_zoom", NOTIFY_SPLIT_ZOOM),
+        ];
+        for (key, value) in expected_entries {
+            let needle = format!("{key} = \"{value}\"");
+            assert!(
+                lua_src.contains(&needle),
+                "expected `{needle}` in {}",
+                lua_path.display()
+            );
+        }
     }
 }

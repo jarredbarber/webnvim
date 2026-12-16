@@ -30,11 +30,13 @@ interface PendingRequest {
   reject: (reason: unknown) => void;
 }
 
+export type RpcReplyFn = (error: unknown, result: unknown) => void;
+
 export interface RpcClientOptions {
   url: string;
   onBinaryFrame: (bytes: Uint8Array) => void;
   onNotification?: (method: string, params: unknown[]) => void;
-  onRequest?: (msgid: number, method: string, params: unknown[]) => void;
+  onRequest?: (msgid: number, method: string, params: unknown[], reply: RpcReplyFn) => void;
   onOpen?: () => void;
   onClose?: (event: CloseEvent) => void;
   onError?: (event: Event) => void;
@@ -47,6 +49,7 @@ export interface RpcClientOptions {
 
 export class RpcClient {
   private ws: WebSocket | null = null;
+  private connectionId = 0;
   private connectStartedAt = 0;
   private nextMsgId = 1;
   private pending = new Map<number, PendingRequest>();
@@ -145,7 +148,15 @@ export class RpcClient {
     });
   }
 
-  sendResponse(msgid: number, error: unknown, result: unknown): void {
+  sendResponse(
+    msgid: number,
+    error: unknown,
+    result: unknown,
+    expectedConnectionId?: number,
+  ): void {
+    if (expectedConnectionId !== undefined && expectedConnectionId !== this.connectionId) {
+      return;
+    }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return;
     }
@@ -155,6 +166,7 @@ export class RpcClient {
 
   close(): void {
     this.intentionalClose = true;
+    this.connectionId += 1;
     this.reconnectAttempt = 0;
     this.clearReconnectTimer();
     this.unbindLifecycleListeners();
@@ -185,6 +197,7 @@ export class RpcClient {
     const ws = new WebSocket(this.options.url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    const socketConnectionId = ++this.connectionId;
     this.connectStartedAt = Date.now();
 
     ws.addEventListener('open', () => {
@@ -239,10 +252,14 @@ export class RpcClient {
               const msgid = Number(decoded[1]);
               const method = String(decoded[2]);
               const params = Array.isArray(decoded[3]) ? decoded[3] : [];
+              const reply: RpcReplyFn = (error, result) => {
+                if (this.ws !== ws) return;
+                this.sendResponse(msgid, error, result, socketConnectionId);
+              };
               if (this.options.onRequest) {
-                this.options.onRequest(msgid, method, params);
+                this.options.onRequest(msgid, method, params, reply);
               } else {
-                this.sendResponse(msgid, `unhandled rpc request: ${method}`, null);
+                reply(`unhandled rpc request: ${method}`, null);
               }
               return;
             }

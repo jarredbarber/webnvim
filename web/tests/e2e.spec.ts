@@ -1128,9 +1128,13 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
   }
 });
 
-test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and sends RPC_RESPONSE', async () => {
-  const sentFrames: Uint8Array[] = [];
-  let lastSocket: { emitMessage: (data: ArrayBuffer) => void } | null = null;
+test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes async reply to socket', async () => {
+  const sockets: Array<{
+    sent: Uint8Array[];
+    open: () => void;
+    drop: () => void;
+    emitMessage: (data: ArrayBuffer) => void;
+  }> = [];
 
   class MockWs {
     static readonly CONNECTING = 0;
@@ -1139,10 +1143,11 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and sends R
     static readonly CLOSED = 3;
     binaryType = 'blob';
     readyState = MockWs.CONNECTING;
+    readonly sent: Uint8Array[] = [];
     private listeners = new Map<string, Array<(ev: unknown) => void>>();
 
     constructor(_url: string) {
-      lastSocket = this;
+      sockets.push(this);
     }
 
     addEventListener(type: string, cb: (ev: unknown) => void): void {
@@ -1162,12 +1167,17 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and sends R
       this.emit('open', {});
     }
 
+    drop(): void {
+      this.readyState = MockWs.CLOSED;
+      this.emit('close', { code: 1006, reason: 'drop' });
+    }
+
     emitMessage(data: ArrayBuffer): void {
       this.emit('message', { data });
     }
 
     send(data: Uint8Array): void {
-      sentFrames.push(data);
+      this.sent.push(data);
     }
 
     close(): void {
@@ -1182,50 +1192,76 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and sends R
     const notifications: Array<{ method: string; params: unknown[] }> = [];
     const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
     const redrawFrames: Uint8Array[] = [];
+    let deferredReply: ((error: unknown, result: unknown) => void) | null = null;
 
     const rpc = new RpcClient({
       url: 'ws://127.0.0.1:9999/ws',
-      autoReconnect: false,
+      autoReconnect: true,
+      initialBackoffMs: 10,
+      maxBackoffMs: 20,
+      jitterRatio: 0,
       onBinaryFrame: (bytes) => redrawFrames.push(bytes),
       onNotification: (method, params) => notifications.push({ method, params }),
-      onRequest: (msgid, method, params) => {
+      onRequest: (msgid, method, params, reply) => {
         requests.push({ msgid, method, params });
-        rpc.sendResponse(msgid, null, [['from-mock'], 'v']);
+        if (msgid === 99) {
+          reply(null, [['from-mock'], 'v']);
+        } else {
+          deferredReply = reply;
+        }
       },
     });
 
     rpc.connect();
-    (lastSocket as unknown as { open: () => void }).open();
+    sockets[0].open();
 
     // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
     const redrawRaw = encodeMsgpack([2, 'redraw', []]);
-    lastSocket!.emitMessage(redrawRaw.buffer.slice(redrawRaw.byteOffset, redrawRaw.byteOffset + redrawRaw.byteLength));
+    sockets[0].emitMessage(
+      redrawRaw.buffer.slice(redrawRaw.byteOffset, redrawRaw.byteOffset + redrawRaw.byteLength),
+    );
     expect(redrawFrames).toHaveLength(1);
     expect(notifications).toHaveLength(0);
 
     // 2. custom notification goes to onNotification
     const clipSetRaw = encodeMsgpack([
       2,
-      'webnvim_clipboard_set',
+      NOTIFY_CLIPBOARD_SET,
       [{ register: '+', lines: ['hi', ''], regtype: 'V' }],
     ]);
-    lastSocket!.emitMessage(
+    sockets[0].emitMessage(
       clipSetRaw.buffer.slice(clipSetRaw.byteOffset, clipSetRaw.byteOffset + clipSetRaw.byteLength),
     );
     expect(notifications).toHaveLength(1);
-    expect(notifications[0].method).toBe('webnvim_clipboard_set');
+    expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
 
-    // 3. incoming RPC_REQUEST dispatches to onRequest and sendResponse writes [1, msgid, null, result]
-    const clipGetRaw = encodeMsgpack([0, 99, 'webnvim_clipboard_get', [{ register: '*' }]]);
-    lastSocket!.emitMessage(
+    // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
+    const clipGetRaw = encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]);
+    sockets[0].emitMessage(
       clipGetRaw.buffer.slice(clipGetRaw.byteOffset, clipGetRaw.byteOffset + clipGetRaw.byteLength),
     );
     expect(requests).toEqual([
-      { msgid: 99, method: 'webnvim_clipboard_get', params: [{ register: '*' }] },
+      { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
     ]);
-    expect(sentFrames).toHaveLength(1);
-    const decodedResp = decodeMsgpack(sentFrames[0]) as unknown[];
+    expect(sockets[0].sent).toHaveLength(1);
+    const decodedResp = decodeMsgpack(sockets[0].sent[0]) as unknown[];
     expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
+
+    // 4. Reconnect race: async request on socket 0 resolves after socket drops and socket 1 connects
+    const slowReqRaw = encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]);
+    sockets[0].emitMessage(
+      slowReqRaw.buffer.slice(slowReqRaw.byteOffset, slowReqRaw.byteOffset + slowReqRaw.byteLength),
+    );
+    expect(deferredReply).not.toBeNull();
+
+    sockets[0].drop();
+    await expect.poll(() => sockets.length, { timeout: 1000 }).toBe(2);
+    sockets[1].open();
+
+    // Resolving the old socket's reply must NOT send a stale response onto socket 1
+    deferredReply!(null, [['stale-clipboard'], 'v']);
+    expect(sockets[0].sent).toHaveLength(1);
+    expect(sockets[1].sent).toHaveLength(0);
 
     rpc.close();
   } finally {

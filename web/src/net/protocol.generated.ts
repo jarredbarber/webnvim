@@ -1,0 +1,7 @@
+// Generated from crates/webnvim-protocol/src/lib.rs; verified by `cargo test -p webnvim-protocol`.
+export const RPC_REQUEST = 0;
+export const RPC_RESPONSE = 1;
+export const RPC_NOTIFICATION = 2;
+export const REDRAW_METHOD = 'redraw';
+export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
+export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';

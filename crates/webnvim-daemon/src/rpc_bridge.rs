@@ -81,13 +81,13 @@ fn inspect_rpc_frame(frame: &[u8]) -> Option<RpcFrameHeader> {
     }
 }
 
-/// Encodes a Msgpack-RPC error response `[1, msgid, error_message, nil]`.
-pub fn encode_rpc_error_response(msgid: u64, error_message: &str) -> Vec<u8> {
+/// Encodes a Msgpack-RPC response frame `[1, msgid, error, result]`.
+pub fn encode_rpc_response(msgid: u64, error: Value, result: Value) -> Vec<u8> {
     let resp = Value::Array(vec![
         Value::from(RPC_RESPONSE),
         Value::from(msgid),
-        Value::from(error_message),
-        Value::Nil,
+        error,
+        result,
     ]);
     let mut buf = Vec::new();
     let _ = rmpv::encode::write_value(&mut buf, &resp);
@@ -140,24 +140,6 @@ pub async fn bridge_websocket_with_heartbeat(
     session: Arc<NvimSession>,
     heartbeat: HeartbeatConfig,
 ) {
-    bridge_websocket_with_config(
-        ws,
-        session,
-        BridgeConfig {
-            heartbeat,
-            ..Default::default()
-        },
-    )
-    .await;
-}
-
-/// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
-/// using the full `BridgeConfig`.
-pub async fn bridge_websocket_with_config(
-    ws: WebSocket,
-    session: Arc<NvimSession>,
-    config: BridgeConfig,
-) {
     let unix = match session.connect().await {
         Ok(stream) => stream,
         Err(err) => {
@@ -166,11 +148,6 @@ pub async fn bridge_websocket_with_config(
         }
     };
 
-    bridge_streams_with_config(ws, unix, config).await;
-}
-
-#[allow(dead_code)]
-pub(crate) async fn bridge_streams(ws: WebSocket, unix: UnixStream, heartbeat: HeartbeatConfig) {
     bridge_streams_with_config(
         ws,
         unix,
@@ -297,9 +274,10 @@ pub(crate) async fn bridge_streams_with_config(
                     }
                     timed_out_msgids.push_back(msgid);
                     debug!(msgid, "synthesizing timeout response for unanswered nvim RPC_REQUEST");
-                    let err_resp = encode_rpc_error_response(
+                    let err_resp = encode_rpc_response(
                         msgid,
-                        "webnvim: client RPC request timed out",
+                        Value::from("webnvim: client RPC request timed out"),
+                        Value::Nil,
                     );
                     if unix_write.write_all(&err_resp).await.is_err()
                         || unix_write.flush().await.is_err()
@@ -429,7 +407,8 @@ pub(crate) async fn bridge_streams_with_config(
     if !nvim_exited {
         // Unblock any pending Neovim-originated rpcrequest calls before detaching the UI.
         for (msgid, _) in pending_nvim_requests.drain() {
-            let err_resp = encode_rpc_error_response(msgid, "webnvim: client disconnected");
+            let err_resp =
+                encode_rpc_response(msgid, Value::from("webnvim: client disconnected"), Value::Nil);
             if unix_write.write_all(&err_resp).await.is_err() {
                 break;
             }
@@ -521,7 +500,15 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |socket| async move {
                         let unix = UnixStream::connect(&path).await.unwrap();
-                        bridge_streams(socket, unix, heartbeat).await;
+                        bridge_streams_with_config(
+                            socket,
+                            unix,
+                            BridgeConfig {
+                                heartbeat,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
                     })
                 }
             }),
@@ -578,14 +565,7 @@ mod tests {
                 }
                 buf.put_slice(&tmp[..n]);
                 if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
-                    let resp = Value::Array(vec![
-                        Value::from(RPC_RESPONSE),
-                        Value::from(msgid),
-                        Value::Nil,
-                        Value::Nil,
-                    ]);
-                    let mut out = Vec::new();
-                    rmpv::encode::write_value(&mut out, &resp).unwrap();
+                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
                     let _ = stream.write_all(&out).await;
                     let _ = detach_tx.send(method);
                     break;
@@ -723,14 +703,7 @@ mod tests {
                             Ok(n) => {
                                 buf.put_slice(&tmp[..n]);
                                 if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
-                                    let resp = Value::Array(vec![
-                                        Value::from(RPC_RESPONSE),
-                                        Value::from(msgid),
-                                        Value::Nil,
-                                        Value::Nil,
-                                    ]);
-                                    let mut out = Vec::new();
-                                    rmpv::encode::write_value(&mut out, &resp).unwrap();
+                                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
                                     let _ = unix_w.write_all(&out).await;
                                     let _ = detach_tx.send(method);
                                     break;
@@ -858,14 +831,11 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(160)).await;
 
         // Send a late RPC_RESPONSE for msgid 77; bridge should drop it as stale
-        let late_resp = Value::Array(vec![
-            Value::from(RPC_RESPONSE),
-            Value::from(77_u64),
+        let late_bytes = encode_rpc_response(
+            77,
             Value::Nil,
             Value::Array(vec![Value::Array(vec![Value::from("late")]), Value::from("v")]),
-        ]);
-        let mut late_bytes = Vec::new();
-        rmpv::encode::write_value(&mut late_bytes, &late_resp).unwrap();
+        );
         ws.send(tokio_tungstenite::tungstenite::Message::Binary(
             late_bytes.into(),
         ))
@@ -881,6 +851,122 @@ mod tests {
         assert_eq!(count, 1, "late response after timeout must be dropped");
 
         let _ = ws.close(None).await;
+        let _ = server_sock_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_unblocks_pending_nvim_request_on_websocket_close() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-disconnect.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (events_tx, events_rx) = tokio::sync::oneshot::channel::<Vec<(u64, String)>>();
+        let server_sock_task = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            let req = Value::Array(vec![
+                Value::from(RPC_REQUEST),
+                Value::from(88_u64),
+                Value::from("webnvim_clipboard_get"),
+                Value::Array(vec![Value::Map(vec![(
+                    Value::from("register"),
+                    Value::from("+"),
+                )])]),
+            ]);
+            let mut encoded = Vec::new();
+            rmpv::encode::write_value(&mut encoded, &req).unwrap();
+            stream.write_all(&encoded).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+            let mut observed = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        buf.put_slice(&tmp[..n]);
+                        while let Ok(Some(len)) = next_msgpack_frame_len(&buf) {
+                            let frame = buf.split_to(len);
+                            let mut cursor = Cursor::new(&frame[..]);
+                            let val = rmpv::decode::read_value(&mut cursor).unwrap();
+                            let arr = val.as_array().unwrap();
+                            match arr[0].as_u64() {
+                                Some(RPC_RESPONSE) => {
+                                    let msgid = arr[1].as_u64().unwrap();
+                                    let err = arr[2].as_str().unwrap_or("").to_string();
+                                    observed.push((msgid, err));
+                                }
+                                Some(RPC_REQUEST) => {
+                                    let msgid = arr[1].as_u64().unwrap();
+                                    let method = arr[2].as_str().unwrap_or("").to_string();
+                                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
+                                    let _ = stream.write_all(&out).await;
+                                    observed.push((msgid, method));
+                                    let _ = events_tx.send(observed);
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                }
+            }
+            let _ = events_tx.send(observed);
+        });
+
+        let sock_for_ws = sock_path.clone();
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let path = sock_for_ws.clone();
+                async move {
+                    ws.on_upgrade(move |socket| async move {
+                        let unix = UnixStream::connect(&path).await.unwrap();
+                        bridge_streams_with_config(
+                            socket,
+                            unix,
+                            BridgeConfig {
+                                heartbeat: HeartbeatConfig::default(),
+                                client_request_timeout: Duration::from_secs(10),
+                            },
+                        )
+                        .await;
+                    })
+                }
+            }),
+        );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(tcp, app).await;
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        // Wait for Neovim's RPC_REQUEST, then close the WebSocket before replying
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(msg, tokio_tungstenite::tungstenite::Message::Binary(_)));
+        let _ = ws.close(None).await;
+
+        let observed = tokio::time::timeout(Duration::from_secs(2), events_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(
+            observed[0],
+            (88, "webnvim: client disconnected".to_string()),
+            "pending request must be resolved before nvim_ui_detach"
+        );
+        assert_eq!(observed[1], (DETACH_MSGID, NVIM_UI_DETACH.to_string()));
+
         let _ = server_sock_task.await;
         http_task.abort();
     }

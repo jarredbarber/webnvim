@@ -141,26 +141,19 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
       if (disposed) return;
       void clipboardBridge.handleNotification(method, params);
     },
-    onRequest: (msgid, method) => {
+    onRequest: (_msgid, method, _params, reply) => {
       if (disposed) {
-        rpc.sendResponse(msgid, 'editor disposed', null);
+        reply('editor disposed', null);
         return;
       }
-      void clipboardBridge
-        .handleRequest(method)
-        .then((result) => {
-          if (disposed) return;
-          if (result !== null) {
-            rpc.sendResponse(msgid, null, result);
-          } else {
-            rpc.sendResponse(msgid, `unhandled rpc request: ${method}`, null);
-          }
-        })
-        .catch(() => {
-          if (!disposed) {
-            rpc.sendResponse(msgid, null, [[], 'v']);
-          }
-        });
+      void clipboardBridge.handleRequest(method).then((result) => {
+        if (disposed) return;
+        if (result !== null) {
+          reply(null, result);
+        } else {
+          reply(`unhandled rpc request: ${method}`, null);
+        }
+      });
     },
     onClose: () => {
       attachGeneration += 1;

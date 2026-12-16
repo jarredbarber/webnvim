@@ -1,24 +1,16 @@
-export const RPC_REQUEST = 0;
-export const RPC_RESPONSE = 1;
-export const RPC_NOTIFICATION = 2;
-
-export const REDRAW_METHOD = 'redraw';
-
-export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
-export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
-export const NOTIFY_IMAGE = 'webnvim_image';
-export const NOTIFY_PREVIEW = 'webnvim_preview';
-export const NOTIFY_MODE = 'webnvim_mode';
-export const NOTIFY_SPLIT_ZOOM = 'webnvim_split_zoom';
+export {
+  NOTIFY_CLIPBOARD_SET,
+  REDRAW_METHOD,
+  REQUEST_CLIPBOARD_GET,
+  RPC_NOTIFICATION,
+  RPC_REQUEST,
+  RPC_RESPONSE,
+} from './protocol.generated';
 
 export interface ClipboardSetPayload {
   register: string;
   lines: string[];
   regtype: string;
-}
-
-export interface ClipboardGetRequest {
-  register: string;
 }
 
 export type ClipboardGetResult = [string[], string];

@@ -1,4 +1,4 @@
-export { RpcClient, type RpcClientOptions } from './rpcClient';
+export { RpcClient, type RpcClientOptions, type RpcReplyFn } from './rpcClient';
 export {
   ClipboardBridge,
   type ClipboardApiLike,
@@ -7,10 +7,6 @@ export {
 export {
   EMPTY_CLIPBOARD_RESULT,
   NOTIFY_CLIPBOARD_SET,
-  NOTIFY_IMAGE,
-  NOTIFY_MODE,
-  NOTIFY_PREVIEW,
-  NOTIFY_SPLIT_ZOOM,
   REDRAW_METHOD,
   REQUEST_CLIPBOARD_GET,
   RPC_NOTIFICATION,
@@ -19,7 +15,6 @@ export {
   clipboardLinesToText,
   parseClipboardSetPayload,
   textToClipboardPasteResult,
-  type ClipboardGetRequest,
   type ClipboardGetResult,
   type ClipboardSetPayload,
 } from './protocol';
