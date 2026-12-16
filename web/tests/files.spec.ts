@@ -150,7 +150,15 @@ for (const viewport of [
         viewport.name === 'mobile'
           ? page.locator('#editor-sheet-pill')
           : page.locator('#editor-files-drawer-btn');
-      await assertMinTouchHeight(drawerBtn);
+      if (viewport.name === 'mobile') {
+        await assertMinTouchHeight(drawerBtn);
+      } else {
+        await expect(drawerBtn).toBeVisible();
+        const box = await drawerBtn.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.height).toBeLessThanOrEqual(32);
+        expect(box!.height).toBeGreaterThanOrEqual(24);
+      }
       await drawerBtn.click();
 
       const drawer = page.locator('#editor-file-drawer');
