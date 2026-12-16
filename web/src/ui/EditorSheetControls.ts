@@ -1,4 +1,5 @@
 import { listSessions, type SessionInfo } from '../net';
+import { buildSettingsRoute } from './router';
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize } from './settingsStore';
 
 export interface EditorSheetControlsOptions {
@@ -10,6 +11,7 @@ export interface EditorSheetControlsOptions {
   onReconnect: () => void;
   onToggleSplitZoom: () => void;
   onSelectSession: (nextSessionId: string) => void;
+  onOpenSettings?: () => void;
   onNavigate?: () => void;
 }
 
@@ -163,11 +165,24 @@ export class EditorSheetControls {
 
     const settingsLink = document.createElement('a');
     settingsLink.id = 'sheet-settings-link';
-    settingsLink.href = '/settings';
+    settingsLink.href = buildSettingsRoute(this.sessionId);
     settingsLink.dataset.link = 'true';
     settingsLink.className = 'btn-secondary editor-sheet-btn';
     settingsLink.textContent = 'Settings';
-    settingsLink.addEventListener('click', () => {
+    settingsLink.addEventListener('click', (event) => {
+      if (
+        options.onOpenSettings &&
+        !event.defaultPrevented &&
+        event.button === 0 &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.shiftKey &&
+        !event.altKey
+      ) {
+        event.preventDefault();
+        options.onOpenSettings();
+        return;
+      }
       options.onNavigate?.();
     });
 

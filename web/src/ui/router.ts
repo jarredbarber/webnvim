@@ -5,7 +5,7 @@ export type AppRoute =
   | { kind: 'editor'; sessionId: string }
   | { kind: 'files'; path: string; sessionId?: string }
   | { kind: 'preview'; filePath: string }
-  | { kind: 'settings' };
+  | { kind: 'settings'; sessionId?: string };
 
 export interface ViewHandle {
   dispose: () => void;
@@ -34,6 +34,13 @@ export function buildFilesRoute(relPath = '', sessionId?: string): string {
   return base;
 }
 
+export function buildSettingsRoute(sessionId?: string): string {
+  if (sessionId && sessionId.trim().length > 0) {
+    return `/settings?session=${encodeURIComponent(sessionId.trim())}`;
+  }
+  return '/settings';
+}
+
 function decodePathSegments(rawPath: string): string {
   return rawPath
     .split('/')
@@ -51,7 +58,9 @@ function decodePathSegments(rawPath: string): string {
 export function matchRoute(pathname: string, search = ''): AppRoute {
   const normalized = normalizePathname(pathname);
   if (normalized === '/settings') {
-    return { kind: 'settings' };
+    const params = new URLSearchParams(search);
+    const sessionId = params.get('session')?.trim() || undefined;
+    return sessionId ? { kind: 'settings', sessionId } : { kind: 'settings' };
   }
   if (normalized === '/f' || normalized.startsWith('/f/')) {
     const rawRel = normalized === '/f' ? '' : normalized.slice('/f/'.length);
