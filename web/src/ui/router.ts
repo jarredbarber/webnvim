@@ -27,6 +27,7 @@ export class AppRouter {
   private readonly root: HTMLElement;
   private readonly renderView: RouteViewRenderer;
   private activeView: ViewHandle | null = null;
+  private renderingPath: string | null = null;
   private generation = 0;
 
   private readonly onPopState = (): void => {
@@ -74,14 +75,19 @@ export class AppRouter {
     const nextPath = normalizePathname(resolved.pathname);
     const currentPath = normalizePathname(window.location.pathname);
 
+    if (nextPath === currentPath && (this.activeView !== null || this.renderingPath === nextPath)) {
+      return;
+    }
+
     if (nextPath !== currentPath) {
       window.history.pushState(null, '', nextPath);
     }
-    void this.renderRoute(matchRoute(nextPath));
+    void this.renderRoute(matchRoute(nextPath), nextPath);
   }
 
   dispose(): void {
     this.generation += 1;
+    this.renderingPath = null;
     window.removeEventListener('popstate', this.onPopState);
     document.removeEventListener('click', this.onDocumentClick);
     this.disposeActiveView();
@@ -95,19 +101,22 @@ export class AppRouter {
   }
 
   private renderCurrentLocation(): Promise<void> {
-    return this.renderRoute(matchRoute(window.location.pathname));
+    const currentPath = normalizePathname(window.location.pathname);
+    return this.renderRoute(matchRoute(currentPath), currentPath);
   }
 
-  private async renderRoute(route: AppRoute): Promise<void> {
+  private async renderRoute(route: AppRoute, path: string): Promise<void> {
     const token = ++this.generation;
+    this.renderingPath = path;
     this.disposeActiveView();
     this.root.replaceChildren();
 
-    const handle = await this.renderView(route, this.root, (path) => this.navigate(path));
+    const handle = await this.renderView(route, this.root, (nextPath) => this.navigate(nextPath));
     if (token !== this.generation) {
       handle.dispose();
       return;
     }
+    this.renderingPath = null;
     this.activeView = handle;
   }
 }
