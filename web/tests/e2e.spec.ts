@@ -10,6 +10,13 @@ import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
+import { matchRoute, normalizePathname } from '../src/ui/router';
+import {
+  DEFAULT_ACCESSORY_KEYS,
+  DEFAULT_FONT_SIZE,
+  DEVICE_SETTINGS_STORAGE_KEY,
+  loadDeviceSettings,
+} from '../src/ui/settingsStore';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
@@ -131,8 +138,171 @@ test('keyEncode unit expectations', () => {
     encodeKeyboardEvent({ key: 'w', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
   ).toBe('<C-w>');
   expect(
+    encodeKeyboardEvent({ key: 'W', ctrlKey: true, altKey: false, shiftKey: true, metaKey: false }),
+  ).toBe('<C-w>');
+  expect(
+    encodeKeyboardEvent({ key: ' ', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
+  ).toBe('<C-Space>');
+  expect(
+    encodeKeyboardEvent({ key: '<', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
+  ).toBe('<C-lt>');
+  expect(
+    encodeKeyboardEvent({ key: 'x', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false }),
+  ).toBe('<M-x>');
+  expect(
+    encodeKeyboardEvent({ key: 'X', ctrlKey: false, altKey: true, shiftKey: true, metaKey: false }),
+  ).toBe('<M-X>');
+  expect(
+    encodeKeyboardEvent({ key: 'x', ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+  ).toBe('<C-M-x>');
+  expect(
+    encodeKeyboardEvent({ key: 'W', ctrlKey: true, altKey: true, shiftKey: true, metaKey: false }),
+  ).toBe('<C-M-w>');
+  expect(
+    encodeKeyboardEvent({ key: 'Enter', ctrlKey: false, altKey: true, shiftKey: false, metaKey: false }),
+  ).toBe('<M-CR>');
+  expect(
+    encodeKeyboardEvent({ key: 'Tab', ctrlKey: true, altKey: true, shiftKey: true, metaKey: false }),
+  ).toBe('<C-M-S-Tab>');
+  expect(
     encodeKeyboardEvent({ key: 'Shift', ctrlKey: false, altKey: false, shiftKey: true, metaKey: false }),
   ).toBeNull();
+  expect(
+    encodeKeyboardEvent({ key: 'Meta', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false }),
+  ).toBeNull();
+  expect(
+    encodeKeyboardEvent({ key: 'c', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBeNull();
+  expect(
+    encodeKeyboardEvent({ key: 'Enter', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBeNull();
+  expect(
+    encodeKeyboardEvent({
+      key: 'a',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      isComposing: true,
+    }),
+  ).toBeNull();
+  expect(
+    encodeKeyboardEvent({
+      key: 'Enter',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      isComposing: true,
+    }),
+  ).toBeNull();
+});
+
+test('AppRouter normalizePathname and matchRoute handle trailing slashes, empty paths, and unknown fallback', () => {
+  expect(normalizePathname('')).toBe('/');
+  expect(normalizePathname('/')).toBe('/');
+  expect(normalizePathname('///')).toBe('/');
+  expect(normalizePathname('/settings')).toBe('/settings');
+  expect(normalizePathname('/settings/')).toBe('/settings');
+  expect(normalizePathname('/settings///')).toBe('/settings');
+  expect(normalizePathname('/workspace/file/')).toBe('/workspace/file');
+
+  expect(matchRoute('')).toEqual({ kind: 'editor' });
+  expect(matchRoute('/')).toEqual({ kind: 'editor' });
+  expect(matchRoute('/settings')).toEqual({ kind: 'settings' });
+  expect(matchRoute('/settings/')).toEqual({ kind: 'settings' });
+  expect(matchRoute('/unknown')).toEqual({ kind: 'editor' });
+  expect(matchRoute('/settings/extra')).toEqual({ kind: 'editor' });
+});
+
+test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or out-of-range localStorage', () => {
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key: string) => store.get(key) ?? null,
+    key: (index: number) => [...store.keys()][index] ?? null,
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+
+  const origWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window: unknown }).window = { localStorage: mockStorage };
+
+  try {
+    // Missing value -> defaults
+    expect(loadDeviceSettings()).toEqual({
+      clipboardSync: true,
+      fontFamily: 'JetBrains Mono',
+      fontSize: DEFAULT_FONT_SIZE,
+      smoothScroll: true,
+      cursorAnimation: true,
+      accessoryKeys: DEFAULT_ACCESSORY_KEYS,
+    });
+
+    // Malformed JSON and non-object JSON values -> defaults
+    for (const raw of ['{not-valid-json', '"string"', '123', 'null', '[]']) {
+      mockStorage.setItem(DEVICE_SETTINGS_STORAGE_KEY, raw);
+      expect(loadDeviceSettings()).toEqual({
+        clipboardSync: true,
+        fontFamily: 'JetBrains Mono',
+        fontSize: DEFAULT_FONT_SIZE,
+        smoothScroll: true,
+        cursorAnimation: true,
+        accessoryKeys: DEFAULT_ACCESSORY_KEYS,
+      });
+    }
+
+    // Out-of-range fontSize, blank fontFamily, invalid accessoryKeys, and non-boolean flags
+    mockStorage.setItem(
+      DEVICE_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        clipboardSync: 'yes',
+        fontFamily: '   ',
+        fontSize: 4,
+        smoothScroll: 1,
+        cursorAnimation: null,
+        accessoryKeys: [{ label: '', keys: ':w<CR>' }],
+      }),
+    );
+    expect(loadDeviceSettings()).toEqual({
+      clipboardSync: true,
+      fontFamily: 'JetBrains Mono',
+      fontSize: DEFAULT_FONT_SIZE,
+      smoothScroll: true,
+      cursorAnimation: true,
+      accessoryKeys: DEFAULT_ACCESSORY_KEYS,
+    });
+
+    // Font size above max and non-array accessoryKeys while valid fields are preserved
+    mockStorage.setItem(
+      DEVICE_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        clipboardSync: false,
+        fontFamily: '  Fira Code  ',
+        fontSize: 999,
+        smoothScroll: false,
+        cursorAnimation: 'nope',
+        accessoryKeys: 'not-an-array',
+      }),
+    );
+    expect(loadDeviceSettings()).toEqual({
+      clipboardSync: false,
+      fontFamily: 'Fira Code',
+      fontSize: DEFAULT_FONT_SIZE,
+      smoothScroll: false,
+      cursorAnimation: true,
+      accessoryKeys: DEFAULT_ACCESSORY_KEYS,
+    });
+  } finally {
+    (globalThis as { window: unknown }).window = origWin;
+  }
 });
 
 test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, and resizes', async ({
@@ -295,54 +465,73 @@ async function startTcpProxy(targetUrl: string): Promise<TcpProxyHandle> {
   };
 }
 
-test('RpcClient reconnect backoff, visibilitychange/online resume, and close suppression', async () => {
-  class MockWebSocket {
-    static readonly CONNECTING = 0;
-    static readonly OPEN = 1;
-    static readonly CLOSING = 2;
-    static readonly CLOSED = 3;
-    static instances: MockWebSocket[] = [];
+class MockRpcWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  static instances: MockRpcWebSocket[] = [];
 
-    readonly url: string;
-    binaryType = 'blob';
-    readyState = MockWebSocket.CONNECTING;
-    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+  readonly url: string;
+  binaryType = 'blob';
+  readyState = MockRpcWebSocket.CONNECTING;
+  readonly sent: Uint8Array[] = [];
+  private listeners = new Map<string, Array<(ev: unknown) => void>>();
 
-    constructor(url: string) {
-      this.url = url;
-      MockWebSocket.instances.push(this);
-    }
+  constructor(url: string) {
+    this.url = url;
+    MockRpcWebSocket.instances.push(this);
+  }
 
-    addEventListener(type: string, cb: (ev: unknown) => void): void {
-      const list = this.listeners.get(type) ?? [];
-      list.push(cb);
-      this.listeners.set(type, list);
-    }
+  addEventListener(type: string, cb: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
 
-    emit(type: string, ev: unknown = {}): void {
-      for (const cb of this.listeners.get(type) ?? []) {
-        cb(ev);
-      }
-    }
-
-    open(): void {
-      this.readyState = MockWebSocket.OPEN;
-      this.emit('open', {});
-    }
-
-    drop(): void {
-      this.readyState = MockWebSocket.CLOSED;
-      this.emit('close', { code: 1006, reason: 'drop' });
-    }
-
-    send(_data: unknown): void {}
-
-    close(): void {
-      this.readyState = MockWebSocket.CLOSED;
-      this.emit('close', { code: 1000, reason: 'normal' });
+  emit(type: string, ev: unknown = {}): void {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb(ev);
     }
   }
 
+  emitBinary(bytes: Uint8Array): void {
+    const buf = bytes.slice().buffer;
+    this.emit('message', { data: buf });
+  }
+
+  open(): void {
+    this.readyState = MockRpcWebSocket.OPEN;
+    this.emit('open', {});
+  }
+
+  drop(): void {
+    this.readyState = MockRpcWebSocket.CLOSED;
+    this.emit('close', { code: 1006, reason: 'drop' });
+  }
+
+  send(data: unknown): void {
+    if (data instanceof Uint8Array) {
+      this.sent.push(data.slice());
+    } else if (data instanceof ArrayBuffer) {
+      this.sent.push(new Uint8Array(data.slice(0)));
+    }
+  }
+
+  close(): void {
+    this.readyState = MockRpcWebSocket.CLOSED;
+    this.emit('close', { code: 1000, reason: 'normal' });
+  }
+}
+
+interface MockRpcEnv {
+  setVisibility: (next: 'visible' | 'hidden') => void;
+  dispatchVisibilityChange: () => void;
+  dispatchOnline: () => void;
+}
+
+async function withMockRpcEnv(fn: (env: MockRpcEnv) => Promise<void>): Promise<void> {
+  MockRpcWebSocket.instances = [];
   const docListeners = new Map<string, Array<() => void>>();
   const winListeners = new Map<string, Array<() => void>>();
   let visibilityState: 'visible' | 'hidden' = 'visible';
@@ -351,7 +540,7 @@ test('RpcClient reconnect backoff, visibilitychange/online resume, and close sup
   const origDoc = (globalThis as { document?: unknown }).document;
   const origWin = (globalThis as { window?: unknown }).window;
 
-  (globalThis as { WebSocket: unknown }).WebSocket = MockWebSocket;
+  (globalThis as { WebSocket: unknown }).WebSocket = MockRpcWebSocket;
   (globalThis as { document: unknown }).document = {
     get visibilityState() {
       return visibilityState;
@@ -383,6 +572,26 @@ test('RpcClient reconnect backoff, visibilitychange/online resume, and close sup
   };
 
   try {
+    await fn({
+      setVisibility: (next) => {
+        visibilityState = next;
+      },
+      dispatchVisibilityChange: () => {
+        for (const cb of docListeners.get('visibilitychange') ?? []) cb();
+      },
+      dispatchOnline: () => {
+        for (const cb of winListeners.get('online') ?? []) cb();
+      },
+    });
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
+  }
+}
+
+test('RpcClient reconnect backoff, visibilitychange/online resume, and close suppression', async () => {
+  await withMockRpcEnv(async (env) => {
     let openCount = 0;
     const rpc = new RpcClient({
       url: 'ws://127.0.0.1:9999/ws',
@@ -398,46 +607,102 @@ test('RpcClient reconnect backoff, visibilitychange/online resume, and close sup
     // Rapid connect calls never create duplicate WebSockets
     rpc.connect();
     rpc.connect();
-    expect(MockWebSocket.instances).toHaveLength(1);
-    MockWebSocket.instances[0].open();
+    expect(MockRpcWebSocket.instances).toHaveLength(1);
+    MockRpcWebSocket.instances[0].open();
     expect(openCount).toBe(1);
     expect(rpc.getReconnectAttempt()).toBe(0);
 
     // Unexpected drop schedules backoff attempt 1 (~25ms)
-    MockWebSocket.instances[0].drop();
+    MockRpcWebSocket.instances[0].drop();
     expect(rpc.getReconnectAttempt()).toBe(1);
-    await expect.poll(() => MockWebSocket.instances.length, { timeout: 1000 }).toBe(2);
+    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(2);
 
     // Second drop schedules backoff attempt 2 (~50ms)
-    MockWebSocket.instances[1].drop();
+    MockRpcWebSocket.instances[1].drop();
     expect(rpc.getReconnectAttempt()).toBe(2);
-    await expect.poll(() => MockWebSocket.instances.length, { timeout: 1000 }).toBe(3);
+    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(3);
 
     // Opening resets backoff attempt back to 0
-    MockWebSocket.instances[2].open();
+    MockRpcWebSocket.instances[2].open();
     expect(rpc.getReconnectAttempt()).toBe(0);
 
     // visibilitychange -> visible and online fire back-to-back: immediate single socket
-    MockWebSocket.instances[2].drop();
-    visibilityState = 'visible';
-    for (const cb of docListeners.get('visibilitychange') ?? []) cb();
-    for (const cb of winListeners.get('online') ?? []) cb();
-    expect(MockWebSocket.instances).toHaveLength(4);
+    MockRpcWebSocket.instances[2].drop();
+    env.setVisibility('visible');
+    env.dispatchVisibilityChange();
+    env.dispatchOnline();
+    expect(MockRpcWebSocket.instances).toHaveLength(4);
     expect(rpc.getReconnectAttempt()).toBe(0);
 
     // Intentional close suppresses reconnect even if drop/visibilitychange/online fire
     rpc.close();
-    const countAfterClose = MockWebSocket.instances.length;
-    visibilityState = 'visible';
-    for (const cb of docListeners.get('visibilitychange') ?? []) cb();
-    for (const cb of winListeners.get('online') ?? []) cb();
+    const countAfterClose = MockRpcWebSocket.instances.length;
+    env.setVisibility('visible');
+    env.dispatchVisibilityChange();
+    env.dispatchOnline();
     await new Promise((r) => setTimeout(r, 80));
-    expect(MockWebSocket.instances).toHaveLength(countAfterClose);
-  } finally {
-    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
-    (globalThis as { document: unknown }).document = origDoc;
-    (globalThis as { window: unknown }).window = origWin;
-  }
+    expect(MockRpcWebSocket.instances).toHaveLength(countAfterClose);
+  });
+});
+
+test('RpcClient resolves/rejects sendRequest responses and replaces stale CONNECTING sockets', async () => {
+  await withMockRpcEnv(async () => {
+    const forwardedFrames: Uint8Array[] = [];
+    const rpc = new RpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      onBinaryFrame: (bytes) => forwardedFrames.push(bytes),
+      staleConnectingMs: 40,
+      autoReconnect: true,
+    });
+
+    // Rejects immediately when socket is not open
+    await expect(rpc.sendRequest('nvim_eval', ['1'])).rejects.toThrow('WebSocket is not open');
+
+    rpc.connect();
+    expect(MockRpcWebSocket.instances).toHaveLength(1);
+    const ws1 = MockRpcWebSocket.instances[0];
+
+    // Reconnect while CONNECTING and before staleConnectingMs keeps existing socket
+    rpc.reconnectNow();
+    expect(MockRpcWebSocket.instances).toHaveLength(1);
+    expect(ws1.readyState).toBe(MockRpcWebSocket.CONNECTING);
+
+    // Once staleConnectingMs elapses, reconnectNow() closes and replaces the stale CONNECTING socket
+    await new Promise((r) => setTimeout(r, 55));
+    rpc.reconnectNow();
+    expect(MockRpcWebSocket.instances).toHaveLength(2);
+    expect(ws1.readyState).toBe(MockRpcWebSocket.CLOSED);
+
+    const ws2 = MockRpcWebSocket.instances[1];
+    ws2.open();
+
+    // sendRequest resolves on [1, msgid, null, res] without forwarding to onBinaryFrame
+    const okPromise = rpc.sendRequest('nvim_eval', ['1 + 1']);
+    expect(ws2.sent).toHaveLength(1);
+    expect(decodeMsgpack(ws2.sent[0])).toEqual([0, 1, 'nvim_eval', ['1 + 1']]);
+    ws2.emitBinary(encodeMsgpack([1, 1, null, { answer: 2 }]));
+    await expect(okPromise).resolves.toEqual({ answer: 2 });
+    expect(forwardedFrames).toHaveLength(0);
+
+    // sendRequest rejects on [1, msgid, err, null] without forwarding to onBinaryFrame
+    const errPromise = rpc.sendRequest('nvim_eval', ['bad()']);
+    expect(ws2.sent).toHaveLength(2);
+    expect(decodeMsgpack(ws2.sent[1])).toEqual([0, 2, 'nvim_eval', ['bad()']]);
+    ws2.emitBinary(encodeMsgpack([1, 2, [0, 'eval failed'], null]));
+    await expect(errPromise).rejects.toEqual([0, 'eval failed']);
+    expect(forwardedFrames).toHaveLength(0);
+
+    // Non-response frames (e.g. redraw notification) still reach onBinaryFrame
+    const redrawBytes = encodeMsgpack([2, 'redraw', []]);
+    ws2.emitBinary(redrawBytes);
+    expect(forwardedFrames).toHaveLength(1);
+    expect(decodeMsgpack(forwardedFrames[0])).toEqual([2, 'redraw', []]);
+
+    // Pending in-flight request rejects when socket closes
+    const inflight = rpc.sendRequest('nvim_get_mode', []);
+    rpc.close();
+    await expect(inflight).rejects.toThrow('WebSocket closed');
+  });
 });
 
 test('silently reconnects on WebSocket drop and visibilitychange while preserving edits, undo, and :terminal', async ({

@@ -313,3 +313,157 @@ impl EditorState {
             })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_clear_resets_all_cells_to_space_and_hl_zero() {
+        let mut grid = Grid::new(4, 3);
+        grid.set_cell(0, 0, "A".to_string(), 5);
+        grid.set_cell(1, 2, "B".to_string(), 9);
+        grid.set_cell(2, 3, "C".to_string(), 3);
+
+        grid.clear();
+
+        for r in 0..3 {
+            for c in 0..4 {
+                let cell = grid.cell(r, c).unwrap();
+                assert_eq!(cell.text, " ");
+                assert_eq!(cell.hl_id, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn grid_scroll_downward_shifts_bounded_region_and_clears_top_rows() {
+        let mut grid = Grid::new(4, 5);
+        // Populate rows 0..5 with row-tagged characters and distinct hl_ids;
+        // col 0 and col 3 sit outside [left=1..right=3].
+        for r in 0..5 {
+            for c in 0..4 {
+                grid.set_cell(r, c, format!("{r}"), (r * 10 + c) as u64);
+            }
+        }
+
+        // Scroll region rows [1..4], cols [1..3] downward by 1 (rows = -1)
+        grid.scroll(1, 4, 1, 3, -1, 0);
+
+        // Row 0 (above region) is untouched
+        assert_eq!(grid.row_text(0), "0000");
+
+        // Row 1 (exposed top row inside [1..3]) is cleared to " " with hl_id = 0
+        assert_eq!(grid.cell(1, 0).unwrap().text, "1");
+        assert_eq!(grid.cell(1, 0).unwrap().hl_id, 10);
+        assert_eq!(grid.cell(1, 1).unwrap().text, " ");
+        assert_eq!(grid.cell(1, 1).unwrap().hl_id, 0);
+        assert_eq!(grid.cell(1, 2).unwrap().text, " ");
+        assert_eq!(grid.cell(1, 2).unwrap().hl_id, 0);
+        assert_eq!(grid.cell(1, 3).unwrap().text, "1");
+        assert_eq!(grid.cell(1, 3).unwrap().hl_id, 13);
+
+        // Row 2 inside [1..3] receives former row 1 (text & hl_id)
+        assert_eq!(grid.cell(2, 1).unwrap().text, "1");
+        assert_eq!(grid.cell(2, 1).unwrap().hl_id, 11);
+        assert_eq!(grid.cell(2, 2).unwrap().text, "1");
+        assert_eq!(grid.cell(2, 2).unwrap().hl_id, 12);
+
+        // Row 3 inside [1..3] receives former row 2 (text & hl_id)
+        assert_eq!(grid.cell(3, 1).unwrap().text, "2");
+        assert_eq!(grid.cell(3, 1).unwrap().hl_id, 21);
+        assert_eq!(grid.cell(3, 2).unwrap().text, "2");
+        assert_eq!(grid.cell(3, 2).unwrap().hl_id, 22);
+
+        // Row 4 (below region) is untouched
+        assert_eq!(grid.row_text(4), "4444");
+    }
+
+    #[test]
+    fn grid_scroll_clears_entire_region_when_shift_meets_or_exceeds_height() {
+        for shift in [3_isize, 5, -3, -5] {
+            let mut grid = Grid::new(4, 5);
+            for r in 0..5 {
+                for c in 0..4 {
+                    grid.set_cell(r, c, "X".to_string(), 7);
+                }
+            }
+
+            // Region height is 4 - 1 = 3; |shift| >= 3 clears all cells in [1..4, 1..3]
+            grid.scroll(1, 4, 1, 3, shift, 0);
+
+            for r in 0..5 {
+                for c in 0..4 {
+                    let cell = grid.cell(r, c).unwrap();
+                    if (1..4).contains(&r) && (1..3).contains(&c) {
+                        assert_eq!(cell.text, " ", "shift={shift} at ({r},{c})");
+                        assert_eq!(cell.hl_id, 0, "shift={shift} at ({r},{c})");
+                    } else {
+                        assert_eq!(cell.text, "X", "shift={shift} outside at ({r},{c})");
+                        assert_eq!(cell.hl_id, 7, "shift={shift} outside at ({r},{c})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_style_swaps_explicit_and_default_colors_when_reverse_is_true() {
+        let mut state = EditorState {
+            default_colors: DefaultColors {
+                fg: 0xAA_BB_CC,
+                bg: 0x11_22_33,
+                sp: 0xFF_00_00,
+            },
+            ..Default::default()
+        };
+
+        // Explicit fg + bg with reverse: true (and omitted sp falls back to swapped fg)
+        state.hl_attrs.insert(
+            1,
+            HlAttr {
+                fg: Some(0xFE_DC_BA),
+                bg: Some(0x12_34_56),
+                sp: None,
+                reverse: true,
+                bold: true,
+                ..HlAttr::default()
+            },
+        );
+        assert_eq!(state.resolve_colors(1), (0x12_34_56, 0xFE_DC_BA));
+        let style1 = state.resolve_style(1);
+        assert_eq!(style1.fg, 0x12_34_56);
+        assert_eq!(style1.bg, 0xFE_DC_BA);
+        assert_eq!(style1.sp, 0x12_34_56);
+        assert!(style1.bold);
+
+        // Omitted fg + bg with reverse: true falls back to default_colors before swapping
+        state.hl_attrs.insert(
+            2,
+            HlAttr {
+                fg: None,
+                bg: None,
+                sp: None,
+                reverse: true,
+                ..HlAttr::default()
+            },
+        );
+        assert_eq!(state.resolve_colors(2), (0x11_22_33, 0xAA_BB_CC));
+
+        // Partial override: explicit fg, omitted bg -> bg defaults first, then swaps
+        state.hl_attrs.insert(
+            3,
+            HlAttr {
+                fg: Some(0x99_88_77),
+                bg: None,
+                sp: Some(0x44_55_66),
+                reverse: true,
+                ..HlAttr::default()
+            },
+        );
+        let style3 = state.resolve_style(3);
+        assert_eq!(style3.fg, 0x11_22_33);
+        assert_eq!(style3.bg, 0x99_88_77);
+        assert_eq!(style3.sp, 0x44_55_66);
+    }
+}

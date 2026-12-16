@@ -13,9 +13,10 @@ use webnvim_daemon::session::NvimSessionConfig;
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    DEFAULT_EPHEMERAL_TTL_SECS, NOTIFY_CLIPBOARD_SET, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT,
-    NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST,
-    RPC_RESPONSE, SETTINGS_ROUTE, ServerSettings, WEBNVIM_ENV_VAR,
+    DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, NOTIFY_CLIPBOARD_SET, NVIM_COMMAND,
+    NVIM_EVAL, NVIM_INPUT, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET,
+    RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings,
+    SessionInfo, SessionMode, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -1217,6 +1218,121 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
     assert_eq!(eval_nvim(&mut ws, 10, "40 + 2").await.as_i64(), Some(42));
 
     let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn sessions_api_and_session_ws_route_handle_default_and_unknown_sessions() {
+    let workdir = TempDir::new().unwrap();
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    let health: serde_json::Value = client
+        .get(format!("{base_url}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_pid = health["nvim_pid"].as_u64().unwrap() as u32;
+
+    let sessions_resp = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sessions_resp.status(), 200);
+    let sessions: Vec<SessionInfo> = sessions_resp.json().await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    let default_session = &sessions[0];
+    assert_eq!(default_session.id, "default");
+    assert_eq!(default_session.pid, Some(expected_pid));
+    assert_eq!(default_session.cols, DEFAULT_COLS);
+    assert_eq!(default_session.rows, DEFAULT_ROWS);
+    assert_eq!(default_session.mode, SessionMode::Normal);
+    assert!(default_session.active);
+    assert!(!default_session.pinned);
+
+    // WS /ws/session/default bridges Msgpack-RPC to the default Neovim session
+    let ws_base = base_url.replace("http://", "ws://");
+    let (mut ws, _) = connect_async(format!("{ws_base}{WS_SESSION_PREFIX}/default"))
+        .await
+        .expect("connect /ws/session/default");
+    let eval_res = eval_nvim(&mut ws, 1, "40 + 2").await;
+    assert_eq!(eval_res.as_u64(), Some(42));
+    let _ = ws.close(None).await;
+
+    // WS /ws/session/<unknown> rejects upgrade with 404 Not Found
+    let unknown_ws_url = format!("{ws_base}{WS_SESSION_PREFIX}/nonexistent-session");
+    let err = connect_async(&unknown_ws_url)
+        .await
+        .expect_err("unknown session should reject websocket upgrade");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 404);
+            if let Some(body) = resp.body() {
+                let text = String::from_utf8_lossy(body);
+                assert!(
+                    text.contains("unknown session: nonexistent-session"),
+                    "unexpected 404 body: {text}"
+                );
+            }
+        }
+        other => panic!("expected HTTP 404 rejection, got: {other:?}"),
+    }
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn missing_static_dir_returns_404_fallback_while_api_remains_available() {
+    let temp = TempDir::new().unwrap();
+    let missing_static = temp.path().join("does-not-exist-dist");
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        Some(missing_static),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    let root_resp = client.get(format!("{base_url}/")).send().await.unwrap();
+    assert_eq!(root_resp.status(), 404);
+    assert!(root_resp
+        .text()
+        .await
+        .unwrap()
+        .contains("webnvim frontend assets not found"));
+
+    let nested_resp = client
+        .get(format!("{base_url}/settings"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nested_resp.status(), 404);
+
+    let health_resp = client
+        .get(format!("{base_url}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 200);
+
     state.sessions.shutdown_all().await;
     handle.abort();
 }
