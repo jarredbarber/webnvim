@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  assertMinTouchHeight,
   hasCanvasText,
   MockRpcWebSocket,
   openEditor,
@@ -3057,6 +3058,97 @@ test('serves valid PWA manifest, icons, iOS standalone metadata, and safe-area l
       expect(editorLayout.canvasBottom).toBeLessThanOrEqual(vp.height);
       expect(editorLayout.settingsTop).toBeGreaterThanOrEqual(0);
       expect(editorLayout.settingsRight).toBeLessThanOrEqual(vp.width);
+
+      if (vp.name === 'iPhone 17' || vp.name === 'Pixel Fold 11 folded') {
+        await expect(page.locator('.editor-nav')).toBeHidden();
+        await assertMinTouchHeight(page.locator('#editor-sheet-pill'));
+      } else if (vp.name === 'Pixel Fold 11 unfolded' || vp.name === 'iPad Air') {
+        await expect(page.locator('.editor-shell')).toHaveAttribute('data-device-mode', 'tablet');
+        await assertMinTouchHeight(page.locator('.editor-nav-link'));
+      } else if (vp.name === 'Desktop Chrome') {
+        await expect(page.locator('.editor-shell')).toHaveAttribute('data-device-mode', 'desktop');
+        const navMetrics = await page.evaluate(() => {
+          const nav = document.querySelector('.editor-nav') as HTMLElement;
+          const links = Array.from(document.querySelectorAll('.editor-nav-link')) as HTMLElement[];
+          const navStyle = getComputedStyle(nav);
+          return {
+            navHeight: nav.getBoundingClientRect().height,
+            navBackdrop: navStyle.backdropFilter,
+            navOpacity: Number.parseFloat(navStyle.opacity),
+            links: links.map((el) => {
+              const s = getComputedStyle(el);
+              return {
+                height: el.getBoundingClientRect().height,
+                fontSize: s.fontSize,
+                backdropFilter: s.backdropFilter,
+              };
+            }),
+          };
+        });
+        expect(navMetrics.navHeight).toBeLessThanOrEqual(32);
+        expect(navMetrics.navHeight).toBeGreaterThanOrEqual(26);
+        expect(navMetrics.navBackdrop).toBe('none');
+        for (const link of navMetrics.links) {
+          expect(link.height).toBeLessThanOrEqual(32);
+          expect(link.height).toBeGreaterThanOrEqual(24);
+          expect(link.fontSize).toBe('12px');
+          expect(link.backdropFilter).toBe('none');
+        }
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Number.parseFloat(getComputedStyle(document.querySelector('.editor-nav')!).opacity),
+            ),
+          )
+          .toBeCloseTo(0.65, 1);
+
+        // Hover and focus-within raise desktop .editor-nav opacity to 1.0
+        await page.locator('#editor-files-drawer-btn').hover();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Number.parseFloat(getComputedStyle(document.querySelector('.editor-nav')!).opacity),
+            ),
+          )
+          .toBe(1);
+        await page.mouse.move(10, 10);
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Number.parseFloat(getComputedStyle(document.querySelector('.editor-nav')!).opacity),
+            ),
+          )
+          .toBeCloseTo(0.65, 1);
+
+        await page.locator('#nav-settings-link').focus();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              Number.parseFloat(getComputedStyle(document.querySelector('.editor-nav')!).opacity),
+            ),
+          )
+          .toBe(1);
+        await page.locator('#editor-canvas').click();
+      }
+    }
+
+    // Coarse-pointer desktop-sized viewport keeps >= 44px touch targets on .editor-nav-link
+    const coarseContext = await page.context().browser()!.newContext({
+      viewport: { width: 1280, height: 800 },
+      hasTouch: true,
+    });
+    try {
+      const coarsePage = await coarseContext.newPage();
+      await openEditor(coarsePage, daemon.url, { width: 1280, height: 800 });
+      await expect(coarsePage.locator('.editor-shell')).toHaveAttribute('data-device-mode', 'tablet');
+      await assertMinTouchHeight(coarsePage.locator('.editor-nav-link'));
+      // Even if desktop attribute were set directly, @media (pointer: coarse) preserves >= 44px
+      await coarsePage.evaluate(() => {
+        document.querySelector('.editor-shell')?.setAttribute('data-device-mode', 'desktop');
+      });
+      await assertMinTouchHeight(coarsePage.locator('.editor-nav-link'));
+    } finally {
+      await coarseContext.close();
     }
 
     // Check /settings view overscroll-behavior and zero horizontal overflow on phone viewport
