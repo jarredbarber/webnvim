@@ -41,7 +41,7 @@ import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol
 import { RpcClient } from '../src/net/rpcClient';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import { createAlertBanner } from '../src/ui/formControls';
-import { matchRoute, normalizePathname } from '../src/ui/router';
+import { isPlainPrimaryClick, matchRoute, normalizePathname } from '../src/ui/router';
 import {
   DEFAULT_ACCESSORY_KEYS,
   DEFAULT_FONT_SIZE,
@@ -164,6 +164,25 @@ test('AppRouter normalizePathname and matchRoute handle trailing slashes, empty 
   expect(matchRoute('/settings', '?foo=bar')).toEqual({ kind: 'settings' });
   expect(matchRoute('/unknown')).toEqual({ kind: 'landing' });
   expect(matchRoute('/settings/extra')).toEqual({ kind: 'landing' });
+});
+
+test('isPlainPrimaryClick accepts only unmodified, non-prevented primary mouse clicks', () => {
+  const base = {
+    defaultPrevented: false,
+    button: 0,
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+  };
+  expect(isPlainPrimaryClick(base)).toBe(true);
+  expect(isPlainPrimaryClick({ ...base, defaultPrevented: true })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, button: 1 })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, button: 2 })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, metaKey: true })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, ctrlKey: true })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, shiftKey: true })).toBe(false);
+  expect(isPlainPrimaryClick({ ...base, altKey: true })).toBe(false);
 });
 
 test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or out-of-range localStorage', () => {

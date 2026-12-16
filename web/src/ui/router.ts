@@ -89,6 +89,23 @@ export function matchRoute(pathname: string, search = ''): AppRoute {
   return { kind: 'landing' };
 }
 
+/** Returns true only for unmodified, non-prevented primary mouse button clicks. */
+export function isPlainPrimaryClick(
+  event: Pick<
+    MouseEvent,
+    'defaultPrevented' | 'button' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey'
+  >,
+): boolean {
+  return (
+    !event.defaultPrevented &&
+    event.button === 0 &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    !event.altKey
+  );
+}
+
 export class AppRouter {
   private readonly root: HTMLElement;
   private readonly renderView: RouteViewRenderer;
@@ -101,14 +118,7 @@ export class AppRouter {
   };
 
   private readonly onDocumentClick = (event: MouseEvent): void => {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey
-    ) {
+    if (!isPlainPrimaryClick(event)) {
       return;
     }
 

@@ -40,6 +40,7 @@ export {
   AppRouter,
   buildFilesRoute,
   buildSettingsRoute,
+  isPlainPrimaryClick,
   matchRoute,
   normalizePathname,
   type AppRoute,

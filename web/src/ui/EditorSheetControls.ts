@@ -1,5 +1,5 @@
 import { listSessions, type SessionInfo } from '../net';
-import { buildSettingsRoute } from './router';
+import { buildSettingsRoute, isPlainPrimaryClick } from './router';
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize } from './settingsStore';
 
 const SESSION_LIST_SWR_TTL_MS = 2000;
@@ -173,15 +173,7 @@ export class EditorSheetControls {
     settingsLink.className = 'btn-secondary editor-sheet-btn';
     settingsLink.textContent = 'Settings';
     settingsLink.addEventListener('click', (event) => {
-      if (
-        options.onOpenSettings &&
-        !event.defaultPrevented &&
-        event.button === 0 &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        !event.altKey
-      ) {
+      if (options.onOpenSettings && isPlainPrimaryClick(event)) {
         event.preventDefault();
         options.onOpenSettings();
         return;
