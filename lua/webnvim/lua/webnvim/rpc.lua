@@ -10,6 +10,13 @@ M.methods = {
   split_zoom = "webnvim_split_zoom",
 }
 
+--- Shared image notification actions matching `crates/webnvim-protocol`.
+M.image_actions = {
+  place = "place",
+  update = "update",
+  clear = "clear",
+}
+
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.
 function M.active_ui_channel()
   local ok, uis = pcall(vim.api.nvim_list_uis)

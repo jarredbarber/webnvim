@@ -4,9 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
-const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
-const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
+export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
+export const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
+export const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
 export interface DaemonOptions {
   extraArgs?: string[];
@@ -104,7 +104,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   };
 }
 
-export async function openEditor(page: Page, baseUrl: string): Promise<void> {
-  await page.goto(`${baseUrl}/s/default`);
+export interface OpenEditorOptions {
+  sessionId?: string;
+  width?: number;
+  height?: number;
+  expectedText?: string;
+}
+
+export async function openEditor(
+  page: Page,
+  baseUrl: string,
+  options: OpenEditorOptions = {},
+): Promise<void> {
+  if (options.width !== undefined || options.height !== undefined) {
+    await page.setViewportSize({
+      width: options.width ?? 1024,
+      height: options.height ?? 700,
+    });
+  }
+  const sessionId = options.sessionId ?? 'default';
+  await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}`);
   await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+  if (options.expectedText !== undefined) {
+    await page.waitForFunction((needle) => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        if (w.getRowText(r).includes(needle)) return true;
+      }
+      return false;
+    }, options.expectedText);
+  }
+  await page.locator('#editor-canvas').click();
 }

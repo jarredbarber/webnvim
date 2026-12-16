@@ -1,7 +1,7 @@
 import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
 import { KeyboardController, MouseController } from '../input';
 import { ClipboardBridge, RpcClient, listSessions, sessionWsUrl } from '../net';
-import { WebGL2Renderer } from '../renderer';
+import { ImageManager, WebGL2Renderer } from '../renderer';
 import { mountLandingView } from './LandingView';
 import { AppRouter, type ViewHandle } from './router';
 import { mountSettingsView } from './SettingsView';
@@ -13,6 +13,7 @@ import {
 
 export interface WebNvimLayerInfo {
   gridId: number;
+  winId: number;
   kind: number;
   isFloating: boolean;
   focusable: boolean;
@@ -25,6 +26,35 @@ export interface WebNvimLayerInfo {
   clipY: number;
   clipW: number;
   clipH: number;
+  viewportTopline: number;
+  marginTop: number;
+  marginBottom: number;
+  marginLeft: number;
+  marginRight: number;
+}
+
+export interface WebNvimImageInfo {
+  imageId: string;
+  src: string;
+  gridId: number;
+  winId: number;
+  row: number;
+  col: number;
+  width: number;
+  height: number;
+  zindex: number;
+  status: 'loading' | 'ready' | 'error';
+  naturalWidth: number;
+  naturalHeight: number;
+  screenX: number;
+  screenY: number;
+  screenW: number;
+  screenH: number;
+  clipX: number;
+  clipY: number;
+  clipW: number;
+  clipH: number;
+  visible: boolean;
 }
 
 export interface WebNvimDebugApi {
@@ -40,6 +70,8 @@ export interface WebNvimDebugApi {
   getGridRowText: (gridId: number, row: number) => string;
   layerCount: () => number;
   getLayers: () => WebNvimLayerInfo[];
+  imageCount: () => number;
+  getImages: () => WebNvimImageInfo[];
   hitTest: (
     xPx: number,
     yPx: number,
@@ -217,10 +249,16 @@ export async function mountEditorView(
     rafId = requestAnimationFrame(() => {
       rafId = null;
       if (!disposed) {
-        renderer.render(core);
+        renderer.render(core, imageManager);
       }
     });
   };
+
+  const imageManager = new ImageManager({
+    sessionId,
+    onChange: scheduleRender,
+    getTargetRasterScale: () => window.devicePixelRatio || 1,
+  });
 
   const applyCanvasMetrics = (notifyResize: boolean): void => {
     if (disposed) return;
@@ -336,6 +374,9 @@ export async function mountEditorView(
     },
     onNotification: (method, params) => {
       if (disposed) return;
+      if (imageManager.handleNotification(method, params)) {
+        return;
+      }
       void clipboardBridge.handleNotification(method, params);
     },
     onRequest: (_msgid, method, _params, reply) => {
@@ -443,6 +484,7 @@ export async function mountEditorView(
     keyboard.dispose();
     rpc.close();
     delete window.__webnvim;
+    imageManager.dispose();
     renderer.dispose();
     core.free();
   };
@@ -467,6 +509,7 @@ export async function mountEditorView(
       for (let i = 0; i < count; i += 1) {
         layers.push({
           gridId: core.layer_grid_id(i),
+          winId: core.layer_win_id(i),
           kind: core.layer_kind(i),
           isFloating: core.layer_is_floating(i),
           focusable: core.layer_focusable(i),
@@ -479,10 +522,40 @@ export async function mountEditorView(
           clipY: core.layer_clip_y(i),
           clipW: core.layer_clip_w(i),
           clipH: core.layer_clip_h(i),
+          viewportTopline: core.layer_viewport_topline(i),
+          marginTop: core.layer_margin_top(i),
+          marginBottom: core.layer_margin_bottom(i),
+          marginLeft: core.layer_margin_left(i),
+          marginRight: core.layer_margin_right(i),
         });
       }
       return layers;
     },
+    imageCount: () => imageManager.placementCount(),
+    getImages: () =>
+      imageManager.resolveAllLayers(core, window.devicePixelRatio || 1).map((img) => ({
+        imageId: img.imageId,
+        src: img.src,
+        gridId: img.gridId,
+        winId: img.winId,
+        row: img.row,
+        col: img.col,
+        width: img.width,
+        height: img.height,
+        zindex: img.zindex,
+        status: img.status,
+        naturalWidth: img.naturalWidth,
+        naturalHeight: img.naturalHeight,
+        screenX: img.screenX,
+        screenY: img.screenY,
+        screenW: img.screenW,
+        screenH: img.screenH,
+        clipX: img.clipX,
+        clipY: img.clipY,
+        clipW: img.clipW,
+        clipH: img.clipH,
+        visible: img.visible,
+      })),
     hitTest: hitTestCoords,
     glyphCount: () => core.glyph_count(),
     bgCount: () => core.bg_count(),

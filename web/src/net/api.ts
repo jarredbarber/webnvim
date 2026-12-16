@@ -1,3 +1,5 @@
+import { IMAGES_ROUTE } from './protocol';
+
 export const SETTINGS_ROUTE = '/api/settings';
 export const SESSIONS_ROUTE = '/api/sessions';
 
@@ -137,4 +139,31 @@ export function deleteSession(id: string): Promise<void> {
   return requestJson<void>(sessionRoute(id), {
     method: 'DELETE',
   });
+}
+
+export function buildImageUrl(
+  src: string,
+  options: { sessionId?: string; hash?: string } = {},
+): string {
+  const params = new URLSearchParams();
+  params.set('path', src);
+  if (options.sessionId) {
+    params.set('session', options.sessionId);
+  }
+  if (options.hash) {
+    params.set('v', options.hash);
+  }
+  return `${IMAGES_ROUTE}?${params.toString()}`;
+}
+
+export async function fetchImageBlob(url: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await fetch(url, {
+    method: 'GET',
+    signal,
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    throw new ApiError(response.status, text || `Image request failed (${response.status})`);
+  }
+  return response.blob();
 }

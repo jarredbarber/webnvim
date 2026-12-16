@@ -162,6 +162,14 @@ impl WebNvimCore {
         self.layer(idx).map_or(0, |l| l.grid_id as u32)
     }
 
+    pub fn layer_win_id(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.win_id as u32)
+    }
+
+    pub fn grid_for_win(&self, win_id: u32) -> u32 {
+        self.state.grid_for_win(win_id as u64).unwrap_or(0) as u32
+    }
+
     pub fn layer_kind(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.kind as u32)
     }
@@ -212,6 +220,54 @@ impl WebNvimCore {
 
     pub fn layer_clip_h(&self, idx: u32) -> f32 {
         self.layer(idx).map_or(0.0, |l| l.clip_h)
+    }
+
+    pub fn layer_origin_x(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.origin_x)
+    }
+
+    pub fn layer_origin_y(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.origin_y)
+    }
+
+    pub fn layer_has_viewport(&self, idx: u32) -> bool {
+        self.layer(idx).is_some_and(|l| l.has_viewport)
+    }
+
+    pub fn layer_viewport_topline(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.viewport_topline as u32)
+    }
+
+    pub fn layer_viewport_botline(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.viewport_botline as u32)
+    }
+
+    pub fn layer_viewport_line_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.viewport_line_count as u32)
+    }
+
+    pub fn layer_viewport_scroll_delta(&self, idx: u32) -> i32 {
+        self.layer(idx).map_or(0, |l| l.viewport_scroll_delta as i32)
+    }
+
+    pub fn layer_margin_top(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.margin_top as u32)
+    }
+
+    pub fn layer_margin_bottom(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.margin_bottom as u32)
+    }
+
+    pub fn layer_margin_left(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.margin_left as u32)
+    }
+
+    pub fn layer_margin_right(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.margin_right as u32)
+    }
+
+    pub fn layer_scroll_offset_y(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.scroll_offset_y)
     }
 
     pub fn layer_bg_start(&self, idx: u32) -> u32 {
@@ -1367,5 +1423,97 @@ mod tests {
         ]);
         assert!(core.process_rpc_frame(&concurrent_attach));
         assert!(core.needs_multigrid_resync());
+    }
+
+    #[test]
+    fn exposes_layer_window_mapping_viewport_scroll_and_margins_for_images() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 2.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(40), Value::from(22)]),
+                Value::Array(vec![Value::from(5), Value::from(20), Value::from(8)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(0),
+                    Value::from(10),
+                    Value::from(40),
+                    Value::from(22),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from("NW"),
+                    Value::from(2),
+                    Value::from(3.0),
+                    Value::from(4.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(12),
+                    Value::from(34),
+                    Value::from(18),
+                    Value::from(2),
+                    Value::from(150),
+                    Value::from(4),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport_margins"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from(1),
+                    Value::from(1),
+                    Value::from(1),
+                    Value::from(1),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        assert_eq!(core.grid_for_win(1000), 2);
+        assert_eq!(core.grid_for_win(1005), 5);
+        assert_eq!(core.grid_for_win(9999), 0);
+
+        // Layer 1 is split grid 2
+        assert_eq!(core.layer_grid_id(1), 2);
+        assert_eq!(core.layer_win_id(1), 1000);
+        assert!((core.layer_origin_x(1) - 10.0 * cw).abs() < 0.01);
+        assert!((core.layer_origin_y(1) - 0.0).abs() < 0.01);
+        assert!(core.layer_has_viewport(1));
+        assert_eq!(core.layer_viewport_topline(1), 12);
+        assert_eq!(core.layer_viewport_botline(1), 34);
+        assert_eq!(core.layer_viewport_line_count(1), 150);
+        assert_eq!(core.layer_viewport_scroll_delta(1), 4);
+
+        // Layer 2 is float grid 5 at (3, 10 + 4 = 14) with 1-cell border margins
+        assert_eq!(core.layer_grid_id(2), 5);
+        assert_eq!(core.layer_win_id(2), 1005);
+        assert!((core.layer_origin_x(2) - 14.0 * cw).abs() < 0.01);
+        assert!((core.layer_origin_y(2) - 3.0 * ch).abs() < 0.01);
+        assert!(!core.layer_has_viewport(2));
+        assert_eq!(core.layer_margin_top(2), 1);
+        assert_eq!(core.layer_margin_bottom(2), 1);
+        assert_eq!(core.layer_margin_left(2), 1);
+        assert_eq!(core.layer_margin_right(2), 1);
     }
 }
