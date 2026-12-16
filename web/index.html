@@ -2,7 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#1e1e2e" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="webnvim" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
     <title>webnvim</title>
     <style>
       :root {
@@ -31,7 +40,9 @@
         padding: 0;
         width: 100%;
         height: 100%;
+        height: 100dvh;
         overflow: hidden;
+        overscroll-behavior: none;
         background: var(--bg);
         color: var(--text);
         font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -40,18 +51,26 @@
         position: relative;
         width: 100%;
         height: 100%;
+        height: 100dvh;
+        padding:
+          env(safe-area-inset-top, 0px)
+          env(safe-area-inset-right, 0px)
+          env(safe-area-inset-bottom, 0px)
+          env(safe-area-inset-left, 0px);
         overflow: hidden;
+        overscroll-behavior: none;
       }
       canvas#editor-canvas {
         display: block;
         width: 100%;
         height: 100%;
         outline: none;
+        touch-action: none;
       }
       .editor-settings-link {
         position: fixed;
-        top: 10px;
-        right: 12px;
+        top: calc(10px + env(safe-area-inset-top, 0px));
+        right: calc(12px + env(safe-area-inset-right, 0px));
         z-index: 10;
         display: inline-flex;
         align-items: center;
@@ -74,8 +93,14 @@
       .settings-view {
         width: 100%;
         height: 100%;
+        height: 100dvh;
         overflow-y: auto;
-        padding: 20px 16px 48px;
+        overscroll-behavior: none;
+        padding:
+          calc(20px + env(safe-area-inset-top, 0px))
+          calc(16px + env(safe-area-inset-right, 0px))
+          calc(48px + env(safe-area-inset-bottom, 0px))
+          calc(16px + env(safe-area-inset-left, 0px));
       }
       .settings-shell {
         max-width: 720px;

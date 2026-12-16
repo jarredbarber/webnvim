@@ -2218,3 +2218,410 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
     await daemon.stop();
   }
 });
+
+test('serves valid PWA manifest, icons, iOS standalone metadata, and safe-area layout across viewports', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    // 1. Verify /manifest.webmanifest HTTP response and schema
+    const manifestResp = await page.request.get(`${daemon.url}/manifest.webmanifest`);
+    expect(manifestResp.status()).toBe(200);
+    expect(manifestResp.headers()['content-type'] ?? '').toContain('application/manifest+json');
+    const manifest = (await manifestResp.json()) as {
+      name: string;
+      short_name: string;
+      start_url: string;
+      scope: string;
+      display: string;
+      background_color: string;
+      theme_color: string;
+      icons: Array<{ src: string; sizes: string; type: string }>;
+    };
+    expect(manifest.name).toBe('webnvim');
+    expect(manifest.short_name).toBe('webnvim');
+    expect(manifest.start_url).toBe('/');
+    expect(manifest.scope).toBe('/');
+    expect(manifest.display).toBe('standalone');
+    expect(manifest.background_color).toBeTruthy();
+    expect(manifest.theme_color).toBeTruthy();
+    expect(manifest.icons.some((i) => i.sizes === '192x192' && i.type === 'image/png')).toBe(true);
+    expect(manifest.icons.some((i) => i.sizes === '512x512' && i.type === 'image/png')).toBe(true);
+
+    // 2. Verify all manifest icons are served with image/* Content-Type
+    for (const icon of manifest.icons) {
+      const iconResp = await page.request.get(`${daemon.url}${icon.src}`);
+      expect(iconResp.status(), `icon ${icon.src}`).toBe(200);
+      expect(iconResp.headers()['content-type'] ?? '').toMatch(/^image\//);
+      const body = await iconResp.body();
+      expect(body.length).toBeGreaterThan(0);
+    }
+
+    // 3. Verify iOS standalone metadata and icon/manifest links in <head>
+    await page.goto(daemon.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+
+    const headMeta = await page.evaluate(() => {
+      const meta = (name: string): string | null =>
+        document.querySelector(`meta[name="${name}"]`)?.getAttribute('content') ?? null;
+      const link = (rel: string): string | null =>
+        document.querySelector(`link[rel="${rel}"]`)?.getAttribute('href') ?? null;
+      const cssRulesText = Array.from(document.styleSheets)
+        .flatMap((sheet) => {
+          try {
+            return Array.from(sheet.cssRules).map((r) => r.cssText);
+          } catch {
+            return [];
+          }
+        })
+        .join('\n');
+
+      return {
+        viewport: meta('viewport'),
+        capable: meta('apple-mobile-web-app-capable'),
+        statusBar: meta('apple-mobile-web-app-status-bar-style'),
+        appTitle: meta('apple-mobile-web-app-title'),
+        themeColor: meta('theme-color'),
+        manifestHref: link('manifest'),
+        appleTouchIconHref: link('apple-touch-icon'),
+        cssRulesText,
+      };
+    });
+
+    expect(headMeta.viewport).toContain('viewport-fit=cover');
+    expect(headMeta.capable).toBe('yes');
+    expect(headMeta.statusBar).toBeTruthy();
+    expect(headMeta.appTitle).toBe('webnvim');
+    expect(headMeta.themeColor).toBe('#1e1e2e');
+    expect(headMeta.manifestHref).toBe('/manifest.webmanifest');
+    expect(headMeta.appleTouchIconHref).toBeTruthy();
+
+    const appleIconResp = await page.request.get(`${daemon.url}${headMeta.appleTouchIconHref}`);
+    expect(appleIconResp.status()).toBe(200);
+    expect(appleIconResp.headers()['content-type'] ?? '').toMatch(/^image\//);
+
+    // 4. Verify 100dvh, overscroll-behavior: none, and env(safe-area-inset-*) CSS declarations
+    expect(headMeta.cssRulesText).toContain('100dvh');
+    expect(headMeta.cssRulesText).toContain('overscroll-behavior: none');
+    expect(headMeta.cssRulesText).toContain('env(safe-area-inset-top');
+    expect(headMeta.cssRulesText).toContain('env(safe-area-inset-right');
+    expect(headMeta.cssRulesText).toContain('env(safe-area-inset-bottom');
+    expect(headMeta.cssRulesText).toContain('env(safe-area-inset-left');
+
+    // 5. Verify zero overflow & safe bounds on iPhone 17, Pixel Fold 11 (folded/unfolded), iPad Air, Desktop
+    const viewports = [
+      { name: 'iPhone 17', width: 393, height: 852 },
+      { name: 'Pixel Fold 11 folded', width: 373, height: 836 },
+      { name: 'Pixel Fold 11 unfolded', width: 841, height: 701 },
+      { name: 'iPad Air', width: 820, height: 1180 },
+      { name: 'Desktop Chrome', width: 1280, height: 800 },
+    ];
+
+    for (const vp of viewports) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.waitForTimeout(50);
+
+      const editorLayout = await page.evaluate(() => {
+        const docEl = document.documentElement;
+        const canvas = document.getElementById('editor-canvas')?.getBoundingClientRect();
+        const settingsLink = document.getElementById('nav-settings-link')?.getBoundingClientRect();
+        return {
+          scrollWidth: docEl.scrollWidth,
+          scrollHeight: docEl.scrollHeight,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          docOverscroll: getComputedStyle(docEl).overscrollBehavior,
+          bodyOverscroll: getComputedStyle(document.body).overscrollBehavior,
+          canvasRight: canvas?.right ?? 0,
+          canvasBottom: canvas?.bottom ?? 0,
+          settingsRight: settingsLink?.right ?? 0,
+          settingsTop: settingsLink?.top ?? -1,
+        };
+      });
+
+      expect(editorLayout.scrollWidth, `${vp.name} editor scrollWidth`).toBeLessThanOrEqual(
+        editorLayout.innerWidth,
+      );
+      expect(editorLayout.scrollHeight, `${vp.name} editor scrollHeight`).toBeLessThanOrEqual(
+        editorLayout.innerHeight,
+      );
+      expect(editorLayout.docOverscroll).toBe('none');
+      expect(editorLayout.bodyOverscroll).toBe('none');
+      expect(editorLayout.canvasRight).toBeLessThanOrEqual(vp.width);
+      expect(editorLayout.canvasBottom).toBeLessThanOrEqual(vp.height);
+      expect(editorLayout.settingsTop).toBeGreaterThanOrEqual(0);
+      expect(editorLayout.settingsRight).toBeLessThanOrEqual(vp.width);
+    }
+
+    // Check /settings view overscroll-behavior and zero horizontal overflow on phone viewport
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await page.setViewportSize({ width: 393, height: 852 });
+    const settingsLayout = await page.evaluate(() => {
+      const view = document.querySelector('.settings-view');
+      const docEl = document.documentElement;
+      return {
+        scrollWidth: docEl.scrollWidth,
+        innerWidth: window.innerWidth,
+        viewOverscroll: view ? getComputedStyle(view).overscrollBehavior : '',
+      };
+    });
+    expect(settingsLayout.scrollWidth).toBeLessThanOrEqual(settingsLayout.innerWidth);
+    expect(settingsLayout.viewOverscroll).toBe('none');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwards Ctrl+W/T/N', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+
+    // Case A: Standard browser tab mode -> navigator.keyboard.lock is NOT called
+    await page.addInitScript(() => {
+      const calls: Array<{ type: string; keys?: string[] }> = [];
+      (window as unknown as { __kbdCalls: typeof calls }).__kbdCalls = calls;
+      Object.defineProperty(navigator, 'keyboard', {
+        configurable: true,
+        value: {
+          lock: (keys?: string[]) => {
+            calls.push({ type: 'lock', keys: keys ? [...keys] : undefined });
+            return Promise.resolve();
+          },
+          unlock: () => {
+            calls.push({ type: 'unlock' });
+          },
+        },
+      });
+    });
+
+    await page.goto(daemon.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    const tabCalls = await page.evaluate(
+      () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
+    );
+    expect(tabCalls.filter((c) => c.type === 'lock')).toHaveLength(0);
+
+    // Case B: Standalone PWA mode -> lock(['KeyW', 'KeyT', 'KeyN']), unlock on /settings, re-lock on /, Ctrl+W/T/N forwarded
+    const standaloneContext = await page.context().browser()!.newContext();
+    const standalonePage = await standaloneContext.newPage();
+    const standaloneErrors: string[] = [];
+    standalonePage.on('pageerror', (err) => standaloneErrors.push(err.message));
+
+    await standalonePage.addInitScript(() => {
+      const calls: Array<{ type: string; keys?: string[] }> = [];
+      (window as unknown as { __kbdCalls: typeof calls }).__kbdCalls = calls;
+
+      const origMatchMedia = window.matchMedia.bind(window);
+      window.matchMedia = ((query: string) => {
+        if (query === '(display-mode: standalone)') {
+          return {
+            matches: true,
+            media: query,
+            onchange: null,
+            addListener: () => {},
+            removeListener: () => {},
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            dispatchEvent: () => false,
+          } as MediaQueryList;
+        }
+        return origMatchMedia(query);
+      }) as typeof window.matchMedia;
+
+      Object.defineProperty(navigator, 'keyboard', {
+        configurable: true,
+        value: {
+          lock: (keys?: string[]) => {
+            calls.push({ type: 'lock', keys: keys ? [...keys] : undefined });
+            return Promise.resolve();
+          },
+          unlock: () => {
+            calls.push({ type: 'unlock' });
+          },
+        },
+      });
+    });
+
+    await standalonePage.setViewportSize({ width: 1024, height: 700 });
+    await standalonePage.goto(daemon.url);
+    await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await standalonePage.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    const callsAfterMount = await standalonePage.evaluate(
+      () => (window as unknown as { __kbdCalls: Array<{ type: string; keys?: string[] }> }).__kbdCalls,
+    );
+    const firstLock = callsAfterMount.find((c) => c.type === 'lock');
+    expect(firstLock).toBeDefined();
+    expect(firstLock!.keys).toEqual(expect.arrayContaining(['KeyW', 'KeyT', 'KeyN']));
+
+    // Navigating to /settings calls unlock() via dispose()
+    await standalonePage.locator('#nav-settings-link').click();
+    await expect(standalonePage).toHaveURL(`${daemon.url}/settings`);
+    const callsAfterSettings = await standalonePage.evaluate(
+      () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
+    );
+    expect(callsAfterSettings.some((c) => c.type === 'unlock')).toBe(true);
+
+    // Returning to / re-acquires keyboard lock
+    await standalonePage.locator('#nav-editor-link').click();
+    await expect(standalonePage).toHaveURL(`${daemon.url}/`);
+    await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    const lockCountAfterReturn = await standalonePage.evaluate(
+      () =>
+        (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls.filter(
+          (c) => c.type === 'lock',
+        ).length,
+    );
+    expect(lockCountAfterReturn).toBeGreaterThanOrEqual(2);
+
+    // Map <C-w>, <C-t>, <C-n> in Neovim to write markers into the buffer so we prove exact chord delivery
+    await standalonePage.locator('#editor-canvas').click();
+    await standalonePage.keyboard.type(
+      ":lua vim.keymap.set('n','<C-w>',function() vim.api.nvim_put({'GOT_CW'},'l',true,true) end); vim.keymap.set('n','<C-t>',function() vim.api.nvim_put({'GOT_CT'},'l',true,true) end); vim.keymap.set('n','<C-n>',function() vim.api.nvim_put({'GOT_CN'},'l',true,true) end)",
+      { delay: 5 },
+    );
+    await standalonePage.keyboard.press('Enter');
+    await standalonePage.waitForTimeout(100);
+
+    await standalonePage.keyboard.press('Control+w');
+    await standalonePage.keyboard.press('Control+t');
+    await standalonePage.keyboard.press('Control+n');
+
+    await standalonePage.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      let cw = false;
+      let ct = false;
+      let cn = false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        const line = w.getRowText(r);
+        if (line.includes('GOT_CW')) cw = true;
+        if (line.includes('GOT_CT')) ct = true;
+        if (line.includes('GOT_CN')) cn = true;
+      }
+      return cw && ct && cn;
+    });
+    expect(standaloneErrors).toEqual([]);
+    await standaloneContext.close();
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('Keyboard Lock degrades safely when navigator.keyboard is unsupported or lock() rejects', async ({
+  browser,
+}) => {
+  for (const mode of ['missing', 'rejected'] as const) {
+    const daemon = await startDaemon();
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      await page.addInitScript((kind: string) => {
+        const origMatchMedia = window.matchMedia.bind(window);
+        window.matchMedia = ((query: string) => {
+          if (query === '(display-mode: standalone)') {
+            return {
+              matches: true,
+              media: query,
+              onchange: null,
+              addListener: () => {},
+              removeListener: () => {},
+              addEventListener: () => {},
+              removeEventListener: () => {},
+              dispatchEvent: () => false,
+            } as MediaQueryList;
+          }
+          return origMatchMedia(query);
+        }) as typeof window.matchMedia;
+
+        Object.defineProperty(navigator, 'keyboard', {
+          configurable: true,
+          value:
+            kind === 'missing'
+              ? undefined
+              : {
+                  lock: () => Promise.reject(new Error('NotAllowedError')),
+                  unlock: () => {},
+                },
+        });
+      }, mode);
+
+      await page.setViewportSize({ width: 800, height: 600 });
+      await page.goto(daemon.url);
+      await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+      await page.waitForFunction(() =>
+        window.__webnvim?.getRowText(0).includes('hello world'),
+      );
+      await page.locator('#editor-canvas').click();
+      await page.keyboard.type(`iok_${mode}_`, { delay: 10 });
+      await page.keyboard.press('Escape');
+      await page.waitForFunction(
+        (expected) => window.__webnvim?.getRowText(0).includes(expected) ?? false,
+        `ok_${mode}_`,
+      );
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await context.close();
+      await daemon.stop();
+    }
+  }
+});
+
+test('executes interactive :terminal commands and exits Terminal mode via <C-\\><C-n>', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    await page.locator('#editor-canvas').click();
+
+    // Open interactive :terminal running POSIX sh and enter Terminal mode
+    await page.keyboard.type(':terminal sh', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('i');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'terminal');
+
+    // Execute a shell command interactively inside :terminal
+    await page.keyboard.type('echo webnvim_term_e2e_42', { delay: 10 });
+    await page.keyboard.press('Enter');
+
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        if (w.getRowText(r).includes('webnvim_term_e2e_42')) return true;
+      }
+      return false;
+    });
+
+    // Exit Terminal mode back to Normal mode via <C-\><C-n>
+    await page.keyboard.press('Control+Backslash');
+    await page.keyboard.press('Control+n');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    // Confirm Normal mode commands execute after leaving Terminal mode
+    await page.keyboard.type(':bd!', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+  } finally {
+    await daemon.stop();
+  }
+});

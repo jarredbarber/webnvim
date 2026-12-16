@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -63,9 +63,17 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     if let Some(dir) = resolve_static_dir(state.static_dir.as_ref()) {
+        let manifest_path = dir.join("manifest.webmanifest");
+        let icons_dir = dir.join("icons");
         let index_file = dir.join("index.html");
         let serve = ServeDir::new(&dir).fallback(ServeFile::new(index_file));
-        router = router.fallback_service(serve);
+        router = router
+            .route(
+                "/manifest.webmanifest",
+                get(move || serve_manifest_file(manifest_path.clone())),
+            )
+            .nest_service("/icons", ServeDir::new(icons_dir))
+            .fallback_service(serve);
     } else {
         router = router.fallback(missing_static_handler);
     }
@@ -152,6 +160,18 @@ async fn put_settings_handler(
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn serve_manifest_file(path: PathBuf) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/manifest+json")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "manifest.webmanifest not found").into_response(),
     }
 }
 
