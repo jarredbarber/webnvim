@@ -1,7 +1,7 @@
 import type { MouseAction, MouseButton } from '../net';
 import {
+  CanvasMetricsCache,
   WheelAccumulator,
-  clientCoordsToCanvasPx,
   encodeMouseModifiers,
   mapPointerButton,
   tryReleasePointerCapture,
@@ -16,6 +16,7 @@ export interface GridHitCoords {
 
 export interface MouseControllerOptions {
   canvas: HTMLCanvasElement;
+  metricsCache?: CanvasMetricsCache;
   hitTest: (xPx: number, yPx: number) => GridHitCoords;
   hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   onMouseInput: (
@@ -31,12 +32,20 @@ export interface MouseControllerOptions {
   shouldIgnoreClick?: () => boolean;
 }
 
+interface PendingDragSample {
+  clientX: number;
+  clientY: number;
+  mods: string;
+}
+
 /**
  * Handles desktop pointer clicks, drags, wheel scrolling, and contextmenu suppression
  * on the editor canvas as the single source of truth for pointer input.
  */
 export class MouseController {
   private readonly canvas: HTMLCanvasElement;
+  private readonly metricsCache: CanvasMetricsCache;
+  private readonly ownsMetricsCache: boolean;
   private readonly hitTest: (xPx: number, yPx: number) => GridHitCoords;
   private readonly hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   private readonly onMouseInput: MouseControllerOptions['onMouseInput'];
@@ -49,9 +58,13 @@ export class MouseController {
   private activePointerId: number | null = null;
   private activeGrid = 1;
   private lastSent: GridHitCoords | null = null;
+  private pendingDrag: PendingDragSample | null = null;
+  private dragRafId: number | null = null;
 
   constructor(options: MouseControllerOptions) {
     this.canvas = options.canvas;
+    this.ownsMetricsCache = options.metricsCache === undefined;
+    this.metricsCache = options.metricsCache ?? new CanvasMetricsCache(options.canvas);
     this.hitTest = options.hitTest;
     this.hitTestGrid = options.hitTestGrid;
     this.onMouseInput = options.onMouseInput;
@@ -69,7 +82,44 @@ export class MouseController {
   }
 
   private eventToCanvasPx(e: { clientX: number; clientY: number }): { xPx: number; yPx: number } {
-    return clientCoordsToCanvasPx(this.canvas, e.clientX, e.clientY);
+    return this.metricsCache.toCanvasPx(e.clientX, e.clientY);
+  }
+
+  private cancelDragFrame(): void {
+    if (this.dragRafId !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this.dragRafId);
+      }
+      this.dragRafId = null;
+    }
+  }
+
+  private flushPendingDrag(): void {
+    this.cancelDragFrame();
+    const pending = this.pendingDrag;
+    this.pendingDrag = null;
+    if (this.disposed || this.activeButton === null || !pending) {
+      return;
+    }
+    const { xPx, yPx } = this.eventToCanvasPx(pending);
+    const hit = this.hitTestGrid(this.activeGrid, xPx, yPx);
+    if (
+      this.lastSent &&
+      this.lastSent.gridId === hit.gridId &&
+      this.lastSent.row === hit.row &&
+      this.lastSent.col === hit.col
+    ) {
+      return;
+    }
+    this.lastSent = hit;
+    this.onMouseInput(
+      this.activeButton,
+      'drag',
+      pending.mods,
+      hit.gridId,
+      hit.row,
+      hit.col,
+    );
   }
 
   private focusEditor(): void {
@@ -97,6 +147,8 @@ export class MouseController {
 
     trySetPointerCapture(this.canvas, e.pointerId);
 
+    this.cancelDragFrame();
+    this.pendingDrag = null;
     const { xPx, yPx } = this.eventToCanvasPx(e);
     const hit = this.hitTest(xPx, yPx);
     this.activeButton = button;
@@ -119,25 +171,21 @@ export class MouseController {
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
-    const { xPx, yPx } = this.eventToCanvasPx(e);
-    const hit = this.hitTestGrid(this.activeGrid, xPx, yPx);
-    if (
-      this.lastSent &&
-      this.lastSent.gridId === hit.gridId &&
-      this.lastSent.row === hit.row &&
-      this.lastSent.col === hit.col
-    ) {
+    this.pendingDrag = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      mods: encodeMouseModifiers(e),
+    };
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      if (this.dragRafId === null) {
+        this.dragRafId = globalThis.requestAnimationFrame(() => {
+          this.dragRafId = null;
+          this.flushPendingDrag();
+        });
+      }
       return;
     }
-    this.lastSent = hit;
-    this.onMouseInput(
-      this.activeButton,
-      'drag',
-      encodeMouseModifiers(e),
-      hit.gridId,
-      hit.row,
-      hit.col,
-    );
+    this.flushPendingDrag();
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
@@ -145,6 +193,7 @@ export class MouseController {
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
+    this.flushPendingDrag();
     const button = this.activeButton;
     const gridId = this.activeGrid;
     this.activeButton = null;
@@ -169,11 +218,11 @@ export class MouseController {
   private handleWheel = (e: WheelEvent): void => {
     if (this.disposed) return;
     e.preventDefault();
-    const { xPx, yPx } = this.eventToCanvasPx(e);
-    const hit = this.hitTest(xPx, yPx);
     const actions = this.wheel.consume(e.deltaY, e.deltaX, e.deltaMode);
     if (actions.length === 0) return;
 
+    const { xPx, yPx } = this.eventToCanvasPx(e);
+    const hit = this.hitTest(xPx, yPx);
     const mods = encodeMouseModifiers(e);
     for (const action of actions) {
       this.onMouseInput('wheel', action, mods, hit.gridId, hit.row, hit.col);
@@ -188,10 +237,15 @@ export class MouseController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelDragFrame();
+    this.pendingDrag = null;
     this.activeButton = null;
     this.activePointerId = null;
     this.activeGrid = 1;
     this.lastSent = null;
+    if (this.ownsMetricsCache) {
+      this.metricsCache.dispose();
+    }
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);

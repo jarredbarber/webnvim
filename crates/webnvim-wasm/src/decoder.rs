@@ -585,11 +585,23 @@ fn apply_redraw_event(
             state.hl_version = state.hl_version.wrapping_add(1);
         }
         "mode_change" if args_len >= 2 => {
+            let mut changed = false;
             if let Some(mode) = c.read_str()? {
-                state.current_mode_name = mode.to_string();
+                if state.current_mode_name != mode {
+                    state.current_mode_name.clear();
+                    state.current_mode_name.push_str(mode);
+                    changed = true;
+                }
             }
             if let Some(idx) = c.read_u64()? {
-                state.current_mode_idx = idx as usize;
+                let idx_usize = idx as usize;
+                if state.current_mode_idx != idx_usize {
+                    state.current_mode_idx = idx_usize;
+                    changed = true;
+                }
+            }
+            if changed {
+                state.mode_version = state.mode_version.wrapping_add(1);
             }
             consumed = 2;
         }

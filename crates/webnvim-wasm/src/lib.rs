@@ -44,6 +44,7 @@ pub struct WebNvimCore {
     atlas: GlyphAtlas,
     buffers: InstanceBuffers,
     anim: AnimationState,
+    buffers_dirty: bool,
 }
 
 #[wasm_bindgen]
@@ -55,6 +56,7 @@ impl WebNvimCore {
             atlas: GlyphAtlas::new(font_size_css, line_height, dpr),
             buffers: InstanceBuffers::default(),
             anim: AnimationState::default(),
+            buffers_dirty: false,
         };
         core.anim
             .snap_all(&core.state, core.atlas.cell_width, core.atlas.cell_height);
@@ -69,6 +71,7 @@ impl WebNvimCore {
                 .snap_all(&self.state, self.atlas.cell_width, self.atlas.cell_height);
             self.buffers
                 .rebuild(&self.state, &mut self.atlas, &self.anim);
+            self.buffers_dirty = false;
         }
     }
 
@@ -79,6 +82,8 @@ impl WebNvimCore {
     }
 
     /// Processes a single binary Msgpack-RPC frame. Returns `true` if a `redraw` flush occurred.
+    /// Instance buffer rebuilds are deferred until `rebuild_if_dirty()` so multiple `redraw`
+    /// frames within a single animation frame coalesce into one rebuild pass.
     pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
         match decode_rpc_frame(data, &mut self.state) {
             Ok(FrameKind::Redraw { flushed }) => {
@@ -88,13 +93,28 @@ impl WebNvimCore {
                         self.atlas.cell_width,
                         self.atlas.cell_height,
                     );
-                    self.buffers
-                        .rebuild(&self.state, &mut self.atlas, &self.anim);
+                    self.buffers_dirty = true;
                 }
                 flushed
             }
             _ => false,
         }
+    }
+
+    pub fn buffers_dirty(&self) -> bool {
+        self.buffers_dirty
+    }
+
+    /// Rebuilds GPU instance buffers if one or more `redraw` flushes occurred since the last rebuild.
+    /// Returns `true` if a rebuild was performed.
+    pub fn rebuild_if_dirty(&mut self) -> bool {
+        if !self.buffers_dirty {
+            return false;
+        }
+        self.buffers
+            .rebuild(&self.state, &mut self.atlas, &self.anim);
+        self.buffers_dirty = false;
+        true
     }
 
     pub fn set_animation_prefs(&mut self, smooth_scroll: bool, cursor_animation: bool) {
@@ -107,6 +127,7 @@ impl WebNvimCore {
         ) {
             self.buffers
                 .rebuild(&self.state, &mut self.atlas, &self.anim);
+            self.buffers_dirty = false;
         }
     }
 
@@ -128,6 +149,7 @@ impl WebNvimCore {
 
     /// Advances scroll and cursor springs by `dt_secs` and updates instance buffers if any state changed.
     pub fn step_animations(&mut self, dt_secs: f32) -> bool {
+        let rebuilt = self.rebuild_if_dirty();
         if self.anim.step(
             &self.state,
             self.atlas.cell_width,
@@ -140,7 +162,7 @@ impl WebNvimCore {
             }
             true
         } else {
-            false
+            rebuilt
         }
     }
 
@@ -219,6 +241,10 @@ impl WebNvimCore {
 
     pub fn cursor_col(&self) -> u32 {
         self.state.cursor_col as u32
+    }
+
+    pub fn mode_id(&self) -> u32 {
+        self.state.mode_version
     }
 
     pub fn mode_name(&self) -> String {
@@ -514,6 +540,14 @@ mod tests {
         buf
     }
 
+    fn process_and_rebuild(core: &mut WebNvimCore, frame: &[u8]) -> bool {
+        let flushed = core.process_rpc_frame(frame);
+        if flushed {
+            core.rebuild_if_dirty();
+        }
+        flushed
+    }
+
     #[test]
     fn decodes_redraw_grid_line_hl_cursor_and_packs_buffers() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
@@ -567,7 +601,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        let flushed = core.process_rpc_frame(&frame);
+        let flushed = process_and_rebuild(&mut core, &frame);
         assert!(flushed);
         assert_eq!(core.cols(), 40);
         assert_eq!(core.rows(), 10);
@@ -652,7 +686,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(core.row_text(0).starts_with("AB"));
         assert!(core.row_text(1).starts_with("CD"));
         assert_eq!(core.mode_name(), "insert");
@@ -694,7 +728,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert_eq!(core.atlas_width(), 2048);
 
         // Verify the first glyph's UV coordinates in the instance buffer match the final 2048 atlas,
@@ -735,7 +769,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&initial));
+        assert!(process_and_rebuild(&mut core, &initial));
         assert!(core.row_text(3).contains("OLD_GHOST"));
 
         // Preparing for re-attach must NOT blank out the current grid before fresh redraw arrives.
@@ -759,7 +793,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&reattach_frame));
+        assert!(process_and_rebuild(&mut core, &reattach_frame));
         assert!(core.row_text(0).starts_with("NEW_LIVE"));
         assert!(!core.row_text(3).contains("OLD_GHOST"));
     }
@@ -813,7 +847,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         let attr10 = core.state.hl_attrs.get(&10).expect("hl 10");
         assert_eq!(attr10.underline, crate::grid::UnderlineStyle::Curl);
         assert!(attr10.strikethrough);
@@ -866,7 +900,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&ligature_frame));
+        assert!(process_and_rebuild(&mut core, &ligature_frame));
 
         let unshaped_hyphen = core.atlas.shape_char_glyph_id('-');
         let unshaped_gt = core.atlas.shape_char_glyph_id('>');
@@ -886,7 +920,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&cursor_split_frame));
+        assert!(process_and_rebuild(&mut core, &cursor_split_frame));
         let split_glyphs = core.buffers.last_shaped_glyphs_for_test();
         let col0_1_ids: Vec<u16> = split_glyphs
             .iter()
@@ -924,7 +958,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&hl_split_frame));
+        assert!(process_and_rebuild(&mut core, &hl_split_frame));
         let hl_split_glyphs = core.buffers.last_shaped_glyphs_for_test();
         let hl_col0_1_ids: Vec<u16> = hl_split_glyphs
             .iter()
@@ -958,7 +992,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&sp_fallback_frame));
+        assert!(process_and_rebuild(&mut core, &sp_fallback_frame));
         assert!(core.primitive_count() >= 1);
         let prim = &core.buffers.primitive_instances;
         // First primitive should carry foreground 0x336699 RGB and PRIM_UNDERCURL
@@ -1015,7 +1049,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert!(core.glyph_count() >= 7);
 
         let shaped = core.buffers.last_shaped_glyphs_for_test();
@@ -1094,7 +1128,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         // Row 0 has only box/block chars (no glyph quads), row 1 has "xy" (2 glyph quads)
         assert_eq!(core.glyph_count(), 2);
         assert!(core.primitive_count() >= 15);
@@ -1200,7 +1234,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert_eq!(core.primitive_count(), 8);
 
         let (prim_chunks, prim_rem) = core
@@ -1304,7 +1338,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert_eq!(core.cursor_grid(), 4);
         assert_eq!(core.cursor_row(), 2);
         assert_eq!(core.cursor_col(), 3);
@@ -1414,7 +1448,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         // Layers: root(1), split(2), then floats sorted by zindex: 11(40), 13(50), 10(60), 12(80)
         assert_eq!(core.layer_count(), 6);
         assert_eq!(core.layer_grid_id(2), 11);
@@ -1516,7 +1550,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame1));
+        assert!(process_and_rebuild(&mut core, &frame1));
         // Visible layers: root(1), split(2), float(5, z=50), msg(3, z=200); external(6) is excluded from canvas layers
         assert_eq!(core.layer_count(), 4);
         assert_eq!(core.layer_grid_id(2), 5);
@@ -1534,7 +1568,7 @@ mod tests {
             Value::Array(vec![Value::from("win_hide"), Value::Array(vec![Value::from(5)])]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&hide_frame));
+        assert!(process_and_rebuild(&mut core, &hide_frame));
         assert_eq!(core.layer_count(), 3);
         assert!(core.state.grid(5).is_some());
         assert!(core.grid_row_text(5, 0).starts_with("SAVED_FLOAT"));
@@ -1556,7 +1590,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&reshow_frame));
+        assert!(process_and_rebuild(&mut core, &reshow_frame));
         assert_eq!(core.layer_count(), 4);
 
         let close_destroy = encode_redraw(vec![
@@ -1564,7 +1598,7 @@ mod tests {
             Value::Array(vec![Value::from("grid_destroy"), Value::Array(vec![Value::from(5)])]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&close_destroy));
+        assert!(process_and_rebuild(&mut core, &close_destroy));
         assert_eq!(core.layer_count(), 3);
         assert!(core.state.grid(5).is_none());
 
@@ -1578,7 +1612,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&reattach));
+        assert!(process_and_rebuild(&mut core, &reattach));
         assert_eq!(core.layer_count(), 1);
         assert!(core.state.grid(2).is_none());
         assert!(core.state.grid(3).is_none());
@@ -1593,7 +1627,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&reattach_missing_win_pos));
+        assert!(process_and_rebuild(&mut core, &reattach_missing_win_pos));
         assert!(core.state.has_unplaced_grids());
 
         // Once win_pos arrives, unplaced flag clears
@@ -1611,7 +1645,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&got_win_pos));
+        assert!(process_and_rebuild(&mut core, &got_win_pos));
         assert!(!core.state.has_unplaced_grids());
         // Still awaiting grid_line until initial cells arrive for grid 4
         assert!(core.needs_multigrid_resync());
@@ -1627,7 +1661,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&got_lines));
+        assert!(process_and_rebuild(&mut core, &got_lines));
         assert!(!core.needs_multigrid_resync());
 
         // Second concurrent UI client attaching may receive grid_resize + grid_cursor_goto
@@ -1644,7 +1678,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&concurrent_attach));
+        assert!(process_and_rebuild(&mut core, &concurrent_attach));
         assert!(core.needs_multigrid_resync());
     }
 
@@ -1712,7 +1746,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert_eq!(core.grid_for_win(1000), 2);
         assert_eq!(core.grid_for_win(1005), 5);
         assert_eq!(core.grid_for_win(9999), 0);
@@ -1820,7 +1854,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(!core.has_active_animations());
 
         let left_idx = (0..core.layer_count())
@@ -1891,7 +1925,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&scroll_frame));
+        assert!(process_and_rebuild(&mut core, &scroll_frame));
         assert!(core.has_active_animations());
         assert!((core.grid_scroll_offset_px(2) - 2.0 * ch).abs() < 0.05);
         assert_eq!(core.grid_scroll_offset_px(4), 0.0);
@@ -2006,7 +2040,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(!core.has_active_animations());
         assert!((core.cursor_anim_x() - 0.0).abs() < 1e-4);
 
@@ -2018,7 +2052,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&move_block));
+        assert!(process_and_rebuild(&mut core, &move_block));
         assert!(core.has_active_animations());
         assert!(core.is_cursor_animating());
         assert_eq!(core.cursor_shape(), 0);
@@ -2051,7 +2085,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&to_insert));
+        assert!(process_and_rebuild(&mut core, &to_insert));
         assert!(core.has_active_animations());
         assert_eq!(core.cursor_shape(), 1);
         let target_vert_w = (cw * 0.25).max(2.0);
@@ -2079,7 +2113,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&to_cmd));
+        assert!(process_and_rebuild(&mut core, &to_cmd));
         assert!(!core.has_active_animations());
         assert_eq!(core.cursor_shape(), 2);
         let target_horiz_h = (ch * 0.20).max(2.0);
@@ -2097,7 +2131,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&cmd_right));
+        assert!(process_and_rebuild(&mut core, &cmd_right));
         assert!(core.has_active_animations());
         for _ in 0..120 {
             core.step_animations(0.016);
@@ -2130,7 +2164,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
 
         // Trigger active scroll and horizontal cursor animation simultaneously
         let animate = encode_redraw(vec![
@@ -2152,7 +2186,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&animate));
+        assert!(process_and_rebuild(&mut core, &animate));
         assert!(core.has_active_animations());
         assert!(core.is_cursor_animating());
         assert!((core.grid_scroll_offset_px(1) - 3.0 * ch).abs() < 0.05);
@@ -2185,7 +2219,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&move_while_disabled));
+        assert!(process_and_rebuild(&mut core, &move_while_disabled));
         assert!(!core.has_active_animations());
         assert_eq!(core.grid_scroll_offset_px(1), 0.0);
         assert!((core.cursor_anim_x() - 4.0 * cw).abs() < 1e-4);
@@ -2222,7 +2256,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
 
         // Start a cursor animation inside float grid 5 (same row -> horizontal trail)
         let move_in_float = encode_redraw(vec![
@@ -2232,7 +2266,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&move_in_float));
+        assert!(process_and_rebuild(&mut core, &move_in_float));
         assert!(core.has_active_animations());
         assert!(core.is_cursor_animating());
 
@@ -2264,7 +2298,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&reshow_and_move));
+        assert!(process_and_rebuild(&mut core, &reshow_and_move));
 
         let move_then_hide = encode_redraw(vec![
             Value::Array(vec![
@@ -2274,7 +2308,7 @@ mod tests {
             Value::Array(vec![Value::from("win_hide"), Value::Array(vec![Value::from(5)])]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&move_then_hide));
+        assert!(process_and_rebuild(&mut core, &move_then_hide));
         assert!(!core.has_active_animations());
         assert!(!core.is_cursor_animating());
     }
@@ -2297,7 +2331,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(!core.has_active_animations());
 
         // Trigger both smooth scroll (+6 lines) and horizontal cursor spring animations simultaneously
@@ -2321,7 +2355,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&animate));
+        assert!(process_and_rebuild(&mut core, &animate));
         assert!(core.has_active_animations());
         assert!(core.is_cursor_animating());
         assert!((core.grid_scroll_offset_px(1) - 6.0 * ch).abs() < 0.05);
@@ -2417,7 +2451,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
 
         let float_idx = (0..core.layer_count())
             .find(|&i| core.layer_grid_id(i) == 5)
@@ -2462,7 +2496,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&scroll));
+        assert!(process_and_rebuild(&mut core, &scroll));
         let float_idx = (0..core.layer_count())
             .find(|&i| core.layer_grid_id(i) == 5)
             .expect("float layer present during scroll");
@@ -2526,7 +2560,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
 
         // Expected back-to-front order:
         // Root(1) -> Split(2) -> Float(10, z=50) -> Message(3, z=200) -> Float(11, z=250)
@@ -2570,7 +2604,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&frame));
+        assert!(process_and_rebuild(&mut core, &frame));
         assert!(!core.buffers.bg_instances.is_empty());
 
         // Clear instance buffer and dirty flag to observe whether `set_metrics` triggers a rebuild.
@@ -2608,7 +2642,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
 
         // Same-line move with default cursor_animation == false snaps immediately
         let same_row_default = encode_redraw(vec![
@@ -2618,7 +2652,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&same_row_default));
+        assert!(process_and_rebuild(&mut core, &same_row_default));
         assert!(!core.is_cursor_animating());
         assert!((core.cursor_anim_x() - 20.0 * cw).abs() < 1e-4);
 
@@ -2631,7 +2665,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&same_row_anim));
+        assert!(process_and_rebuild(&mut core, &same_row_anim));
         assert!(core.is_cursor_animating());
         core.step_animations(0.016);
         assert!(core.cursor_anim_x() > 4.0 * cw && core.cursor_anim_x() < 20.0 * cw);
@@ -2644,7 +2678,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&vertical_jump));
+        assert!(process_and_rebuild(&mut core, &vertical_jump));
         assert!(!core.is_cursor_animating());
         assert!(!core.has_active_animations());
         assert!((core.cursor_anim_x() - 15.0 * cw).abs() < 1e-4);
@@ -2680,12 +2714,12 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert_eq!(core.last_shaped_row_count(), 10);
 
         // No-op flush shapes 0 rows
         let noop_flush = encode_redraw(vec![Value::Array(vec![Value::from("flush")])]);
-        assert!(core.process_rpc_frame(&noop_flush));
+        assert!(process_and_rebuild(&mut core, &noop_flush));
         assert_eq!(core.last_shaped_row_count(), 0);
 
         // Single-cell edit on cursor row 3 shapes only 1 row
@@ -2701,7 +2735,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&edit_row3));
+        assert!(process_and_rebuild(&mut core, &edit_row3));
         assert_eq!(core.last_shaped_row_count(), 1);
         assert!(core.row_text(3).starts_with("row Xhree"));
 
@@ -2713,7 +2747,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&move_cursor));
+        assert!(process_and_rebuild(&mut core, &move_cursor));
         assert_eq!(core.last_shaped_row_count(), 2);
 
         // Scroll animation stepping shifts y without re-shaping rows
@@ -2732,7 +2766,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&scroll_frame));
+        assert!(process_and_rebuild(&mut core, &scroll_frame));
         assert_eq!(core.last_shaped_row_count(), 10);
         // Settle scroll to 0.0 -> rebuild runs with y shifted back, shape_grid_row still skipped
         assert!(core.step_animations(1.0));
@@ -2750,7 +2784,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&hl_change));
+        assert!(process_and_rebuild(&mut core, &hl_change));
         assert_eq!(core.last_shaped_row_count(), 10);
     }
 
@@ -2787,7 +2821,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(core.buffers.last_shaped_glyphs_for_test().iter().any(|g| {
             g.glyph_id == core.atlas.shape_char_glyph_id('Q')
         }));
@@ -2818,7 +2852,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&destroy_and_recreate));
+        assert!(process_and_rebuild(&mut core, &destroy_and_recreate));
         assert!(
             core.buffers.last_shaped_glyphs_for_test().is_empty(),
             "destroyed grid glyphs leaked into recreated same-id grid: {:?}",
@@ -2849,7 +2883,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(process_and_rebuild(&mut core, &setup));
         assert!(!core.buffers.last_shaped_glyphs_for_test().is_empty());
 
         // Shrink rows to 5 (dropping row 5) and grow back to 10 in one batch before rebuild().
@@ -2865,11 +2899,146 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&shrink_and_grow));
+        assert!(process_and_rebuild(&mut core, &shrink_and_grow));
         assert!(
             core.buffers.last_shaped_glyphs_for_test().is_empty(),
             "stale row 5 glyphs survived shrink+grow before rebuild: {:?}",
             core.buffers.last_shaped_glyphs_for_test()
         );
+    }
+
+    #[test]
+    fn process_rpc_frame_defers_buffer_rebuild_until_rebuild_if_dirty() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        assert!(!core.buffers_dirty());
+        assert!(!core.rebuild_if_dirty());
+
+        let initial_glyphs = core.glyph_count();
+        let frame1 = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("hello")),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        let frame2 = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(1),
+                    Value::from(0),
+                    Value::Array(text_cells("world")),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame1));
+        assert!(core.buffers_dirty());
+        assert_eq!(core.glyph_count(), initial_glyphs);
+
+        assert!(core.process_rpc_frame(&frame2));
+        assert!(core.buffers_dirty());
+        assert_eq!(core.glyph_count(), initial_glyphs);
+
+        // Single rebuild coalesces both redraw flushes into one buffers.rebuild() pass.
+        assert!(core.rebuild_if_dirty());
+        assert!(!core.buffers_dirty());
+        assert!(!core.rebuild_if_dirty());
+        assert_eq!(core.last_shaped_row_count(), 6);
+        assert!(core.glyph_count() >= 10);
+        assert!(core.row_text(0).starts_with("hello"));
+        assert!(core.row_text(1).starts_with("world"));
+    }
+
+    #[test]
+    fn mode_id_tracks_mode_transitions_without_string_allocation() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let initial_id = core.mode_id();
+        assert_eq!(core.mode_name(), "normal");
+
+        // Redraw without mode change preserves mode_id.
+        let same_mode = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("normal"), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&same_mode));
+        assert_eq!(core.mode_id(), initial_id);
+
+        // Changing mode name increments mode_id even if numeric mode index repeats.
+        let to_insert = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("insert"), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&to_insert));
+        let insert_id = core.mode_id();
+        assert_ne!(insert_id, initial_id);
+        assert_eq!(core.mode_name(), "insert");
+
+        let to_cmdline = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("cmdline_normal"), Value::from(3)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&to_cmdline));
+        let cmd_id = core.mode_id();
+        assert_ne!(cmd_id, insert_id);
+        assert_eq!(core.mode_name(), "cmdline_normal");
+    }
+
+    #[test]
+    fn step_animations_rebuilds_dirty_buffers_when_called_directly() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(2),
+                    Value::from(0),
+                    Value::Array(text_cells("scrollme")),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(6),
+                    Value::from(0),
+                    Value::from(20),
+                    Value::from(1),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+        assert!(core.buffers_dirty());
+        assert!(core.step_animations(0.016));
+        assert!(!core.buffers_dirty());
+        assert!(core.glyph_count() >= 8);
     }
 }

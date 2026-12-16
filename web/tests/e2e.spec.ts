@@ -18,6 +18,7 @@ import {
   withMockRpcEnv,
 } from './helpers';
 import {
+  CanvasMetricsCache,
   encodeKeyboardEvent,
   encodeMouseModifiers,
   KeyboardLockController,
@@ -506,13 +507,25 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
       window.__webnvim?.getRowText(1).includes('from playwright'),
     );
 
-    const latency = await page.evaluate(() => window.__webnvim!.latencyStats());
-    expect(latency.sampleCount).toBeGreaterThan(0);
-    expect(latency.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
-    expect(latency.lastWasmMs).toBeGreaterThanOrEqual(0);
-    expect(latency.lastRenderMs).toBeGreaterThanOrEqual(0);
-    expect(latency.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
-    expect(latency.p95InputToRedrawMs).toBeGreaterThanOrEqual(latency.p50InputToRedrawMs);
+    const latencyBeforeBurst = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latencyBeforeBurst.sampleCount).toBeGreaterThan(0);
+    expect(latencyBeforeBurst.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforeBurst.lastWasmMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforeBurst.lastRenderMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforeBurst.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforeBurst.p95InputToRedrawMs).toBeGreaterThanOrEqual(
+      latencyBeforeBurst.p50InputToRedrawMs,
+    );
+
+    // Burst typing (delay: 0) queues every keystroke sample rather than dropping to 1 scalar
+    await page.keyboard.press('o');
+    await page.keyboard.type('burst_123456', { delay: 0 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.getRowText(2).includes('burst_123456'));
+    const latencyAfterBurst = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(latencyAfterBurst.sampleCount - latencyBeforeBurst.sampleCount).toBeGreaterThanOrEqual(5);
+    await page.keyboard.type('dd:w', { delay: 10 });
+    await page.keyboard.press('Enter');
 
     await expect
       .poll(
@@ -2110,6 +2123,164 @@ test('MouseController unit: pointer capture, hitTestGrid lock, dedup, cancel, wh
   dispatch('pointerdown', { pointerId: 33, button: 0, clientX: 15, clientY: 25 });
   dispatch('wheel', { clientX: 15, clientY: 25, deltaY: 100, deltaMode: 0 });
   expect(mouseEvents).toHaveLength(countBeforeDispose);
+});
+
+test('MouseController unit: coalesces pointermove drags to 1 per rAF, flushes before release, and avoids getBoundingClientRect hot-path reads', () => {
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+  let rectCalls = 0;
+  let rectWidth = 800;
+  let rectHeight = 600;
+  let rectLeft = 0;
+
+  const fakeCanvas = {
+    width: 800,
+    height: 600,
+    addEventListener(type: string, cb: (ev: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev: unknown) => void) {
+      listeners.get(type)?.delete(cb);
+    },
+    getBoundingClientRect() {
+      rectCalls += 1;
+      return { left: rectLeft, top: 0, width: rectWidth, height: rectHeight };
+    },
+    focus() {},
+    setPointerCapture() {},
+    hasPointerCapture() {
+      return false;
+    },
+    releasePointerCapture() {},
+  };
+
+  const dispatch = (type: string, overrides: Record<string, unknown> = {}) => {
+    const ev = {
+      pointerType: 'mouse',
+      pointerId: 7,
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+      deltaX: 0,
+      deltaY: 0,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      preventDefault() {},
+      ...overrides,
+    };
+    for (const cb of [...(listeners.get(type) ?? [])]) {
+      cb(ev);
+    }
+  };
+
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  let nextRafId = 1;
+  const rafQueue = new Map<number, FrameRequestCallback>();
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    rafQueue.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  const flushNextRaf = () => {
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) {
+      cb(16);
+    }
+  };
+
+  try {
+    // Uninitialized 0x0 rect falls back safely without locking 0x0 into cache
+    rectWidth = 0;
+    rectHeight = 0;
+    const cache = new CanvasMetricsCache(fakeCanvas as unknown as HTMLCanvasElement);
+    expect(cache.toCanvasPx(25, 45)).toEqual({ xPx: 25, yPx: 45 });
+
+    // Once laid out, refresh caches rect and pointer/wheel hot paths call getBoundingClientRect() 0 times
+    rectWidth = 800;
+    rectHeight = 600;
+    cache.refresh();
+    rectCalls = 0;
+
+    const events: Array<{ action: string; row: number; col: number }> = [];
+    const controller = new MouseController({
+      canvas: fakeCanvas as unknown as HTMLCanvasElement,
+      metricsCache: cache,
+      hitTest: (xPx, yPx) => ({ gridId: 1, row: Math.floor(yPx / 20), col: Math.floor(xPx / 10) }),
+      hitTestGrid: (gridId, xPx, yPx) => ({
+        gridId,
+        row: Math.floor(yPx / 20),
+        col: Math.floor(xPx / 10),
+      }),
+      onMouseInput: (_btn, action, _mod, _grid, row, col) => {
+        events.push({ action, row, col });
+      },
+    });
+
+    // 1. Burst pointermoves within one frame coalesce into 1 drag with latest coords
+    dispatch('pointerdown', { clientX: 15, clientY: 25 });
+    dispatch('pointermove', { clientX: 25, clientY: 45 });
+    dispatch('pointermove', { clientX: 35, clientY: 65 });
+    dispatch('pointermove', { clientX: 55, clientY: 105 });
+    expect(events).toEqual([{ action: 'press', row: 1, col: 1 }]);
+    expect(rafQueue.size).toBe(1);
+
+    flushNextRaf();
+    expect(events).toEqual([
+      { action: 'press', row: 1, col: 1 },
+      { action: 'drag', row: 5, col: 5 },
+    ]);
+
+    // 2. Moving away and back to lastSent cell before rAF fires emits 0 redundant drag RPCs
+    dispatch('pointermove', { clientX: 75, clientY: 145 });
+    dispatch('pointermove', { clientX: 55, clientY: 105 });
+    flushNextRaf();
+    expect(events).toHaveLength(2);
+
+    // 3. pointerup flushes pending drag immediately BEFORE release and cancels rAF
+    dispatch('pointermove', { clientX: 85, clientY: 165 });
+    expect(rafQueue.size).toBe(1);
+    dispatch('pointerup', { clientX: 95, clientY: 185 });
+    expect(rafQueue.size).toBe(0);
+    expect(events.slice(2)).toEqual([
+      { action: 'drag', row: 8, col: 8 },
+      { action: 'release', row: 9, col: 9 },
+    ]);
+
+    // 4. Wheel event also avoids getBoundingClientRect()
+    dispatch('wheel', { clientX: 25, clientY: 45, deltaY: 60, deltaMode: 0 });
+    expect(events[4]).toEqual({ action: 'down', row: 2, col: 2 });
+    expect(rectCalls).toBe(0);
+
+    // 5. invalidate() + rectLeft update refreshes on next read
+    rectLeft = 10;
+    cache.invalidate();
+    expect(cache.toCanvasPx(35, 45)).toEqual({ xPx: 25, yPx: 45 });
+    expect(rectCalls).toBe(1);
+
+    // 6. dispose() cancels pending drag rAF cleanly
+    dispatch('pointerdown', { clientX: 15, clientY: 25 });
+    dispatch('pointermove', { clientX: 45, clientY: 85 });
+    expect(rafQueue.size).toBe(1);
+    controller.dispose();
+    expect(rafQueue.size).toBe(0);
+    cache.dispose();
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+  }
 });
 
 test('ClipboardBridge handles sync gating, linewise/charwise formatting, missing API, and permission denial', async () => {

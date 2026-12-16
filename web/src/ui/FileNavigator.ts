@@ -14,6 +14,8 @@ import { createAlertBanner } from './formControls';
 
 export type FileNavigatorTab = 'files' | 'buffers' | 'search';
 
+const SWR_CACHE_TTL_MS = 2000;
+
 export interface FileNavigatorOptions {
   mode: 'standalone' | 'drawer';
   initialPath?: string;
@@ -29,7 +31,7 @@ export interface FileNavigatorHandle {
   element: HTMLElement;
   setTab: (tab: FileNavigatorTab) => void;
   setPath: (path: string) => void;
-  refresh: () => void;
+  refresh: (force?: boolean) => void;
   dispose: () => void;
 }
 
@@ -99,10 +101,21 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
   let filesSeq = 0;
   let filesAbort: AbortController | null = null;
+  let hasRenderedFiles = false;
+  let lastFilesPath = '';
+  let lastFilesFetchedAt = 0;
+
   let buffersSeq = 0;
   let buffersAbort: AbortController | null = null;
+  let hasRenderedBuffers = false;
+  let lastBuffersSessionId = '';
+  let lastBuffersFetchedAt = 0;
+
   let searchSeq = 0;
   let searchAbort: AbortController | null = null;
+  let hasRenderedSearch = false;
+  let lastSearchQuery = '';
+  let lastSearchFetchedAt = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
   let selectedIndex = -1;
@@ -195,7 +208,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   refreshBuffersBtn.className = 'btn-secondary file-refresh-btn';
   refreshBuffersBtn.textContent = 'Refresh';
   refreshBuffersBtn.addEventListener('click', () => {
-    void loadBuffers();
+    void loadBuffers(true);
   });
   buffersToolbar.append(buffersSummary, refreshBuffersBtn);
 
@@ -300,6 +313,20 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     }
   };
 
+  const editInSession = (relPath: string, sid: string): void => {
+    void runAction(async () => {
+      await options.onEditInSession(relPath, currentRoot, sid);
+      lastBuffersFetchedAt = 0;
+    });
+  };
+
+  const switchBuffer = (bufnr: number, sid: string): void => {
+    void runAction(async () => {
+      await options.onSwitchBuffer(bufnr, sid);
+      lastBuffersFetchedAt = 0;
+    });
+  };
+
   const createFileActionRow = (
     relPath: string,
     labelNode: Node,
@@ -330,8 +357,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     if (options.mode === 'drawer') {
       mainBtn.setAttribute('aria-label', `Edit ${relPath}`);
       mainBtn.addEventListener('click', () => {
-        const sid = targetSessionId ?? 'default';
-        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+        editInSession(relPath, targetSessionId ?? 'default');
       });
 
       const newSessionBtn = document.createElement('button');
@@ -359,8 +385,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       editBtn.disabled = !targetSessionId;
       editBtn.addEventListener('click', () => {
         if (!targetSessionId) return;
-        const sid = targetSessionId;
-        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+        editInSession(relPath, targetSessionId);
       });
       actions.append(editBtn);
     }
@@ -408,7 +433,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       const bufnr = Number(row.dataset.bufnr);
       const sid = targetSessionId ?? 'default';
       if (Number.isFinite(bufnr)) {
-        void runAction(() => options.onSwitchBuffer(bufnr, sid));
+        switchBuffer(bufnr, sid);
       }
       return;
     }
@@ -416,11 +441,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       const relPath = row.dataset.entryPath;
       if (!relPath) return;
       if (options.mode === 'drawer') {
-        const sid = targetSessionId ?? 'default';
-        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+        editInSession(relPath, targetSessionId ?? 'default');
       } else if (targetSessionId) {
-        const sid = targetSessionId;
-        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+        editInSession(relPath, targetSessionId);
       } else {
         void runAction(() => options.onOpenNewSession(relPath, currentRoot));
       }
@@ -497,18 +520,24 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     applySelection(0);
   };
 
-  const loadFiles = async (): Promise<void> => {
+  const loadFiles = async (force = false): Promise<void> => {
+    const canKeepExisting = hasRenderedFiles && lastFilesPath === currentPath;
+    if (!force && canKeepExisting && Date.now() - lastFilesFetchedAt < SWR_CACHE_TTL_MS) {
+      return;
+    }
     const seq = ++filesSeq;
     filesAbort?.abort();
     const controller = new AbortController();
     filesAbort = controller;
 
-    filesListEl.replaceChildren();
-    applySelection(-1);
-    const loading = document.createElement('p');
-    loading.className = 'sessions-empty';
-    loading.textContent = 'Loading files...';
-    filesListEl.append(loading);
+    if (!canKeepExisting) {
+      filesListEl.replaceChildren();
+      applySelection(-1);
+      const loading = document.createElement('p');
+      loading.className = 'sessions-empty';
+      loading.textContent = 'Loading files...';
+      filesListEl.append(loading);
+    }
 
     try {
       const res = await listFiles(currentPath, controller.signal);
@@ -516,12 +545,17 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       clearError();
       currentRoot = res.root;
       currentPath = res.path;
+      hasRenderedFiles = true;
+      lastFilesPath = res.path;
+      lastFilesFetchedAt = Date.now();
       renderBreadcrumbs(res.breadcrumbs);
       renderFileEntries(res.entries);
     } catch (err: unknown) {
       if (disposed || seq !== filesSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      filesListEl.replaceChildren();
+      if (!canKeepExisting) {
+        filesListEl.replaceChildren();
+      }
       showError(err instanceof Error ? err.message : 'Failed to list directory.');
     }
   };
@@ -571,19 +605,26 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
       btn.append(main, badges);
       btn.addEventListener('click', () => {
-        void runAction(() => options.onSwitchBuffer(buf.bufnr, sid));
+        switchBuffer(buf.bufnr, sid);
       });
       buffersListEl.append(btn);
     }
     applySelection(0);
   };
 
-  const loadBuffers = async (): Promise<void> => {
+  const loadBuffers = async (force = false): Promise<void> => {
     const sid = targetSessionId;
     if (!sid) {
+      hasRenderedBuffers = false;
+      lastBuffersSessionId = '';
+      lastBuffersFetchedAt = 0;
       buffersSummary.textContent = 'No target session selected.';
       buffersListEl.replaceChildren();
       applySelection(-1);
+      return;
+    }
+    const canKeepExisting = hasRenderedBuffers && lastBuffersSessionId === sid;
+    if (!force && canKeepExisting && Date.now() - lastBuffersFetchedAt < SWR_CACHE_TTL_MS) {
       return;
     }
     const seq = ++buffersSeq;
@@ -591,18 +632,25 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     const controller = new AbortController();
     buffersAbort = controller;
 
-    buffersSummary.textContent = `Loading buffers for ${sid}...`;
-    buffersListEl.replaceChildren();
-    applySelection(-1);
+    if (!canKeepExisting) {
+      buffersSummary.textContent = `Loading buffers for ${sid}...`;
+      buffersListEl.replaceChildren();
+      applySelection(-1);
+    }
     try {
       const res = await listSessionBuffers(sid, controller.signal);
       if (disposed || seq !== buffersSeq) return;
       clearError();
+      hasRenderedBuffers = true;
+      lastBuffersSessionId = res.session_id;
+      lastBuffersFetchedAt = Date.now();
       renderBuffers(res.buffers, res.session_id);
     } catch (err: unknown) {
       if (disposed || seq !== buffersSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      buffersListEl.replaceChildren();
+      if (!canKeepExisting) {
+        buffersListEl.replaceChildren();
+      }
       showError(err instanceof Error ? err.message : 'Failed to load buffers.');
     }
   };
@@ -628,24 +676,38 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     applySelection(0);
   };
 
-  const runSearch = async (query: string): Promise<void> => {
+  const runSearch = async (query: string, force = false): Promise<void> => {
+    const canKeepExisting =
+      hasRenderedSearch &&
+      lastSearchQuery === query &&
+      searchPanel.dataset.searchState === 'ready';
+    if (!force && canKeepExisting && Date.now() - lastSearchFetchedAt < SWR_CACHE_TTL_MS) {
+      return;
+    }
     const seq = ++searchSeq;
     searchAbort?.abort();
     const controller = new AbortController();
     searchAbort = controller;
-    searchPanel.dataset.searchState = 'loading';
+    if (!canKeepExisting) {
+      searchPanel.dataset.searchState = 'loading';
+    }
 
     try {
       const res = await searchFiles(query, 100, controller.signal);
       if (disposed || seq !== searchSeq) return;
       clearError();
       currentRoot = res.root;
+      hasRenderedSearch = true;
+      lastSearchQuery = res.query;
+      lastSearchFetchedAt = Date.now();
       renderSearchHits(res.hits, res.query, res.truncated);
     } catch (err: unknown) {
       if (disposed || seq !== searchSeq) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
       searchPanel.dataset.searchState = 'error';
-      searchListEl.replaceChildren();
+      if (!canKeepExisting) {
+        searchListEl.replaceChildren();
+      }
       showError(err instanceof Error ? err.message : 'Failed to search files.');
     }
   };
@@ -657,6 +719,8 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     searchSeq += 1;
     searchAbort?.abort();
     searchAbort = null;
+    hasRenderedSearch = false;
+    lastSearchFetchedAt = 0;
     searchPanel.dataset.searchState = 'pending';
     delete searchPanel.dataset.searchQuery;
     searchStatus.textContent = 'Searching...';
@@ -665,7 +729,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     const q = searchInput.value;
     searchTimer = setTimeout(() => {
       searchTimer = null;
-      void runSearch(q);
+      void runSearch(q, true);
     }, 90);
   });
 
@@ -716,16 +780,16 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     }
   };
 
-  const refresh = (): void => {
+  const refresh = (force = false): void => {
     if (options.mode === 'standalone') {
       void loadSessionsList();
     }
     if (activeTab === 'files') {
-      void loadFiles();
+      void loadFiles(force);
     } else if (activeTab === 'buffers') {
-      void loadBuffers();
+      void loadBuffers(force);
     } else {
-      void runSearch(searchInput.value);
+      void runSearch(searchInput.value, force);
     }
   };
 
@@ -738,7 +802,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     searchSeq += 1;
     searchAbort?.abort();
     searchAbort = null;
-    void runSearch('');
+    hasRenderedSearch = false;
+    lastSearchFetchedAt = 0;
+    void runSearch('', true);
   };
 
   const onFocusIn = (event: FocusEvent): void => {
