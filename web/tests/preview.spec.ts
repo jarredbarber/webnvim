@@ -29,6 +29,90 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
+async function installTestEventSource(page: import('@playwright/test').Page): Promise<void> {
+  await page.addInitScript(() => {
+    const OrigEventSource = window.EventSource;
+    const instances: Array<{
+      url: string;
+      listeners: Map<string, Set<EventListenerOrEventListenerObject>>;
+      readyState: number;
+      closed: boolean;
+      closeCalls: number;
+      dispatch: (type: string, data: unknown) => void;
+    }> = [];
+    (window as unknown as { __testEventSources: typeof instances }).__testEventSources = instances;
+
+    class TestEventSource extends EventTarget {
+      readonly url: string;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      readyState = 0;
+      private readonly rawListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+      private readonly orig: EventSource;
+
+      constructor(url: string | URL, init?: EventSourceInit) {
+        super();
+        this.url = String(url);
+        this.orig = new OrigEventSource(url, init);
+        const entry = {
+          url: this.url,
+          listeners: this.rawListeners,
+          readyState: 0,
+          closed: false,
+          closeCalls: 0,
+          dispatch: (type: string, data: unknown) => {
+            const evt = new MessageEvent(type, { data: JSON.stringify(data) });
+            this.dispatchEvent(evt);
+          },
+        };
+        this.orig.onopen = (ev) => {
+          this.readyState = 1;
+          entry.readyState = 1;
+          this.onopen?.(ev);
+        };
+        this.orig.onerror = (ev) => {
+          this.onerror?.(ev);
+        };
+        instances.push(entry);
+        this.entry = entry;
+      }
+
+      private readonly entry: {
+        readyState: number;
+        closed: boolean;
+        closeCalls: number;
+      };
+
+      override addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | AddEventListenerOptions,
+      ): void {
+        if (listener) {
+          let set = this.rawListeners.get(type);
+          if (!set) {
+            set = new Set();
+            this.rawListeners.set(type, set);
+          }
+          set.add(listener);
+          super.addEventListener(type, listener, options);
+          this.orig.addEventListener(type, listener, options);
+        }
+      }
+
+      close(): void {
+        this.readyState = 2;
+        this.entry.readyState = 2;
+        this.entry.closed = true;
+        this.entry.closeCalls += 1;
+        this.orig.close();
+      }
+    }
+
+    window.EventSource = TestEventSource as unknown as typeof EventSource;
+  });
+}
+
 test('matchRoute parses /p/<path> and resolvePreviewRelativeAsset preserves root containment', () => {
   expect(matchRoute('/p/readme.md')).toEqual({ kind: 'preview', filePath: 'readme.md' });
   expect(matchRoute('/p/docs/my%20guide.md')).toEqual({
@@ -408,69 +492,7 @@ test.describe('Live-reloading Markdown (glint) and sandboxed HTML preview (/p/<p
       fs.mkdirSync(docsDir, { recursive: true });
       fs.writeFileSync(path.join(docsDir, 'guide.md'), '# Initial Guide\n', 'utf8');
 
-      await page.addInitScript(() => {
-        const OrigEventSource = window.EventSource;
-        const instances: Array<{
-          url: string;
-          listeners: Map<string, Set<EventListenerOrEventListenerObject>>;
-          dispatch: (type: string, data: unknown) => void;
-        }> = [];
-        (window as unknown as { __testEventSources: typeof instances }).__testEventSources =
-          instances;
-
-        class TestEventSource extends EventTarget {
-          readonly url: string;
-          onopen: ((ev: Event) => void) | null = null;
-          onerror: ((ev: Event) => void) | null = null;
-          readyState = 1;
-          private readonly rawListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
-          private readonly orig: EventSource;
-
-          constructor(url: string | URL, init?: EventSourceInit) {
-            super();
-            this.url = String(url);
-            this.orig = new OrigEventSource(url, init);
-            this.orig.onopen = (ev) => {
-              this.onopen?.(ev);
-            };
-            this.orig.onerror = (ev) => {
-              this.onerror?.(ev);
-            };
-            instances.push({
-              url: this.url,
-              listeners: this.rawListeners,
-              dispatch: (type: string, data: unknown) => {
-                const evt = new MessageEvent(type, { data: JSON.stringify(data) });
-                this.dispatchEvent(evt);
-              },
-            });
-          }
-
-          override addEventListener(
-            type: string,
-            listener: EventListenerOrEventListenerObject | null,
-            options?: boolean | AddEventListenerOptions,
-          ): void {
-            if (listener) {
-              let set = this.rawListeners.get(type);
-              if (!set) {
-                set = new Set();
-                this.rawListeners.set(type, set);
-              }
-              set.add(listener);
-              super.addEventListener(type, listener, options);
-              this.orig.addEventListener(type, listener, options);
-            }
-          }
-
-          close(): void {
-            this.readyState = 2;
-            this.orig.close();
-          }
-        }
-
-        window.EventSource = TestEventSource as unknown as typeof EventSource;
-      });
+      await installTestEventSource(page);
 
       let contentRequestCount = 0;
       let releaseStaleFetch!: () => void;
@@ -656,6 +678,234 @@ test.describe('Live-reloading Markdown (glint) and sandboxed HTML preview (/p/<p
       const wikiClasses = await wikiLink.getAttribute('class');
       expect(wikiClasses).not.toContain('broken-link');
 
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  test('closes EventSource on SPA navigation via Settings, browser Back, and Sessions without errors or leaked requests', async ({
+    page,
+  }) => {
+    const daemon = await startPreviewDaemon();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const docsDir = path.join(daemon.workdir, 'docs');
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.writeFileSync(path.join(docsDir, 'guide.md'), '# Navigation Guide\n', 'utf8');
+
+      await installTestEventSource(page);
+
+      let trackLeaks = false;
+      const leakedPreviewRequests: string[] = [];
+      page.on('request', (req) => {
+        if (trackLeaks && req.url().includes('/api/preview/')) {
+          leakedPreviewRequests.push(req.url());
+        }
+      });
+
+      await page.goto(`${daemon.url}/p/docs/guide.md`);
+      await expect(page.locator('#preview-markdown-content h1')).toHaveText('Navigation Guide');
+      await expect(page.locator('#preview-live-status')).toHaveText('Live');
+
+      const afterFirstOpen = await page.evaluate(() =>
+        (
+          window as unknown as {
+            __testEventSources: Array<{
+              url: string;
+              readyState: number;
+              closed: boolean;
+              closeCalls: number;
+            }>;
+          }
+        ).__testEventSources.map(({ url, readyState, closed, closeCalls }) => ({
+          url,
+          readyState,
+          closed,
+          closeCalls,
+        })),
+      );
+      expect(afterFirstOpen).toHaveLength(1);
+      expect(afterFirstOpen[0].url).toContain('/api/preview/events?path=docs%2Fguide.md');
+      expect(afterFirstOpen[0].readyState).toBe(1);
+      expect(afterFirstOpen[0].closed).toBe(false);
+
+      // 1. Navigate to Settings via SPA link
+      trackLeaks = true;
+      await page.locator('a[data-link="true"][href="/settings"]').click();
+      await expect(page.locator('#settings-form')).toBeVisible();
+      expect(new URL(page.url()).pathname).toBe('/settings');
+
+      const afterSettings = await page.evaluate(() =>
+        (
+          window as unknown as {
+            __testEventSources: Array<{
+              readyState: number;
+              closed: boolean;
+              closeCalls: number;
+            }>;
+          }
+        ).__testEventSources.map(({ readyState, closed, closeCalls }) => ({
+          readyState,
+          closed,
+          closeCalls,
+        })),
+      );
+      expect(afterSettings).toHaveLength(1);
+      expect(afterSettings[0]).toEqual({ readyState: 2, closed: true, closeCalls: 1 });
+      expect(leakedPreviewRequests).toEqual([]);
+
+      // 2. Navigate Back to /p/docs/guide.md via browser history
+      trackLeaks = false;
+      await page.goBack();
+      await expect(page.locator('#preview-markdown-content h1')).toHaveText('Navigation Guide');
+      await expect(page.locator('#preview-live-status')).toHaveText('Live');
+
+      const afterBack = await page.evaluate(() =>
+        (
+          window as unknown as {
+            __testEventSources: Array<{
+              readyState: number;
+              closed: boolean;
+              closeCalls: number;
+            }>;
+          }
+        ).__testEventSources.map(({ readyState, closed, closeCalls }) => ({
+          readyState,
+          closed,
+          closeCalls,
+        })),
+      );
+      expect(afterBack).toHaveLength(2);
+      expect(afterBack[1]).toEqual({ readyState: 1, closed: false, closeCalls: 0 });
+
+      // 3. Navigate to Sessions via SPA link
+      trackLeaks = true;
+      await page.locator('a[data-link="true"][href="/"]').click();
+      await expect(page.locator('h1')).toHaveText('webnvim');
+      expect(new URL(page.url()).pathname).toBe('/');
+
+      const afterSessions = await page.evaluate(() =>
+        (
+          window as unknown as {
+            __testEventSources: Array<{
+              readyState: number;
+              closed: boolean;
+              closeCalls: number;
+            }>;
+          }
+        ).__testEventSources.map(({ readyState, closed, closeCalls }) => ({
+          readyState,
+          closed,
+          closeCalls,
+        })),
+      );
+      expect(afterSessions).toHaveLength(2);
+      expect(afterSessions[1]).toEqual({ readyState: 2, closed: true, closeCalls: 1 });
+      expect(leakedPreviewRequests).toEqual([]);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  test('sandboxes Markdown custom HTML embeds (<iframe> and <script>) with strict CSP and blocks window.parent and /api/*', async ({
+    page,
+  }) => {
+    const daemon = await startPreviewDaemon();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const blockedApiRequests: string[] = [];
+    page.on('request', (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/sessions' || pathname === '/api/settings') {
+        blockedApiRequests.push(pathname);
+      }
+    });
+
+    try {
+      const docsDir = path.join(daemon.workdir, 'docs');
+      fs.mkdirSync(docsDir, { recursive: true });
+
+      const originLiteral = JSON.stringify(daemon.url);
+      const markdown = [
+        '# Embed Isolation Check',
+        '',
+        '<iframe title="nested-embed" srcdoc="<p>Nested frame</p>"></iframe>',
+        '',
+        '<div>',
+        '<p id="embed-probe-status">pending</p>',
+        '<script>',
+        '  window.__glint_embed_xss_ran = true;',
+        '  (async () => {',
+        '    const out = {',
+        '      origin: window.origin,',
+        '      parentBlocked: false,',
+        '      storageBlocked: false,',
+        '      sessionsFetchBlocked: false,',
+        '      settingsFetchBlocked: false,',
+        '    };',
+        '    try { void window.parent.document.title; } catch (e) { out.parentBlocked = true; }',
+        '    try { void window.localStorage.getItem("x"); } catch (e) { out.storageBlocked = true; }',
+        `    try { await fetch(${originLiteral} + "/api/sessions"); } catch (e) { out.sessionsFetchBlocked = true; }`,
+        `    try { await fetch(${originLiteral} + "/api/settings"); } catch (e) { out.settingsFetchBlocked = true; }`,
+        '    document.getElementById("embed-probe-status").textContent = JSON.stringify(out);',
+        '  })();',
+        '</script>',
+        '</div>',
+        '',
+      ].join('\n');
+
+      fs.writeFileSync(path.join(docsDir, 'embeds.md'), markdown, 'utf8');
+
+      await page.goto(`${daemon.url}/p/docs/embeds.md`);
+
+      const article = page.locator('#preview-markdown-content');
+      await expect(article.locator('h1.glint-doc-title')).toHaveText('Embed Isolation Check');
+
+      const outerScriptRan = await page.evaluate(
+        () => (window as unknown as { __glint_embed_xss_ran?: boolean }).__glint_embed_xss_ran === true,
+      );
+      expect(outerScriptRan).toBe(false);
+
+      const embeds = article.locator('iframe.glint-custom-embed');
+      await expect(embeds).toHaveCount(2);
+
+      for (let i = 0; i < 2; i += 1) {
+        const frameEl = embeds.nth(i);
+        const sandboxAttr = await frameEl.getAttribute('sandbox');
+        expect(sandboxAttr).toContain('allow-scripts');
+        expect(sandboxAttr).not.toContain('allow-same-origin');
+        expect(sandboxAttr).not.toContain('allow-top-navigation');
+
+        const srcdoc = await frameEl.getAttribute('srcdoc');
+        expect(srcdoc).toContain('http-equiv="Content-Security-Policy"');
+        expect(srcdoc).toContain("default-src 'none'");
+        expect(srcdoc).toContain("connect-src https:");
+        expect(srcdoc).toContain("object-src 'none'");
+        expect(srcdoc).toContain("base-uri 'none'");
+        expect(srcdoc).toContain("form-action 'none'");
+      }
+
+      const scriptEmbedFrame = article.locator('iframe.glint-custom-embed').nth(1).contentFrame();
+      await expect(scriptEmbedFrame.locator('#embed-probe-status')).not.toHaveText('pending', {
+        timeout: 10_000,
+      });
+
+      const probeText = await scriptEmbedFrame.locator('#embed-probe-status').textContent();
+      const probe = JSON.parse(probeText ?? '{}') as Record<string, unknown>;
+      expect(probe).toEqual({
+        origin: 'null',
+        parentBlocked: true,
+        storageBlocked: true,
+        sessionsFetchBlocked: true,
+        settingsFetchBlocked: true,
+      });
+
+      expect(blockedApiRequests).toEqual([]);
       expect(pageErrors).toEqual([]);
     } finally {
       await daemon.stop();
