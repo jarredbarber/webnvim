@@ -376,19 +376,28 @@ impl Grid {
         }
     }
 
-    pub fn row_text(&self, row: usize) -> String {
-        if row >= self.rows {
-            return String::new();
+    pub fn row_cells(&self, row: usize) -> &[Cell] {
+        if row >= self.rows || self.cols == 0 {
+            return &[];
         }
-        let mut out = String::with_capacity(self.cols);
-        for c in 0..self.cols {
-            let t = self.cells[row * self.cols + c].as_str();
+        let start = row * self.cols;
+        &self.cells[start..start + self.cols]
+    }
+
+    pub fn cells_text(cells: &[Cell]) -> String {
+        let mut out = String::with_capacity(cells.len());
+        for cell in cells {
+            let t = cell.as_str();
             if t.is_empty() {
                 continue;
             }
             out.push_str(t);
         }
         out
+    }
+
+    pub fn row_text(&self, row: usize) -> String {
+        Self::cells_text(self.row_cells(row))
     }
 }
 
@@ -1035,6 +1044,16 @@ impl EditorState {
 
     /// Returns the composited visible text across all layers at root `row`.
     pub fn composited_row_text(&self, row: usize) -> String {
+        self.composited_row_text_with_overlay(row, None)
+    }
+
+    /// Returns the composited visible text across all layers at root `row`, substituting
+    /// `overlay` (`(grid_id, local_row, cells)`) if it covers the matching grid row.
+    pub fn composited_row_text_with_overlay(
+        &self,
+        row: usize,
+        overlay: Option<(u64, usize, &[Cell])>,
+    ) -> String {
         let root_cols = self.root_grid().cols;
         let root_rows = self.root_grid().rows;
         if row >= root_rows || root_cols == 0 {
@@ -1052,12 +1071,18 @@ impl EditorState {
                 continue;
             }
             let local_r = rel_r as usize;
+            let ov_row = overlay.and_then(|(gid, r, c)| {
+                (gid == layer.grid_id && r == local_r).then_some(c)
+            });
             for local_c in 0..layer.width {
                 let global_c = start_col + local_c as isize;
                 if global_c < 0 || global_c >= root_cols as isize {
                     continue;
                 }
-                if let Some(cell) = grid.cell(local_r, local_c) {
+                let cell = ov_row
+                    .and_then(|r| r.get(local_c))
+                    .or_else(|| grid.cell(local_r, local_c));
+                if let Some(cell) = cell {
                     cells[global_c as usize] = cell.text.clone();
                 }
             }

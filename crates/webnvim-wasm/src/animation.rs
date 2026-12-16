@@ -175,6 +175,7 @@ impl AnimationState {
         smooth_scroll: bool,
         cursor_animation: bool,
         state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
         cw: f32,
         ch: f32,
     ) -> bool {
@@ -188,7 +189,7 @@ impl AnimationState {
         }
         if !cursor_animation && self.cursor.active {
             let layers = state.visible_layers();
-            if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
+            if let Some(target) = self.compute_cursor_target(state, cursor_override, &layers, cw, ch) {
                 self.cursor.snap_to(target);
             } else {
                 self.cursor.active = false;
@@ -198,10 +199,16 @@ impl AnimationState {
         changed
     }
 
-    pub fn snap_all(&mut self, state: &EditorState, cw: f32, ch: f32) {
+    pub fn snap_all(
+        &mut self,
+        state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
+        cw: f32,
+        ch: f32,
+    ) {
         self.scrolls.clear();
         let layers = state.visible_layers();
-        if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
+        if let Some(target) = self.compute_cursor_target(state, cursor_override, &layers, cw, ch) {
             self.cursor.snap_to(target);
         } else {
             self.cursor.initialized = false;
@@ -235,8 +242,45 @@ impl AnimationState {
         self.cursor.target_xywh()
     }
 
+    /// Updates cursor spring target when speculative prediction changes without a full redraw flush.
+    pub fn on_cursor_target_changed(
+        &mut self,
+        state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
+        cw: f32,
+        ch: f32,
+    ) {
+        let layers = state.visible_layers();
+        self.update_cursor_target(state, cursor_override, &layers, cw, ch);
+    }
+
+    fn update_cursor_target(
+        &mut self,
+        state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
+        layers: &[ResolvedLayer],
+        cw: f32,
+        ch: f32,
+    ) {
+        if let Some(target) = self.compute_cursor_target(state, cursor_override, layers, cw, ch) {
+            self.cursor.set_target(target, self.cursor_animation, ch);
+        } else {
+            self.cursor.active = false;
+            self.cursor.initialized = false;
+            for edge in &mut self.cursor.edges {
+                edge.velocity = 0.0;
+            }
+        }
+    }
+
     /// Processes accumulated redraw events at `flush` to update scroll and cursor springs.
-    pub fn on_redraw_flush(&mut self, state: &mut EditorState, cw: f32, ch: f32) {
+    pub fn on_redraw_flush(
+        &mut self,
+        state: &mut EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
+        cw: f32,
+        ch: f32,
+    ) {
         if state.pending_anim_reset {
             state.pending_anim_reset = false;
             self.scrolls.clear();
@@ -309,19 +353,18 @@ impl AnimationState {
             self.scrolls.clear();
         }
 
-        if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
-            self.cursor.set_target(target, self.cursor_animation, ch);
-        } else {
-            self.cursor.active = false;
-            self.cursor.initialized = false;
-            for edge in &mut self.cursor.edges {
-                edge.velocity = 0.0;
-            }
-        }
+        self.update_cursor_target(state, cursor_override, &layers, cw, ch);
     }
 
     /// Advances all active springs by `dt_secs`. Returns `true` if any render state changed.
-    pub fn step(&mut self, state: &EditorState, cw: f32, ch: f32, dt_secs: f32) -> bool {
+    pub fn step(
+        &mut self,
+        state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
+        cw: f32,
+        ch: f32,
+        dt_secs: f32,
+    ) -> bool {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
@@ -342,7 +385,7 @@ impl AnimationState {
         }
 
         let layers = state.visible_layers();
-        if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
+        if let Some(target) = self.compute_cursor_target(state, cursor_override, &layers, cw, ch) {
             if self.cursor.active {
                 self.cursor.target = target;
                 if self.cursor.step(dt) {
@@ -367,13 +410,16 @@ impl AnimationState {
     fn compute_cursor_target(
         &self,
         state: &EditorState,
+        cursor_override: Option<(u64, usize, usize)>,
         layers: &[ResolvedLayer],
         cw: f32,
         ch: f32,
     ) -> Option<[f32; 4]> {
-        let layer = layers.iter().find(|l| l.grid_id == state.cursor_grid)?;
-        let row = state.cursor_row.min(layer.height.saturating_sub(1));
-        let col = state.cursor_col.min(layer.width.saturating_sub(1));
+        let (cursor_grid, cursor_row, cursor_col) =
+            cursor_override.unwrap_or((state.cursor_grid, state.cursor_row, state.cursor_col));
+        let layer = layers.iter().find(|l| l.grid_id == cursor_grid)?;
+        let row = cursor_row.min(layer.height.saturating_sub(1));
+        let col = cursor_col.min(layer.width.saturating_sub(1));
 
         let scroll_y = self.scroll_offset_for_row(state, layer.grid_id, layer.height, row);
         let gx = layer.col * cw + col as f32 * cw;
