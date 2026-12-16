@@ -1,5 +1,5 @@
 import { listSessions, type SessionInfo } from '../net';
-import { MAX_FONT_SIZE, MIN_FONT_SIZE } from './settingsStore';
+import { MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize } from './settingsStore';
 
 export interface EditorSheetControlsOptions {
   sessionId: string;
@@ -182,7 +182,7 @@ export class EditorSheetControls {
   }
 
   private stepFontSize(delta: number): void {
-    const next = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, this.fontSize + delta));
+    const next = clampFontSize(this.fontSize + delta);
     if (next !== this.fontSize) {
       this.onFontSizeChange(next);
     }

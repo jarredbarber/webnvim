@@ -73,10 +73,6 @@ impl SettingsStore {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub async fn get(&self) -> ServerSettings {
         self.inner.read().await.clone()
     }

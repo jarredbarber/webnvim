@@ -64,11 +64,12 @@ impl WebNvimCore {
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
-        self.atlas.set_metrics(font_size_css, line_height, dpr);
-        self.anim
-            .snap_all(&self.state, self.atlas.cell_width, self.atlas.cell_height);
-        self.buffers
-            .rebuild(&self.state, &mut self.atlas, &self.anim);
+        if self.atlas.set_metrics(font_size_css, line_height, dpr) {
+            self.anim
+                .snap_all(&self.state, self.atlas.cell_width, self.atlas.cell_height);
+            self.buffers
+                .rebuild(&self.state, &mut self.atlas, &self.anim);
+        }
     }
 
     /// Marks the editor state to clear any stale cells/highlights when the next `redraw`
@@ -94,11 +95,6 @@ impl WebNvimCore {
             }
             _ => false,
         }
-    }
-
-    pub fn rebuild_buffers(&mut self) {
-        self.buffers
-            .rebuild(&self.state, &mut self.atlas, &self.anim);
     }
 
     pub fn set_animation_prefs(&mut self, smooth_scroll: bool, cursor_animation: bool) {
@@ -2518,5 +2514,42 @@ mod tests {
             (hit_top_float.grid_id, hit_top_float.row, hit_top_float.col, hit_top_float.is_floating),
             (11, 2, 4, true)
         );
+    }
+
+    #[test]
+    fn set_metrics_skips_buffer_rebuild_on_noop_and_rebuilds_on_change() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("X"), Value::from(0)])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&frame));
+        assert!(!core.buffers.bg_instances.is_empty());
+
+        // Clear instance buffer and dirty flag to observe whether `set_metrics` triggers a rebuild.
+        core.buffers.bg_instances.clear();
+        core.clear_atlas_dirty();
+
+        // Identical metrics must be a no-op: no atlas reset, no buffer rebuild.
+        core.set_metrics(14.0, 1.25, 1.0);
+        assert!(core.buffers.bg_instances.is_empty());
+        assert!(!core.atlas_dirty());
+
+        // Changed metrics must reset the atlas and rebuild buffers.
+        core.set_metrics(16.0, 1.25, 1.0);
+        assert!(!core.buffers.bg_instances.is_empty());
+        assert!(core.atlas_dirty());
     }
 }
