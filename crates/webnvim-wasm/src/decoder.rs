@@ -298,3 +298,255 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_val(val: &Value) -> Vec<u8> {
+        let mut buf = Vec::new();
+        rmpv::encode::write_value(&mut buf, val).expect("encode msgpack value");
+        buf
+    }
+
+    #[test]
+    fn decode_rpc_frame_rejects_malformed_and_invalid_frames() {
+        let mut state = EditorState::default();
+
+        // Malformed msgpack bytes (0xc1 is never-used msgpack tag; truncated fixarray)
+        assert!(decode_rpc_frame(&[0xc1], &mut state).is_err());
+        assert!(decode_rpc_frame(&[0x94, 0x00, 0x01], &mut state).is_err());
+
+        // Non-array frame
+        let non_array = encode_val(&Value::from(42));
+        let err = decode_rpc_frame(&non_array, &mut state).unwrap_err();
+        assert!(err.contains("not an array"), "unexpected err: {err}");
+
+        // Empty array
+        let empty = encode_val(&Value::Array(vec![]));
+        let err = decode_rpc_frame(&empty, &mut state).unwrap_err();
+        assert!(err.contains("empty"), "unexpected err: {err}");
+
+        // Non-integer message type
+        let bad_type = encode_val(&Value::Array(vec![
+            Value::from("request"),
+            Value::from(1),
+            Value::from("nvim_eval"),
+            Value::Array(vec![]),
+        ]));
+        let err = decode_rpc_frame(&bad_type, &mut state).unwrap_err();
+        assert!(err.contains("not an integer"), "unexpected err: {err}");
+
+        // Truncated request (< 4 elements)
+        let short_req = encode_val(&Value::Array(vec![
+            Value::from(RPC_REQUEST),
+            Value::from(1),
+            Value::from("nvim_eval"),
+        ]));
+        let err = decode_rpc_frame(&short_req, &mut state).unwrap_err();
+        assert!(err.contains("request"), "unexpected err: {err}");
+
+        // Truncated response (< 4 elements)
+        let short_resp = encode_val(&Value::Array(vec![
+            Value::from(RPC_RESPONSE),
+            Value::from(1),
+            Value::Nil,
+        ]));
+        let err = decode_rpc_frame(&short_resp, &mut state).unwrap_err();
+        assert!(err.contains("response"), "unexpected err: {err}");
+
+        // Truncated notification (< 3 elements)
+        let short_notif = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from("redraw"),
+        ]));
+        let err = decode_rpc_frame(&short_notif, &mut state).unwrap_err();
+        assert!(err.contains("notification"), "unexpected err: {err}");
+
+        // Non-array redraw params
+        let bad_redraw_params = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::from("not-an-array"),
+        ]));
+        let err = decode_rpc_frame(&bad_redraw_params, &mut state).unwrap_err();
+        assert!(err.contains("redraw params"), "unexpected err: {err}");
+
+        // Unknown RPC type tag
+        let unknown_type = encode_val(&Value::Array(vec![
+            Value::from(99),
+            Value::from(1),
+            Value::from(2),
+            Value::from(3),
+        ]));
+        let err = decode_rpc_frame(&unknown_type, &mut state).unwrap_err();
+        assert!(err.contains("unknown msgpack-rpc type 99"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn decode_rpc_frame_handles_non_redraw_frames_and_unflushed_redraw() {
+        let mut state = EditorState::default();
+
+        let req = encode_val(&Value::Array(vec![
+            Value::from(RPC_REQUEST),
+            Value::from(7),
+            Value::from("nvim_eval"),
+            Value::Array(vec![Value::from("1+1")]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&req, &mut state).unwrap(),
+            FrameKind::Request {
+                msgid: 7,
+                method: "nvim_eval".to_string(),
+            }
+        );
+
+        let resp = encode_val(&Value::Array(vec![
+            Value::from(RPC_RESPONSE),
+            Value::from(9),
+            Value::Nil,
+            Value::from("ok"),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&resp, &mut state).unwrap(),
+            FrameKind::Response { msgid: 9 }
+        );
+
+        let notif = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from("webnvim_mode"),
+            Value::Array(vec![Value::from("insert")]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&notif, &mut state).unwrap(),
+            FrameKind::Notification {
+                method: "webnvim_mode".to_string(),
+            }
+        );
+
+        // Redraw without flush returns flushed = false and does not bump flush_count
+        let unflushed = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(12), Value::from(4)]),
+            ])]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&unflushed, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: false }
+        );
+        assert_eq!(state.flush_count, 0);
+        assert_eq!(state.grid.cols, 12);
+        assert_eq!(state.grid.rows, 4);
+    }
+
+    #[test]
+    fn decode_rpc_frame_applies_grid_clear_downward_scroll_and_reverse_hl_attr() {
+        let mut state = EditorState::default();
+
+        let setup = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("default_colors_set"),
+                    Value::Array(vec![
+                        Value::from(0xDD_EE_FF),
+                        Value::from(0x10_20_30),
+                        Value::from(0xFF_44_44),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("hl_attr_define"),
+                    Value::Array(vec![
+                        Value::from(4),
+                        Value::Map(vec![(Value::from("reverse"), Value::from(true))]),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_resize"),
+                    Value::Array(vec![Value::from(1), Value::from(6), Value::from(4)]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from(0),
+                        Value::from(0),
+                        Value::Array(vec![
+                            Value::Array(vec![Value::from("T"), Value::from(4)]),
+                            Value::Array(vec![Value::from("O")]),
+                            Value::Array(vec![Value::from("P")]),
+                        ]),
+                    ]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_scroll"),
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from(0),
+                        Value::from(4),
+                        Value::from(0),
+                        Value::from(6),
+                        Value::from(-1),
+                        Value::from(0),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+
+        assert_eq!(
+            decode_rpc_frame(&setup, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        // "TOP" shifted down from row 0 to row 1; row 0 cleared to spaces
+        assert_eq!(state.grid.row_text(0), "      ");
+        assert!(state.grid.row_text(1).starts_with("TOP"));
+        assert_eq!(state.grid.cell(1, 0).unwrap().hl_id, 4);
+        // reverse: true swapped default fg/bg
+        assert_eq!(state.resolve_colors(4), (0x10_20_30, 0xDD_EE_FF));
+
+        // grid_clear on non-primary grid (2) leaves grid 1 intact; grid_clear on grid 1 clears all cells
+        let clear_other_then_primary = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_clear"),
+                    Value::Array(vec![Value::from(2)]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&clear_other_then_primary, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert!(state.grid.row_text(1).starts_with("TOP"));
+
+        let clear_primary = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_clear"),
+                    Value::Array(vec![Value::from(1)]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&clear_primary, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        for r in 0..4 {
+            assert_eq!(state.grid.row_text(r), "      ");
+            for c in 0..6 {
+                assert_eq!(state.grid.cell(r, c).unwrap().hl_id, 0);
+            }
+        }
+    }
+}

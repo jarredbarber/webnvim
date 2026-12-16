@@ -18,6 +18,10 @@ cargo build -p webnvim-daemon
 
 echo "=== 3. Typechecking, building, and running Playwright E2E ==="
 cd "$ROOT_DIR/web"
+if [[ ! -d "$ROOT_DIR/web/node_modules" || ! -x "$ROOT_DIR/web/node_modules/.bin/tsc" ]]; then
+  echo "=== Bootstrapping web dependencies (npm ci) ==="
+  npm ci
+fi
 npm run typecheck
 npm run build
 npx playwright test
