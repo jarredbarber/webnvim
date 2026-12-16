@@ -71,6 +71,25 @@ export interface WebNvimImageInfo {
   visible: boolean;
 }
 
+export interface WebNvimCursorRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface WebNvimAnimationState {
+  hasActiveAnimations: boolean;
+  smoothScrollEnabled: boolean;
+  cursorAnimationEnabled: boolean;
+  cursorAnimating: boolean;
+  cursorRect: WebNvimCursorRect;
+  cursorTargetRect: WebNvimCursorRect;
+  cursorShape: number;
+  scrollOffsets: Record<number, number>;
+  renderCount: number;
+}
+
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
   sessionId: () => string;
@@ -98,6 +117,7 @@ export interface WebNvimDebugApi {
   cellHeight: () => number;
   setBackdropBlur: (enabled: boolean) => void;
   isBackdropBlurEnabled: () => boolean;
+  animationState: () => WebNvimAnimationState;
 }
 
 declare global {
@@ -442,6 +462,9 @@ export async function mountEditorView(
   let lastCols = 0;
   let lastRows = 0;
   let rafId: number | null = null;
+  let needsRender = false;
+  let lastFrameTimeMs: number | null = null;
+  let renderCount = 0;
   let connected = false;
   const resync = new MultigridResyncController();
   const modeListeners = new Set<(mode: string) => void>();
@@ -455,14 +478,55 @@ export async function mountEditorView(
     }
   };
 
-  const scheduleRender = (): void => {
-    if (disposed || rafId !== null) return;
-    rafId = requestAnimationFrame(() => {
-      rafId = null;
-      if (!disposed) {
-        renderer.render(core, imageManager);
+  const tickFrame = (nowMs: number): void => {
+    rafId = null;
+    if (disposed) return;
+
+    let shouldDraw = needsRender;
+    needsRender = false;
+
+    if (lastFrameTimeMs !== null && core.has_active_animations()) {
+      const rawDt = (nowMs - lastFrameTimeMs) / 1000;
+      const dt = rawDt > 2.0 ? 0.05 : Math.min(0.10, Math.max(0.0001, rawDt));
+      if (core.step_animations(dt)) {
+        shouldDraw = true;
       }
-    });
+    }
+
+    if (shouldDraw) {
+      renderer.render(core, imageManager);
+      renderCount += 1;
+    }
+
+    if (core.has_active_animations() || needsRender) {
+      lastFrameTimeMs = nowMs;
+      rafId = requestAnimationFrame(tickFrame);
+    } else {
+      lastFrameTimeMs = null;
+    }
+  };
+
+  const scheduleRender = (): void => {
+    if (disposed) return;
+    needsRender = true;
+    if (rafId !== null) return;
+    lastFrameTimeMs = null;
+    rafId = requestAnimationFrame(tickFrame);
+  };
+
+  const reducedMotionQuery =
+    typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+
+  const syncAnimationPrefs = (): void => {
+    if (disposed) return;
+    const reducedMotion = reducedMotionQuery?.matches ?? false;
+    core.set_animation_prefs(
+      activeSettings.smoothScroll && !reducedMotion,
+      activeSettings.cursorAnimation && !reducedMotion,
+    );
+    scheduleRender();
   };
 
   const imageManager = new ImageManager({
@@ -489,6 +553,7 @@ export async function mountEditorView(
   const dims = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
   lastCols = dims.cols;
   lastRows = dims.rows;
+  syncAnimationPrefs();
 
   let missingSessionShown = false;
   let verifyingSession = false;
@@ -785,12 +850,19 @@ export async function mountEditorView(
   });
   resizeObserver.observe(canvas);
 
+  const onReducedMotionChange = (): void => {
+    syncAnimationPrefs();
+  };
+  reducedMotionQuery?.addEventListener('change', onReducedMotionChange);
+
   const unsubscribeDevice = subscribeDeviceSettings((next) => {
+    const prevFontSize = activeFontSize;
     activeSettings = next;
-    if (next.fontSize !== activeFontSize) {
+    if (next.fontSize !== prevFontSize) {
       activeFontSize = next.fontSize;
       applyCanvasMetrics(true);
     }
+    syncAnimationPrefs();
   });
 
   const dispose = (): void => {
@@ -800,6 +872,7 @@ export async function mountEditorView(
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+    reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
     unsubscribeDevice();
     window.removeEventListener('beforeunload', dispose);
     drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
@@ -896,6 +969,35 @@ export async function mountEditorView(
       scheduleRender();
     },
     isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
+    animationState: () => {
+      const scrollOffsets: Record<number, number> = {};
+      const count = core.layer_count();
+      for (let i = 0; i < count; i += 1) {
+        const gid = core.layer_grid_id(i);
+        scrollOffsets[gid] = core.grid_scroll_offset_px(gid);
+      }
+      return {
+        hasActiveAnimations: core.has_active_animations(),
+        smoothScrollEnabled: core.smooth_scroll_enabled(),
+        cursorAnimationEnabled: core.cursor_animation_enabled(),
+        cursorAnimating: core.is_cursor_animating(),
+        cursorRect: {
+          x: core.cursor_anim_x(),
+          y: core.cursor_anim_y(),
+          w: core.cursor_anim_w(),
+          h: core.cursor_anim_h(),
+        },
+        cursorTargetRect: {
+          x: core.cursor_target_x(),
+          y: core.cursor_target_y(),
+          w: core.cursor_target_w(),
+          h: core.cursor_target_h(),
+        },
+        cursorShape: core.cursor_shape(),
+        scrollOffsets,
+        renderCount,
+      };
+    },
   };
 
   keyboard.focus();

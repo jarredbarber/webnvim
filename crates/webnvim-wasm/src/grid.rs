@@ -328,6 +328,17 @@ pub struct WinViewportMargins {
     pub right: u16,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchScrollInfo {
+    pub grid_scroll_rows: i64,
+    pub has_grid_scroll: bool,
+    pub grid_scroll_top: usize,
+    pub grid_scroll_bot: usize,
+    pub prev_viewport: Option<WinViewport>,
+    pub had_viewport: bool,
+    pub had_resize: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedLayer {
     pub grid_id: u64,
@@ -363,6 +374,9 @@ pub struct EditorState {
     pub pending_resync: bool,
     pub placement_seq: u64,
     pub pending_placements: HashSet<u64>,
+    pub batch_scroll: HashMap<u64, BatchScrollInfo>,
+    pub removed_anim_grids: Vec<u64>,
+    pub pending_anim_reset: bool,
 }
 
 impl Default for EditorState {
@@ -402,6 +416,9 @@ impl Default for EditorState {
             pending_resync: false,
             placement_seq: 0,
             pending_placements: HashSet::new(),
+            batch_scroll: HashMap::new(),
+            removed_anim_grids: Vec::new(),
+            pending_anim_reset: false,
         }
     }
 }
@@ -442,6 +459,7 @@ impl EditorState {
         });
         entry.grid.resize(cols, rows);
         entry.explicitly_resized = true;
+        self.batch_scroll.entry(grid_id).or_default().had_resize = true;
 
         if grid_id > 1 && !self.placements.contains_key(&grid_id) {
             self.pending_placements.insert(grid_id);
@@ -505,6 +523,9 @@ impl EditorState {
         self.cursor_col = 0;
         self.placement_seq = 0;
         self.pending_placements.clear();
+        self.batch_scroll.clear();
+        self.removed_anim_grids.clear();
+        self.pending_anim_reset = true;
         self.pending_resync = false;
     }
 
@@ -521,7 +542,9 @@ impl EditorState {
                 !p.hidden
                     && matches!(
                         p.kind,
-                        PlacementKind::Split { .. } | PlacementKind::Float { .. }
+                        PlacementKind::Split { .. }
+                            | PlacementKind::Float { .. }
+                            | PlacementKind::Message { .. }
                     )
             });
             let cursor_has_lines = self

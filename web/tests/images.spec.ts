@@ -4,6 +4,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { openEditor, startDaemon } from './helpers';
+import { ImageManager } from '../src/renderer/imageManager';
+import type { WebNvimCore } from '../src/wasm-pkg/webnvim_wasm';
 import {
   IMAGE_ACTION_PLACE,
   NOTIFY_IMAGE,
@@ -122,6 +124,61 @@ test('parseImageNotificationPayload validates actions and normalizes fields', ()
   });
 });
 
+test('ImageManager applies smooth scroll offset to buffer-anchored images but not grid-anchored images', () => {
+  const manager = new ImageManager({ getTargetRasterScale: () => 1 });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'buf-img',
+    grid_id: 1,
+    row: 6,
+    col: 2,
+    width: 4,
+    height: 2,
+    src: '/tmp/buf.png',
+    anchor: 'buffer',
+  });
+  manager.applyPayload({
+    action: IMAGE_ACTION_PLACE,
+    image_id: 'grid-img',
+    grid_id: 1,
+    row: 6,
+    col: 8,
+    width: 4,
+    height: 2,
+    src: '/tmp/grid.png',
+    anchor: 'grid',
+  });
+
+  const mockCore = {
+    layer_grid_id: () => 1,
+    layer_win_id: () => 1000,
+    cell_width: () => 10,
+    cell_height: () => 20,
+    layer_clip_x: () => 0,
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 800,
+    layer_clip_h: () => 600,
+    layer_margin_top: () => 0,
+    layer_margin_bottom: () => 0,
+    layer_margin_left: () => 0,
+    layer_margin_right: () => 0,
+    layer_origin_x: () => 0,
+    layer_origin_y: () => 0,
+    layer_has_viewport: () => true,
+    layer_viewport_topline: () => 4,
+    layer_scroll_offset_y: () => 35,
+    grid_for_win: () => 1,
+  } as unknown as WebNvimCore;
+
+  const resolved = manager.resolveForLayer(mockCore, 0, 1);
+  const bufImg = resolved.find((i) => i.imageId === 'buf-img')!;
+  const gridImg = resolved.find((i) => i.imageId === 'grid-img')!;
+
+  expect(bufImg.screenY).toBe((6 - 4) * 20 + 35);
+  expect(gridImg.screenY).toBe(6 * 20);
+  manager.dispose();
+});
+
 test.describe('inline images E2E', () => {
   test.use({ deviceScaleFactor: 2 });
 
@@ -157,7 +214,9 @@ test.describe('inline images E2E', () => {
       );
 
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
         return (
           imgs.length === 4 && imgs.every((i) => i.status === 'ready' && i.visible === true)
         );
@@ -226,10 +285,12 @@ test.describe('inline images E2E', () => {
         return splitOrRoot !== undefined && splitOrRoot.viewportTopline >= 4;
       });
 
-      // Wait for animation frame render at new scroll offset
+      // Wait for smooth scroll animation to settle at the new scroll offset
       await page.waitForFunction(
         ({ id, oldY }) => {
-          const img = window.__webnvim?.getImages().find((i) => i.imageId === id);
+          const w = window.__webnvim;
+          if (!w || w.animationState().hasActiveAnimations) return false;
+          const img = w.getImages().find((i) => i.imageId === id);
           return img !== undefined && img.screenY < oldY - 10;
         },
         { id: 'jpeg1', oldY: prevJpegY },
@@ -254,14 +315,18 @@ test.describe('inline images E2E', () => {
       await page.keyboard.press('6');
       await page.keyboard.press('Control+e');
       await page.waitForFunction(() => {
-        const png = window.__webnvim?.getImages().find((i) => i.imageId === 'png1');
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const png = w.getImages().find((i) => i.imageId === 'png1');
         return png !== undefined && png.visible === false;
       });
 
       // Update placement position and confirm pixel rendering moves accordingly
       await runNvimLua(page, `require('webnvim.image').update('jpeg1', { row = 14, col = 16 })`);
       await page.waitForFunction(() => {
-        const j = window.__webnvim?.getImages().find((i) => i.imageId === 'jpeg1');
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const j = w.getImages().find((i) => i.imageId === 'jpeg1');
         return j !== undefined && j.row === 14 && j.col === 16 && j.visible === true;
       });
       const updatedJpeg = await page.evaluate(
@@ -343,7 +408,9 @@ test.describe('inline images E2E', () => {
       );
 
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
         return imgs.length === 1 && imgs[0].status === 'ready' && imgs[0].visible === true;
       });
 
@@ -393,8 +460,10 @@ test.describe('inline images E2E', () => {
       );
 
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
-        const floatLayer = window.__webnvim?.getLayers().find((l) => l.isFloating);
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
+        const floatLayer = w.getLayers().find((l) => l.isFloating);
         return (
           floatLayer !== undefined &&
           imgs.length === 2 &&
@@ -512,7 +581,9 @@ test.describe('inline images E2E', () => {
       );
 
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
         return imgs.length === 2 && imgs.every((i) => i.status === 'ready' && i.visible === true);
       });
 
@@ -520,7 +591,9 @@ test.describe('inline images E2E', () => {
       await page.keyboard.press('6');
       await page.keyboard.press('Control+e');
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
         const png = imgs.find((i) => i.imageId === 'persist_png');
         const svg = imgs.find((i) => i.imageId === 'persist_svg');
         return png?.visible === false && svg?.visible === true && svg.status === 'ready';
@@ -558,7 +631,9 @@ test.describe('inline images E2E', () => {
       });
 
       await page.waitForFunction(() => {
-        const imgs = window.__webnvim?.getImages() ?? [];
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const imgs = w.getImages();
         const png = imgs.find((i) => i.imageId === 'persist_png');
         const svg = imgs.find((i) => i.imageId === 'persist_svg');
         return (
@@ -587,7 +662,9 @@ test.describe('inline images E2E', () => {
       await page.keyboard.press('6');
       await page.keyboard.press('Control+y');
       await page.waitForFunction(() => {
-        const png = window.__webnvim?.getImages().find((i) => i.imageId === 'persist_png');
+        const w = window.__webnvim;
+        if (!w || w.animationState().hasActiveAnimations) return false;
+        const png = w.getImages().find((i) => i.imageId === 'persist_png');
         return png?.status === 'ready' && png.visible === true;
       });
 

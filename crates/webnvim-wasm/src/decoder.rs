@@ -215,6 +215,13 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 if let Some(entry) = state.grids.get_mut(&grid_id) {
                     entry.grid.scroll(top, bot, left, right, rows, cols);
                 }
+                if rows != 0 {
+                    let batch = state.batch_scroll.entry(grid_id).or_default();
+                    batch.has_grid_scroll = true;
+                    batch.grid_scroll_rows = batch.grid_scroll_rows.saturating_add(rows as i64);
+                    batch.grid_scroll_top = top;
+                    batch.grid_scroll_bot = bot;
+                }
             }
         }
         "grid_cursor_goto" => {
@@ -236,6 +243,8 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                     state.viewports.remove(&grid_id);
                     state.viewport_margins.remove(&grid_id);
                     state.pending_placements.remove(&grid_id);
+                    state.batch_scroll.remove(&grid_id);
+                    state.removed_anim_grids.push(grid_id);
                 }
             }
         }
@@ -330,6 +339,8 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                     if let Some(p) = state.placements.get_mut(&grid_id) {
                         p.hidden = true;
                     }
+                    state.batch_scroll.remove(&grid_id);
+                    state.removed_anim_grids.push(grid_id);
                 }
             }
         }
@@ -339,6 +350,8 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 if grid_id > 1 {
                     state.placements.remove(&grid_id);
                     state.pending_placements.remove(&grid_id);
+                    state.batch_scroll.remove(&grid_id);
+                    state.removed_anim_grids.push(grid_id);
                 }
             }
         }
@@ -355,6 +368,12 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 let curcol = value_to_u64(&args[5]).unwrap_or(0);
                 let line_count = args.get(6).and_then(value_to_u64).unwrap_or(0);
                 let scroll_delta = args.get(7).and_then(value_to_i64).unwrap_or(0);
+                let prev = state.viewports.get(&grid_id).copied();
+                let batch = state.batch_scroll.entry(grid_id).or_default();
+                if !batch.had_viewport {
+                    batch.prev_viewport = prev;
+                    batch.had_viewport = true;
+                }
                 state.viewports.insert(
                     grid_id,
                     WinViewport {

@@ -1,0 +1,450 @@
+import { test, expect } from '@playwright/test';
+import { openEditor, startDaemon } from './helpers';
+
+test('per-window smooth scrolling via keyboard and mouse wheel leaves neighboring splits stationary and stops rAF at rest', async ({
+  page,
+}) => {
+  const lines = Array.from(
+    { length: 120 },
+    (_, i) => `line_${String(i + 1).padStart(3, '0')} smooth_scroll_sample_content_0123456789`,
+  );
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+  try {
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'line_001',
+    });
+
+    // Open vertical split (:vsplit)
+    await page.keyboard.type(':vsplit', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const layers = window.__webnvim?.getLayers() ?? [];
+      return layers.filter((l) => l.kind === 1).length >= 2;
+    });
+
+    const splitInfo = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      const splits = w
+        .getLayers()
+        .filter((l) => l.kind === 1)
+        .sort((a, b) => a.col - b.col);
+      return {
+        left: splits[0],
+        right: splits[1],
+        cw: w.cellWidth(),
+        ch: w.cellHeight(),
+        dpr: window.devicePixelRatio || 1,
+      };
+    });
+
+    // Wait for initial layout/cursor to settle completely
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+
+    // 1. Mouse wheel over RIGHT split -> right split animates smoothly with sub-cell offset,
+    //    while LEFT split remains at 0 offset with unchanged clip rect.
+    const wheelX = (splitInfo.right.clipX + 4 * splitInfo.cw) / splitInfo.dpr;
+    const wheelY = (splitInfo.right.clipY + 4 * splitInfo.ch) / splitInfo.dpr;
+    const observedRightWheelPromise = page.waitForFunction(
+      ({ leftGrid, rightGrid, ch }) => {
+        const anim = window.__webnvim?.animationState();
+        if (!anim) return false;
+        const rightOff = anim.scrollOffsets[rightGrid] ?? 0;
+        const leftOff = anim.scrollOffsets[leftGrid] ?? 0;
+        const subCell = Math.abs(rightOff) > 0.1 && Math.abs(rightOff % ch) > 0.05;
+        if (!subCell) return false;
+        return { rightOff, leftOff, active: anim.hasActiveAnimations };
+      },
+      { leftGrid: splitInfo.left.gridId, rightGrid: splitInfo.right.gridId, ch: splitInfo.ch },
+      { polling: 'raf' },
+    );
+    await page.mouse.move(wheelX, wheelY);
+    await page.mouse.wheel(0, 180);
+    const observedRightWheel = await observedRightWheelPromise;
+    const wheelSnap = await observedRightWheel.jsonValue();
+    expect(wheelSnap).toBeTruthy();
+    if (wheelSnap && typeof wheelSnap === 'object') {
+      expect(Math.abs(wheelSnap.rightOff)).toBeGreaterThan(0.1);
+      expect(wheelSnap.leftOff).toBe(0);
+    }
+
+    // Confirm clip rects of both splits remain completely fixed during/after scroll
+    const afterWheelLayers = await page.evaluate(() =>
+      window.__webnvim!.getLayers().filter((l) => l.kind === 1),
+    );
+    const leftAfter = afterWheelLayers.find((l) => l.gridId === splitInfo.left.gridId)!;
+    const rightAfter = afterWheelLayers.find((l) => l.gridId === splitInfo.right.gridId)!;
+    expect(leftAfter.clipX).toBeCloseTo(splitInfo.left.clipX, 3);
+    expect(leftAfter.clipY).toBeCloseTo(splitInfo.left.clipY, 3);
+    expect(rightAfter.clipX).toBeCloseTo(splitInfo.right.clipX, 3);
+    expect(rightAfter.clipY).toBeCloseTo(splitInfo.right.clipY, 3);
+
+    // Wait for scroll spring to settle to exact 0.0 and confirm rAF loop stops ticking
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    const settledState = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(settledState.scrollOffsets[splitInfo.right.gridId] ?? 0).toBe(0);
+
+    const renderCount1 = settledState.renderCount;
+    await page.waitForTimeout(120);
+    const renderCount2 = await page.evaluate(() => window.__webnvim!.animationState().renderCount);
+    expect(renderCount2).toBe(renderCount1);
+
+    // 2. Focus left split and scroll via keyboard (<C-d>): left split animates while right stays 0
+    const leftClickX = (splitInfo.left.clipX + 3 * splitInfo.cw) / splitInfo.dpr;
+    const leftClickY = (splitInfo.left.clipY + 2 * splitInfo.ch) / splitInfo.dpr;
+    await page.mouse.click(leftClickX, leftClickY);
+    await page.waitForFunction(
+      (gid) =>
+        window.__webnvim?.cursorGrid() === gid &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+      splitInfo.left.gridId,
+    );
+
+    const observedLeftKbdPromise = page.waitForFunction(
+      ({ leftGrid, rightGrid }) => {
+        const anim = window.__webnvim?.animationState();
+        if (!anim) return false;
+        const leftOff = anim.scrollOffsets[leftGrid] ?? 0;
+        const rightOff = anim.scrollOffsets[rightGrid] ?? 0;
+        if (Math.abs(leftOff) <= 0.1) return false;
+        return { leftOff, rightOff };
+      },
+      { leftGrid: splitInfo.left.gridId, rightGrid: splitInfo.right.gridId },
+      { polling: 'raf' },
+    );
+    await page.keyboard.press('Control+d');
+    const observedLeftKbd = await observedLeftKbdPromise;
+    const kbdSnap = await observedLeftKbd.jsonValue();
+    expect(kbdSnap).toBeTruthy();
+    if (kbdSnap && typeof kbdSnap === 'object') {
+      expect(Math.abs(kbdSnap.leftOff)).toBeGreaterThan(0.1);
+      expect(kbdSnap.rightOff).toBe(0);
+    }
+
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    const leftSettled = await page.evaluate(
+      (gid) => window.__webnvim!.animationState().scrollOffsets[gid] ?? 0,
+      splitInfo.left.gridId,
+    );
+    expect(leftSettled).toBe(0);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('cursor spring trail animates smoothly across Normal, Insert, Command modes and right-to-left splits without occlusion', async ({
+  page,
+}) => {
+  const lines = Array.from({ length: 40 }, (_, i) =>
+    i === 5
+      ? ' '.repeat(60)
+      : `row_${String(i + 1).padStart(2, '0')} abcdefghijklmnopqrstuvwxyz_0123456789`,
+  );
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+  try {
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'row_01',
+    });
+    // Configure Command mode (`c`) to use horizontal cursor shape so Block -> Vertical -> Horizontal
+    // is exercised across Normal, Insert, and Command modes.
+    await page.keyboard.type(':set guicursor=n-v-sm:block,i-ci-ve:ver25,r-cr-o-c:hor20', { delay: 5 });
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('gg0', { delay: 5 });
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.mode() === 'normal' &&
+        window.__webnvim?.cursorRow() === 0 &&
+        window.__webnvim?.cursorCol() === 0 &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+    );
+
+    // 1. Normal mode (Block shape = 0): jump 25 columns right and 10 rows down
+    const normalMidPromise = page.waitForFunction(
+      () => {
+        const a = window.__webnvim?.animationState();
+        if (!a || !a.cursorAnimating) return false;
+        const dx = Math.abs(a.cursorRect.x - a.cursorTargetRect.x);
+        const dy = Math.abs(a.cursorRect.y - a.cursorTargetRect.y);
+        if (dx < 2 && dy < 2) return false;
+        return a;
+      },
+      undefined,
+      { polling: 'raf' },
+    );
+    await page.keyboard.type('10j25l', { delay: 5 });
+    const normalMid = await normalMidPromise;
+    const normalSnap = await normalMid.jsonValue();
+    expect(normalSnap).toBeTruthy();
+    if (normalSnap && typeof normalSnap === 'object') {
+      expect(normalSnap.cursorShape).toBe(0);
+      expect(normalSnap.cursorAnimating).toBe(true);
+    }
+
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    const normalSettled = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(normalSettled.cursorRect.x).toBeCloseTo(normalSettled.cursorTargetRect.x, 3);
+    expect(normalSettled.cursorRect.y).toBeCloseTo(normalSettled.cursorTargetRect.y, 3);
+    expect(normalSettled.cursorRect.w).toBeCloseTo(normalSettled.cursorTargetRect.w, 3);
+    expect(normalSettled.cursorRect.h).toBeCloseTo(normalSettled.cursorTargetRect.h, 3);
+
+    // 2. Enter Insert mode (Vertical shape = 1): cursor width animates down toward bar width
+    const insertMidPromise = page.waitForFunction(
+      () => {
+        const a = window.__webnvim?.animationState();
+        if (!a || a.cursorShape !== 1) return false;
+        if (a.cursorAnimating && a.cursorRect.w > a.cursorTargetRect.w + 0.5) {
+          return a;
+        }
+        return false;
+      },
+      undefined,
+      { polling: 'raf' },
+    );
+    await page.keyboard.press('i');
+    const insertMid = await insertMidPromise;
+    const insertSnap = await insertMid.jsonValue();
+    expect(insertSnap).toBeTruthy();
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    const insertSettled = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(insertSettled.cursorShape).toBe(1);
+    expect(insertSettled.cursorRect.w).toBeCloseTo(insertSettled.cursorTargetRect.w, 3);
+
+    // Exit Insert mode back to Normal
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.mode() === 'normal' &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+    );
+
+    // 3. Enter Command mode (`:` -> Horizontal shape = 2 at bottom cmdline)
+    const cmdMidPromise = page.waitForFunction(
+      () => {
+        const a = window.__webnvim?.animationState();
+        if (!a || a.cursorShape !== 2) return false;
+        if (a.cursorAnimating && Math.abs(a.cursorRect.y - a.cursorTargetRect.y) > 2) {
+          return a;
+        }
+        return false;
+      },
+      undefined,
+      { polling: 'raf' },
+    );
+    await page.keyboard.type(':', { delay: 10 });
+    const cmdMid = await cmdMidPromise;
+    const cmdSnap = await cmdMid.jsonValue();
+    expect(cmdSnap).toBeTruthy();
+
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+    const cmdSettled = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(cmdSettled.cursorShape).toBe(2);
+    expect(cmdSettled.cursorRect.y).toBeCloseTo(cmdSettled.cursorTargetRect.y, 3);
+    expect(cmdSettled.cursorRect.h).toBeCloseTo(cmdSettled.cursorTargetRect.h, 3);
+
+    // Exit Command mode back to Normal
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.mode() === 'normal' &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+    );
+
+    // 4. Right-to-left split cursor trail: open :vsplit, position cursor in right split,
+    //    then jump left (<C-w>h) and verify the trailing cursor pixels over the right split
+    //    are rendered on top (not occluded by the later-drawn right split backdrop).
+    await page.keyboard.type(':vsplit', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const layers = window.__webnvim?.getLayers() ?? [];
+      return layers.filter((l) => l.kind === 1).length >= 2;
+    });
+
+    const splits = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      const ordered = w
+        .getLayers()
+        .filter((l) => l.kind === 1)
+        .sort((a, b) => a.col - b.col);
+      return {
+        left: ordered[0],
+        right: ordered[1],
+        cw: w.cellWidth(),
+        ch: w.cellHeight(),
+        dpr: window.devicePixelRatio || 1,
+      };
+    });
+
+    // Click inside left split at row 5, col 42 (on blank space line so background has no glyphs),
+    // then move focus to right split (<C-w>l) and position cursor at row 5, col 42 as well.
+    await page.mouse.click(
+      (splits.left.clipX + 42.5 * splits.cw) / splits.dpr,
+      (splits.left.clipY + 5.5 * splits.ch) / splits.dpr,
+    );
+    await page.waitForFunction(
+      (gid) =>
+        window.__webnvim?.cursorGrid() === gid &&
+        window.__webnvim?.cursorRow() === 5 &&
+        window.__webnvim?.cursorCol() === 42 &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+      splits.left.gridId,
+    );
+    await page.keyboard.press('Control+w');
+    await page.keyboard.press('l');
+    await page.waitForFunction(
+      (gid) => window.__webnvim?.cursorGrid() === gid,
+      splits.right.gridId,
+    );
+    await page.mouse.click(
+      (splits.right.clipX + 42.5 * splits.cw) / splits.dpr,
+      (splits.right.clipY + 5.5 * splits.ch) / splits.dpr,
+    );
+    await page.waitForFunction(
+      (gid) =>
+        window.__webnvim?.cursorGrid() === gid &&
+        window.__webnvim?.cursorRow() === 5 &&
+        window.__webnvim?.cursorCol() === 42 &&
+        window.__webnvim?.animationState().hasActiveAnimations === false,
+      splits.right.gridId,
+    );
+
+    // Sample background pixel near left edge of right split on row 5 before jumping left
+    const bgPixel = await page.evaluate(
+      ({ rx, ry }) => {
+        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+        const gl = canvas.getContext('webgl2')!;
+        const buf = new Uint8Array(4);
+        const px = Math.floor(rx);
+        const py = Math.max(0, canvas.height - Math.floor(ry) - 1);
+        gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        return [buf[0], buf[1], buf[2]];
+      },
+      {
+        rx: splits.right.clipX + 4,
+        ry: splits.right.clipY + 5.5 * splits.ch,
+      },
+    );
+
+    // Jump from right split -> left split (<C-w>h) and verify trail over right split is visible (not occluded).
+    // Register the rAF observer before pressing 'h' so slow CI frames never miss the mid-flight trail.
+    const rtlTrailPromise = page.waitForFunction(
+      ({ leftGrid, rightClipX, bg }) => {
+        const w = window.__webnvim;
+        if (!w || w.cursorGrid() !== leftGrid) return false;
+        const a = w.animationState();
+        if (!a.cursorAnimating) return false;
+        const trailEnd = a.cursorRect.x + a.cursorRect.w;
+        if (a.cursorRect.x >= rightClipX || trailEnd <= rightClipX + 6) {
+          return false;
+        }
+        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+        const gl = canvas.getContext('webgl2')!;
+        const sampleX = Math.floor(rightClipX + 4);
+        const sampleY = Math.max(0, canvas.height - Math.floor(a.cursorRect.y + a.cursorRect.h * 0.5) - 1);
+        const buf = new Uint8Array(4);
+        gl.readPixels(sampleX, sampleY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        const differs = buf[0] !== bg[0] || buf[1] !== bg[1] || buf[2] !== bg[2];
+        if (!differs) return false;
+        return {
+          x: a.cursorRect.x,
+          trailEnd,
+          pixel: [buf[0], buf[1], buf[2]],
+        };
+      },
+      { leftGrid: splits.left.gridId, rightClipX: splits.right.clipX, bg: bgPixel },
+      { polling: 'raf' },
+    );
+    await page.keyboard.press('Control+w');
+    await page.keyboard.press('h');
+    const rtlTrail = await rtlTrailPromise;
+    const rtlSnap = await rtlTrail.jsonValue();
+    expect(rtlSnap).toBeTruthy();
+
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('disabling animations in /settings or enabling prefers-reduced-motion switches immediately to instant snapping', async ({
+  page,
+}) => {
+  const lines = Array.from(
+    { length: 80 },
+    (_, i) => `line_${String(i + 1).padStart(2, '0')} reduced_motion_check_text`,
+  );
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+  try {
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'line_01',
+    });
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+
+    // 1. OS prefers-reduced-motion: reduce -> immediate snap with zero active animation frames
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.waitForFunction(() => {
+      const a = window.__webnvim?.animationState();
+      return a !== undefined && !a.smoothScrollEnabled && !a.cursorAnimationEnabled;
+    });
+
+    await page.keyboard.press('Control+d');
+    await page.keyboard.type('015l', { delay: 5 });
+    await page.waitForFunction(() => window.__webnvim?.cursorCol() === 15);
+    const reducedState = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(reducedState.hasActiveAnimations).toBe(false);
+    expect(reducedState.cursorAnimating).toBe(false);
+    expect(reducedState.cursorRect).toEqual(reducedState.cursorTargetRect);
+    for (const val of Object.values(reducedState.scrollOffsets)) {
+      expect(val).toBe(0);
+    }
+
+    // Restore OS reducedMotion preference
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.waitForFunction(() => {
+      const a = window.__webnvim?.animationState();
+      return a !== undefined && a.smoothScrollEnabled && a.cursorAnimationEnabled;
+    });
+
+    // 2. Navigate to /settings, disable both smoothScroll and cursorAnimation, Save, return to editor
+    await page.click('#nav-settings-link');
+    await page.waitForSelector('#settings-form');
+    await page.waitForFunction(
+      () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
+    );
+    await page.uncheck('#setting-smooth-scroll');
+    await page.uncheck('#setting-cursor-animation');
+    await page.click('#save-settings-btn');
+    await page.waitForSelector('#settings-status:not([hidden])');
+
+    await page.click('#nav-editor-link');
+    await expect(page).toHaveURL(`${daemon.url}/`);
+    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await page.waitForSelector('#editor-canvas');
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() => (window.__webnvim?.getRowText(0) ?? '').includes('line_'));
+    await page.locator('#editor-canvas').click();
+
+    const disabledPrefs = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(disabledPrefs.smoothScrollEnabled).toBe(false);
+    expect(disabledPrefs.cursorAnimationEnabled).toBe(false);
+
+    await page.keyboard.type('gg020l', { delay: 5 });
+    await page.waitForFunction(
+      () => window.__webnvim?.cursorRow() === 0 && window.__webnvim?.cursorCol() === 20,
+    );
+    const snappedState = await page.evaluate(() => window.__webnvim!.animationState());
+    expect(snappedState.hasActiveAnimations).toBe(false);
+    expect(snappedState.cursorAnimating).toBe(false);
+    expect(snappedState.cursorRect).toEqual(snappedState.cursorTargetRect);
+    for (const val of Object.values(snappedState.scrollOffsets)) {
+      expect(val).toBe(0);
+    }
+  } finally {
+    await daemon.stop();
+  }
+});
