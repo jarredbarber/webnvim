@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import {
+  KeyboardController,
   encodeAccessoryKey,
   encodeKeyboardEvent,
   encodeTextForNvim,
@@ -51,6 +52,107 @@ test('input encoding unit expectations for text, sticky modifiers, and accessory
     encoded: ':w<CR>',
     consumedSticky: false,
   });
+});
+
+test('KeyboardController isPaused suppresses composition, beforeinput, and input and clears transient state', async () => {
+  type Listener = (ev: unknown) => void;
+  const makeEmitter = () => {
+    const listeners = new Map<string, Set<Listener>>();
+    return {
+      listeners,
+      addEventListener(type: string, cb: Listener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: Listener) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatch(type: string, event: Record<string, unknown> = {}) {
+        const ev = {
+          preventDefault() {},
+          stopPropagation() {},
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          ...event,
+        };
+        for (const cb of listeners.get(type) ?? []) {
+          cb(ev);
+        }
+      },
+    };
+  };
+
+  const target = makeEmitter();
+  const inputBase = makeEmitter();
+  const fakeInput = {
+    ...inputBase,
+    value: '',
+    focus() {},
+    contains: (node: unknown) => node === fakeInput,
+    closest: () => null,
+  };
+
+  let paused = false;
+  const sent: string[] = [];
+  const controller = new KeyboardController({
+    target: target as unknown as HTMLElement,
+    inputElement: fakeInput as unknown as HTMLTextAreaElement,
+    keyboardLock: false,
+    isPaused: () => paused,
+    onInput: (keys) => sent.push(keys),
+  });
+
+  // Start IME composition while active, then pause (e.g. drawer opens and blurs editor)
+  fakeInput.dispatch('compositionstart', { data: '' });
+  fakeInput.value = 'ni';
+
+  paused = true;
+  fakeInput.dispatch('compositionend', { data: '你好' });
+  fakeInput.dispatch('beforeinput', {
+    target: fakeInput,
+    inputType: 'insertFromComposition',
+    data: '你好',
+  });
+  fakeInput.dispatch('beforeinput', {
+    target: fakeInput,
+    inputType: 'insertText',
+    data: 'x',
+  });
+  fakeInput.dispatch('beforeinput', {
+    target: fakeInput,
+    inputType: 'insertLineBreak',
+  });
+  fakeInput.dispatch('beforeinput', {
+    target: fakeInput,
+    inputType: 'deleteContentBackward',
+  });
+  fakeInput.value = 'stale';
+  fakeInput.dispatch('input', { target: fakeInput });
+  fakeInput.dispatch('compositionstart', { data: '' });
+  fakeInput.dispatch('compositionend', { data: 'abc' });
+
+  expect(sent).toEqual([]);
+  expect(fakeInput.value).toBe('');
+
+  // Unpause -> composition and leftover state were cleared, so typing works cleanly
+  paused = false;
+  fakeInput.dispatch('beforeinput', {
+    target: fakeInput,
+    inputType: 'insertText',
+    data: 'k',
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  fakeInput.value = 'z';
+  fakeInput.dispatch('input', { target: fakeInput });
+
+  expect(sent).toEqual(['k', 'z']);
+  controller.dispose();
 });
 
 test('hidden textarea disables IME assistance, focuses on canvas tap, and handles keydown + beforeinput + compositionend without duplicates', async ({

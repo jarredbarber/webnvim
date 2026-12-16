@@ -342,6 +342,18 @@ export class KeyboardController {
     }
   }
 
+  private resetTransientInputState(): void {
+    this.isComposing = false;
+    this.clearKeydownSuppression();
+    this.clearCompositionSuppression();
+    if (this.inputTurnTimerId !== null) {
+      clearTimeout(this.inputTurnTimerId);
+      this.inputTurnTimerId = null;
+    }
+    this.handledInCurrentInputTurn = false;
+    this.clearInputValue();
+  }
+
   private clearInputValue(): void {
     if (this.inputElement && this.inputElement.value !== '') {
       this.inputElement.value = '';
@@ -475,12 +487,20 @@ export class KeyboardController {
     if (this.disposed) {
       return;
     }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
+      return;
+    }
     this.clearKeydownSuppression();
     this.handledInCurrentInputTurn = false;
   };
 
   private handleCompositionStart = (): void => {
     if (this.disposed) {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
       return;
     }
     this.isComposing = true;
@@ -490,6 +510,10 @@ export class KeyboardController {
 
   private handleCompositionEnd = (event: CompositionEvent): void => {
     if (this.disposed) {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
       return;
     }
     this.isComposing = false;
@@ -507,6 +531,10 @@ export class KeyboardController {
       return;
     }
     if (event.target !== this.inputElement) {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
       return;
     }
 
@@ -599,7 +627,14 @@ export class KeyboardController {
   };
 
   private handleInput = (): void => {
-    if (this.disposed || this.isComposing || !this.inputElement) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
+      return;
+    }
+    if (this.isComposing || !this.inputElement) {
       return;
     }
     const leftover = this.inputElement.value;
@@ -632,12 +667,7 @@ export class KeyboardController {
       );
       this.inputElement.removeEventListener('input', this.handleInput as EventListener);
     }
-    this.clearKeydownSuppression();
-    this.clearCompositionSuppression();
-    if (this.inputTurnTimerId !== null) {
-      clearTimeout(this.inputTurnTimerId);
-      this.inputTurnTimerId = null;
-    }
+    this.resetTransientInputState();
     this.stickyListeners.clear();
     this.keyboardLock?.dispose();
   }

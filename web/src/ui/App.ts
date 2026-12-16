@@ -835,6 +835,44 @@ export async function mountEditorView(
     },
   });
 
+  const backgroundElements: HTMLElement[] = [canvas, editorInput, navBar, sheetPill];
+  const setBackgroundInert = (isInert: boolean): void => {
+    for (const el of backgroundElements) {
+      el.inert = isInert;
+    }
+  };
+
+  const syncPhoneDrawerViewport = (): void => {
+    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
+      drawerPanel.style.top = '';
+      drawerPanel.style.bottom = '';
+      drawerPanel.style.left = '';
+      drawerPanel.style.right = '';
+      drawerPanel.style.width = '';
+      drawerPanel.style.height = '';
+      drawerPanel.style.maxHeight = '';
+      return;
+    }
+    const vv = window.visualViewport ?? null;
+    const vvLeft = vv ? vv.offsetLeft : 0;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vvWidth = vv ? vv.width : window.innerWidth;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
+    const sheetTop = vvTop + vvHeight - sheetHeight;
+    drawerPanel.style.top = `${sheetTop}px`;
+    drawerPanel.style.bottom = 'auto';
+    drawerPanel.style.left = `${vvLeft}px`;
+    drawerPanel.style.right = 'auto';
+    drawerPanel.style.width = `${vvWidth}px`;
+    drawerPanel.style.height = `${sheetHeight}px`;
+    drawerPanel.style.maxHeight = `${vvHeight}px`;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && drawerBody.contains(active)) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
   const syncSheetPillVisibility = (barVisible?: boolean): void => {
     const keyboardVisible = barVisible ?? accessoryBar.isVisible();
     const showPill =
@@ -852,12 +890,15 @@ export async function mountEditorView(
     drawerPanel.hidden = true;
     drawerBackdrop.hidden = true;
     drawerPanel.style.transform = '';
+    syncPhoneDrawerViewport();
+    setBackgroundInert(false);
     filesDrawerBtn.setAttribute('aria-expanded', 'false');
     sheetPill.setAttribute('aria-expanded', 'false');
     syncSheetPillVisibility();
     if (refocusEditor && !disposed && !missingSessionShown) {
       keyboard.focus();
     }
+    accessoryBar.syncViewport();
   };
 
   const openDrawer = (): void => {
@@ -939,11 +980,15 @@ export async function mountEditorView(
     }
     drawerOpen = true;
     drawerPanel.style.transform = '';
+    drawerPanel.inert = false;
+    setBackgroundInert(true);
     drawerBackdrop.hidden = false;
     drawerPanel.hidden = false;
+    syncPhoneDrawerViewport();
     filesDrawerBtn.setAttribute('aria-expanded', 'true');
     sheetPill.setAttribute('aria-expanded', 'true');
     syncSheetPillVisibility();
+    accessoryBar.syncViewport();
     drawerPanel.focus();
   };
 
@@ -963,14 +1008,48 @@ export async function mountEditorView(
   });
   drawerCloseBtn.addEventListener('click', () => closeDrawer(true));
   drawerBackdrop.addEventListener('click', () => closeDrawer(true));
+  const FOCUSABLE_DRAWER_SELECTOR =
+    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+  const getFocusableDrawerElements = (): HTMLElement[] => {
+    return Array.from(drawerPanel.querySelectorAll<HTMLElement>(FOCUSABLE_DRAWER_SELECTOR)).filter(
+      (el) => !el.hidden && el.closest('[hidden]') === null && el.getClientRects().length > 0,
+    );
+  };
+
   const onDrawerKeyDown = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape' && drawerOpen) {
+    if (!drawerOpen) return;
+    if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
       closeDrawer(true);
+      return;
+    }
+    if (event.key === 'Tab') {
+      const focusables = getFocusableDrawerElements();
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawerPanel.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!active || active === drawerPanel || active === first || !drawerPanel.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !drawerPanel.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
     }
   };
   drawerPanel.addEventListener('keydown', onDrawerKeyDown);
+  window.visualViewport?.addEventListener('resize', syncPhoneDrawerViewport);
+  window.visualViewport?.addEventListener('scroll', syncPhoneDrawerViewport);
+  window.addEventListener('resize', syncPhoneDrawerViewport);
 
   let sheetSwipePointerId: number | null = null;
   let sheetSwipeStartY = 0;
@@ -1019,6 +1098,7 @@ export async function mountEditorView(
     keyboard,
     initialMode: core.mode_name(),
     initialSettings: activeSettings,
+    isSuppressed: () => drawerOpen || missingSessionShown,
     onOpenSheet: () => {
       if (drawerOpen) {
         closeDrawer(true);
@@ -1035,31 +1115,36 @@ export async function mountEditorView(
     accessoryBar.setMode(mode);
   });
 
+  const enterVisualMode = (key: 'v' | 'V'): void => {
+    void rpc
+      .sendRequest('nvim_exec_lua', [
+        `local m = vim.fn.mode(); if m == '${key}' then return end; if m ~= 'n' and m ~= 'nt' and m ~= 'v' and m ~= 'V' and m ~= string.char(22) then vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-\\\\><C-n>', true, false, true), 'n', false) end; vim.api.nvim_feedkeys('${key}', 'n', false)`,
+        [],
+      ])
+      .catch(() => {});
+  };
+
   const handleTouchMenuAction = (action: TouchMenuAction): void => {
     if (disposed || !rpc.isOpen()) return;
     const curMode = core.mode_name();
     switch (action) {
       case 'copy':
-        rpc.sendInput(curMode === 'visual' ? '"+y' : '"+yy');
+        if (curMode === 'visual') {
+          rpc.sendInput('"+y');
+        } else if (curMode === 'normal') {
+          rpc.sendInput('"+yy');
+        } else {
+          rpc.sendInput('<C-\\><C-n>"+yy');
+        }
         break;
       case 'paste':
         rpc.sendInput(curMode.startsWith('insert') ? '<C-r>+' : '"+p');
         break;
       case 'visual':
-        void rpc
-          .sendRequest('nvim_exec_lua', [
-            "local m = vim.fn.mode(); if m == 'v' then return end; vim.api.nvim_feedkeys('v', 'n', false)",
-            [],
-          ])
-          .catch(() => {});
+        enterVisualMode('v');
         break;
       case 'line-visual':
-        void rpc
-          .sendRequest('nvim_exec_lua', [
-            "local m = vim.fn.mode(); if m == 'V' then return end; vim.api.nvim_feedkeys('V', 'n', false)",
-            [],
-          ])
-          .catch(() => {});
+        enterVisualMode('V');
         break;
       case 'lsp-hover':
         void rpc
@@ -1090,6 +1175,7 @@ export async function mountEditorView(
   const touchMenu = new TouchContextMenu({
     shell,
     onAction: handleTouchMenuAction,
+    getBottomObstructionPx: () => accessoryBar.getVisibleHeight(),
   });
 
   const hitTestCoords = (xPx: number, yPx: number) => {
@@ -1168,6 +1254,7 @@ export async function mountEditorView(
 
   const unsubscribeDeviceMode = deviceModeController.subscribe((layout) => {
     applyDeviceLayoutAttrs(layout);
+    syncPhoneDrawerViewport();
     syncSheetPillVisibility();
     accessoryBar.syncViewport();
     applyCanvasMetrics(true);
@@ -1209,6 +1296,9 @@ export async function mountEditorView(
     window.removeEventListener('pointermove', onSheetSwipeMove);
     window.removeEventListener('pointerup', onSheetSwipeEnd);
     window.removeEventListener('pointercancel', onSheetSwipeEnd);
+    window.visualViewport?.removeEventListener('resize', syncPhoneDrawerViewport);
+    window.visualViewport?.removeEventListener('scroll', syncPhoneDrawerViewport);
+    window.removeEventListener('resize', syncPhoneDrawerViewport);
     drawerHandle.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerHeader.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
