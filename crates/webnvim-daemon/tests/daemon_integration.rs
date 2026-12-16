@@ -4794,3 +4794,180 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     state.sessions.shutdown_all().await;
     handle.abort();
 }
+
+#[tokio::test]
+async fn special_filenames_and_leading_cli_tokens_open_literally_without_injection() {
+    let workdir = TempDir::new().unwrap();
+
+    let plus_cmd_name = "+!touch pwned_spawn.txt";
+    let dash_flag_name = "-flag.txt";
+    let double_dash_name = "--cmd=echo_pwned.txt";
+    let percent_hash_name = "100%done#1.md";
+    let spaces_quotes_name = "notes with spaces & 'quotes'.md";
+    let open_plus_name = "+!touch pwned_open.txt";
+
+    for (name, body) in [
+        (plus_cmd_name, "literal plus file\n"),
+        (dash_flag_name, "literal dash file\n"),
+        (double_dash_name, "literal double-dash file\n"),
+        (percent_hash_name, "# 100% done\n"),
+        (spaces_quotes_name, "quoted spaces content\n"),
+        (open_plus_name, "literal open plus file\n"),
+    ] {
+        std::fs::write(workdir.path().join(name), body).unwrap();
+    }
+
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    let settings = ServerSettings {
+        default_base_dir: workdir.path().to_string_lossy().into_owned(),
+        ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+    };
+    std::fs::write(&config_path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+    let (base_url, state, handle) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+        config_path,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. POST /api/sessions with leading `+`, `-`, and `--` filenames must not execute commands or parse flags
+    for initial_name in [plus_cmd_name, dash_flag_name, double_dash_name] {
+        let create_resp = client
+            .post(format!("{base_url}{SESSIONS_ROUTE}"))
+            .json(&CreateSessionRequest {
+                title: None,
+                cwd: Some(workdir.path().to_string_lossy().into_owned()),
+                file: Some(initial_name.to_string()),
+                pinned: Some(false),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            create_resp.status(),
+            201,
+            "expected 201 creating session for {initial_name:?}"
+        );
+        let created: SessionInfo = create_resp.json().await.unwrap();
+
+        let bufs: SessionBuffersResponse = client
+            .get(format!("{base_url}{SESSIONS_ROUTE}/{}/buffers", created.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            bufs.buffers
+                .iter()
+                .any(|b| b.rel_path.as_deref() == Some(initial_name) && b.current),
+            "expected {initial_name:?} as current buffer on spawn: {:?}",
+            bufs.buffers
+        );
+    }
+
+    assert!(
+        !workdir.path().join("pwned_spawn.txt").exists(),
+        "plus-cmd filename must not execute shell command on spawn"
+    );
+
+    // 2. POST /api/sessions/:id/open with %, #, spaces/quotes, and leading -/+ filenames
+    for target_name in [
+        percent_hash_name,
+        spaces_quotes_name,
+        open_plus_name,
+        dash_flag_name,
+    ] {
+        let open_resp = client
+            .post(format!("{base_url}{SESSIONS_ROUTE}/default/open"))
+            .json(&OpenInSessionRequest {
+                path: Some(target_name.to_string()),
+                bufnr: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            open_resp.status(),
+            200,
+            "expected 200 opening {target_name:?}"
+        );
+
+        let bufs: SessionBuffersResponse = client
+            .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            bufs.buffers
+                .iter()
+                .any(|b| b.rel_path.as_deref() == Some(target_name) && b.current),
+            "expected {target_name:?} as current buffer after :edit: {:?}",
+            bufs.buffers
+        );
+    }
+
+    assert!(
+        !workdir.path().join("pwned_open.txt").exists(),
+        "plus-cmd filename must not execute shell command on :edit"
+    );
+
+    // 3. Switching back to an existing special-character buffer by bufnr continues to work
+    let bufs_now: SessionBuffersResponse = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let special_bufnr = bufs_now
+        .buffers
+        .iter()
+        .find(|b| b.rel_path.as_deref() == Some(percent_hash_name))
+        .expect("100%done#1.md listed in buffers")
+        .bufnr;
+
+    let switch_resp = client
+        .post(format!("{base_url}{SESSIONS_ROUTE}/default/open"))
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(special_bufnr),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), 200);
+
+    let bufs_after_switch: SessionBuffersResponse = client
+        .get(format!("{base_url}{SESSIONS_ROUTE}/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bufs_after_switch
+            .buffers
+            .iter()
+            .any(|b| b.bufnr == special_bufnr && b.current),
+        "expected {percent_hash_name:?} buffer to be active again: {:?}",
+        bufs_after_switch.buffers
+    );
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
