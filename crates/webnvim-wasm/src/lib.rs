@@ -2150,4 +2150,63 @@ mod tests {
         assert!(!core.has_active_animations());
         assert!(!core.is_cursor_animating());
     }
+
+    #[test]
+    fn stalled_frame_step_of_one_second_settles_scroll_and_cursor_springs() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(60), Value::from(20)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&setup));
+        assert!(!core.has_active_animations());
+
+        // Trigger both smooth scroll and cursor spring animations simultaneously.
+        let animate = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(20),
+                    Value::from(0),
+                    Value::from(60),
+                    Value::from(6),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(14), Value::from(35)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&animate));
+        assert!(core.has_active_animations());
+        assert!(core.is_cursor_animating());
+        assert!((core.grid_scroll_offset_px(1) - 6.0 * ch).abs() < 0.05);
+
+        // A decisive 1.0s settle step (passed on stalled frames > 2.0s) settles all active springs cleanly.
+        assert!(core.step_animations(1.0));
+        assert!(!core.has_active_animations());
+        assert!(!core.is_cursor_animating());
+        assert_eq!(core.grid_scroll_offset_px(1), 0.0);
+        assert!((core.cursor_anim_x() - 35.0 * cw).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - 14.0 * ch).abs() < 1e-4);
+        assert!((core.cursor_anim_x() - core.cursor_target_x()).abs() < 1e-4);
+        assert!((core.cursor_anim_y() - core.cursor_target_y()).abs() < 1e-4);
+        assert!((core.cursor_anim_w() - core.cursor_target_w()).abs() < 1e-4);
+        assert!((core.cursor_anim_h() - core.cursor_target_h()).abs() < 1e-4);
+        assert!(!core.step_animations(1.0));
+    }
 }

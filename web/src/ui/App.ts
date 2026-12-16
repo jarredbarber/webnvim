@@ -138,6 +138,21 @@ declare global {
 }
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
+export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
+export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
+
+/**
+ * Computes the simulation step (in seconds) for an animation frame.
+ * Normal frame intervals clamp to [0.0001, 0.10]s; stalled gaps > 2.0s
+ * (backgrounded tab or saturated software renderer) pass 1.0s so active
+ * springs settle instead of replaying in 0.05s slow motion.
+ */
+export function computeAnimationStepDt(nowMs: number, lastFrameTimeMs: number): number {
+  const rawDt = (nowMs - lastFrameTimeMs) / 1000;
+  if (!Number.isFinite(rawDt)) return 0.0001;
+  if (rawDt > STALLED_FRAME_THRESHOLD_SECS) return STALLED_FRAME_SETTLE_DT_SECS;
+  return Math.min(0.10, Math.max(0.0001, rawDt));
+}
 
 export interface MultigridResyncOptions {
   settleDelayMs?: number;
@@ -532,8 +547,7 @@ export async function mountEditorView(
     needsRender = false;
 
     if (lastFrameTimeMs !== null && core.has_active_animations()) {
-      const rawDt = (nowMs - lastFrameTimeMs) / 1000;
-      const dt = rawDt > 2.0 ? 0.05 : Math.min(0.10, Math.max(0.0001, rawDt));
+      const dt = computeAnimationStepDt(nowMs, lastFrameTimeMs);
       if (core.step_animations(dt)) {
         shouldDraw = true;
       }
