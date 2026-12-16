@@ -185,7 +185,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   const resizeObserver = new ResizeObserver(() => {
     applyCanvasMetrics(true);
   });
-  resizeObserver.observe(shell);
+  resizeObserver.observe(canvas);
 
   const unsubscribeDevice = subscribeDeviceSettings((next) => {
     activeSettings = next;

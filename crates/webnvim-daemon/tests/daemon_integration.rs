@@ -112,6 +112,151 @@ async fn serves_static_assets_and_health_endpoint() {
 }
 
 #[tokio::test]
+async fn serves_pwa_manifest_and_icons_with_proper_mime_types_and_no_spa_fallback() {
+    let public_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/public");
+    let static_dir = TempDir::new().unwrap();
+    std::fs::write(
+        static_dir.path().join("index.html"),
+        "<html><body>webnvim-spa</body></html>",
+    )
+    .unwrap();
+
+    // Copy web/public PWA assets into temp static_dir
+    let manifest_src = public_dir.join("manifest.webmanifest");
+    let manifest_bytes = std::fs::read(&manifest_src)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", manifest_src.display()));
+    std::fs::write(static_dir.path().join("manifest.webmanifest"), &manifest_bytes).unwrap();
+
+    let icons_dst = static_dir.path().join("icons");
+    std::fs::create_dir_all(&icons_dst).unwrap();
+    for entry in std::fs::read_dir(public_dir.join("icons")).expect("read web/public/icons") {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), icons_dst.join(entry.file_name())).unwrap();
+        }
+    }
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        Some(static_dir.path().to_path_buf()),
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. /manifest.webmanifest returns 200 with application/manifest+json
+    let manifest_resp = client
+        .get(format!("{base_url}/manifest.webmanifest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest_resp.status(), 200);
+    let manifest_ct = manifest_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        manifest_ct.starts_with("application/manifest+json"),
+        "expected application/manifest+json, got {manifest_ct:?}"
+    );
+
+    let manifest: serde_json::Value = manifest_resp.json().await.unwrap();
+    assert_eq!(manifest["short_name"], "webnvim");
+    assert_eq!(manifest["start_url"], "/");
+    assert_eq!(manifest["scope"], "/");
+    assert_eq!(manifest["display"], "standalone");
+    let icons = manifest["icons"].as_array().expect("manifest.icons array");
+    assert!(
+        icons.iter().any(|i| i["sizes"] == "192x192" && i["type"] == "image/png"),
+        "manifest must declare 192x192 PNG icon"
+    );
+    assert!(
+        icons.iter().any(|i| i["sizes"] == "512x512" && i["type"] == "image/png"),
+        "manifest must declare 512x512 PNG icon"
+    );
+
+    // 2. Every icon in manifest + apple-touch-icon.png returns 200 with image/* Content-Type
+    let mut icon_paths: Vec<String> = icons
+        .iter()
+        .filter_map(|i| i["src"].as_str().map(ToOwned::to_owned))
+        .collect();
+    if !icon_paths.iter().any(|p| p.contains("apple-touch-icon")) {
+        icon_paths.push("/icons/apple-touch-icon.png".to_string());
+    }
+    for icon_path in icon_paths {
+        let resp = client
+            .get(format!("{base_url}{icon_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "icon {icon_path} should return 200");
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            ct.starts_with("image/"),
+            "icon {icon_path} should have image/* Content-Type, got {ct:?}"
+        );
+        let bytes = resp.bytes().await.unwrap();
+        assert!(!bytes.is_empty(), "icon {icon_path} must not be empty");
+        if icon_path.ends_with(".png") {
+            assert_eq!(
+                &bytes[..8],
+                b"\x89PNG\r\n\x1a\n",
+                "icon {icon_path} must be valid PNG"
+            );
+        }
+    }
+
+    // 3. Missing icon does NOT fall back to index.html; SPA route /settings still does
+    let missing_icon = client
+        .get(format!("{base_url}/icons/nonexistent.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_icon.status(), 404);
+
+    let spa_route = client
+        .get(format!("{base_url}/settings"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa_route.status(), 200);
+    assert!(spa_route.text().await.unwrap().contains("webnvim-spa"));
+
+    state.sessions.shutdown_all().await;
+    handle.abort();
+
+    // 4. Missing /manifest.webmanifest returns 404 rather than falling back to index.html
+    let bare_dir = TempDir::new().unwrap();
+    std::fs::write(bare_dir.path().join("index.html"), "<html>bare</html>").unwrap();
+    let (bare_url, bare_state, bare_handle, _bare_cfg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        Some(bare_dir.path().to_path_buf()),
+    )
+    .await;
+    let missing_manifest = client
+        .get(format!("{bare_url}/manifest.webmanifest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_manifest.status(), 404);
+
+    bare_state.sessions.shutdown_all().await;
+    bare_handle.abort();
+}
+
+#[tokio::test]
 async fn loads_custom_init_lua_via_isolated_xdg_config_home() {
     let xdg_dir = TempDir::new().unwrap();
     let nvim_cfg_dir = xdg_dir.path().join("nvim");
