@@ -637,3 +637,119 @@ test('In-editor drawer reuses SWR cache across quick reopen/tab switches and for
     await daemon.stop();
   }
 });
+
+test('Standalone /f/ keeps keyboard .is-selected and Enter activation in sync across SWR tab switches', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'SWR_SELECTION_NOTE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.mkdirSync(path.join(daemon.workdir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'alpha.txt'), 'ALPHA_CONTENT\n');
+    fs.writeFileSync(path.join(daemon.workdir, 'src', 'nested.txt'), 'NESTED_CONTENT\n');
+    fs.writeFileSync(path.join(daemon.workdir, 'zeta.txt'), 'ZETA_SWR_CONTENT\n');
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${daemon.url}/f/?session=default`);
+
+    const filesPanel = page.locator('[data-panel="files"]');
+    const filesRows = filesPanel.locator('.file-row');
+    // Sorted: src/, alpha.txt, note.txt, webnvim-settings.json, zeta.txt
+    await expect(filesRows).toHaveCount(5);
+    await expect(filesRows.nth(0)).toHaveClass(/is-selected/);
+
+    // Move selection to zeta.txt (index 4)
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await page.keyboard.press('j');
+    await expect(filesRows.nth(4)).toHaveAttribute('data-entry-path', 'zeta.txt');
+    await expect(filesRows.nth(4)).toHaveClass(/is-selected/);
+
+    // Switch to Buffers, then back to Files within 2s SWR cache window
+    await page.locator('.file-tab-btn[data-tab="buffers"]').click();
+    const bufferRows = page.locator('[data-panel="buffers"] .buffer-row');
+    await expect(bufferRows.first()).toBeVisible();
+    await expect(bufferRows.first()).toHaveClass(/is-selected/);
+
+    await page.locator('.file-tab-btn[data-tab="files"]').click();
+    await expect(filesPanel.locator('.file-row.is-selected')).toHaveCount(1);
+    await expect(filesRows.nth(4)).toHaveClass(/is-selected/);
+
+    // k/j should step relative to row 4 (zeta.txt), not row 0
+    await page.keyboard.press('k');
+    await expect(filesRows.nth(3)).toHaveClass(/is-selected/);
+    await page.keyboard.press('j');
+    await expect(filesRows.nth(4)).toHaveClass(/is-selected/);
+
+    // Switch to Search and back to Files within 2s SWR cache window, then press Enter directly
+    await page.locator('.file-tab-btn[data-tab="search"]').click();
+    const searchPanel = page.locator('[data-panel="search"]');
+    await expect(searchPanel).toHaveAttribute('data-search-state', 'ready');
+
+    await page.locator('.file-tab-btn[data-tab="files"]').click();
+    await expect(filesRows.nth(4)).toHaveClass(/is-selected/);
+
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/s\/default$/);
+    await waitForCanvasText(page, 'ZETA_SWR_CONTENT');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('Standalone /f/?session=<id> Settings link preserves ?session= and Back to Editor works', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'SETTINGS_LINK_NOTE\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    const createResp = await fetch(`${daemon.url}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Secondary' }),
+    });
+    expect(createResp.ok).toBe(true);
+    const created = (await createResp.json()) as { id: string };
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // Without ?session=, Settings link goes to /settings
+    await page.goto(`${daemon.url}/f/`);
+    await expect(page.locator('#nav-settings-link')).toHaveAttribute('href', '/settings');
+
+    // With ?session=default, Settings link preserves ?session=default and Back to Editor returns to /s/default
+    await page.goto(`${daemon.url}/f/?session=default`);
+    const settingsLink = page.locator('#nav-settings-link');
+    await expect(settingsLink).toHaveAttribute('href', '/settings?session=default');
+    await settingsLink.click();
+
+    await expect(page).toHaveURL(/\/settings\?session=default$/);
+    const backEditorLink = page.locator('#nav-back-editor-link');
+    await expect(backEditorLink).toBeVisible();
+    await expect(backEditorLink).toHaveText('Back to Editor');
+    await expect(backEditorLink).toHaveAttribute('href', '/s/default');
+    await backEditorLink.click();
+
+    await expect(page).toHaveURL(/\/s\/default$/);
+    await waitForCanvasText(page, 'SETTINGS_LINK_NOTE');
+
+    // Changing #file-target-session on /f/ keeps #nav-settings-link ?session= in sync
+    await page.goto(`${daemon.url}/f/?session=default`);
+    const sessionSelect = page.locator('#file-target-session');
+    await expect(sessionSelect.locator(`option[value="${created.id}"]`)).toHaveCount(1);
+    await sessionSelect.selectOption(created.id);
+    await expect(settingsLink).toHaveAttribute(
+      'href',
+      `/settings?session=${encodeURIComponent(created.id)}`,
+    );
+    await settingsLink.click();
+    await expect(page).toHaveURL(new RegExp(`/settings\\?session=${created.id}$`));
+    await expect(page.locator('#nav-back-editor-link')).toHaveAttribute(
+      'href',
+      `/s/${encodeURIComponent(created.id)}`,
+    );
+  } finally {
+    await daemon.stop();
+  }
+});
