@@ -172,10 +172,10 @@ test('cursor animation defaults off and snaps cross-line vertical jumps even whe
     expect(defaultMoved.cursorAnimating).toBe(false);
     expect(defaultMoved.cursorRect).toEqual(defaultMoved.cursorTargetRect);
 
-    // 2. Enable cursorAnimation in /settings -> same-line horizontal moves animate,
+    // 2. Enable cursorAnimation in the in-session Settings modal -> same-line horizontal moves animate,
     //    while cross-line vertical jumps snap immediately without trailing vertically.
     await page.click('#nav-settings-link');
-    await page.waitForSelector('#settings-form');
+    await page.waitForSelector('#editor-settings-modal:not([hidden]) #settings-form');
     await page.waitForFunction(
       () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
     );
@@ -183,14 +183,10 @@ test('cursor animation defaults off and snaps cross-line vertical jumps even whe
     await page.click('#save-settings-btn');
     await page.waitForSelector('#settings-status:not([hidden])');
 
-    await page.click('#nav-editor-link');
-    await expect(page).toHaveURL(`${daemon.url}/`);
-    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await page.click('#editor-settings-modal-close');
+    await page.waitForSelector('#editor-settings-modal', { state: 'hidden' });
     await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await page.waitForSelector('#editor-canvas');
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() => (window.__webnvim?.getRowText(0) ?? '').includes('row_01'));
-    await page.locator('#editor-canvas').click();
+    await expect(page.locator('#editor-input')).toBeFocused();
 
     await page.keyboard.type('gg0', { delay: 5 });
     await page.waitForFunction(
@@ -579,9 +575,9 @@ test('disabling animations in /settings or enabling prefers-reduced-motion switc
       return a !== undefined && a.smoothScrollEnabled && a.cursorAnimationEnabled;
     });
 
-    // 2. Navigate to /settings, disable both smoothScroll and cursorAnimation, Save, return to editor
+    // 2. Open in-session Settings modal, disable both smoothScroll and cursorAnimation, Save, and close modal
     await page.click('#nav-settings-link');
-    await page.waitForSelector('#settings-form');
+    await page.waitForSelector('#editor-settings-modal:not([hidden]) #settings-form');
     await page.waitForFunction(
       () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
     );
@@ -590,14 +586,10 @@ test('disabling animations in /settings or enabling prefers-reduced-motion switc
     await page.click('#save-settings-btn');
     await page.waitForSelector('#settings-status:not([hidden])');
 
-    await page.click('#nav-editor-link');
-    await expect(page).toHaveURL(`${daemon.url}/`);
-    await page.locator('[data-session-id="default"] .session-open-btn').click();
+    await page.click('#editor-settings-modal-close');
+    await page.waitForSelector('#editor-settings-modal', { state: 'hidden' });
     await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await page.waitForSelector('#editor-canvas');
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() => (window.__webnvim?.getRowText(0) ?? '').includes('line_'));
-    await page.locator('#editor-canvas').click();
+    await expect(page.locator('#editor-input')).toBeFocused();
 
     const disabledPrefs = await page.evaluate(() => window.__webnvim!.animationState());
     expect(disabledPrefs.smoothScrollEnabled).toBe(false);

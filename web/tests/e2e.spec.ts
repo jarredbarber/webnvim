@@ -150,6 +150,16 @@ test('AppRouter normalizePathname and matchRoute handle trailing slashes, empty 
   expect(matchRoute('/s/a/b')).toEqual({ kind: 'landing' });
   expect(matchRoute('/settings')).toEqual({ kind: 'settings' });
   expect(matchRoute('/settings/')).toEqual({ kind: 'settings' });
+  expect(matchRoute('/settings', '?session=default')).toEqual({
+    kind: 'settings',
+    sessionId: 'default',
+  });
+  expect(matchRoute('/settings/', '?session=s-1-abc123')).toEqual({
+    kind: 'settings',
+    sessionId: 's-1-abc123',
+  });
+  expect(matchRoute('/settings', '?session=')).toEqual({ kind: 'settings' });
+  expect(matchRoute('/settings', '?foo=bar')).toEqual({ kind: 'settings' });
   expect(matchRoute('/unknown')).toEqual({ kind: 'landing' });
   expect(matchRoute('/settings/extra')).toEqual({ kind: 'landing' });
 });
@@ -838,7 +848,9 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     }));
     expect(baseline.fontSize).toBe(14);
 
-    // Navigate to /settings via link
+    // Navigate to / then /settings via links (standalone settings route)
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon1.url}/`);
     await page.locator('#nav-settings-link').click();
     await expect(page).toHaveURL(`${daemon1.url}/settings`);
 
@@ -975,6 +987,142 @@ test('/settings validates inputs, persists across reload and daemon restart, and
   } finally {
     await daemon2.stop();
     fs.rmSync(sharedTemp, { recursive: true, force: true });
+  }
+});
+
+test('in-session Settings modal preserves WS/buffer/cursor, traps background inert, applies live settings, and /settings?session= returns to editor', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    let wsCount = 0;
+    page.on('websocket', () => {
+      wsCount += 1;
+    });
+
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+    });
+    expect(wsCount).toBe(1);
+
+    // Create unsaved buffer content and place cursor at a known row/col
+    await page.keyboard.type('omodified_in_session', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await waitForCanvasText(page, 'modified_in_session', { row: 1 });
+    await page.keyboard.type('05l', { delay: 10 });
+    await page.waitForFunction(
+      () => window.__webnvim?.cursorRow() === 1 && window.__webnvim?.cursorCol() === 5,
+    );
+    const colsBefore = await page.evaluate(() => window.__webnvim!.cols());
+
+    // 1. Open in-session Settings modal via #nav-settings-link without leaving /s/default or tearing down WS
+    await page.locator('#nav-settings-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+
+    const modal = page.locator('#editor-settings-modal');
+    await expect(modal).toBeVisible();
+    await expect(modal).toHaveAttribute('role', 'dialog');
+    await expect(modal).toHaveAttribute('aria-modal', 'true');
+    await expect(page.locator('#settings-form')).toBeVisible();
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+    expect(wsCount).toBe(1);
+
+    // Background controls are inert while modal is open
+    await expect(page.locator('#editor-canvas')).toHaveJSProperty('inert', true);
+    await expect(page.locator('#editor-input')).toHaveJSProperty('inert', true);
+    await expect(page.locator('.editor-nav')).toHaveJSProperty('inert', true);
+    await expect(page.locator('#editor-sheet-pill')).toHaveJSProperty('inert', true);
+
+    // KeyboardController is paused while modal is open (typing keys does not leak to Neovim)
+    await modal.focus();
+    await page.keyboard.type('dd');
+    expect(await page.evaluate(() => window.__webnvim!.getRowText(1))).toContain('modified_in_session');
+
+    // Tab and Shift+Tab wrap focus within #editor-settings-modal
+    await page.locator('#editor-settings-modal-close').focus();
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.locator('#save-settings-btn')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#editor-settings-modal-close')).toBeFocused();
+
+    // 2. Save device settings in modal and confirm live application without reload
+    await page.locator('#setting-font-size').fill('20');
+    await page.locator('#setting-smooth-scroll').uncheck();
+    await page.locator('#setting-cursor-animation').check();
+    await page.locator('#save-settings-btn').click();
+    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
+
+    await page.waitForFunction(() => window.__webnvim?.fontSize() === 20);
+    const liveAfterSave = await page.evaluate(() => ({
+      cols: window.__webnvim!.cols(),
+      anim: window.__webnvim!.animationState(),
+    }));
+    expect(liveAfterSave.cols).toBeLessThan(colsBefore);
+    expect(liveAfterSave.anim.smoothScrollEnabled).toBe(false);
+    expect(liveAfterSave.anim.cursorAnimationEnabled).toBe(true);
+
+    // 3. Close via #editor-settings-modal-close -> restores inert=false, refocuses #editor-input, preserves WS/buffer/cursor
+    await page.locator('#editor-settings-modal-close').click();
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#editor-canvas')).toHaveJSProperty('inert', false);
+    await expect(page.locator('#editor-input')).toHaveJSProperty('inert', false);
+    await expect(page.locator('.editor-nav')).toHaveJSProperty('inert', false);
+    await expect(page.locator('#editor-sheet-pill')).toHaveJSProperty('inert', false);
+    await expect(page.locator('#editor-input')).toBeFocused();
+    expect(wsCount).toBe(1);
+    expect(await page.evaluate(() => window.__webnvim?.isConnected())).toBe(true);
+    expect(await page.evaluate(() => window.__webnvim?.cursorRow())).toBe(1);
+    expect(await page.evaluate(() => window.__webnvim?.cursorCol())).toBe(5);
+    expect(await page.evaluate(() => window.__webnvim?.getRowText(1))).toContain('modified_in_session');
+
+    // 4. Reopen, make unsaved change, dismiss via Escape -> unsaved value discarded and #editor-input refocused
+    await page.locator('#nav-settings-link').click();
+    await expect(modal).toBeVisible();
+    await page.locator('#setting-font-size').fill('32');
+    await page.keyboard.press('Escape');
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+    expect(await page.evaluate(() => window.__webnvim?.fontSize())).toBe(20);
+
+    // Reopen again -> form reflects saved 20 (not discarded 32), then dismiss via backdrop click
+    await page.locator('#nav-settings-link').click();
+    await expect(modal).toBeVisible();
+    await expect(page.locator('#setting-font-size')).toHaveValue('20');
+    await page.locator('#editor-settings-modal-backdrop').click({ position: { x: 5, y: 5 } });
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+
+    // Editor still accepts keyboard input normally after modal cycles
+    await page.keyboard.type('a_live', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await waitForCanvasText(page, '_live', { row: 1 });
+
+    // 5. Standalone /settings?session=default renders Back to Editor alongside Back to Sessions
+    await page.goto(`${daemon.url}/settings?session=default`);
+    await expect(page.locator('#settings-form')).toBeVisible();
+    const backEditorLink = page.locator('#nav-back-editor-link');
+    const backSessionsLink = page.locator('#nav-editor-link');
+    await expect(backEditorLink).toBeVisible();
+    await expect(backEditorLink).toHaveText('Back to Editor');
+    await expect(backEditorLink).toHaveAttribute('href', '/s/default');
+    await expect(backSessionsLink).toBeVisible();
+    await expect(backSessionsLink).toHaveText('Back to Sessions');
+    await expect(backSessionsLink).toHaveAttribute('href', '/');
+
+    await backEditorLink.click();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await waitForEditorConnected(page);
+
+    // Standalone /settings without ?session= omits Back to Editor
+    await page.goto(`${daemon.url}/settings`);
+    await expect(page.locator('#settings-form')).toBeVisible();
+    await expect(page.locator('#nav-back-editor-link')).toHaveCount(0);
+    await expect(page.locator('#nav-editor-link')).toBeVisible();
+  } finally {
+    await daemon.stop();
   }
 });
 
@@ -1375,7 +1523,22 @@ test('KeyboardController ignores interactive UI controls outside #editor-canvas 
     await page.keyboard.press('Escape');
     await waitForCanvasText(page, 'Zhello world', { row: 0 });
 
-    // Focus #nav-settings-link and press Enter -> navigates to /settings
+    // Focus #nav-settings-link and press Enter -> opens in-session Settings modal without navigating
+    await page.locator('#nav-settings-link').focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#editor-settings-modal')).toBeVisible();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+
+    // Pressing Escape dismisses the modal and refocuses #editor-input
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#editor-settings-modal')).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+
+    // Focus #nav-sessions-link and press Enter -> navigates to /, then Enter on #nav-settings-link -> /settings
+    await page.locator('#nav-sessions-link').focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(`${daemon.url}/`);
     await page.locator('#nav-settings-link').focus();
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(`${daemon.url}/settings`);
@@ -1441,7 +1604,9 @@ test('AppRouter same-route navigation skips teardown/remount and preserves WebSo
     expect(preserved.sameInstance).toBe(true);
     expect(preserved.row1).toContain('unsaved_keep');
 
-    // Navigate to /settings and verify same-route click on /settings preserves unsaved form value
+    // Navigate to / -> /settings and verify same-route click on /settings preserves unsaved form value
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
     await page.locator('#nav-settings-link').click();
     await expect(page).toHaveURL(`${daemon.url}/settings`);
     await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
@@ -2051,9 +2216,10 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
     await page.keyboard.type('G"*p', { delay: 15 });
     await expect.poll(() => hasCanvasText(page, 'star_from_os'), { timeout: 5000 }).toBe(true);
 
-    // 4. Disable clipboardSync in /settings
+    // 4. Disable clipboardSync via in-session Settings modal (no navigation or disconnect)
     await page.locator('#nav-settings-link').click();
-    await expect(page).toHaveURL(`${daemon.url}/settings`);
+    await expect(page.locator('#editor-settings-modal')).toBeVisible();
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
     await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
 
     const clipboardToggle = page.locator('#setting-clipboard-sync');
@@ -2062,10 +2228,10 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
     await page.locator('#save-settings-btn').click();
     await expect(page.locator('#settings-status')).toContainText('Settings saved.');
 
-    await page.locator('#nav-editor-link').click();
-    await expect(page).toHaveURL(`${daemon.url}/`);
-    await page.locator('[data-session-id="default"] .session-open-btn').click();
-    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await page.locator('#editor-settings-modal-close').click();
+    await expect(page.locator('#editor-settings-modal')).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+    await expect.poll(() => page.evaluate(() => window.__webnvim?.isConnected() ?? false)).toBe(true);
     await waitForCanvasText(page, 'hello world', { row: 0 });
 
     // 5. Disabled: Neovim yanks cannot overwrite browser clipboard, and pastes cannot read it
@@ -2480,13 +2646,13 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
     await page.setViewportSize({ width: 1024, height: 700 });
     await page.goto(`${daemon.url}/s/default`, { waitUntil: 'commit' });
 
-    await page.locator('#nav-settings-link').waitFor({ state: 'visible' });
+    await page.locator('#nav-sessions-link').waitFor({ state: 'visible' });
     await wasmRequested;
 
-    // Navigate away to /settings while initWasm() is still in flight
-    await page.locator('#nav-settings-link').click();
-    await expect(page).toHaveURL(`${daemon.url}/settings`);
-    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+    // Navigate away to / while initWasm() is still in flight
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
+    await expect(page.locator('#create-session-form')).toBeVisible();
 
     // Unblock WASM fetch so the superseded mountEditorView resumes after await initWasm()
     await releaseWasm();
@@ -2509,9 +2675,7 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
 
-    // Navigating back to / -> open default session -> mounts and connects normally
-    await page.locator('#nav-editor-link').click();
-    await expect(page).toHaveURL(`${daemon.url}/`);
+    // Open default session from / -> mounts and connects normally
     await page.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(page).toHaveURL(`${daemon.url}/s/default`);
     await waitForCanvasText(page, 'hello world', { row: 0 });
@@ -2520,7 +2684,7 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
   }
 });
 
-test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cleanly without leaks or context loss', async ({
+test('repeated / <-> /s/:id navigation disposes WebGL2 and WASM resources cleanly without leaks or context loss', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -2700,9 +2864,9 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
       if (round === 1) {
         await page.setViewportSize({ width: 900, height: 650 });
       }
-      await page.locator('#nav-settings-link').click();
-      await expect(page).toHaveURL(`${daemon.url}/settings`);
-      await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+      await page.locator('#nav-sessions-link').click();
+      await expect(page).toHaveURL(`${daemon.url}/`);
+      await page.locator('#create-session-form').waitFor({ state: 'visible' });
 
       const statsOnSettings = await page.evaluate(() =>
         (
@@ -2739,8 +2903,6 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
         expect(statsOnSettings.wasmBytes).toBeLessThanOrEqual(baselineWasmBytes);
       }
 
-      await page.locator('#nav-editor-link').click();
-      await expect(page).toHaveURL(`${daemon.url}/`);
       await page.locator('[data-session-id="default"] .session-open-btn').click();
       await expect(page).toHaveURL(`${daemon.url}/s/default`);
       await waitForCanvasText(page, 'hello world', { row: 0 });
@@ -2898,6 +3060,8 @@ test('serves valid PWA manifest, icons, iOS standalone metadata, and safe-area l
     }
 
     // Check /settings view overscroll-behavior and zero horizontal overflow on phone viewport
+    await page.locator('#nav-sessions-link').click();
+    await expect(page).toHaveURL(`${daemon.url}/`);
     await page.locator('#nav-settings-link').click();
     await expect(page).toHaveURL(`${daemon.url}/settings`);
     await page.setViewportSize({ width: 393, height: 852 });
@@ -3004,17 +3168,15 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     expect(firstLock).toBeDefined();
     expect(firstLock!.keys).toEqual(expect.arrayContaining(['KeyW', 'KeyT', 'KeyN']));
 
-    // Navigating to /settings calls unlock() via dispose()
-    await standalonePage.locator('#nav-settings-link').click();
-    await expect(standalonePage).toHaveURL(`${daemon.url}/settings`);
+    // Navigating to / calls unlock() via dispose()
+    await standalonePage.locator('#nav-sessions-link').click();
+    await expect(standalonePage).toHaveURL(`${daemon.url}/`);
     const callsAfterSettings = await standalonePage.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
     );
     expect(callsAfterSettings.some((c) => c.type === 'unlock')).toBe(true);
 
-    // Returning to / -> open default session -> re-acquires keyboard lock
-    await standalonePage.locator('#nav-editor-link').click();
-    await expect(standalonePage).toHaveURL(`${daemon.url}/`);
+    // Re-opening default session re-acquires keyboard lock
     await standalonePage.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(standalonePage).toHaveURL(`${daemon.url}/s/default`);
     await waitForEditorConnected(standalonePage);

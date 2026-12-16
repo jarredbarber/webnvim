@@ -16,32 +16,15 @@ import {
   type DeviceSettings,
 } from './settingsStore';
 
-export function mountSettingsView(root: HTMLElement): ViewHandle {
+export interface SettingsViewOptions {
+  sessionId?: string;
+}
+
+export function mountSettingsForm(container: HTMLElement): ViewHandle {
   let disposed = false;
   let serverLoaded = false;
   let isLoadingServer = false;
   let isSaving = false;
-
-  const container = document.createElement('div');
-  container.className = 'settings-view';
-
-  const shell = document.createElement('main');
-  shell.className = 'settings-shell';
-
-  const header = document.createElement('header');
-  header.className = 'settings-header';
-
-  const heading = document.createElement('h1');
-  heading.textContent = 'webnvim Settings';
-
-  const backLink = document.createElement('a');
-  backLink.href = '/';
-  backLink.dataset.link = 'true';
-  backLink.id = 'nav-editor-link';
-  backLink.className = 'btn-secondary nav-btn';
-  backLink.textContent = 'Back to Sessions';
-
-  header.append(heading, backLink);
 
   const errorBanner = createAlertBanner({ id: 'settings-error' });
   const statusBanner = createAlertBanner({ id: 'settings-status', variant: 'status' });
@@ -211,9 +194,7 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
 
   actions.append(saveBtn);
   form.append(serverSection, deviceSection, keysSection, actions);
-  shell.append(header, errorBanner.element, statusBanner.element, form);
-  container.append(shell);
-  root.replaceChildren(container);
+  container.replaceChildren(errorBanner.element, statusBanner.element, form);
 
   const showError = (messages: string[]): void => {
     statusBanner.clear();
@@ -362,6 +343,62 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
   return {
     dispose: () => {
       disposed = true;
+    },
+  };
+}
+
+export function mountSettingsView(
+  root: HTMLElement,
+  options?: SettingsViewOptions,
+): ViewHandle {
+  const container = document.createElement('div');
+  container.className = 'settings-view';
+
+  const shell = document.createElement('main');
+  shell.className = 'settings-shell';
+
+  const header = document.createElement('header');
+  header.className = 'settings-header';
+
+  const heading = document.createElement('h1');
+  heading.textContent = 'webnvim Settings';
+
+  const nav = document.createElement('nav');
+  nav.className = 'landing-nav';
+  nav.setAttribute('aria-label', 'Settings navigation');
+
+  const sessionId = options?.sessionId?.trim();
+  if (sessionId) {
+    const backEditorLink = document.createElement('a');
+    backEditorLink.id = 'nav-back-editor-link';
+    backEditorLink.href = `/s/${encodeURIComponent(sessionId)}`;
+    backEditorLink.dataset.link = 'true';
+    backEditorLink.className = 'btn-secondary nav-btn';
+    backEditorLink.textContent = 'Back to Editor';
+    nav.append(backEditorLink);
+  }
+
+  const backLink = document.createElement('a');
+  backLink.href = '/';
+  backLink.dataset.link = 'true';
+  backLink.id = 'nav-editor-link';
+  backLink.className = 'btn-secondary nav-btn';
+  backLink.textContent = 'Back to Sessions';
+
+  nav.append(backLink);
+  header.append(heading, nav);
+
+  const formHost = document.createElement('div');
+  formHost.className = 'settings-form-host';
+  const formHandle = mountSettingsForm(formHost);
+
+  shell.append(header, formHost);
+  container.append(shell);
+  root.replaceChildren(container);
+
+  return {
+    dispose: () => {
+      formHandle.dispose();
     },
   };
 }

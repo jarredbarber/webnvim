@@ -23,8 +23,8 @@ import { createFileNavigator, type FileNavigatorHandle } from './FileNavigator';
 import { mountLandingView } from './LandingView';
 import { TouchContextMenu, type TouchMenuAction } from './TouchContextMenu';
 import { DeviceModeController, type DeviceLayoutState, type DeviceMode } from './deviceMode';
-import { AppRouter, buildFilesRoute, type ViewHandle } from './router';
-import { mountSettingsView } from './SettingsView';
+import { AppRouter, buildFilesRoute, buildSettingsRoute, type ViewHandle } from './router';
+import { mountSettingsForm, mountSettingsView } from './SettingsView';
 import {
   DEFAULT_LINE_HEIGHT,
   MAX_FONT_SIZE,
@@ -335,6 +335,48 @@ export interface MountEditorOptions {
   navigate?: (path: string) => void;
 }
 
+const FOCUSABLE_DIALOG_SELECTOR =
+  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableDialogElements(dialog: HTMLElement): HTMLElement[] {
+  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_DIALOG_SELECTOR)).filter(
+    (el) => !el.hidden && el.closest('[hidden]') === null && el.getClientRects().length > 0,
+  );
+}
+
+function trapDialogKeyDown(
+  event: KeyboardEvent,
+  dialog: HTMLElement,
+  onEscape: () => void,
+): void {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    onEscape();
+    return;
+  }
+  if (event.key === 'Tab') {
+    const focusables = getFocusableDialogElements(dialog);
+    if (focusables.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (event.shiftKey) {
+      if (!active || active === dialog || active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (!active || active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+}
+
 export async function mountEditorView(
   root: HTMLElement,
   sessionId: string,
@@ -348,7 +390,14 @@ export async function mountEditorView(
   let disposed = false;
   let resourcesTornDown = false;
   let drawerOpen = false;
+  let settingsModalOpen = false;
+  let missingSessionShown = false;
   let fileNavigator: FileNavigatorHandle | null = null;
+  let settingsFormHandle: ViewHandle | null = null;
+  let editorInput: HTMLTextAreaElement | null = null;
+  let keyboard: KeyboardController | null = null;
+  let accessoryBar: AccessoryBar | null = null;
+  let touchMenu: TouchContextMenu | null = null;
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
@@ -385,7 +434,7 @@ export async function mountEditorView(
   sessionsLink.textContent = 'Sessions';
 
   const settingsLink = document.createElement('a');
-  settingsLink.href = '/settings';
+  settingsLink.href = buildSettingsRoute(sessionId);
   settingsLink.dataset.link = 'true';
   settingsLink.id = 'nav-settings-link';
   settingsLink.className = 'editor-nav-link';
@@ -459,6 +508,42 @@ export async function mountEditorView(
   drawerBody.className = 'editor-drawer-body';
   drawerPanel.append(drawerHandle, drawerHeader, drawerBody);
 
+  const settingsModalBackdrop = document.createElement('div');
+  settingsModalBackdrop.id = 'editor-settings-modal-backdrop';
+  settingsModalBackdrop.className = 'editor-modal-backdrop';
+  settingsModalBackdrop.hidden = true;
+
+  const settingsModal = document.createElement('section');
+  settingsModal.id = 'editor-settings-modal';
+  settingsModal.className = 'editor-settings-modal';
+  settingsModal.setAttribute('role', 'dialog');
+  settingsModal.setAttribute('aria-modal', 'true');
+  settingsModal.setAttribute('aria-labelledby', 'editor-settings-modal-title');
+  settingsModal.tabIndex = -1;
+  settingsModal.hidden = true;
+  settingsModal.inert = true;
+
+  const settingsModalHeader = document.createElement('div');
+  settingsModalHeader.className = 'editor-modal-header';
+
+  const settingsModalTitle = document.createElement('h2');
+  settingsModalTitle.id = 'editor-settings-modal-title';
+  settingsModalTitle.className = 'editor-modal-title';
+  settingsModalTitle.textContent = 'Settings';
+
+  const settingsModalCloseBtn = document.createElement('button');
+  settingsModalCloseBtn.type = 'button';
+  settingsModalCloseBtn.id = 'editor-settings-modal-close';
+  settingsModalCloseBtn.className = 'btn-secondary editor-modal-close';
+  settingsModalCloseBtn.setAttribute('aria-label', 'Close settings');
+  settingsModalCloseBtn.textContent = 'Close';
+
+  settingsModalHeader.append(settingsModalTitle, settingsModalCloseBtn);
+
+  const settingsModalBody = document.createElement('div');
+  settingsModalBody.className = 'editor-modal-body settings-form-host';
+  settingsModal.append(settingsModalHeader, settingsModalBody);
+
   const sessionErrorBox = document.createElement('div');
   sessionErrorBox.id = 'session-error';
   sessionErrorBox.className = 'session-error-overlay';
@@ -485,10 +570,170 @@ export async function mountEditorView(
   sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
   sessionErrorBox.append(sessionErrorCard);
 
-  shell.append(canvas, navBar, sheetPill, drawerBackdrop, drawerPanel, sessionErrorBox);
+  shell.append(
+    canvas,
+    navBar,
+    sheetPill,
+    drawerBackdrop,
+    drawerPanel,
+    settingsModalBackdrop,
+    settingsModal,
+    sessionErrorBox,
+  );
   root.replaceChildren(shell);
 
+  const syncBackgroundInert = (): void => {
+    const shouldBeInert = drawerOpen || settingsModalOpen || missingSessionShown;
+    canvas.inert = shouldBeInert;
+    navBar.inert = shouldBeInert;
+    sheetPill.inert = shouldBeInert;
+    if (editorInput) {
+      editorInput.inert = shouldBeInert;
+    }
+  };
+
+  const syncSheetPillVisibility = (barVisible?: boolean): void => {
+    const keyboardVisible = barVisible ?? accessoryBar?.isVisible() ?? false;
+    const showPill =
+      !disposed &&
+      !missingSessionShown &&
+      !drawerOpen &&
+      !settingsModalOpen &&
+      deviceModeController.getMode() === 'phone' &&
+      !keyboardVisible;
+    sheetPill.hidden = !showPill;
+  };
+
+  const syncPhoneDrawerViewport = (): void => {
+    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
+      drawerPanel.style.top = '';
+      drawerPanel.style.bottom = '';
+      drawerPanel.style.left = '';
+      drawerPanel.style.right = '';
+      drawerPanel.style.width = '';
+      drawerPanel.style.height = '';
+      drawerPanel.style.maxHeight = '';
+      return;
+    }
+    const vv = window.visualViewport ?? null;
+    const vvLeft = vv ? vv.offsetLeft : 0;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const vvWidth = vv ? vv.width : window.innerWidth;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
+    const sheetTop = vvTop + vvHeight - sheetHeight;
+    drawerPanel.style.top = `${sheetTop}px`;
+    drawerPanel.style.bottom = 'auto';
+    drawerPanel.style.left = `${vvLeft}px`;
+    drawerPanel.style.right = 'auto';
+    drawerPanel.style.width = `${vvWidth}px`;
+    drawerPanel.style.height = `${sheetHeight}px`;
+    drawerPanel.style.maxHeight = `${vvHeight}px`;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && drawerBody.contains(active)) {
+      active.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const closeDrawer = (refocusEditor = true): void => {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    drawerPanel.hidden = true;
+    drawerBackdrop.hidden = true;
+    drawerPanel.style.transform = '';
+    syncPhoneDrawerViewport();
+    syncBackgroundInert();
+    filesDrawerBtn.setAttribute('aria-expanded', 'false');
+    sheetPill.setAttribute('aria-expanded', 'false');
+    syncSheetPillVisibility();
+    if (refocusEditor && !disposed && !missingSessionShown) {
+      keyboard?.focus();
+    }
+    accessoryBar?.syncViewport();
+  };
+
+  const onWindowModalKeyDown = (event: KeyboardEvent): void => {
+    if (!settingsModalOpen) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSettingsModal(true);
+    }
+  };
+
+  const closeSettingsModal = (refocusEditor = true): void => {
+    if (!settingsModalOpen) return;
+    settingsModalOpen = false;
+    window.removeEventListener('keydown', onWindowModalKeyDown);
+    settingsFormHandle?.dispose();
+    settingsFormHandle = null;
+    settingsModalBody.replaceChildren();
+    settingsModal.hidden = true;
+    settingsModal.inert = true;
+    settingsModalBackdrop.hidden = true;
+    syncBackgroundInert();
+    syncSheetPillVisibility();
+    if (refocusEditor && !disposed && !missingSessionShown) {
+      keyboard?.focus();
+    }
+    accessoryBar?.syncViewport();
+  };
+
+  const openSettingsModal = (): void => {
+    if (disposed || missingSessionShown || settingsModalOpen) return;
+    touchMenu?.hide();
+    if (drawerOpen) {
+      closeDrawer(false);
+    }
+    settingsModalOpen = true;
+    syncBackgroundInert();
+    settingsFormHandle?.dispose();
+    settingsFormHandle = mountSettingsForm(settingsModalBody);
+    settingsModal.inert = false;
+    settingsModalBackdrop.hidden = false;
+    settingsModal.hidden = false;
+    syncSheetPillVisibility();
+    accessoryBar?.syncViewport();
+    window.addEventListener('keydown', onWindowModalKeyDown);
+    settingsModal.focus();
+  };
+
+  const onSettingsModalKeyDown = (event: KeyboardEvent): void => {
+    if (!settingsModalOpen) return;
+    trapDialogKeyDown(event, settingsModal, () => {
+      closeSettingsModal(true);
+    });
+  };
+
+  settingsLink.addEventListener('click', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    openSettingsModal();
+  });
+  settingsModalCloseBtn.addEventListener('click', () => closeSettingsModal(true));
+  settingsModalBackdrop.addEventListener('click', () => closeSettingsModal(true));
+  settingsModal.addEventListener('keydown', onSettingsModalKeyDown);
+
+  const cleanupEarlyShell = (): void => {
+    disposed = true;
+    closeSettingsModal(false);
+    settingsModal.removeEventListener('keydown', onSettingsModalKeyDown);
+    window.removeEventListener('keydown', onWindowModalKeyDown);
+    deviceModeController.dispose();
+  };
+
   const presentMissingSessionOverlay = (): void => {
+    missingSessionShown = true;
+    closeSettingsModal(false);
     drawerOpen = false;
     drawerPanel.hidden = true;
     drawerPanel.inert = true;
@@ -496,15 +741,14 @@ export async function mountEditorView(
     sheetPill.hidden = true;
     canvas.blur();
     canvas.tabIndex = -1;
-    canvas.inert = true;
-    navBar.inert = true;
+    syncBackgroundInert();
     sessionErrorBox.hidden = false;
     sessionErrorHomeLink.focus();
   };
 
   const initialSessions = await listSessions().catch(() => null);
   if (disposed || !shell.isConnected) {
-    deviceModeController.dispose();
+    cleanupEarlyShell();
     return { dispose: () => {} };
   }
 
@@ -513,17 +757,16 @@ export async function mountEditorView(
   const sessionExists =
     initialSessions === null || initialSessions.some((s) => s.id === sessionId);
   if (!sessionExists) {
-    deviceModeController.dispose();
+    cleanupEarlyShell();
     presentMissingSessionOverlay();
     return {
-      dispose: () => {
-        disposed = true;
-      },
+      dispose: cleanupEarlyShell,
     };
   }
 
-  const editorInput = createEditorInputElement();
+  editorInput = createEditorInputElement();
   navBar.before(editorInput);
+  syncBackgroundInert();
 
   let activeSettings = getDeviceSettings();
   let activeFontSize = activeSettings.fontSize;
@@ -534,7 +777,7 @@ export async function mountEditorView(
 
   const wasmExports = await initWasm();
   if (disposed || !shell.isConnected) {
-    deviceModeController.dispose();
+    cleanupEarlyShell();
     return { dispose: () => {} };
   }
 
@@ -662,7 +905,6 @@ export async function mountEditorView(
   lastRows = dims.rows;
   syncAnimationPrefs();
 
-  let missingSessionShown = false;
   let verifyingSession = false;
 
   const showMissingSessionError = (): void => {
@@ -670,9 +912,10 @@ export async function mountEditorView(
     missingSessionShown = true;
     connected = false;
     teardownSessionResources();
-    editorInput.blur();
-    editorInput.tabIndex = -1;
-    editorInput.inert = true;
+    editorInput?.blur();
+    if (editorInput) {
+      editorInput.tabIndex = -1;
+    }
     presentMissingSessionOverlay();
   };
 
@@ -748,7 +991,7 @@ export async function mountEditorView(
               ])
               .then((leader) => {
                 if (!disposed && typeof leader === 'string' && leader.length > 0) {
-                  accessoryBar.setLeaderKeys(leader === ' ' ? '<Space>' : leader);
+                  accessoryBar?.setLeaderKeys(leader === ' ' ? '<Space>' : leader);
                 }
               })
               .catch(() => {
@@ -879,75 +1122,12 @@ export async function mountEditorView(
     },
   });
 
-  const backgroundElements: HTMLElement[] = [canvas, editorInput, navBar, sheetPill];
-  const setBackgroundInert = (isInert: boolean): void => {
-    for (const el of backgroundElements) {
-      el.inert = isInert;
-    }
-  };
-
-  const syncPhoneDrawerViewport = (): void => {
-    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
-      drawerPanel.style.top = '';
-      drawerPanel.style.bottom = '';
-      drawerPanel.style.left = '';
-      drawerPanel.style.right = '';
-      drawerPanel.style.width = '';
-      drawerPanel.style.height = '';
-      drawerPanel.style.maxHeight = '';
-      return;
-    }
-    const vv = window.visualViewport ?? null;
-    const vvLeft = vv ? vv.offsetLeft : 0;
-    const vvTop = vv ? vv.offsetTop : 0;
-    const vvWidth = vv ? vv.width : window.innerWidth;
-    const vvHeight = vv ? vv.height : window.innerHeight;
-    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
-    const sheetTop = vvTop + vvHeight - sheetHeight;
-    drawerPanel.style.top = `${sheetTop}px`;
-    drawerPanel.style.bottom = 'auto';
-    drawerPanel.style.left = `${vvLeft}px`;
-    drawerPanel.style.right = 'auto';
-    drawerPanel.style.width = `${vvWidth}px`;
-    drawerPanel.style.height = `${sheetHeight}px`;
-    drawerPanel.style.maxHeight = `${vvHeight}px`;
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && drawerBody.contains(active)) {
-      active.scrollIntoView({ block: 'nearest' });
-    }
-  };
-
-  const syncSheetPillVisibility = (barVisible?: boolean): void => {
-    const keyboardVisible = barVisible ?? accessoryBar.isVisible();
-    const showPill =
-      !disposed &&
-      !missingSessionShown &&
-      !drawerOpen &&
-      deviceModeController.getMode() === 'phone' &&
-      !keyboardVisible;
-    sheetPill.hidden = !showPill;
-  };
-
-  const closeDrawer = (refocusEditor = true): void => {
-    if (!drawerOpen) return;
-    drawerOpen = false;
-    drawerPanel.hidden = true;
-    drawerBackdrop.hidden = true;
-    drawerPanel.style.transform = '';
-    syncPhoneDrawerViewport();
-    setBackgroundInert(false);
-    filesDrawerBtn.setAttribute('aria-expanded', 'false');
-    sheetPill.setAttribute('aria-expanded', 'false');
-    syncSheetPillVisibility();
-    if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard.focus();
-    }
-    accessoryBar.syncViewport();
-  };
-
   const openDrawer = (): void => {
     if (disposed || missingSessionShown) return;
-    touchMenu.hide();
+    touchMenu?.hide();
+    if (settingsModalOpen) {
+      closeSettingsModal(false);
+    }
     if (!sheetControls) {
       sheetControls = new EditorSheetControls({
         sessionId,
@@ -981,6 +1161,10 @@ export async function mountEditorView(
         onSelectSession: (nextId) => {
           closeDrawer(false);
           navigate(`/s/${encodeURIComponent(nextId)}`);
+        },
+        onOpenSettings: () => {
+          closeDrawer(false);
+          openSettingsModal();
         },
         onNavigate: () => {
           closeDrawer(false);
@@ -1025,14 +1209,14 @@ export async function mountEditorView(
     drawerOpen = true;
     drawerPanel.style.transform = '';
     drawerPanel.inert = false;
-    setBackgroundInert(true);
+    syncBackgroundInert();
     drawerBackdrop.hidden = false;
     drawerPanel.hidden = false;
     syncPhoneDrawerViewport();
     filesDrawerBtn.setAttribute('aria-expanded', 'true');
     sheetPill.setAttribute('aria-expanded', 'true');
     syncSheetPillVisibility();
-    accessoryBar.syncViewport();
+    accessoryBar?.syncViewport();
     drawerPanel.focus();
   };
 
@@ -1052,43 +1236,12 @@ export async function mountEditorView(
   });
   drawerCloseBtn.addEventListener('click', () => closeDrawer(true));
   drawerBackdrop.addEventListener('click', () => closeDrawer(true));
-  const FOCUSABLE_DRAWER_SELECTOR =
-    'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
-  const getFocusableDrawerElements = (): HTMLElement[] => {
-    return Array.from(drawerPanel.querySelectorAll<HTMLElement>(FOCUSABLE_DRAWER_SELECTOR)).filter(
-      (el) => !el.hidden && el.closest('[hidden]') === null && el.getClientRects().length > 0,
-    );
-  };
 
   const onDrawerKeyDown = (event: KeyboardEvent): void => {
     if (!drawerOpen) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
+    trapDialogKeyDown(event, drawerPanel, () => {
       closeDrawer(true);
-      return;
-    }
-    if (event.key === 'Tab') {
-      const focusables = getFocusableDrawerElements();
-      if (focusables.length === 0) {
-        event.preventDefault();
-        drawerPanel.focus();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      if (event.shiftKey) {
-        if (!active || active === drawerPanel || active === first || !drawerPanel.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!active || active === last || !drawerPanel.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
+    });
   };
   drawerPanel.addEventListener('keydown', onDrawerKeyDown);
   window.visualViewport?.addEventListener('resize', syncPhoneDrawerViewport);
@@ -1135,21 +1288,21 @@ export async function mountEditorView(
     rpc.sendInput(keys);
   };
 
-  const keyboard = new KeyboardController({
+  keyboard = new KeyboardController({
     target: window,
     inputElement: editorInput,
-    isPaused: () => drawerOpen,
+    isPaused: () => drawerOpen || settingsModalOpen,
     onInput: (keys) => {
       sendTrackedInput(keys);
     },
   });
 
-  const accessoryBar = new AccessoryBar({
+  accessoryBar = new AccessoryBar({
     shell,
     keyboard,
     initialMode: core.mode_name(),
     initialSettings: activeSettings,
-    isSuppressed: () => drawerOpen || missingSessionShown,
+    isSuppressed: () => drawerOpen || settingsModalOpen || missingSessionShown,
     onOpenSheet: () => {
       if (drawerOpen) {
         closeDrawer(true);
@@ -1163,7 +1316,7 @@ export async function mountEditorView(
   });
   syncSheetPillVisibility(accessoryBar.isVisible());
   modeListeners.add((mode) => {
-    accessoryBar.setMode(mode);
+    accessoryBar?.setMode(mode);
   });
 
   const enterVisualMode = (key: 'v' | 'V'): void => {
@@ -1223,10 +1376,10 @@ export async function mountEditorView(
     }
   };
 
-  const touchMenu = new TouchContextMenu({
+  touchMenu = new TouchContextMenu({
     shell,
     onAction: handleTouchMenuAction,
-    getBottomObstructionPx: () => accessoryBar.getVisibleHeight(),
+    getBottomObstructionPx: () => accessoryBar?.getVisibleHeight() ?? 0,
   });
 
   const hitTestCoords = (xPx: number, yPx: number) => {
@@ -1267,13 +1420,13 @@ export async function mountEditorView(
       updateFontSize(nextSize, persist);
     },
     onFocusEditor: () => {
-      keyboard.focus();
+      keyboard?.focus();
     },
     onMouseInput: (button, action, modifier, grid, row, col) => {
       rpc.sendMouseInput(button, action, modifier, grid, row, col);
     },
     onTapDismissOverlays: () => {
-      if (touchMenu.isOpen()) {
+      if (touchMenu?.isOpen()) {
         touchMenu.hide();
         return true;
       }
@@ -1286,7 +1439,7 @@ export async function mountEditorView(
       if (core.mode_name() === 'normal') {
         sendTrackedInput('v');
       }
-      touchMenu.show(clientX, clientY);
+      touchMenu?.show(clientX, clientY);
     },
   });
 
@@ -1296,7 +1449,7 @@ export async function mountEditorView(
     hitTestGrid: hitTestGridCoords,
     shouldIgnoreClick: () => touch.wasRecentlyTouched(),
     onFocusEditor: () => {
-      keyboard.focus();
+      keyboard?.focus();
     },
     onMouseInput: (button, action, modifier, grid, row, col) => {
       rpc.sendMouseInput(button, action, modifier, grid, row, col);
@@ -1307,7 +1460,7 @@ export async function mountEditorView(
     applyDeviceLayoutAttrs(layout);
     syncPhoneDrawerViewport();
     syncSheetPillVisibility();
-    accessoryBar.syncViewport();
+    accessoryBar?.syncViewport();
     applyCanvasMetrics(true);
   });
 
@@ -1353,15 +1506,18 @@ export async function mountEditorView(
     drawerHandle.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerHeader.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
+    settingsModal.removeEventListener('keydown', onSettingsModalKeyDown);
+    window.removeEventListener('keydown', onWindowModalKeyDown);
+    closeSettingsModal(false);
     fileNavigator?.dispose();
     sheetControls?.dispose();
     resizeObserver.disconnect();
     modeListeners.clear();
-    accessoryBar.dispose();
-    touchMenu.dispose();
+    accessoryBar?.dispose();
+    touchMenu?.dispose();
     touch.dispose();
     mouse.dispose();
-    keyboard.dispose();
+    keyboard?.dispose();
     rpc.close();
     resync.dispose();
     delete window.__webnvim;
@@ -1499,7 +1655,9 @@ export async function mountEditorView(
     },
   };
 
-  keyboard.focus();
+  if (!drawerOpen && !settingsModalOpen) {
+    keyboard.focus();
+  }
   rpc.connect();
   scheduleRender();
 
@@ -1509,7 +1667,7 @@ export async function mountEditorView(
 export function mountWebNvim(root: HTMLElement): AppRouter {
   const router = new AppRouter(root, async (route, mountRoot, navigate) => {
     if (route.kind === 'settings') {
-      return mountSettingsView(mountRoot);
+      return mountSettingsView(mountRoot, { sessionId: route.sessionId });
     }
     if (route.kind === 'files') {
       return mountFileBrowserView(mountRoot, {

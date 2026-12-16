@@ -22,7 +22,7 @@ export {
 } from './EditorSheetControls';
 export { mountLandingView } from './LandingView';
 export { mountPreviewView } from './PreviewView';
-export { mountSettingsView } from './SettingsView';
+export { mountSettingsForm, mountSettingsView, type SettingsViewOptions } from './SettingsView';
 export {
   TouchContextMenu,
   type TouchContextMenuOptions,
@@ -39,6 +39,7 @@ export {
 export {
   AppRouter,
   buildFilesRoute,
+  buildSettingsRoute,
   matchRoute,
   normalizePathname,
   type AppRoute,

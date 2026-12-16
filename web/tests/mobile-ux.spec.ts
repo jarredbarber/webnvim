@@ -770,6 +770,46 @@ test('E2E: phone bottom sheet, floating pill vs AccessoryBar trigger, font contr
     await page.locator('#sheet-reconnect-btn').click();
     await expect(page.locator('#sheet-connection-status')).toHaveText('Connected');
     await expect(drawer.locator('.file-tab-btn[data-tab="buffers"]')).toBeVisible();
+
+    // Clicking #sheet-settings-link closes the bottom sheet cleanly and opens the in-session Settings modal
+    await page.locator('#sheet-settings-link').click();
+    await expect(drawer).toBeHidden();
+    const modal = page.locator('#editor-settings-modal');
+    await expect(modal).toBeVisible();
+    await expect(modal).toHaveAttribute('role', 'dialog');
+    await expect(modal).toHaveAttribute('aria-modal', 'true');
+    await expect(page).toHaveURL(`${daemon.url}/s/default`);
+    await expect(page.locator('#editor-canvas')).toHaveJSProperty('inert', true);
+    await expect(page.locator('#editor-input')).toHaveJSProperty('inert', true);
+    await expect(page.locator('#editor-sheet-pill')).toHaveJSProperty('inert', true);
+    await assertMinTouchHeight(page.locator('#editor-settings-modal-close'));
+    await assertMinTouchHeight(page.locator('#save-settings-btn'));
+
+    // Zero horizontal overflow on phone viewport while modal is open
+    const modalOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+    expect(modalOverflow.scrollWidth).toBeLessThanOrEqual(modalOverflow.innerWidth);
+
+    // Saving a device setting inside the modal applies live to the editor session
+    await expect(page.locator('#setting-default-base-dir')).toBeEnabled();
+    await page.locator('#setting-font-size').fill('16');
+    await page.locator('#save-settings-btn').click();
+    await expect(page.locator('#settings-status')).toContainText('Settings saved.');
+    await page.waitForFunction(() => window.__webnvim?.fontSize() === 16);
+
+    // Closing the modal restores background interactivity, preserves split/WS state, and refocuses #editor-input
+    await page.locator('#editor-settings-modal-close').click();
+    await expect(modal).toBeHidden();
+    await expect(page.locator('#editor-canvas')).toHaveJSProperty('inert', false);
+    await expect(page.locator('#editor-input')).toHaveJSProperty('inert', false);
+    await expect(page.locator('#editor-input')).toBeFocused();
+    await expect.poll(() => page.evaluate(() => window.__webnvim?.isConnected() ?? false)).toBe(true);
+    const layersAfterModal = await page.evaluate(() =>
+      window.__webnvim!.getLayers().filter((l) => l.kind === 1),
+    );
+    expect(layersAfterModal.length).toBe(2);
   } finally {
     await context.close();
     await daemon.stop();
