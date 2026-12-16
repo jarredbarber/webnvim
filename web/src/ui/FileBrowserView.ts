@@ -18,20 +18,15 @@ export function mountFileBrowserView(
   const shell = document.createElement('main');
   shell.className = 'files-shell';
 
-  const header = document.createElement('header');
-  header.className = 'landing-header';
+  const topbar = document.createElement('header');
+  topbar.className = 'files-topbar';
 
-  const titleWrap = document.createElement('div');
-  titleWrap.className = 'landing-title-wrap';
   const heading = document.createElement('h1');
+  heading.className = 'files-topbar-title';
   heading.textContent = 'Files';
-  const subtitle = document.createElement('p');
-  subtitle.className = 'landing-subtitle';
-  subtitle.textContent = 'Workspace Browser & Fuzzy Find';
-  titleWrap.append(heading, subtitle);
 
   const nav = document.createElement('nav');
-  nav.className = 'landing-nav';
+  nav.className = 'files-topbar-nav';
   nav.setAttribute('aria-label', 'File browser navigation');
 
   if (options.targetSessionId) {
@@ -39,8 +34,9 @@ export function mountFileBrowserView(
     backEditorLink.id = 'nav-back-editor-link';
     backEditorLink.href = `/s/${encodeURIComponent(options.targetSessionId)}`;
     backEditorLink.dataset.link = 'true';
-    backEditorLink.className = 'btn-secondary nav-btn';
-    backEditorLink.textContent = 'Back to Editor';
+    backEditorLink.className = 'files-topbar-link';
+    backEditorLink.setAttribute('aria-label', 'Back to Editor');
+    backEditorLink.textContent = 'Editor';
     nav.append(backEditorLink);
   }
 
@@ -48,21 +44,18 @@ export function mountFileBrowserView(
   sessionsLink.id = 'nav-sessions-link';
   sessionsLink.href = '/';
   sessionsLink.dataset.link = 'true';
-  sessionsLink.className = 'btn-secondary nav-btn';
+  sessionsLink.className = 'files-topbar-link';
   sessionsLink.textContent = 'Sessions';
 
   const settingsLink = document.createElement('a');
   settingsLink.id = 'nav-settings-link';
   settingsLink.href = '/settings';
   settingsLink.dataset.link = 'true';
-  settingsLink.className = 'btn-secondary nav-btn';
+  settingsLink.className = 'files-topbar-link';
   settingsLink.textContent = 'Settings';
 
   nav.append(sessionsLink, settingsLink);
-  header.append(titleWrap, nav);
-
-  const card = document.createElement('section');
-  card.className = 'settings-card';
+  topbar.append(heading, nav);
 
   const navigator = createFileNavigator({
     mode: 'standalone',
@@ -92,8 +85,7 @@ export function mountFileBrowserView(
     },
   });
 
-  card.append(navigator.element);
-  shell.append(header, card);
+  shell.append(topbar, navigator.element);
   container.append(shell);
   root.replaceChildren(container);
 

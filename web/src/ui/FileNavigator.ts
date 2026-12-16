@@ -33,6 +33,18 @@ export interface FileNavigatorHandle {
   dispose: () => void;
 }
 
+function getParentPath(relPath: string): string {
+  const normalized = relPath.replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  return idx === -1 ? '' : normalized.slice(0, idx);
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  return target.matches('input, textarea, select, [contenteditable], [contenteditable="true"]');
+}
+
 function formatByteSize(bytes?: number): string {
   if (bytes === undefined) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -93,37 +105,15 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   let searchAbort: AbortController | null = null;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   let busy = false;
+  let selectedIndex = -1;
 
   const container = document.createElement('div');
   container.className = 'file-navigator';
   container.dataset.mode = options.mode;
 
-  // Target session selector in standalone mode
-  let sessionSelect: HTMLSelectElement | null = null;
-  if (options.mode === 'standalone') {
-    const sessionBar = document.createElement('div');
-    sessionBar.className = 'file-session-bar';
-
-    const sessionLabel = document.createElement('label');
-    sessionLabel.htmlFor = 'file-target-session';
-    sessionLabel.className = 'file-session-label';
-    sessionLabel.textContent = 'Target session';
-
-    sessionSelect = document.createElement('select');
-    sessionSelect.id = 'file-target-session';
-    sessionSelect.className = 'file-session-select';
-    sessionSelect.addEventListener('change', () => {
-      targetSessionId = sessionSelect?.value || undefined;
-      options.onPathChange?.(currentPath, targetSessionId);
-      updateSecondaryButtons();
-      if (activeTab === 'buffers') {
-        void loadBuffers();
-      }
-    });
-
-    sessionBar.append(sessionLabel, sessionSelect);
-    container.append(sessionBar);
-  }
+  // Compact header/toolbar bar integrating tabs, breadcrumbs, and session selector
+  const headerBar = document.createElement('div');
+  headerBar.className = 'file-header';
 
   // Tab bar
   const tabList = document.createElement('div');
@@ -144,8 +134,41 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
   const filesTabBtn = createTabBtn('files', 'Files');
   const buffersTabBtn = createTabBtn('buffers', 'Buffers');
-  const searchTabBtn = createTabBtn('search', 'Fuzzy Find');
+  const searchTabBtn = createTabBtn('search', 'Search');
   tabList.append(filesTabBtn, buffersTabBtn, searchTabBtn);
+
+  const breadcrumbNav = document.createElement('nav');
+  breadcrumbNav.className = 'file-breadcrumbs';
+  breadcrumbNav.setAttribute('aria-label', 'Directory breadcrumbs');
+
+  headerBar.append(tabList, breadcrumbNav);
+
+  // Target session selector in standalone mode
+  let sessionSelect: HTMLSelectElement | null = null;
+  if (options.mode === 'standalone') {
+    const sessionBar = document.createElement('div');
+    sessionBar.className = 'file-session-bar';
+
+    const sessionLabel = document.createElement('label');
+    sessionLabel.htmlFor = 'file-target-session';
+    sessionLabel.className = 'file-session-label';
+    sessionLabel.textContent = 'session:';
+
+    sessionSelect = document.createElement('select');
+    sessionSelect.id = 'file-target-session';
+    sessionSelect.className = 'file-session-select';
+    sessionSelect.addEventListener('change', () => {
+      targetSessionId = sessionSelect?.value || undefined;
+      options.onPathChange?.(currentPath, targetSessionId);
+      updateSecondaryButtons();
+      if (activeTab === 'buffers') {
+        void loadBuffers();
+      }
+    });
+
+    sessionBar.append(sessionLabel, sessionSelect);
+    headerBar.append(sessionBar);
+  }
 
   const errorBanner = createAlertBanner({ extraClass: 'file-nav-error' });
 
@@ -154,13 +177,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   filesPanel.className = 'file-panel';
   filesPanel.dataset.panel = 'files';
 
-  const breadcrumbNav = document.createElement('nav');
-  breadcrumbNav.className = 'file-breadcrumbs';
-  breadcrumbNav.setAttribute('aria-label', 'Directory breadcrumbs');
-
   const filesListEl = document.createElement('div');
   filesListEl.className = 'file-entries-list';
-  filesPanel.append(breadcrumbNav, filesListEl);
+  filesPanel.append(filesListEl);
 
   // Buffers panel
   const buffersPanel = document.createElement('div');
@@ -184,7 +203,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   buffersListEl.className = 'file-entries-list';
   buffersPanel.append(buffersToolbar, buffersListEl);
 
-  // Fuzzy Find panel
+  // Search panel
   const searchPanel = document.createElement('div');
   searchPanel.className = 'file-panel';
   searchPanel.dataset.panel = 'search';
@@ -195,18 +214,18 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   searchInput.type = 'search';
   searchInput.id = 'file-search-input';
   searchInput.className = 'file-search-input';
-  searchInput.placeholder = 'Fuzzy find files...';
-  searchInput.setAttribute('aria-label', 'Fuzzy find files');
+  searchInput.placeholder = 'Search workspace files (/)...';
+  searchInput.setAttribute('aria-label', 'Search workspace files');
   searchBar.append(searchInput);
 
   const searchStatus = document.createElement('div');
-  searchStatus.className = 'file-panel-summary';
+  searchStatus.className = 'file-panel-summary file-search-status';
 
   const searchListEl = document.createElement('div');
   searchListEl.className = 'file-entries-list';
   searchPanel.append(searchBar, searchStatus, searchListEl);
 
-  container.append(tabList, errorBanner.element, filesPanel, buffersPanel, searchPanel);
+  container.append(headerBar, errorBanner.element, filesPanel, buffersPanel, searchPanel);
 
   const showError = errorBanner.show;
   const clearError = errorBanner.clear;
@@ -318,7 +337,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       const newSessionBtn = document.createElement('button');
       newSessionBtn.type = 'button';
       newSessionBtn.className = 'btn-secondary file-row-secondary-btn file-row-new-btn';
-      newSessionBtn.textContent = 'New Session';
+      newSessionBtn.textContent = 'New';
+      newSessionBtn.title = 'Open in new session';
+      newSessionBtn.setAttribute('aria-label', `Open ${relPath} in new session`);
       newSessionBtn.addEventListener('click', () => {
         void runAction(() => options.onOpenNewSession(relPath, currentRoot));
       });
@@ -332,7 +353,9 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'btn-secondary file-row-secondary-btn file-row-edit-btn';
-      editBtn.textContent = 'Edit in Session';
+      editBtn.textContent = 'Edit';
+      editBtn.title = 'Edit in target session';
+      editBtn.setAttribute('aria-label', `Edit ${relPath} in target session`);
       editBtn.disabled = !targetSessionId;
       editBtn.addEventListener('click', () => {
         if (!targetSessionId) return;
@@ -344,6 +367,64 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
 
     row.append(mainBtn, actions);
     return row;
+  };
+
+  const getActiveListEl = (): HTMLElement => {
+    if (activeTab === 'buffers') return buffersListEl;
+    if (activeTab === 'search') return searchListEl;
+    return filesListEl;
+  };
+
+  const getSelectableRows = (): HTMLElement[] => {
+    return Array.from(getActiveListEl().querySelectorAll<HTMLElement>('.file-row'));
+  };
+
+  const applySelection = (index: number, scrollIntoView = false): void => {
+    const rows = getSelectableRows();
+    for (const row of rows) {
+      row.classList.remove('is-selected');
+    }
+    if (rows.length === 0) {
+      selectedIndex = -1;
+      return;
+    }
+    selectedIndex = Math.max(0, Math.min(index, rows.length - 1));
+    const selectedRow = rows[selectedIndex];
+    selectedRow.classList.add('is-selected');
+    if (scrollIntoView) {
+      selectedRow.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  const activateRow = (row: HTMLElement): void => {
+    if (row.classList.contains('file-row-dir')) {
+      const nextPath = row.dataset.entryPath;
+      if (nextPath !== undefined) {
+        setPath(nextPath);
+      }
+      return;
+    }
+    if (row.classList.contains('buffer-row')) {
+      const bufnr = Number(row.dataset.bufnr);
+      const sid = targetSessionId ?? 'default';
+      if (Number.isFinite(bufnr)) {
+        void runAction(() => options.onSwitchBuffer(bufnr, sid));
+      }
+      return;
+    }
+    if (row.classList.contains('file-row-file')) {
+      const relPath = row.dataset.entryPath;
+      if (!relPath) return;
+      if (options.mode === 'drawer') {
+        const sid = targetSessionId ?? 'default';
+        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+      } else if (targetSessionId) {
+        const sid = targetSessionId;
+        void runAction(() => options.onEditInSession(relPath, currentRoot, sid));
+      } else {
+        void runAction(() => options.onOpenNewSession(relPath, currentRoot));
+      }
+    }
   };
 
   const renderBreadcrumbs = (breadcrumbs: readonly FileBreadcrumb[]): void => {
@@ -375,9 +456,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     filesListEl.replaceChildren();
     if (entries.length === 0) {
       const empty = document.createElement('p');
-      empty.className = 'sessions-empty';
+      empty.className = 'sessions-empty file-empty';
       empty.textContent = 'Directory is empty.';
       filesListEl.append(empty);
+      applySelection(-1);
       return;
     }
 
@@ -412,6 +494,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
         );
       }
     }
+    applySelection(0);
   };
 
   const loadFiles = async (): Promise<void> => {
@@ -447,9 +530,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     buffersSummary.textContent = `Session: ${sid} (${buffers.length} buffer${buffers.length === 1 ? '' : 's'})`;
     if (buffers.length === 0) {
       const empty = document.createElement('p');
-      empty.className = 'sessions-empty';
+      empty.className = 'sessions-empty file-empty';
       empty.textContent = 'No open buffers.';
       buffersListEl.append(empty);
+      applySelection(-1);
       return;
     }
 
@@ -490,6 +574,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       });
       buffersListEl.append(btn);
     }
+    applySelection(0);
   };
 
   const loadBuffers = async (): Promise<void> => {
@@ -536,6 +621,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
         ),
       );
     }
+    applySelection(0);
   };
 
   const runSearch = async (query: string): Promise<void> => {
@@ -590,6 +676,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
       btn.classList.toggle('is-active', selected);
       panel.hidden = !selected;
     }
+    breadcrumbNav.hidden = activeTab !== 'files';
   };
 
   const setTab = (tab: FileNavigatorTab): void => {
@@ -637,6 +724,124 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     }
   };
 
+  const clearSearchQuery = (): void => {
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchInput.value = '';
+    searchSeq += 1;
+    searchAbort?.abort();
+    searchAbort = null;
+    void runSearch('');
+  };
+
+  const onFocusIn = (event: FocusEvent): void => {
+    if (!(event.target instanceof HTMLElement)) return;
+    const row = event.target.closest<HTMLElement>('.file-row');
+    if (!row) return;
+    const rows = getSelectableRows();
+    const idx = rows.indexOf(row);
+    if (idx !== -1 && idx !== selectedIndex) {
+      applySelection(idx);
+    }
+  };
+
+  const activateSelectedRow = (): void => {
+    const row = getSelectableRows()[selectedIndex];
+    if (row) {
+      activateRow(row);
+    }
+  };
+
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (disposed || !container.isConnected || container.closest('[hidden]') !== null) return;
+    if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
+      return;
+    }
+
+    const target = event.target;
+    if (target === searchInput) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (searchInput.value.length > 0) {
+          clearSearchQuery();
+        } else {
+          searchInput.blur();
+        }
+        return;
+      }
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') {
+        return;
+      }
+    } else if (isEditableElement(target)) {
+      return;
+    }
+
+    switch (event.key) {
+      case 'j':
+      case 'ArrowDown': {
+        event.preventDefault();
+        applySelection(selectedIndex + 1, true);
+        break;
+      }
+      case 'k':
+      case 'ArrowUp': {
+        event.preventDefault();
+        applySelection(selectedIndex - 1, true);
+        break;
+      }
+      case 'Enter':
+      case 'l': {
+        if (event.key === 'Enter' && target instanceof HTMLElement && target !== searchInput) {
+          const isInteractiveNonRow =
+            Boolean(target.closest('a, select, input, textarea')) ||
+            (Boolean(target.closest('button')) &&
+              !target.closest('.file-row-main, .file-row-dir, .buffer-row'));
+          if (isInteractiveNonRow) {
+            return;
+          }
+        }
+        if (getSelectableRows()[selectedIndex]) {
+          event.preventDefault();
+          activateSelectedRow();
+        }
+        break;
+      }
+      case '-':
+      case 'Backspace':
+      case 'h': {
+        if (activeTab === 'files' && currentPath !== '') {
+          event.preventDefault();
+          setPath(getParentPath(currentPath));
+        }
+        break;
+      }
+      case '/': {
+        event.preventDefault();
+        if (activeTab !== 'search') {
+          setTab('search');
+        } else {
+          searchInput.focus();
+        }
+        break;
+      }
+      case 'Escape': {
+        if (options.mode === 'standalone' && activeTab === 'search' && searchInput.value.length > 0) {
+          event.preventDefault();
+          clearSearchQuery();
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  container.addEventListener('focusin', onFocusIn);
+  document.addEventListener('keydown', onKeyDown);
+
   syncTabVisibility();
   void loadSessionsList();
   setTab(activeTab);
@@ -648,6 +853,8 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     refresh,
     dispose: () => {
       disposed = true;
+      container.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('keydown', onKeyDown);
       filesAbort?.abort();
       buffersAbort?.abort();
       searchAbort?.abort();
