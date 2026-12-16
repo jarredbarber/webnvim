@@ -107,6 +107,7 @@ export interface AccessoryBarOptions {
   isSuppressed?: () => boolean;
   onOpenSheet?: () => void;
   onVisibilityChange?: (visible: boolean) => void;
+  onViewportSync?: () => void;
 }
 
 /**
@@ -122,9 +123,12 @@ export class AccessoryBar {
   private readonly isSuppressed?: () => boolean;
   private readonly onOpenSheet?: () => void;
   private readonly onVisibilityChange?: (visible: boolean) => void;
+  private readonly onViewportSync?: () => void;
 
   private disposed = false;
   private lastVisible = false;
+  private cachedBarHeight = DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
+  private resizeObserver: ResizeObserver | null = null;
   private modeName: string;
   private modeGroup: AccessoryModeGroup;
   private leaderKeys: string;
@@ -147,6 +151,7 @@ export class AccessoryBar {
     this.isSuppressed = options.isSuppressed;
     this.onOpenSheet = options.onOpenSheet;
     this.onVisibilityChange = options.onVisibilityChange;
+    this.onViewportSync = options.onViewportSync;
 
     this.bar = document.createElement('div');
     this.bar.id = 'editor-accessory-bar';
@@ -160,6 +165,23 @@ export class AccessoryBar {
 
     this.shell.append(this.bar);
     this.renderButtons();
+
+    if (
+      typeof ResizeObserver === 'function' &&
+      typeof Element !== 'undefined' &&
+      this.bar instanceof Element
+    ) {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        if (this.disposed || this.bar.hidden) return;
+        const entry = entries[0];
+        const measured = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height ?? 0;
+        if (measured > 0 && Math.abs(measured - this.cachedBarHeight) > 0.5) {
+          this.cachedBarHeight = measured;
+          this.syncViewport();
+        }
+      });
+      this.resizeObserver.observe(this.bar);
+    }
 
     this.unsubscribeSticky = this.keyboard.subscribeStickyModifiers(this.updateStickyStates);
     this.unsubscribeSettings = subscribeDeviceSettings((next) => {
@@ -214,8 +236,7 @@ export class AccessoryBar {
     if (this.disposed || this.bar.hidden) {
       return 0;
     }
-    const measured = this.bar.getBoundingClientRect().height;
-    return measured > 0 ? measured : DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
+    return this.cachedBarHeight > 0 ? this.cachedBarHeight : DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
   }
 
   private renderButtons(): void {
@@ -342,11 +363,11 @@ export class AccessoryBar {
       return;
     }
 
-    this.bar.hidden = false;
-    const measuredHeight = this.bar.getBoundingClientRect().height;
-    const barHeight = measuredHeight > 0 ? measuredHeight : DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
+    const barHeight =
+      this.cachedBarHeight > 0 ? this.cachedBarHeight : DEFAULT_ACCESSORY_BAR_HEIGHT_PX;
     const shellHeight = Math.max(0, vv.height - barHeight);
 
+    this.bar.hidden = false;
     this.bar.style.left = `${vv.offsetLeft}px`;
     this.bar.style.width = `${vv.width}px`;
     this.bar.style.top = `${vv.offsetTop + shellHeight}px`;
@@ -357,6 +378,7 @@ export class AccessoryBar {
     this.shell.style.width = `${vv.width}px`;
     this.shell.style.height = `${shellHeight}px`;
     this.shell.style.paddingBottom = '0px';
+    this.onViewportSync?.();
     if (!this.lastVisible) {
       this.lastVisible = true;
       this.onVisibilityChange?.(true);
@@ -364,6 +386,7 @@ export class AccessoryBar {
   };
 
   private hideAndResetShell(): void {
+    const wasActive = !this.bar.hidden || this.shell.style.position !== '';
     this.bar.hidden = true;
     this.bar.style.top = '';
     this.bar.style.left = '';
@@ -375,6 +398,9 @@ export class AccessoryBar {
     this.shell.style.width = '';
     this.shell.style.height = '';
     this.shell.style.paddingBottom = '';
+    if (wasActive) {
+      this.onViewportSync?.();
+    }
     if (this.lastVisible) {
       this.lastVisible = false;
       this.onVisibilityChange?.(false);
@@ -384,6 +410,8 @@ export class AccessoryBar {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.unsubscribeSticky();
     this.unsubscribeSettings();
     this.boundVisualViewport?.removeEventListener('resize', this.syncViewport);

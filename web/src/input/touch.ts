@@ -1,8 +1,8 @@
 import type { MouseAction, MouseButton } from '../net';
 import type { GridHitCoords } from './mouse';
 import {
+  CanvasMetricsCache,
   WheelAccumulator,
-  clientCoordsToCanvasPx,
   tryReleasePointerCapture,
   trySetPointerCapture,
 } from './mouseEncode';
@@ -15,6 +15,7 @@ export interface TouchLongPressInfo {
 
 export interface TouchControllerOptions {
   canvas: HTMLCanvasElement;
+  metricsCache?: CanvasMetricsCache;
   hitTest: (xPx: number, yPx: number) => GridHitCoords;
   hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   onMouseInput: (
@@ -78,6 +79,8 @@ function distanceBetween(a: TouchPoint, b: TouchPoint): number {
  */
 export class TouchController {
   private readonly canvas: HTMLCanvasElement;
+  private readonly metricsCache: CanvasMetricsCache;
+  private readonly ownsMetricsCache: boolean;
   private readonly hitTest: (xPx: number, yPx: number) => GridHitCoords;
   private readonly hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
   private readonly onMouseInput: TouchControllerOptions['onMouseInput'];
@@ -122,6 +125,8 @@ export class TouchController {
 
   constructor(options: TouchControllerOptions) {
     this.canvas = options.canvas;
+    this.ownsMetricsCache = options.metricsCache === undefined;
+    this.metricsCache = options.metricsCache ?? new CanvasMetricsCache(options.canvas);
     this.hitTest = options.hitTest;
     this.hitTestGrid = options.hitTestGrid;
     this.onMouseInput = options.onMouseInput;
@@ -257,7 +262,7 @@ export class TouchController {
     this.velocitySamples = [];
     this.wheel.reset();
 
-    const { xPx, yPx } = clientCoordsToCanvasPx(this.canvas, e.clientX, e.clientY);
+    const { xPx, yPx } = this.metricsCache.toCanvasPx(e.clientX, e.clientY);
     const startHit = this.hitTest(xPx, yPx);
     this.scrollGridId = startHit.gridId;
     this.lastScrollHit = startHit;
@@ -274,7 +279,7 @@ export class TouchController {
         return;
       }
       this.state = 'long_pressed';
-      const coords = clientCoordsToCanvasPx(this.canvas, pt.clientX, pt.clientY);
+      const coords = this.metricsCache.toCanvasPx(pt.clientX, pt.clientY);
       const hit = this.hitTest(coords.xPx, coords.yPx);
       this.onLongPress?.({
         clientX: pt.clientX,
@@ -346,10 +351,17 @@ export class TouchController {
       this.velocitySamples.shift();
     }
 
-    const { xPx, yPx } = clientCoordsToCanvasPx(this.canvas, e.clientX, e.clientY);
+    const actions = this.wheel.consume(scrollDy, scrollDx, 0);
+    if (actions.length === 0) {
+      return;
+    }
+
+    const { xPx, yPx } = this.metricsCache.toCanvasPx(e.clientX, e.clientY);
     const hit = this.hitTestGrid(this.scrollGridId, xPx, yPx);
     this.lastScrollHit = hit;
-    this.emitWheelSteps(scrollDy, scrollDx, hit);
+    for (const action of actions) {
+      this.onMouseInput('wheel', action, '', hit.gridId, hit.row, hit.col);
+    }
   };
 
   private startInertiaIfNeeded(now: number): void {
@@ -447,7 +459,7 @@ export class TouchController {
           return;
         }
         this.onFocusEditor?.();
-        const { xPx, yPx } = clientCoordsToCanvasPx(this.canvas, e.clientX, e.clientY);
+        const { xPx, yPx } = this.metricsCache.toCanvasPx(e.clientX, e.clientY);
         const hit = this.hitTest(xPx, yPx);
         this.onMouseInput('left', 'press', '', hit.gridId, hit.row, hit.col);
         this.onMouseInput('left', 'release', '', hit.gridId, hit.row, hit.col);
@@ -496,6 +508,9 @@ export class TouchController {
     this.cancelInertia();
     this.pointers.clear();
     this.wheel.reset();
+    if (this.ownsMetricsCache) {
+      this.metricsCache.dispose();
+    }
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);

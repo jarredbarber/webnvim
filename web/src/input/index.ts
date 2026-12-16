@@ -13,10 +13,12 @@ export {
   type KeyboardLockApi,
 } from './keyboard';
 export {
+  CanvasMetricsCache,
   encodeMouseModifiers,
   mapPointerButton,
   clientCoordsToCanvasPx,
   WheelAccumulator,
+  type CanvasRectLike,
   type MouseModifierLike,
   type WheelDirection,
 } from './mouseEncode';

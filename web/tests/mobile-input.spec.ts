@@ -145,7 +145,7 @@ test('KeyboardController isPaused suppresses composition, beforeinput, and input
     inputType: 'insertText',
     data: 'k',
   });
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 60));
   fakeInput.value = 'z';
   fakeInput.dispatch('input', { target: fakeInput });
 
@@ -1035,5 +1035,283 @@ test('E2E: AccessoryBar switches to insert group in cmdline and terminal modes, 
     await expect(page.locator('#editor-input')).toHaveValue('');
   } finally {
     await daemon.stop();
+  }
+});
+
+test('unit: KeyboardController survives inter-event microtask checkpoints without double-dispatch and creates zero setTimeout timers', async () => {
+  type Listener = (ev: unknown) => void;
+  const makeEmitter = () => {
+    const listeners = new Map<string, Set<Listener>>();
+    return {
+      addEventListener(type: string, cb: Listener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: Listener) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatch(type: string, event: Record<string, unknown> = {}) {
+        const ev = {
+          preventDefault() {},
+          stopPropagation() {},
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposing: false,
+          ...event,
+        };
+        for (const cb of listeners.get(type) ?? []) {
+          cb(ev);
+        }
+      },
+    };
+  };
+
+  const target = makeEmitter();
+  const fakeInput = {
+    ...makeEmitter(),
+    value: '',
+    focus() {},
+    contains: (node: unknown) => node === fakeInput,
+    closest: () => null,
+  };
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let setTimeoutCalls = 0;
+  let clearTimeoutCalls = 0;
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    setTimeoutCalls += 1;
+    return origSetTimeout(...args);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((...args: Parameters<typeof clearTimeout>) => {
+    clearTimeoutCalls += 1;
+    return origClearTimeout(...args);
+  }) as typeof clearTimeout;
+
+  const sent: string[] = [];
+  const controller = new KeyboardController({
+    target: target as unknown as HTMLElement,
+    inputElement: fakeInput as unknown as HTMLTextAreaElement,
+    keyboardLock: false,
+    onInput: (keys) => sent.push(keys),
+  });
+
+  try {
+    // 1. Chromium fires microtask checkpoints between keydown -> beforeinput -> input -> keyup;
+    //    suppression must survive microtask checkpoints and emit once with zero setTimeout calls.
+    target.dispatch('keydown', { target: fakeInput, key: 'a' });
+    await Promise.resolve();
+    fakeInput.value = 'a';
+    fakeInput.dispatch('beforeinput', { target: fakeInput, inputType: 'insertText', data: 'a' });
+    await Promise.resolve();
+    fakeInput.value = 'a';
+    fakeInput.dispatch('input', { target: fakeInput });
+    target.dispatch('keyup', { target: fakeInput, key: 'a' });
+    expect(sent).toEqual(['a']);
+    expect(setTimeoutCalls).toBe(0);
+    expect(clearTimeoutCalls).toBe(0);
+
+    // 2. Timestamp window expires stale suppression cleanly when no keyup/input arrived
+    target.dispatch('keydown', { target: fakeInput, key: 'b' });
+    await new Promise((r) => origSetTimeout(r, 60));
+    fakeInput.dispatch('beforeinput', { target: fakeInput, inputType: 'insertText', data: 'b' });
+    await new Promise((r) => origSetTimeout(r, 60));
+    fakeInput.value = 'c';
+    fakeInput.dispatch('input', { target: fakeInput });
+    expect(sent).toEqual(['a', 'b', 'b', 'c']);
+    expect(setTimeoutCalls).toBe(0);
+
+    // 3. IME compositionend -> microtask -> insertFromComposition -> microtask -> input deduplicates with zero timers
+    sent.length = 0;
+    fakeInput.dispatch('compositionstart', { data: '' });
+    fakeInput.value = '你';
+    fakeInput.dispatch('compositionend', { data: '你' });
+    await Promise.resolve();
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertFromComposition',
+      data: '你',
+    });
+    await Promise.resolve();
+    fakeInput.value = '你';
+    fakeInput.dispatch('input', { target: fakeInput });
+    expect(sent).toEqual(['你']);
+    expect(setTimeoutCalls).toBe(0);
+
+    // After timestamp window expires, a separate insertText with the same character dispatches normally
+    await new Promise((r) => origSetTimeout(r, 60));
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertText',
+      data: '你',
+    });
+    expect(sent).toEqual(['你', '你']);
+    expect(setTimeoutCalls).toBe(0);
+    expect(clearTimeoutCalls).toBe(0);
+  } finally {
+    controller.dispose();
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('unit: AccessoryBar.syncViewport avoids getBoundingClientRect reflow when unhiding bar', () => {
+  type Listener = (ev: unknown) => void;
+  interface FakeEl {
+    tagName: string;
+    id: string;
+    type: string;
+    tabIndex: number;
+    className: string;
+    textContent: string;
+    hidden: boolean;
+    scrollLeft: number;
+    value: string;
+    dataset: Record<string, string>;
+    style: Record<string, string>;
+    attributes: Record<string, string>;
+    children: FakeEl[];
+    classList: {
+      toggle: (name: string, force?: boolean) => boolean;
+      contains: (name: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (type: string, cb: Listener) => void;
+    removeEventListener: (type: string, cb: Listener) => void;
+    append: (...nodes: FakeEl[]) => void;
+    replaceChildren: (...nodes: FakeEl[]) => void;
+    remove: () => void;
+    getBoundingClientRect: () => { height: number; width: number; top: number; left: number };
+    contains: (node: unknown) => boolean;
+    closest: () => null;
+    focus: () => void;
+  }
+
+  let barRectCalls = 0;
+  const makeEl = (tagName: string): FakeEl => {
+    const listeners = new Map<string, Set<Listener>>();
+    const el: FakeEl = {
+      tagName: tagName.toUpperCase(),
+      id: '',
+      type: '',
+      tabIndex: 0,
+      className: '',
+      textContent: '',
+      hidden: false,
+      scrollLeft: 0,
+      value: '',
+      dataset: {},
+      style: {},
+      attributes: {},
+      children: [],
+      classList: {
+        toggle: (_name, force) => Boolean(force),
+        contains: () => false,
+      },
+      setAttribute(k, v) {
+        el.attributes[k] = v;
+      },
+      getAttribute(k) {
+        return el.attributes[k] ?? null;
+      },
+      addEventListener(type, cb) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type, cb) {
+        listeners.get(type)?.delete(cb);
+      },
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node.tagName === '#FRAGMENT') el.children.push(...node.children);
+          else el.children.push(node);
+        }
+      },
+      replaceChildren(...nodes) {
+        el.children = [];
+        el.append(...nodes);
+      },
+      remove() {},
+      getBoundingClientRect() {
+        if (el.id === 'editor-accessory-bar') {
+          barRectCalls += 1;
+        }
+        return { height: 44, width: 390, top: 0, left: 0 };
+      },
+      contains: (node) => node === el,
+      closest: () => null,
+      focus() {},
+    };
+    return el;
+  };
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+  const fakeInput = makeEl('textarea');
+  const fakeVv = {
+    width: 390,
+    height: 844,
+    offsetTop: 0,
+    offsetLeft: 0,
+    scale: 1,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  (globalThis as { document: unknown }).document = {
+    body: makeEl('body'),
+    documentElement: makeEl('html'),
+    activeElement: fakeInput,
+    createElement: (tag: string) => makeEl(tag),
+    createDocumentFragment: () => makeEl('#FRAGMENT'),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  (globalThis as { window: unknown }).window = {
+    innerHeight: 844,
+    visualViewport: fakeVv,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  try {
+    const shell = makeEl('div');
+    const keyboard = new KeyboardController({
+      target: fakeInput as unknown as HTMLElement,
+      inputElement: fakeInput as unknown as HTMLTextAreaElement,
+      keyboardLock: false,
+      onInput: () => {},
+    });
+    const bar = new AccessoryBar({
+      shell: shell as unknown as HTMLElement,
+      keyboard,
+      initialSettings: createDefaultDeviceSettings(),
+    });
+
+    // Open soft keyboard -> unhides bar and shrinks shell without reading getBoundingClientRect()
+    fakeVv.height = 500;
+    bar.syncViewport();
+    expect(bar.isVisible()).toBe(true);
+    expect(bar.getVisibleHeight()).toBe(44);
+    expect(shell.style.height).toBe('456px');
+    expect(barRectCalls).toBe(0);
+
+    bar.dispose();
+    keyboard.dispose();
+  } finally {
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
   }
 });

@@ -536,3 +536,104 @@ test('In-editor file drawer Escape clears/blurs #file-search-input before closin
     await daemon.stop();
   }
 });
+
+test('In-editor drawer reuses SWR cache across quick reopen/tab switches and forces reload on explicit Refresh', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'SWR_DRAWER_TEST\n' });
+  try {
+    await configureWorkspaceRoot(daemon);
+    fs.writeFileSync(path.join(daemon.workdir, 'alpha.txt'), 'ALPHA\n');
+
+    await openEditor(page, daemon.url, {
+      width: 1280,
+      height: 800,
+      expectedText: 'SWR_DRAWER_TEST',
+    });
+
+    let filesRequests = 0;
+    let bufferRequests = 0;
+    let sessionRequests = 0;
+    page.on('request', (req) => {
+      const pathname = new URL(req.url()).pathname;
+      if (pathname === '/api/files') filesRequests += 1;
+      else if (pathname.endsWith('/buffers')) bufferRequests += 1;
+      else if (pathname === '/api/sessions') sessionRequests += 1;
+    });
+
+    const drawerBtn = page.locator('#editor-files-drawer-btn');
+    const drawer = page.locator('#editor-file-drawer');
+    const alphaRow = drawer.locator('.file-row-file[data-entry-path="alpha.txt"]');
+
+    // 1. First drawer open fetches files and sessions once
+    await drawerBtn.click();
+    await expect(drawer).toBeVisible();
+    await expect(alphaRow).toBeVisible();
+    expect(filesRequests).toBe(1);
+    const sessionsAfterFirstOpen = sessionRequests;
+
+    // 2. Switch to Buffers tab and back to Files tab within SWR window:
+    //    existing Files rows remain rendered without wiping to "Loading files..." or refetching
+    await drawer.locator('.file-tab-btn[data-tab="buffers"]').click();
+    await expect(drawer.locator('.buffer-row').first()).toBeVisible();
+    expect(bufferRequests).toBe(1);
+
+    await drawer.locator('.file-tab-btn[data-tab="files"]').click();
+    await expect(alphaRow).toBeVisible();
+    expect(filesRequests).toBe(1);
+
+    // 3. Close and immediately reopen drawer within SWR window -> skips redundant /api/files and /api/sessions
+    await drawer.locator('#editor-file-drawer-close').click();
+    await expect(drawer).toBeHidden();
+    await drawerBtn.click();
+    await expect(drawer).toBeVisible();
+    await expect(alphaRow).toBeVisible();
+    expect(filesRequests).toBe(1);
+    expect(sessionRequests).toBe(sessionsAfterFirstOpen);
+
+    // 4. Explicit Refresh button on Buffers tab always issues a fresh request while keeping rows visible
+    await drawer.locator('.file-tab-btn[data-tab="buffers"]').click();
+    await expect(drawer.locator('.buffer-row').first()).toBeVisible();
+    expect(bufferRequests).toBe(1);
+    await drawer.locator('.file-refresh-btn').click();
+    await expect.poll(() => bufferRequests).toBe(2);
+    await expect(drawer.locator('.buffer-row').first()).toBeVisible();
+
+    // 5. Navigating dir A -> failing/aborted dir B -> dir A within 2s SWR window
+    //    must invalidate cleared cache and re-render dir A instead of getting stuck on Loading/empty
+    fs.mkdirSync(path.join(daemon.workdir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(daemon.workdir, 'sub', 'inside.txt'), 'INSIDE\n');
+    await drawer.locator('.file-tab-btn[data-tab="files"]').click();
+    // Wait past 2s SWR TTL and reopen drawer so 'sub/' appears
+    await drawer.locator('#editor-file-drawer-close').click();
+    await page.waitForTimeout(2100);
+    await drawerBtn.click();
+    const subDirBtn = drawer.locator('.file-row-dir[data-entry-path="sub"]');
+    await expect(subDirBtn).toBeVisible();
+
+    let failSubOnce = true;
+    await page.route('**/api/files?path=sub', async (route) => {
+      if (failSubOnce) {
+        failSubOnce = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'simulated directory error' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await subDirBtn.click();
+    await expect(drawer.locator('.file-nav-error')).toContainText('simulated directory error');
+
+    // Immediately click root breadcrumb back to '' within 2s SWR window -> alpha.txt must reload and render
+    const rootCrumb = drawer.locator('.file-breadcrumb-btn[data-breadcrumb-path=""]');
+    await rootCrumb.click();
+    await expect(alphaRow).toBeVisible();
+    await expect(drawer.locator('.file-nav-error')).toBeHidden();
+  } finally {
+    await daemon.stop();
+  }
+});

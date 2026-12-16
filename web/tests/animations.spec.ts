@@ -5,7 +5,7 @@ import {
   STALLED_FRAME_SETTLE_DT_SECS,
 } from '../src/ui/App';
 import { DEVICE_SETTINGS_STORAGE_KEY } from '../src/ui/settingsStore';
-import { openEditor, startDaemon } from './helpers';
+import { openEditor, runNvimLua, startDaemon } from './helpers';
 
 async function enableCursorAnimation(page: Page): Promise<void> {
   await page.addInitScript((storageKey: string) => {
@@ -712,4 +712,115 @@ test('computeInitialAnimationStepDt clamps Frame 1 elapsed interval to [0.0001, 
   expect(computeInitialAnimationStepDt(1050, 1000)).toBeCloseTo(0.05, 6);
   expect(computeInitialAnimationStepDt(1250, 1000)).toBeCloseTo(0.05, 6);
   expect(computeInitialAnimationStepDt(Number.NaN, 1000)).toBe(0.0001);
+});
+
+test('burst redraw frames within one rAF interval coalesce into a single rAF render tick', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'line0\nline1\nline2\n' });
+  try {
+    await page.addInitScript(() => {
+      const origRaf = window.requestAnimationFrame.bind(window);
+      const origCancelRaf = window.cancelAnimationFrame.bind(window);
+      const state = {
+        hold: false,
+        held: [] as FrameRequestCallback[],
+        inFlightIds: new Set<number>(),
+        nextHeldId: 1_000_000,
+      };
+      (window as unknown as { __rafHoldTest: typeof state }).__rafHoldTest = state;
+      window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+        if (state.hold) {
+          state.held.push(cb);
+          return state.nextHeldId++;
+        }
+        const id = origRaf((ts) => {
+          state.inFlightIds.delete(id);
+          cb(ts);
+        });
+        state.inFlightIds.add(id);
+        return id;
+      };
+      window.cancelAnimationFrame = (id: number): void => {
+        state.inFlightIds.delete(id);
+        origCancelRaf(id);
+      };
+    });
+
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'line0',
+    });
+    await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
+
+    // Enable hold, drain any in-flight native rAF tick + held callbacks, then capture renderBefore.
+    await page.evaluate(() => {
+      (window as unknown as { __rafHoldTest: { hold: boolean } }).__rafHoldTest.hold = true;
+    });
+    await page.waitForFunction(
+      () => (window as unknown as { __rafHoldTest: { inFlightIds: Set<number> } }).__rafHoldTest.inFlightIds.size === 0,
+      undefined,
+      { polling: 20 },
+    );
+    const renderBefore = await page.evaluate(() => {
+      const t = (window as unknown as { __rafHoldTest: { held: FrameRequestCallback[] } }).__rafHoldTest;
+      for (const cb of t.held.splice(0)) {
+        cb(performance.now());
+      }
+      return window.__webnvim!.animationState().renderCount;
+    });
+
+    // Emit 3 distinct redraw flushes before releasing rAF
+    await runNvimLua(
+      page,
+      [
+        "vim.api.nvim_buf_set_lines(0, 0, 1, false, {'coalesce_A'})",
+        "vim.cmd('redraw')",
+        "vim.api.nvim_buf_set_lines(0, 1, 2, false, {'coalesce_B'})",
+        "vim.cmd('redraw')",
+        "vim.api.nvim_buf_set_lines(0, 2, 3, false, {'coalesce_C'})",
+        "vim.cmd('redraw')",
+      ].join('; '),
+    );
+
+    // Poll via setTimeout (polling: 20) since rAF is intentionally held
+    await page.waitForFunction(
+      () => window.__webnvim?.getRowText(2).includes('coalesce_C'),
+      undefined,
+      { polling: 20 },
+    );
+
+    const heldCount = await page.evaluate(
+      () => (window as unknown as { __rafHoldTest: { held: FrameRequestCallback[] } }).__rafHoldTest.held.length,
+    );
+    expect(heldCount).toBe(1);
+
+    // Release rAF and flush the single coalesced frame
+    const renderAfter = await page.evaluate(() => {
+      const t = (
+        window as unknown as {
+          __rafHoldTest: { hold: boolean; held: FrameRequestCallback[] };
+        }
+      ).__rafHoldTest;
+      t.hold = false;
+      const cbs = t.held.splice(0);
+      for (const cb of cbs) {
+        cb(performance.now());
+      }
+      return {
+        renderCount: window.__webnvim!.animationState().renderCount,
+        r0: window.__webnvim!.getRowText(0),
+        r1: window.__webnvim!.getRowText(1),
+        r2: window.__webnvim!.getRowText(2),
+      };
+    });
+
+    expect(renderAfter.renderCount).toBe(renderBefore + 1);
+    expect(renderAfter.r0).toContain('coalesce_A');
+    expect(renderAfter.r1).toContain('coalesce_B');
+    expect(renderAfter.r2).toContain('coalesce_C');
+  } finally {
+    await daemon.stop();
+  }
 });

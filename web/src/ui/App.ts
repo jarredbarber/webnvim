@@ -1,5 +1,6 @@
-import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
+import initWasm, { WebNvimCore, type InitOutput } from '../wasm-pkg/webnvim_wasm';
 import {
+  CanvasMetricsCache,
   KeyboardController,
   MouseController,
   TouchController,
@@ -151,6 +152,9 @@ declare global {
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
+
+const WASM_URL = new URL('../wasm-pkg/webnvim_wasm_bg.wasm', import.meta.url);
+let cachedWasmExports: InitOutput | null = null;
 
 /**
  * Computes the simulation step (in seconds) for an animation frame.
@@ -746,17 +750,24 @@ export async function mountEditorView(
     sessionErrorHomeLink.focus();
   };
 
+  const wasmFetchController = cachedWasmExports ? null : new AbortController();
+  const wasmResponsePromise = wasmFetchController
+    ? fetch(WASM_URL, { signal: wasmFetchController.signal }).catch(() => null)
+    : null;
+
   const initialSessions = await listSessions().catch(() => null);
   if (disposed || !shell.isConnected) {
+    wasmFetchController?.abort();
     cleanupEarlyShell();
     return { dispose: () => {} };
   }
 
   // Check session existence up front so missing/reaped sessions render an immediate error
-  // without allocating WASM, WebGL2, WebSocket, ResizeObserver, #editor-input, AccessoryBar, or input controllers.
+  // without instantiating WASM or allocating WebGL2, WebSocket, ResizeObserver, #editor-input, AccessoryBar, or input controllers.
   const sessionExists =
     initialSessions === null || initialSessions.some((s) => s.id === sessionId);
   if (!sessionExists) {
+    wasmFetchController?.abort();
     cleanupEarlyShell();
     presentMissingSessionOverlay();
     return {
@@ -775,7 +786,14 @@ export async function mountEditorView(
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
   });
 
-  const wasmExports = await initWasm();
+  const wasmExports =
+    cachedWasmExports ??
+    (await (async () => {
+      const resp = wasmResponsePromise ? await wasmResponsePromise : null;
+      const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
+      cachedWasmExports = out;
+      return out;
+    })());
   if (disposed || !shell.isConnected) {
     cleanupEarlyShell();
     return { dispose: () => {} };
@@ -794,11 +812,13 @@ export async function mountEditorView(
 
   let lastCols = 0;
   let lastRows = 0;
+  let lastModeId = core.mode_id();
   let rafId: number | null = null;
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
   let pendingAnimStartMs: number | null = null;
-  let pendingInputSentAtMs: number | null = null;
+  const MAX_PENDING_INPUT_SAMPLES = 64;
+  const pendingInputSentAtMs: number[] = [];
   let lastInputToRedrawMs = 0;
   let lastWasmMs = 0;
   let lastRenderMs = 0;
@@ -809,6 +829,7 @@ export async function mountEditorView(
   let splitZoomed = false;
   let sheetControls: EditorSheetControls | null = null;
   const resync = new MultigridResyncController();
+  const canvasMetrics = new CanvasMetricsCache(canvas);
   const modeListeners = new Set<(mode: string) => void>();
   if (options?.onModeChange) {
     modeListeners.add(options.onModeChange);
@@ -826,6 +847,10 @@ export async function mountEditorView(
 
     let shouldDraw = needsRender;
     needsRender = false;
+
+    if (core.rebuild_if_dirty()) {
+      shouldDraw = true;
+    }
 
     const animOriginMs = lastFrameTimeMs ?? pendingAnimStartMs;
     pendingAnimStartMs = null;
@@ -888,6 +913,7 @@ export async function mountEditorView(
   const applyCanvasMetrics = (notifyResize: boolean): void => {
     if (disposed) return;
     const next = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
+    canvasMetrics.update(next.rect);
     scheduleRender();
     if (next.cols !== lastCols || next.rows !== lastRows) {
       lastCols = next.cols;
@@ -901,6 +927,7 @@ export async function mountEditorView(
   };
 
   const dims = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
+  canvasMetrics.update(dims.rect);
   lastCols = dims.cols;
   lastRows = dims.rows;
   syncAnimationPrefs();
@@ -970,12 +997,14 @@ export async function mountEditorView(
     onOpen: () => {
       if (disposed || missingSessionShown) return;
       sessionErrorBox.hidden = true;
+      pendingInputSentAtMs.length = 0;
       const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
         core,
         activeFontSize,
         DEFAULT_LINE_HEIGHT,
       );
+      canvasMetrics.update(currentDims.rect);
       lastCols = currentDims.cols;
       lastRows = currentDims.rows;
       core.prepare_reattach();
@@ -1022,19 +1051,19 @@ export async function mountEditorView(
     },
     onBinaryFrame: (bytes) => {
       if (disposed || resync.isResyncInFlight()) return;
-      const prevMode = core.mode_name();
       const wasmStartMs = performance.now();
       const flushed = core.process_rpc_frame(bytes);
       const wasmEndMs = performance.now();
-      const nextMode = core.mode_name();
-      if (nextMode !== prevMode) {
-        notifyModeChange(nextMode);
+      const nextModeId = core.mode_id();
+      if (nextModeId !== lastModeId) {
+        lastModeId = nextModeId;
+        notifyModeChange(core.mode_name());
       }
       if (flushed) {
         lastWasmMs = Math.max(0, wasmEndMs - wasmStartMs);
-        if (pendingInputSentAtMs !== null) {
-          const elapsed = Math.max(0, wasmEndMs - pendingInputSentAtMs);
-          pendingInputSentAtMs = null;
+        const sentAtMs = pendingInputSentAtMs.shift();
+        if (sentAtMs !== undefined) {
+          const elapsed = Math.max(0, wasmEndMs - sentAtMs);
           lastInputToRedrawMs = elapsed;
           inputToRedrawSamples.push(elapsed);
           if (inputToRedrawSamples.length > MAX_LATENCY_SAMPLES) {
@@ -1115,6 +1144,7 @@ export async function mountEditorView(
     },
     onClose: () => {
       resync.onClose();
+      pendingInputSentAtMs.length = 0;
       setConnectedState(false);
       if (!disposed) {
         verifySessionExistsOrShowError();
@@ -1283,7 +1313,10 @@ export async function mountEditorView(
 
   const sendTrackedInput = (keys: string): void => {
     if (rpc.isOpen()) {
-      pendingInputSentAtMs = performance.now();
+      if (pendingInputSentAtMs.length >= MAX_PENDING_INPUT_SAMPLES) {
+        pendingInputSentAtMs.shift();
+      }
+      pendingInputSentAtMs.push(performance.now());
     }
     rpc.sendInput(keys);
   };
@@ -1312,6 +1345,9 @@ export async function mountEditorView(
     },
     onVisibilityChange: (visible) => {
       syncSheetPillVisibility(visible);
+    },
+    onViewportSync: () => {
+      canvasMetrics.invalidate();
     },
   });
   syncSheetPillVisibility(accessoryBar.isVisible());
@@ -1383,6 +1419,7 @@ export async function mountEditorView(
   });
 
   const hitTestCoords = (xPx: number, yPx: number) => {
+    core.rebuild_if_dirty();
     const res = core.hit_test(xPx, yPx);
     try {
       return {
@@ -1397,6 +1434,7 @@ export async function mountEditorView(
   };
 
   const hitTestGridCoords = (gridId: number, xPx: number, yPx: number) => {
+    core.rebuild_if_dirty();
     const res = core.hit_test_grid(gridId, xPx, yPx);
     try {
       return {
@@ -1411,6 +1449,7 @@ export async function mountEditorView(
 
   const touch = new TouchController({
     canvas,
+    metricsCache: canvasMetrics,
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
     getFontSize: () => activeFontSize,
@@ -1445,6 +1484,7 @@ export async function mountEditorView(
 
   const mouse = new MouseController({
     canvas,
+    metricsCache: canvasMetrics,
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
     shouldIgnoreClick: () => touch.wasRecentlyTouched(),
@@ -1517,6 +1557,7 @@ export async function mountEditorView(
     touchMenu?.dispose();
     touch.dispose();
     mouse.dispose();
+    canvasMetrics.dispose();
     keyboard?.dispose();
     rpc.close();
     resync.dispose();
@@ -1545,8 +1586,12 @@ export async function mountEditorView(
     mode: () => core.mode_name(),
     getRowText: (row: number) => core.row_text(row),
     getGridRowText: (gridId: number, row: number) => core.grid_row_text(gridId, row),
-    layerCount: () => core.layer_count(),
+    layerCount: () => {
+      core.rebuild_if_dirty();
+      return core.layer_count();
+    },
     getLayers: () => {
+      core.rebuild_if_dirty();
       const count = core.layer_count();
       const layers: WebNvimLayerInfo[] = [];
       for (let i = 0; i < count; i += 1) {
@@ -1575,8 +1620,9 @@ export async function mountEditorView(
       return layers;
     },
     imageCount: () => imageManager.placementCount(),
-    getImages: () =>
-      imageManager.resolveAllLayers(core, normalizeDpr(window.devicePixelRatio)).map((img) => ({
+    getImages: () => {
+      core.rebuild_if_dirty();
+      return imageManager.resolveAllLayers(core, normalizeDpr(window.devicePixelRatio)).map((img) => ({
         imageId: img.imageId,
         src: img.src,
         gridId: img.gridId,
@@ -1598,11 +1644,21 @@ export async function mountEditorView(
         clipW: img.clipW,
         clipH: img.clipH,
         visible: img.visible,
-      })),
+      }));
+    },
     hitTest: hitTestCoords,
-    glyphCount: () => core.glyph_count(),
-    bgCount: () => core.bg_count(),
-    primitiveCount: () => core.primitive_count(),
+    glyphCount: () => {
+      core.rebuild_if_dirty();
+      return core.glyph_count();
+    },
+    bgCount: () => {
+      core.rebuild_if_dirty();
+      return core.bg_count();
+    },
+    primitiveCount: () => {
+      core.rebuild_if_dirty();
+      return core.primitive_count();
+    },
     fontSize: () => activeFontSize,
     cellWidth: () => core.cell_width(),
     cellHeight: () => core.cell_height(),
@@ -1614,6 +1670,7 @@ export async function mountEditorView(
     },
     isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
     animationState: () => {
+      core.rebuild_if_dirty();
       const scrollOffsets: Record<number, number> = {};
       const count = core.layer_count();
       for (let i = 0; i < count; i += 1) {

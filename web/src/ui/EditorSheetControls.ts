@@ -2,6 +2,8 @@ import { listSessions, type SessionInfo } from '../net';
 import { buildSettingsRoute } from './router';
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize } from './settingsStore';
 
+const SESSION_LIST_SWR_TTL_MS = 2000;
+
 export interface EditorSheetControlsOptions {
   sessionId: string;
   initialFontSize: number;
@@ -37,6 +39,7 @@ export class EditorSheetControls {
   private fontSize: number;
   private disposed = false;
   private sessionFetchSeq = 0;
+  private lastSessionsFetchedAt = 0;
 
   constructor(options: EditorSheetControlsOptions) {
     this.sessionId = options.sessionId;
@@ -249,12 +252,20 @@ export class EditorSheetControls {
     this.sessionSelect.value = this.sessionId;
   }
 
-  refreshSessions(): void {
+  refreshSessions(force = false): void {
     if (this.disposed) return;
+    if (
+      !force &&
+      this.lastSessionsFetchedAt > 0 &&
+      Date.now() - this.lastSessionsFetchedAt < SESSION_LIST_SWR_TTL_MS
+    ) {
+      return;
+    }
     const seq = ++this.sessionFetchSeq;
     void listSessions()
       .then((sessions) => {
         if (this.disposed || seq !== this.sessionFetchSeq) return;
+        this.lastSessionsFetchedAt = Date.now();
         this.renderSessionOptions(sessions);
       })
       .catch(() => {
