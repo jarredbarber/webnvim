@@ -1092,6 +1092,133 @@ mod tests {
         );
     }
 
+    #[test]
+    fn coalesces_and_splits_underline_and_strikethrough_spans_by_style_sp_fg_and_gap() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+
+        let hl_def = |id: u64, attrs: Vec<(&str, Value)>| -> Value {
+            let map_entries: Vec<(Value, Value)> = attrs
+                .into_iter()
+                .map(|(k, v)| (Value::from(k), v))
+                .collect();
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(id),
+                    Value::Map(map_entries),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ])
+        };
+
+        // Row cells across cols 0..11:
+        // [0..2) hl=1: Single sp=#112233, strike fg=#AA0000
+        // [2..4) hl=2: Single sp=#445566, strike fg=#AA0000 -> underline splits on sp, strike coalesces [0..4)
+        // [4]    hl=0: gap splits both
+        // [5..7) hl=3: Dotted sp=#FF00AA, strike fg=#00BB00
+        // [7..9) hl=4: Dashed sp=#00CCFF, no strike -> strike splits
+        // [9..11) hl=5: Double no sp -> falls back to fg=#EEDD11 (2 solid spans)
+        let row_cells: Vec<Value> = [1_u64, 1, 2, 2, 0, 3, 3, 4, 4, 5, 5]
+            .into_iter()
+            .map(|hl| Value::Array(vec![Value::from("a"), Value::from(hl)]))
+            .collect();
+
+        let frame = encode_redraw(vec![
+            hl_def(
+                1,
+                vec![
+                    ("foreground", Value::from(0xAA_00_00)),
+                    ("special", Value::from(0x11_22_33)),
+                    ("underline", Value::from(true)),
+                    ("strikethrough", Value::from(true)),
+                ],
+            ),
+            hl_def(
+                2,
+                vec![
+                    ("foreground", Value::from(0xAA_00_00)),
+                    ("special", Value::from(0x44_55_66)),
+                    ("underline", Value::from(true)),
+                    ("strikethrough", Value::from(true)),
+                ],
+            ),
+            hl_def(
+                3,
+                vec![
+                    ("foreground", Value::from(0x00_BB_00)),
+                    ("special", Value::from(0xFF_00_AA)),
+                    ("underdotted", Value::from(true)),
+                    ("strikethrough", Value::from(true)),
+                ],
+            ),
+            hl_def(
+                4,
+                vec![
+                    ("foreground", Value::from(0x99_99_99)),
+                    ("special", Value::from(0x00_CC_FF)),
+                    ("underdashed", Value::from(true)),
+                ],
+            ),
+            hl_def(
+                5,
+                vec![
+                    ("foreground", Value::from(0xEE_DD_11)),
+                    ("underdouble", Value::from(true)),
+                ],
+            ),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(14), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(1), Value::from(0)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(row_cells),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        assert_eq!(core.primitive_count(), 8);
+
+        let prims: Vec<&[f32]> = core
+            .buffers
+            .primitive_instances
+            .chunks_exact(crate::primitives::PRIMITIVE_STRIDE_FLOATS)
+            .collect();
+
+        let assert_span = |p: &[f32], start_col: f32, cols: f32, kind: f32, rgb: u32| {
+            let er = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+            let eg = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+            let eb = (rgb & 0xFF) as f32 / 255.0;
+            assert!((p[0] - start_col * cw).abs() < 1e-3, "x mismatch: {}", p[0]);
+            assert!((p[2] - cols * cw).abs() < 1e-3, "w mismatch: {}", p[2]);
+            assert!((p[8] - kind).abs() < 1e-6, "kind mismatch: {}", p[8]);
+            assert!((p[4] - er).abs() < 1e-4 && (p[5] - eg).abs() < 1e-4 && (p[6] - eb).abs() < 1e-4);
+        };
+
+        assert_span(prims[0], 0.0, 2.0, crate::primitives::PRIM_SOLID, 0x11_22_33);
+        assert_span(prims[1], 2.0, 2.0, crate::primitives::PRIM_SOLID, 0x44_55_66);
+        assert_span(prims[2], 0.0, 4.0, crate::primitives::PRIM_SOLID, 0xAA_00_00);
+        assert_span(prims[3], 5.0, 2.0, crate::primitives::PRIM_UNDERDOTTED, 0xFF_00_AA);
+        assert_span(prims[4], 5.0, 2.0, crate::primitives::PRIM_SOLID, 0x00_BB_00);
+        assert_span(prims[5], 7.0, 2.0, crate::primitives::PRIM_UNDERDASHED, 0x00_CC_FF);
+        assert_span(prims[6], 9.0, 2.0, crate::primitives::PRIM_SOLID, 0xEE_DD_11);
+        assert_span(prims[7], 9.0, 2.0, crate::primitives::PRIM_SOLID, 0xEE_DD_11);
+        // Double underline lines sit at distinct y coordinates
+        assert!((prims[6][1] - prims[7][1]).abs() >= 1.0);
+    }
+
     fn ext_win(id: u16) -> Value {
         let mut buf = Vec::new();
         rmpv::encode::write_value(&mut buf, &Value::from(id)).expect("encode win id");

@@ -247,8 +247,21 @@ test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and dispos
       blurWidth: number;
       blurHeight: number;
     };
-    expect(internal.blurWidth).toBeGreaterThan(0);
-    expect(internal.blurHeight).toBeGreaterThan(0);
+    expect(internal.fboWidth).toBe(400);
+    expect(internal.fboHeight).toBe(300);
+    expect(internal.blurWidth).toBe(200);
+    expect(internal.blurHeight).toBe(150);
+
+    // Resizing canvas dimensions while backdropBlur is enabled reallocates FBO targets
+    (globalThis as { window?: unknown }).window = { devicePixelRatio: 1.0 };
+    (canvas as unknown as { getBoundingClientRect: () => { width: number; height: number } })
+      .getBoundingClientRect = () => ({ width: 640, height: 420 });
+    renderer.measureAndResizeCanvas(fakeCore, 14, 1.25);
+    renderer.render(fakeCore);
+    expect(internal.fboWidth).toBe(640);
+    expect(internal.fboHeight).toBe(420);
+    expect(internal.blurWidth).toBe(320);
+    expect(internal.blurHeight).toBe(210);
 
     renderer.dispose();
     expect(internal.fboWidth).toBe(0);
