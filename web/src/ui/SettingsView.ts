@@ -1,5 +1,5 @@
 import { ApiError } from '../net';
-import { createLabeledInputRow, createToggleRow } from './formControls';
+import { createAlertBanner, createLabeledInputRow, createToggleRow } from './formControls';
 import { type ViewHandle } from './router';
 import {
   MAX_FONT_SIZE,
@@ -41,17 +41,8 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
 
   header.append(heading, backLink);
 
-  const errorBanner = document.createElement('div');
-  errorBanner.id = 'settings-error';
-  errorBanner.className = 'settings-banner settings-banner-error';
-  errorBanner.setAttribute('role', 'alert');
-  errorBanner.hidden = true;
-
-  const statusBanner = document.createElement('div');
-  statusBanner.id = 'settings-status';
-  statusBanner.className = 'settings-banner settings-banner-status';
-  statusBanner.setAttribute('role', 'status');
-  statusBanner.hidden = true;
+  const errorBanner = createAlertBanner({ id: 'settings-error' });
+  const statusBanner = createAlertBanner({ id: 'settings-status', variant: 'status' });
 
   const form = document.createElement('form');
   form.id = 'settings-form';
@@ -218,29 +209,23 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
 
   actions.append(saveBtn);
   form.append(serverSection, deviceSection, keysSection, actions);
-  shell.append(header, errorBanner, statusBanner, form);
+  shell.append(header, errorBanner.element, statusBanner.element, form);
   container.append(shell);
   root.replaceChildren(container);
 
   const showError = (messages: string[]): void => {
-    statusBanner.hidden = true;
-    statusBanner.textContent = '';
-    errorBanner.textContent = messages.join(' ');
-    errorBanner.hidden = false;
+    statusBanner.clear();
+    errorBanner.show(messages.join(' '));
   };
 
   const showStatus = (message: string): void => {
-    errorBanner.hidden = true;
-    errorBanner.textContent = '';
-    statusBanner.textContent = message;
-    statusBanner.hidden = false;
+    errorBanner.clear();
+    statusBanner.show(message);
   };
 
   const clearBanners = (): void => {
-    errorBanner.hidden = true;
-    errorBanner.textContent = '';
-    statusBanner.hidden = true;
-    statusBanner.textContent = '';
+    errorBanner.clear();
+    statusBanner.clear();
   };
 
   const loadServerSettings = async (clearExistingBanners: boolean): Promise<void> => {
@@ -260,8 +245,7 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
       ttlField.input.disabled = false;
       retryServerBtn.hidden = true;
       retryServerBtn.disabled = false;
-      errorBanner.hidden = true;
-      errorBanner.textContent = '';
+      errorBanner.clear();
     } catch (err: unknown) {
       if (disposed) return;
       serverLoaded = false;

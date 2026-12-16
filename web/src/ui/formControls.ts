@@ -62,9 +62,12 @@ export function createToggleRow(
   return { row, input };
 }
 
+export type AlertBannerVariant = 'error' | 'status';
+
 export interface AlertBannerOptions {
   id?: string;
   extraClass?: string;
+  variant?: AlertBannerVariant;
 }
 
 export interface AlertBannerHandle {
@@ -74,14 +77,18 @@ export interface AlertBannerHandle {
 }
 
 export function createAlertBanner(options: AlertBannerOptions = {}): AlertBannerHandle {
+  const variant = options.variant ?? 'error';
+  const baseClass =
+    variant === 'status'
+      ? 'settings-banner settings-banner-status'
+      : 'settings-banner settings-banner-error';
+
   const element = document.createElement('div');
-  element.className = options.extraClass
-    ? `settings-banner settings-banner-error ${options.extraClass}`
-    : 'settings-banner settings-banner-error';
+  element.className = options.extraClass ? `${baseClass} ${options.extraClass}` : baseClass;
   if (options.id) {
     element.id = options.id;
   }
-  element.setAttribute('role', 'alert');
+  element.setAttribute('role', variant === 'status' ? 'status' : 'alert');
   element.hidden = true;
 
   return {

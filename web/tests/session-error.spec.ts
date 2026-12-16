@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { AppRouter, matchRoute, type AppRoute, type ViewHandle } from '../src/ui/router';
-import { startDaemon } from './helpers';
+import { openEditor, startDaemon } from './helpers';
 
 interface AllocSpy {
   wasmInstantiate: number;
@@ -187,9 +187,12 @@ test('deleting a live session mid-session halts reconnects, disables input, blur
     expect(createResp.ok()).toBe(true);
     const created = (await createResp.json()) as { id: string };
 
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/${created.id}`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await openEditor(page, daemon.url, {
+      sessionId: created.id,
+      width: 1024,
+      height: 700,
+      focusCanvas: false,
+    });
     await expect(page.locator('#editor-input')).toBeFocused();
     await expect(page.locator('#editor-accessory-bar')).toHaveCount(1);
 

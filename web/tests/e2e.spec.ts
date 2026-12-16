@@ -5,10 +5,16 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  hasCanvasText,
+  MockRpcWebSocket,
   openEditor,
   runNvimLua,
   sampleCanvasCellRects,
+  sampleCanvasUniqueColors,
   startDaemon,
+  waitForCanvasText,
+  waitForEditorConnected,
+  withMockRpcEnv,
 } from './helpers';
 import {
   encodeKeyboardEvent,
@@ -18,10 +24,21 @@ import {
   MouseController,
   WheelAccumulator,
 } from '../src/input';
+import {
+  ApiError,
+  createSession,
+  deleteSession,
+  fetchServerSettings,
+  listSessions,
+  openInSession,
+  saveServerSettings,
+  updateSession,
+} from '../src/net/api';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
+import { createAlertBanner } from '../src/ui/formControls';
 import { matchRoute, normalizePathname } from '../src/ui/router';
 import {
   DEFAULT_ACCESSORY_KEYS,
@@ -221,41 +238,180 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
   }
 });
 
+test('createAlertBanner configures error and status variants, roles, classes, and show/clear transitions', () => {
+  const origDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document: unknown }).document = {
+    createElement: (tag: string) => {
+      const attrs = new Map<string, string>();
+      return {
+        tagName: tag.toUpperCase(),
+        id: '',
+        className: '',
+        hidden: false,
+        textContent: '',
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+      };
+    },
+  };
+
+  try {
+    const errBanner = createAlertBanner({ id: 'landing-error' });
+    const errEl = errBanner.element as unknown as {
+      id: string;
+      className: string;
+      hidden: boolean;
+      textContent: string;
+      getAttribute: (k: string) => string | null;
+    };
+    expect(errEl.id).toBe('landing-error');
+    expect(errEl.className).toBe('settings-banner settings-banner-error');
+    expect(errEl.getAttribute('role')).toBe('alert');
+    expect(errEl.hidden).toBe(true);
+
+    errBanner.show('Something failed');
+    expect(errEl.hidden).toBe(false);
+    expect(errEl.textContent).toBe('Something failed');
+
+    errBanner.clear();
+    expect(errEl.hidden).toBe(true);
+    expect(errEl.textContent).toBe('');
+
+    const statusBanner = createAlertBanner({
+      id: 'settings-status',
+      variant: 'status',
+      extraClass: 'custom-status',
+    });
+    const statusEl = statusBanner.element as unknown as {
+      id: string;
+      className: string;
+      hidden: boolean;
+      textContent: string;
+      getAttribute: (k: string) => string | null;
+    };
+    expect(statusEl.id).toBe('settings-status');
+    expect(statusEl.className).toBe('settings-banner settings-banner-status custom-status');
+    expect(statusEl.getAttribute('role')).toBe('status');
+    expect(statusEl.hidden).toBe(true);
+
+    statusBanner.show('Settings saved.');
+    expect(statusEl.hidden).toBe(false);
+    expect(statusEl.textContent).toBe('Settings saved.');
+
+    statusBanner.clear();
+    expect(statusEl.hidden).toBe(true);
+    expect(statusEl.textContent).toBe('');
+  } finally {
+    (globalThis as { document: unknown }).document = origDoc;
+  }
+});
+
+test('api JSON helpers send expected methods, headers, bodies, and surface ApiError', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  let nextResponse: { status: number; body: string } = { status: 200, body: '{}' };
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    const status = nextResponse.status;
+    const text = nextResponse.body;
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => text,
+    } as Response;
+  }) as typeof fetch;
+
+  try {
+    nextResponse = {
+      status: 200,
+      body: JSON.stringify({ default_base_dir: '/tmp', ephemeral_ttl_secs: 60 }),
+    };
+    const settings = await fetchServerSettings();
+    expect(settings).toEqual({ default_base_dir: '/tmp', ephemeral_ttl_secs: 60 });
+    expect(calls[0].url).toBe('/api/settings');
+    expect(calls[0].init?.method).toBe('GET');
+    expect(calls[0].init?.headers).toEqual({ Accept: 'application/json' });
+
+    const updatedSettings = await saveServerSettings({
+      default_base_dir: '/work',
+      ephemeral_ttl_secs: 120,
+    });
+    expect(updatedSettings).toEqual({ default_base_dir: '/tmp', ephemeral_ttl_secs: 60 });
+    expect(calls[1].url).toBe('/api/settings');
+    expect(calls[1].init?.method).toBe('PUT');
+    expect(calls[1].init?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    });
+    expect(calls[1].init?.body).toBe(
+      JSON.stringify({ default_base_dir: '/work', ephemeral_ttl_secs: 120 }),
+    );
+
+    nextResponse = { status: 200, body: JSON.stringify([]) };
+    await listSessions();
+    expect(calls[2].url).toBe('/api/sessions');
+    expect(calls[2].init?.method).toBe('GET');
+    expect(calls[2].init?.headers).toEqual({ Accept: 'application/json' });
+
+    nextResponse = { status: 200, body: JSON.stringify({ id: 's-1', title: 'New' }) };
+    await createSession({ title: 'New', pinned: true });
+    expect(calls[3].url).toBe('/api/sessions');
+    expect(calls[3].init?.method).toBe('POST');
+    expect(calls[3].init?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    });
+    expect(calls[3].init?.body).toBe(JSON.stringify({ title: 'New', pinned: true }));
+
+    await updateSession('s 1', { title: 'Renamed', pinned: false });
+    expect(calls[4].url).toBe('/api/sessions/s%201');
+    expect(calls[4].init?.method).toBe('PATCH');
+    expect(calls[4].init?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    });
+    expect(calls[4].init?.body).toBe(JSON.stringify({ title: 'Renamed', pinned: false }));
+
+    nextResponse = { status: 200, body: JSON.stringify({ ok: true }) };
+    await openInSession('s 1', { path: 'foo.txt' });
+    expect(calls[5].url).toBe('/api/sessions/s%201/open');
+    expect(calls[5].init?.method).toBe('POST');
+    expect(calls[5].init?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    });
+    expect(calls[5].init?.body).toBe(JSON.stringify({ path: 'foo.txt' }));
+
+    nextResponse = { status: 204, body: '' };
+    await deleteSession('s 1');
+    expect(calls[6].url).toBe('/api/sessions/s%201');
+    expect(calls[6].init?.method).toBe('DELETE');
+
+    nextResponse = { status: 400, body: JSON.stringify({ error: 'Invalid directory' }) };
+    await expect(
+      saveServerSettings({ default_base_dir: '/bad', ephemeral_ttl_secs: 10 }),
+    ).rejects.toEqual(new ApiError(400, 'Invalid directory'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, and resizes', async ({
   page,
 }) => {
   const daemon = await startDaemon();
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     // Verify WebGL2 rendered non-blank pixels (background + foreground glyph colors)
-    const pixelStats = await page.evaluate(() => {
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
-      if (!canvas) throw new Error('missing canvas');
-      const gl = canvas.getContext('webgl2');
-      if (!gl) throw new Error('missing webgl2 context');
-      const w = Math.min(canvas.width, 400);
-      const h = Math.min(canvas.height, 200);
-      const buf = new Uint8Array(w * h * 4);
-      gl.readPixels(0, canvas.height - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const uniqueColors = new Set<string>();
-      for (let i = 0; i < buf.length; i += 4) {
-        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
-        if (uniqueColors.size >= 8) break;
-      }
-      return {
-        width: canvas.width,
-        height: canvas.height,
-        uniqueColors: uniqueColors.size,
-        glyphCount: window.__webnvim?.glyphCount() ?? 0,
-      };
-    });
+    const pixelStats = await sampleCanvasUniqueColors(page, { width: 400, height: 200 });
 
     expect(pixelStats.width).toBeGreaterThan(200);
     expect(pixelStats.height).toBeGreaterThan(200);
@@ -381,131 +537,6 @@ async function startTcpProxy(targetUrl: string): Promise<TcpProxyHandle> {
   };
 }
 
-class MockRpcWebSocket {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSING = 2;
-  static readonly CLOSED = 3;
-  static instances: MockRpcWebSocket[] = [];
-
-  readonly url: string;
-  binaryType = 'blob';
-  readyState = MockRpcWebSocket.CONNECTING;
-  readonly sent: Uint8Array[] = [];
-  private listeners = new Map<string, Array<(ev: unknown) => void>>();
-
-  constructor(url: string) {
-    this.url = url;
-    MockRpcWebSocket.instances.push(this);
-  }
-
-  addEventListener(type: string, cb: (ev: unknown) => void): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(cb);
-    this.listeners.set(type, list);
-  }
-
-  emit(type: string, ev: unknown = {}): void {
-    for (const cb of this.listeners.get(type) ?? []) {
-      cb(ev);
-    }
-  }
-
-  emitBinary(bytes: Uint8Array): void {
-    const buf = bytes.slice().buffer;
-    this.emit('message', { data: buf });
-  }
-
-  open(): void {
-    this.readyState = MockRpcWebSocket.OPEN;
-    this.emit('open', {});
-  }
-
-  drop(): void {
-    this.readyState = MockRpcWebSocket.CLOSED;
-    this.emit('close', { code: 1006, reason: 'drop' });
-  }
-
-  send(data: unknown): void {
-    if (data instanceof Uint8Array) {
-      this.sent.push(data.slice());
-    } else if (data instanceof ArrayBuffer) {
-      this.sent.push(new Uint8Array(data.slice(0)));
-    }
-  }
-
-  close(): void {
-    this.readyState = MockRpcWebSocket.CLOSED;
-    this.emit('close', { code: 1000, reason: 'normal' });
-  }
-}
-
-interface MockRpcEnv {
-  setVisibility: (next: 'visible' | 'hidden') => void;
-  dispatchVisibilityChange: () => void;
-  dispatchOnline: () => void;
-}
-
-async function withMockRpcEnv(fn: (env: MockRpcEnv) => Promise<void>): Promise<void> {
-  MockRpcWebSocket.instances = [];
-  const docListeners = new Map<string, Array<() => void>>();
-  const winListeners = new Map<string, Array<() => void>>();
-  let visibilityState: 'visible' | 'hidden' = 'visible';
-
-  const origWs = globalThis.WebSocket;
-  const origDoc = (globalThis as { document?: unknown }).document;
-  const origWin = (globalThis as { window?: unknown }).window;
-
-  (globalThis as { WebSocket: unknown }).WebSocket = MockRpcWebSocket;
-  (globalThis as { document: unknown }).document = {
-    get visibilityState() {
-      return visibilityState;
-    },
-    addEventListener: (type: string, cb: () => void) => {
-      const list = docListeners.get(type) ?? [];
-      list.push(cb);
-      docListeners.set(type, list);
-    },
-    removeEventListener: (type: string, cb: () => void) => {
-      docListeners.set(
-        type,
-        (docListeners.get(type) ?? []).filter((fn) => fn !== cb),
-      );
-    },
-  };
-  (globalThis as { window: unknown }).window = {
-    addEventListener: (type: string, cb: () => void) => {
-      const list = winListeners.get(type) ?? [];
-      list.push(cb);
-      winListeners.set(type, list);
-    },
-    removeEventListener: (type: string, cb: () => void) => {
-      winListeners.set(
-        type,
-        (winListeners.get(type) ?? []).filter((fn) => fn !== cb),
-      );
-    },
-  };
-
-  try {
-    await fn({
-      setVisibility: (next) => {
-        visibilityState = next;
-      },
-      dispatchVisibilityChange: () => {
-        for (const cb of docListeners.get('visibilitychange') ?? []) cb();
-      },
-      dispatchOnline: () => {
-        for (const cb of winListeners.get('online') ?? []) cb();
-      },
-    });
-  } finally {
-    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
-    (globalThis as { document: unknown }).document = origDoc;
-    (globalThis as { window: unknown }).window = origWin;
-  }
-}
-
 test('RpcClient reconnect backoff, visibilitychange/online resume, and close suppression', async () => {
   await withMockRpcEnv(async (env) => {
     let openCount = 0;
@@ -628,16 +659,14 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
   const proxy = await startTcpProxy(daemon.url);
 
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${proxy.url}/s/default`);
-
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(page, proxy.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+    });
 
     // Create two unsaved edits without :w
-    await page.locator('#editor-canvas').click();
     await page.keyboard.type('ounsaved_one', { delay: 10 });
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
@@ -653,14 +682,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
     );
     await page.keyboard.press('Enter');
 
-    await page.waitForFunction(() => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        if (w.getRowText(r).includes('e2e_term_ok')) return true;
-      }
-      return false;
-    });
+    await waitForCanvasText(page, 'e2e_term_ok');
 
     // 1. Simulate network drop: block new connections briefly, sever active proxy sockets
     proxy.setAccepting(false);
@@ -669,23 +691,10 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
 
     // Restore network and verify silent automatic backoff reconnect
     proxy.setAccepting(true);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
-      timeout: 5000,
-    });
+    await waitForEditorConnected(page, 5000);
 
     // Grid should contain both live terminal output and unsaved edit
-    await page.waitForFunction(() => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      let hasTerm = false;
-      let hasEdit = false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        const text = w.getRowText(r);
-        if (text.includes('e2e_term_ok')) hasTerm = true;
-        if (text.includes('unsaved_two')) hasEdit = true;
-      }
-      return hasTerm && hasEdit;
-    });
+    await waitForCanvasText(page, ['e2e_term_ok', 'unsaved_two']);
 
     // 2. Simulate backgrounded tab drop + visibilitychange resume
     await page.evaluate(() => {
@@ -707,9 +716,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
       });
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
-      timeout: 3000,
-    });
+    await waitForEditorConnected(page, 3000);
 
     // 3. Switch back to edited buffer and verify undo history works across reconnects
     await page.keyboard.type(':wincmd j', { delay: 10 });
@@ -734,19 +741,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
 
     // 4. Reload the page and confirm session state persists across reload
     await page.reload();
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      let hasTerm = false;
-      let hasOne = false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        const text = w.getRowText(r);
-        if (text.includes('e2e_term_ok')) hasTerm = true;
-        if (text.includes('unsaved_one')) hasOne = true;
-      }
-      return hasTerm && hasOne;
-    });
+    await waitForCanvasText(page, ['e2e_term_ok', 'unsaved_one']);
   } finally {
     await proxy.stop();
     await daemon.stop();
@@ -763,11 +758,12 @@ test('/settings validates inputs, persists across reload and daemon restart, and
 
   const daemon1 = await startDaemon({ configPath: sharedConfigPath });
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-
     // Record baseline grid dimensions at default 14px font size
-    await page.goto(`${daemon1.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await openEditor(page, daemon1.url, {
+      width: 1024,
+      height: 700,
+      focusCanvas: false,
+    });
     const baseline = await page.evaluate(() => ({
       cols: window.__webnvim!.cols(),
       fontSize: window.__webnvim!.fontSize(),
@@ -880,10 +876,7 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await expect(page).toHaveURL(`${daemon1.url}/`);
     await page.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(page).toHaveURL(`${daemon1.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await waitForCanvasText(page, 'hello world', { row: 0 });
 
     const updated = await page.evaluate(() => ({
       cols: window.__webnvim!.cols(),
@@ -899,7 +892,7 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await expect(page).toHaveURL(`${daemon1.url}/`);
     await page.goForward();
     await expect(page).toHaveURL(`${daemon1.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForEditorConnected(page);
   } finally {
     await daemon1.stop();
   }
@@ -931,19 +924,15 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('const fn'),
-    );
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(1).includes('╭───╮'),
-    );
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'const fn',
+      expectedRow: 0,
+    });
+    await waitForCanvasText(page, '╭───╮', { row: 1 });
 
     // Apply undercurl + strikethrough highlight onto row 3 ("error_undercurl")
-    await page.locator('#editor-canvas').click();
     await page.keyboard.type(
       ":set noruler noshowcmd laststatus=0 | lua vim.api.nvim_set_hl(0,'WebNvimCurl',{undercurl=true,sp='#ff5555',strikethrough=true}); vim.api.nvim_buf_add_highlight(0,-1,'WebNvimCurl',3,6,21); vim.schedule(function() vim.api.nvim_echo({{' '}},false,{}) end)",
       { delay: 5 },
@@ -959,30 +948,9 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
       );
     });
 
-    const stats = await page.evaluate(() => {
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
-      if (!canvas) throw new Error('missing canvas');
-      const gl = canvas.getContext('webgl2');
-      if (!gl) throw new Error('missing webgl2 context');
-      const glErr = gl.getError();
-      const w = Math.min(canvas.width, 500);
-      const h = Math.min(canvas.height, 200);
-      const buf = new Uint8Array(w * h * 4);
-      gl.readPixels(0, canvas.height - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const uniqueColors = new Set<string>();
-      for (let i = 0; i < buf.length; i += 4) {
-        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
-        if (uniqueColors.size >= 8) break;
-      }
-      return {
-        glErr,
-        uniqueColors: uniqueColors.size,
-        glyphCount: window.__webnvim?.glyphCount() ?? 0,
-        primitiveCount: window.__webnvim?.primitiveCount() ?? 0,
-      };
-    });
+    const stats = await sampleCanvasUniqueColors(page, { width: 500, height: 200 });
 
-    expect(stats.glErr).toBe(0);
+    expect(stats.glError).toBe(0);
     expect(stats.uniqueColors).toBeGreaterThanOrEqual(2);
     expect(stats.glyphCount).toBeGreaterThan(20);
     expect(stats.primitiveCount).toBeGreaterThan(10);
@@ -1231,12 +1199,13 @@ test('KeyboardController ignores interactive UI controls outside #editor-canvas 
 }) => {
   const daemon = await startDaemon();
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     // Mount temporary interactive controls outside #editor-canvas and record keydown defaultPrevented
     await page.evaluate(() => {
@@ -1336,9 +1305,7 @@ test('KeyboardController ignores interactive UI controls outside #editor-canvas 
     await page.locator('#editor-canvas').click({ position: { x: 2, y: 2 } });
     await page.keyboard.type('iZ', { delay: 10 });
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('Zhello world'),
-    );
+    await waitForCanvasText(page, 'Zhello world', { row: 0 });
 
     // Focus #nav-settings-link and press Enter -> navigates to /settings
     await page.locator('#nav-settings-link').focus();
@@ -1360,22 +1327,18 @@ test('AppRouter same-route navigation skips teardown/remount and preserves WebSo
       wsCount += 1;
     });
 
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+    });
     expect(wsCount).toBe(1);
 
     // Make an unsaved edit and tag the active canvas DOM node
-    await page.locator('#editor-canvas').click();
     await page.keyboard.type('ounsaved_keep', { delay: 10 });
     await page.keyboard.press('Escape');
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(1).includes('unsaved_keep'),
-    );
+    await waitForCanvasText(page, 'unsaved_keep', { row: 1 });
 
     await page.evaluate(() => {
       const canvas = document.getElementById('editor-canvas') as
@@ -1547,66 +1510,7 @@ test('/settings recovers from GET /api/settings failure with retry and local dev
 });
 
 test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes async reply to socket', async () => {
-  const sockets: Array<{
-    sent: Uint8Array[];
-    open: () => void;
-    drop: () => void;
-    emitMessage: (data: ArrayBuffer) => void;
-  }> = [];
-
-  class MockWs {
-    static readonly CONNECTING = 0;
-    static readonly OPEN = 1;
-    static readonly CLOSING = 2;
-    static readonly CLOSED = 3;
-    binaryType = 'blob';
-    readyState = MockWs.CONNECTING;
-    readonly sent: Uint8Array[] = [];
-    private listeners = new Map<string, Array<(ev: unknown) => void>>();
-
-    constructor(_url: string) {
-      sockets.push(this);
-    }
-
-    addEventListener(type: string, cb: (ev: unknown) => void): void {
-      const list = this.listeners.get(type) ?? [];
-      list.push(cb);
-      this.listeners.set(type, list);
-    }
-
-    emit(type: string, ev: unknown = {}): void {
-      for (const cb of this.listeners.get(type) ?? []) {
-        cb(ev);
-      }
-    }
-
-    open(): void {
-      this.readyState = MockWs.OPEN;
-      this.emit('open', {});
-    }
-
-    drop(): void {
-      this.readyState = MockWs.CLOSED;
-      this.emit('close', { code: 1006, reason: 'drop' });
-    }
-
-    emitMessage(data: ArrayBuffer): void {
-      this.emit('message', { data });
-    }
-
-    send(data: Uint8Array): void {
-      this.sent.push(data);
-    }
-
-    close(): void {
-      this.readyState = MockWs.CLOSED;
-    }
-  }
-
-  const origWs = globalThis.WebSocket;
-  (globalThis as { WebSocket: unknown }).WebSocket = MockWs;
-
-  try {
+  await withMockRpcEnv(async () => {
     const notifications: Array<{ method: string; params: unknown[] }> = [];
     const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
     const redrawFrames: Uint8Array[] = [];
@@ -1631,60 +1535,48 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes 
     });
 
     rpc.connect();
-    sockets[0].open();
+    MockRpcWebSocket.instances[0].open();
 
     // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
-    const redrawRaw = encodeMsgpack([2, 'redraw', []]);
-    sockets[0].emitMessage(
-      redrawRaw.buffer.slice(redrawRaw.byteOffset, redrawRaw.byteOffset + redrawRaw.byteLength),
-    );
+    MockRpcWebSocket.instances[0].emitBinary(encodeMsgpack([2, 'redraw', []]));
     expect(redrawFrames).toHaveLength(1);
     expect(notifications).toHaveLength(0);
 
     // 2. custom notification goes to onNotification
-    const clipSetRaw = encodeMsgpack([
-      2,
-      NOTIFY_CLIPBOARD_SET,
-      [{ register: '+', lines: ['hi', ''], regtype: 'V' }],
-    ]);
-    sockets[0].emitMessage(
-      clipSetRaw.buffer.slice(clipSetRaw.byteOffset, clipSetRaw.byteOffset + clipSetRaw.byteLength),
+    MockRpcWebSocket.instances[0].emitBinary(
+      encodeMsgpack([2, NOTIFY_CLIPBOARD_SET, [{ register: '+', lines: ['hi', ''], regtype: 'V' }]]),
     );
     expect(notifications).toHaveLength(1);
     expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
 
     // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
-    const clipGetRaw = encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]);
-    sockets[0].emitMessage(
-      clipGetRaw.buffer.slice(clipGetRaw.byteOffset, clipGetRaw.byteOffset + clipGetRaw.byteLength),
+    MockRpcWebSocket.instances[0].emitBinary(
+      encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]),
     );
     expect(requests).toEqual([
       { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
     ]);
-    expect(sockets[0].sent).toHaveLength(1);
-    const decodedResp = decodeMsgpack(sockets[0].sent[0]) as unknown[];
+    expect(MockRpcWebSocket.instances[0].sent).toHaveLength(1);
+    const decodedResp = decodeMsgpack(MockRpcWebSocket.instances[0].sent[0]) as unknown[];
     expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
 
     // 4. Reconnect race: async request on socket 0 resolves after socket drops and socket 1 connects
-    const slowReqRaw = encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]);
-    sockets[0].emitMessage(
-      slowReqRaw.buffer.slice(slowReqRaw.byteOffset, slowReqRaw.byteOffset + slowReqRaw.byteLength),
+    MockRpcWebSocket.instances[0].emitBinary(
+      encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]),
     );
     expect(deferredReply).not.toBeNull();
 
-    sockets[0].drop();
-    await expect.poll(() => sockets.length, { timeout: 1000 }).toBe(2);
-    sockets[1].open();
+    MockRpcWebSocket.instances[0].drop();
+    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(2);
+    MockRpcWebSocket.instances[1].open();
 
     // Resolving the old socket's reply must NOT send a stale response onto socket 1
     deferredReply!(null, [['stale-clipboard'], 'v']);
-    expect(sockets[0].sent).toHaveLength(1);
-    expect(sockets[1].sent).toHaveLength(0);
+    expect(MockRpcWebSocket.instances[0].sent).toHaveLength(1);
+    expect(MockRpcWebSocket.instances[1].sent).toHaveLength(0);
 
     rpc.close();
-  } finally {
-    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
-  }
+  });
 });
 
 test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mouse', async () => {
@@ -2049,26 +1941,14 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
   const daemon = await startDaemon();
 
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
-
-    const hasTextInGrid = async (needle: string): Promise<boolean> => {
-      return page.evaluate((text) => {
-        const w = window.__webnvim;
-        if (!w) return false;
-        for (let r = 0; r < w.rows(); r += 1) {
-          if (w.getRowText(r).includes(text)) return true;
-        }
-        return false;
-      }, needle);
-    };
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+    });
 
     // 1. Enabled by default: yank to + writes browser OS clipboard
-    await page.locator('#editor-canvas').click();
     await page.keyboard.type('"+yy', { delay: 15 });
     await expect
       .poll(() => page.evaluate(() => navigator.clipboard.readText()), { timeout: 5000 })
@@ -2077,7 +1957,7 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
     // 2. Enabled: paste from + reads browser OS clipboard
     await page.evaluate(() => navigator.clipboard.writeText('from browser plus\n'));
     await page.keyboard.type('"+p', { delay: 15 });
-    await expect.poll(() => hasTextInGrid('from browser plus'), { timeout: 5000 }).toBe(true);
+    await expect.poll(() => hasCanvasText(page, 'from browser plus'), { timeout: 5000 }).toBe(true);
 
     // 3. Enabled: yank to * writes browser OS clipboard, paste from * reads it
     await page.keyboard.type('gg0"*yiw', { delay: 15 });
@@ -2087,7 +1967,7 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
 
     await page.evaluate(() => navigator.clipboard.writeText('star_from_os'));
     await page.keyboard.type('G"*p', { delay: 15 });
-    await expect.poll(() => hasTextInGrid('star_from_os'), { timeout: 5000 }).toBe(true);
+    await expect.poll(() => hasCanvasText(page, 'star_from_os'), { timeout: 5000 }).toBe(true);
 
     // 4. Disable clipboardSync in /settings
     await page.locator('#nav-settings-link').click();
@@ -2104,10 +1984,7 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
     await expect(page).toHaveURL(`${daemon.url}/`);
     await page.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await waitForCanvasText(page, 'hello world', { row: 0 });
 
     // 5. Disabled: Neovim yanks cannot overwrite browser clipboard, and pastes cannot read it
     await page.evaluate(() => navigator.clipboard.writeText('PROTECTED_CLIPBOARD_DATA'));
@@ -2118,12 +1995,12 @@ test('bidirectional OS clipboard sync for + and * registers gated by /settings c
     // Confirm editor stayed responsive and processed subsequent edits
     await page.keyboard.type('oafter_disabled', { delay: 15 });
     await page.keyboard.press('Escape');
-    await expect.poll(() => hasTextInGrid('after_disabled'), { timeout: 5000 }).toBe(true);
+    await expect.poll(() => hasCanvasText(page, 'after_disabled'), { timeout: 5000 }).toBe(true);
 
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
       'PROTECTED_CLIPBOARD_DATA',
     );
-    expect(await hasTextInGrid('PROTECTED_CLIPBOARD_DATA')).toBe(false);
+    expect(await hasCanvasText(page, 'PROTECTED_CLIPBOARD_DATA')).toBe(false);
   } finally {
     await daemon.stop();
   }
@@ -2191,10 +2068,7 @@ test('/ landing page manages session CRUD, /s/:id routing, and links to /f/ and 
     // Open created session at /s/:id and confirm it runs an isolated Neovim instance
     await createdCard.locator('.session-open-btn').click();
     await expect(page).toHaveURL(`${daemon.url}/s/${createdId}`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('second session content'),
-    );
+    await waitForCanvasText(page, 'second session content', { row: 0 });
 
     // Return to Landing Page via editor Sessions link
     await page.locator('#nav-sessions-link').click();
@@ -2260,7 +2134,7 @@ test('TTL reaps clean ephemeral sessions while preserving dirty and pinned sessi
     // Edit dirty session without saving, then navigate back to /
     await dirtyCard.locator('.session-open-btn').click();
     await expect(page).toHaveURL(`${daemon.url}/s/${dirtyId}`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForEditorConnected(page);
     await page.locator('#editor-canvas').click();
     await page.keyboard.type('iunsaved_buffer_marker', { delay: 10 });
     await page.keyboard.press('Escape');
@@ -2558,10 +2432,7 @@ test('mountEditorView aborts before allocating WebSocket, WebGL2, or listeners w
     await expect(page).toHaveURL(`${daemon.url}/`);
     await page.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await waitForCanvasText(page, 'hello world', { row: 0 });
   } finally {
     await daemon.stop();
   }
@@ -2732,12 +2603,13 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
   });
 
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     let baselineWasmBytes = 0;
 
@@ -2789,10 +2661,7 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
       await expect(page).toHaveURL(`${daemon.url}/`);
       await page.locator('[data-session-id="default"] .session-open-btn').click();
       await expect(page).toHaveURL(`${daemon.url}/s/default`);
-      await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-      await page.waitForFunction(() =>
-        window.__webnvim?.getRowText(0).includes('hello world'),
-      );
+      await waitForCanvasText(page, 'hello world', { row: 0 });
     }
 
     // Verify WebGL2 rendering and Neovim editing remain functional after 10 round-trips
@@ -2800,31 +2669,11 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
     await page.keyboard.type('iroundtrip_ok ', { delay: 10 });
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('roundtrip_ok hello world'),
-    );
+    await waitForCanvasText(page, 'roundtrip_ok hello world', { row: 0 });
 
-    const renderStats = await page.evaluate(() => {
-      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
-      if (!canvas) throw new Error('missing canvas');
-      const gl = canvas.getContext('webgl2');
-      if (!gl) throw new Error('missing webgl2 context');
-      const w = Math.min(canvas.width, 400);
-      const h = Math.min(canvas.height, 200);
-      const buf = new Uint8Array(w * h * 4);
-      gl.readPixels(0, canvas.height - h, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-      const uniqueColors = new Set<string>();
-      for (let i = 0; i < buf.length; i += 4) {
-        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
-        if (uniqueColors.size >= 8) break;
-      }
-      return {
-        glErr: gl.getError(),
-        uniqueColors: uniqueColors.size,
-      };
-    });
+    const renderStats = await sampleCanvasUniqueColors(page, { width: 400, height: 200 });
 
-    expect(renderStats.glErr).toBe(0);
+    expect(renderStats.glError).toBe(0);
     expect(renderStats.uniqueColors).toBeGreaterThanOrEqual(2);
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
@@ -2872,8 +2721,7 @@ test('serves valid PWA manifest, icons, iOS standalone metadata, and safe-area l
     }
 
     // 3. Verify iOS standalone metadata and icon/manifest links in <head>
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await openEditor(page, daemon.url, { focusCanvas: false });
 
     const headMeta = await page.evaluate(() => {
       const meta = (name: string): string | null =>
@@ -3012,8 +2860,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
       });
     });
 
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await openEditor(page, daemon.url, { focusCanvas: false });
     const tabCalls = await page.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
     );
@@ -3060,12 +2907,13 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
       });
     });
 
-    await standalonePage.setViewportSize({ width: 1024, height: 700 });
-    await standalonePage.goto(`${daemon.url}/s/default`);
-    await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await standalonePage.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await openEditor(standalonePage, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+      focusCanvas: false,
+    });
 
     const callsAfterMount = await standalonePage.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string; keys?: string[] }> }).__kbdCalls,
@@ -3087,7 +2935,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     await expect(standalonePage).toHaveURL(`${daemon.url}/`);
     await standalonePage.locator('[data-session-id="default"] .session-open-btn').click();
     await expect(standalonePage).toHaveURL(`${daemon.url}/s/default`);
-    await standalonePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForEditorConnected(standalonePage);
     const lockCountAfterReturn = await standalonePage.evaluate(
       () =>
         (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls.filter(
@@ -3109,20 +2957,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     await standalonePage.keyboard.press('Control+t');
     await standalonePage.keyboard.press('Control+n');
 
-    await standalonePage.waitForFunction(() => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      let cw = false;
-      let ct = false;
-      let cn = false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        const line = w.getRowText(r);
-        if (line.includes('GOT_CW')) cw = true;
-        if (line.includes('GOT_CT')) ct = true;
-        if (line.includes('GOT_CN')) cn = true;
-      }
-      return cw && ct && cn;
-    });
+    await waitForCanvasText(standalonePage, ['GOT_CW', 'GOT_CT', 'GOT_CN']);
     expect(standaloneErrors).toEqual([]);
     await standaloneContext.close();
   } finally {
@@ -3171,19 +3006,15 @@ test('Keyboard Lock degrades safely when navigator.keyboard is unsupported or lo
         });
       }, mode);
 
-      await page.setViewportSize({ width: 800, height: 600 });
-      await page.goto(`${daemon.url}/s/default`);
-      await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-      await page.waitForFunction(() =>
-        window.__webnvim?.getRowText(0).includes('hello world'),
-      );
-      await page.locator('#editor-canvas').click();
+      await openEditor(page, daemon.url, {
+        width: 800,
+        height: 600,
+        expectedText: 'hello world',
+        expectedRow: 0,
+      });
       await page.keyboard.type(`iok_${mode}_`, { delay: 10 });
       await page.keyboard.press('Escape');
-      await page.waitForFunction(
-        (expected) => window.__webnvim?.getRowText(0).includes(expected) ?? false,
-        `ok_${mode}_`,
-      );
+      await waitForCanvasText(page, `ok_${mode}_`, { row: 0 });
       expect(pageErrors).toEqual([]);
     } finally {
       await context.close();
@@ -3197,15 +3028,12 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
 }) => {
   const daemon = await startDaemon();
   try {
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
-
-    await page.locator('#editor-canvas').click();
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'hello world',
+      expectedRow: 0,
+    });
 
     // Open interactive :terminal running POSIX sh and enter Terminal mode
     await page.keyboard.type(':terminal sh', { delay: 10 });
@@ -3217,14 +3045,7 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
     await page.keyboard.type('echo webnvim_term_e2e_42', { delay: 10 });
     await page.keyboard.press('Enter');
 
-    await page.waitForFunction(() => {
-      const w = window.__webnvim;
-      if (!w) return false;
-      for (let r = 0; r < w.rows(); r += 1) {
-        if (w.getRowText(r).includes('webnvim_term_e2e_42')) return true;
-      }
-      return false;
-    });
+    await waitForCanvasText(page, 'webnvim_term_e2e_42');
 
     // Exit Terminal mode back to Normal mode via <C-\><C-n>
     await page.keyboard.press('Control+Backslash');
@@ -3234,9 +3055,7 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
     // Confirm Normal mode commands execute after leaving Terminal mode
     await page.keyboard.type(':bd!', { delay: 10 });
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() =>
-      window.__webnvim?.getRowText(0).includes('hello world'),
-    );
+    await waitForCanvasText(page, 'hello world', { row: 0 });
   } finally {
     await daemon.stop();
   }
@@ -3251,12 +3070,14 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
     const lines = Array.from({ length: 60 }, (_, i) => `line_${String(i + 1).padStart(2, '0')} alpha_beta_gamma`);
     fs.writeFileSync(daemon.targetFile, `${lines.join('\n')}\n`, 'utf8');
 
-    await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(`${daemon.url}/s/default`);
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      focusCanvas: false,
+    });
     await page.keyboard.type(':e!', { delay: 10 });
     await page.keyboard.press('Enter');
-    await page.waitForFunction(() => window.__webnvim?.getRowText(0).includes('line_01'));
+    await waitForCanvasText(page, 'line_01', { row: 0 });
 
     // 1. Open vertical split (:vsplit) and verify distinct clipped split layers + border
     await page.keyboard.type(':vsplit', { delay: 10 });
@@ -3389,66 +3210,29 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
     expect(contextMenuDefaultPrevented).toBe(true);
 
     // Verify WebGL2 floating region has non-blank pixels and backdrop blur toggle renders cleanly
-    const floatPixels = await page.evaluate(
-      ({ clipX, clipY, clipW, clipH }) => {
-        const readStats = (): number => {
-          const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-          const gl = canvas.getContext('webgl2')!;
-          const x = Math.max(0, Math.floor(clipX));
-          const w = Math.min(canvas.width - x, Math.floor(clipW));
-          const h = Math.min(canvas.height, Math.floor(clipH));
-          const yBottom = Math.max(0, canvas.height - Math.floor(clipY + h));
-          const buf = new Uint8Array(w * h * 4);
-          gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-          const colors = new Set<string>();
-          for (let i = 0; i < buf.length; i += 4) {
-            colors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
-            if (colors.size >= 8) break;
-          }
-          return colors.size;
-        };
+    const floatPixels = await sampleCanvasUniqueColors(page, {
+      x: floatLayer.clipX,
+      y: floatLayer.clipY,
+      width: floatLayer.clipW,
+      height: floatLayer.clipH,
+    });
+    expect(floatPixels.uniqueColors).toBeGreaterThanOrEqual(2);
 
-        const withBlur = readStats();
-        window.__webnvim!.setBackdropBlur(false);
-        return { withBlur, blurDisabled: !window.__webnvim!.isBackdropBlurEnabled() };
-      },
-      {
-        clipX: floatLayer.clipX,
-        clipY: floatLayer.clipY,
-        clipW: floatLayer.clipW,
-        clipH: floatLayer.clipH,
-      },
-    );
-    expect(floatPixels.withBlur).toBeGreaterThanOrEqual(2);
-    expect(floatPixels.blurDisabled).toBe(true);
+    const blurDisabled = await page.evaluate(() => {
+      window.__webnvim!.setBackdropBlur(false);
+      return !window.__webnvim!.isBackdropBlurEnabled();
+    });
+    expect(blurDisabled).toBe(true);
 
     // Confirm rendering still produces multi-color WebGL2 pixels with backdrop blur disabled
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
-    const opaqueColors = await page.evaluate(
-      ({ clipX, clipY, clipW, clipH }) => {
-        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-        const gl = canvas.getContext('webgl2')!;
-        const x = Math.max(0, Math.floor(clipX));
-        const w = Math.min(canvas.width - x, Math.floor(clipW));
-        const h = Math.min(canvas.height, Math.floor(clipH));
-        const yBottom = Math.max(0, canvas.height - Math.floor(clipY + h));
-        const buf = new Uint8Array(w * h * 4);
-        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        const colors = new Set<string>();
-        for (let i = 0; i < buf.length; i += 4) {
-          colors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
-          if (colors.size >= 8) break;
-        }
-        return colors.size;
-      },
-      {
-        clipX: floatLayer.clipX,
-        clipY: floatLayer.clipY,
-        clipW: floatLayer.clipW,
-        clipH: floatLayer.clipH,
-      },
-    );
-    expect(opaqueColors).toBeGreaterThanOrEqual(2);
+    const opaqueColors = await sampleCanvasUniqueColors(page, {
+      x: floatLayer.clipX,
+      y: floatLayer.clipY,
+      width: floatLayer.clipW,
+      height: floatLayer.clipH,
+    });
+    expect(opaqueColors.uniqueColors).toBeGreaterThanOrEqual(2);
   } finally {
     await daemon.stop();
   }
@@ -3735,8 +3519,8 @@ test('desktop and mobile sessions maintain independent viewport grid dimensions'
     await desktopPage.goto(`${daemon.url}/s/${desktopId}`);
     await mobilePage.goto(`${daemon.url}/s/${mobileId}`);
 
-    await desktopPage.waitForFunction(() => window.__webnvim?.isConnected() === true);
-    await mobilePage.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForEditorConnected(desktopPage);
+    await waitForEditorConnected(mobilePage);
 
     const desktopDims = await desktopPage.evaluate(() => ({
       cols: window.__webnvim!.cols(),

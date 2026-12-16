@@ -109,51 +109,43 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
-export function fetchServerSettings(): Promise<ServerSettings> {
-  return requestJson<ServerSettings>(SETTINGS_ROUTE, {
+function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  return requestJson<T>(url, {
     method: 'GET',
     headers: { Accept: 'application/json' },
+    signal,
   });
+}
+
+function sendJson<T>(url: string, method: string, body: unknown): Promise<T> {
+  return requestJson<T>(url, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+export function fetchServerSettings(): Promise<ServerSettings> {
+  return getJson<ServerSettings>(SETTINGS_ROUTE);
 }
 
 export function saveServerSettings(settings: ServerSettings): Promise<ServerSettings> {
-  return requestJson<ServerSettings>(SETTINGS_ROUTE, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(settings),
-  });
+  return sendJson<ServerSettings>(SETTINGS_ROUTE, 'PUT', settings);
 }
 
 export function listSessions(): Promise<SessionInfo[]> {
-  return requestJson<SessionInfo[]>(SESSIONS_ROUTE, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  return getJson<SessionInfo[]>(SESSIONS_ROUTE);
 }
 
 export function createSession(req: CreateSessionRequest = {}): Promise<SessionInfo> {
-  return requestJson<SessionInfo>(SESSIONS_ROUTE, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(req),
-  });
+  return sendJson<SessionInfo>(SESSIONS_ROUTE, 'POST', req);
 }
 
 export function updateSession(id: string, req: UpdateSessionRequest): Promise<SessionInfo> {
-  return requestJson<SessionInfo>(sessionRoute(id), {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(req),
-  });
+  return sendJson<SessionInfo>(sessionRoute(id), 'PATCH', req);
 }
 
 export function deleteSession(id: string): Promise<void> {
@@ -196,11 +188,7 @@ export function listFiles(path?: string, signal?: AbortSignal): Promise<FileList
   }
   const qs = params.toString();
   const url = qs.length > 0 ? `${FILES_ROUTE}?${qs}` : FILES_ROUTE;
-  return requestJson<FileListResponse>(url, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal,
-  });
+  return getJson<FileListResponse>(url, signal);
 }
 
 export function searchFiles(
@@ -213,36 +201,21 @@ export function searchFiles(
   if (limit !== undefined) {
     params.set('limit', String(limit));
   }
-  return requestJson<FileSearchResponse>(`${FILES_SEARCH_ROUTE}?${params.toString()}`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal,
-  });
+  return getJson<FileSearchResponse>(`${FILES_SEARCH_ROUTE}?${params.toString()}`, signal);
 }
 
 export function listSessionBuffers(
   sessionId: string,
   signal?: AbortSignal,
 ): Promise<SessionBuffersResponse> {
-  return requestJson<SessionBuffersResponse>(sessionBuffersRoute(sessionId), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal,
-  });
+  return getJson<SessionBuffersResponse>(sessionBuffersRoute(sessionId), signal);
 }
 
 export function openInSession(
   sessionId: string,
   req: OpenInSessionRequest,
 ): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>(sessionOpenRoute(sessionId), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(req),
-  });
+  return sendJson<{ ok: boolean }>(sessionOpenRoute(sessionId), 'POST', req);
 }
 
 export type PreviewKind = 'markdown' | 'html';
@@ -317,9 +290,5 @@ export function fetchPreviewContent(
   filePath: string,
   signal?: AbortSignal,
 ): Promise<PreviewContentResponse> {
-  return requestJson<PreviewContentResponse>(previewContentUrl(filePath), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-    signal,
-  });
+  return getJson<PreviewContentResponse>(previewContentUrl(filePath), signal);
 }
