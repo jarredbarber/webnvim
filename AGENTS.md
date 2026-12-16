@@ -16,7 +16,7 @@ GPU-accelerated, mobile-friendly web GUI for full Neovim hosted on a Linux VM (`
   - `web/src/input/` — **Single source of truth** for keyboard/IME encoding (`keydown` + `beforeinput` + `compositionend`), mouse, touch gestures, and `navigator.keyboard.lock()`.
   - `web/src/net/` — **Single source of truth** for WebSocket client (25s heartbeat, backoff, `visibilitychange` reconnect) and REST API client.
   - `web/src/ui/` — **Single source of truth** for responsive device mode detection (phone / folded Fold vs tablet / unfolded Fold / iPad vs desktop), router, views, accessory bar, and bottom sheet / drawer.
-- `scripts/` — `deploy-gigahector.sh` (SSH build + `pm2` + Caddy behind Cloudflare Tunnel) and `test-all.sh`.
+- `scripts/` — `test-all.sh` (full-stack local verification across WASM, Rust, and Playwright E2E).
 
 ## Testing Seams & Conventions
 
@@ -31,4 +31,3 @@ Project-local workflows live in `.agents/skills/`:
 - `ticket-execute`: Implement a ticket with TDD inside a dedicated git worktree and open a PR.
 - `ticket-review`: Audit a PR diff + tests for correctness, DRY, YAGNI, and security.
 - `epic-review`: Audit `main` holistically at the end of an epic and file cleanup/refactor tickets.
-- `deploy-gigahector`: Build and deploy `main` to `gigahector` via SSH (`pm2` + Caddy).

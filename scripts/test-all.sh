@@ -4,8 +4,10 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== 0. Verifying deploy script (syntax, --dry-run, mock-SSH) ==="
-./scripts/test-deploy.sh
+if [[ -x "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh" ]]; then
+  echo "=== 0. Verifying deploy script (syntax, --dry-run, mock-SSH) ==="
+  "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh"
+fi
 
 echo "=== 1. Building WASM package ==="
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
