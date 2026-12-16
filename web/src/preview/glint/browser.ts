@@ -39,8 +39,14 @@ export async function renderMarkdown(source: string, opts: RenderOptions = {}): 
     'latex-macros': { ...readLatexMacros(frontmatter), ...opts.macros },
   };
 
-  const knownSet = new Set(opts.knownPaths ?? []);
-  const processor = createProcessor(config, (p) => knownSet.has(p), 'portable');
+  const linkValidator =
+    opts.knownPaths !== undefined
+      ? (() => {
+          const knownSet = new Set(opts.knownPaths);
+          return (p: string) => knownSet.has(p);
+        })()
+      : undefined;
+  const processor = createProcessor(config, linkValidator, 'portable');
 
   const file = new VFile({ value: content });
   const fileData = file.data as Record<string, unknown>;
@@ -53,7 +59,9 @@ export async function renderMarkdown(source: string, opts: RenderOptions = {}): 
   const titleHtml = title
     ? `<h1 class="glint-doc-title">${renderTitle(title, config['latex-macros'] ?? {})}</h1>`
     : '';
-  const metaHtml = renderMetadata(frontmatter) + renderExtraMetadata(frontmatter);
+  const metaHtml =
+    renderMetadata(frontmatter, { resolveAssetSrc: opts.resolveAssetSrc }) +
+    renderExtraMetadata(frontmatter);
   const header =
     titleHtml || metaHtml ? `<header class="article-header">${titleHtml}${metaHtml}</header>` : '';
   return header + String(result);

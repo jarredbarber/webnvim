@@ -87,6 +87,31 @@
   border-bottom: 1px solid var(--border-color);
 }
 
+.glint-preview .featured-image {
+  display: block;
+  width: 100%;
+  max-height: 24rem;
+  object-fit: cover;
+  margin: 0 0 1.25rem;
+  border-radius: var(--theme-radius);
+  border: 1px solid var(--border-color);
+}
+
+.glint-preview .draft-badge {
+  display: inline-block;
+  font-family: var(--theme-ui);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 0.18rem 0.6rem;
+  margin-bottom: 0.75rem;
+  border-radius: 999px;
+  background: var(--bg-highlight);
+  color: var(--orange);
+  border: 1px solid var(--orange);
+}
+
 .glint-preview h1,
 .glint-preview h2,
 .glint-preview h3,
@@ -421,6 +446,20 @@
   border-radius: var(--theme-radius-sm);
   border: 1px solid var(--border-color);
   overflow-x: auto;
+}
+
+.glint-preview .glint-custom-embed {
+  display: block;
+  width: 100%;
+  min-height: 18rem;
+  margin: 1.5rem 0;
+  border: 1px solid var(--border-color);
+  border-radius: var(--theme-radius-sm);
+  background: var(--bg-dim);
+}
+
+.glint-preview .glint-cite-cards {
+  display: none;
 }
 
 /* Highlight.js (Everforest/Glint palette) */

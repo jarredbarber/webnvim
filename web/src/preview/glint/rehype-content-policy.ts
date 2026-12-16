@@ -185,7 +185,7 @@ function startsInRawRange(node: Element, ranges: RawRange[]): boolean {
   );
 }
 
-function allowedUrl(value: unknown, kind: 'link' | 'media' | 'image'): string | undefined {
+export function allowedUrl(value: unknown, kind: 'link' | 'media' | 'image'): string | undefined {
   if (typeof value !== 'string') return undefined;
   const url = value.trim();
   if (!url) return undefined;

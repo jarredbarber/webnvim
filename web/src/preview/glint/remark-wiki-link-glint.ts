@@ -33,7 +33,12 @@ export const remarkWikiLinkGlint: Plugin<[WikiLinkOptions?], Root> = function (o
         const target = match[1].trim();
         const label = (match[2] || target).trim();
         const targetFile = target.endsWith('.md') ? target : `${target}.md`;
-        const url = `/p/${encodeURI(targetFile)}`;
+        const encodedPath = targetFile
+          .split('/')
+          .filter((seg) => seg.length > 0)
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        const url = `/p/${encodedPath}`;
         const exists = validateLink ? validateLink(targetFile) : true;
 
         newNodes.push({
