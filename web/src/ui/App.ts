@@ -100,6 +100,15 @@ export interface WebNvimAnimationState {
   renderCount: number;
 }
 
+export interface WebNvimLatencyStats {
+  sampleCount: number;
+  lastInputToRedrawMs: number;
+  lastWasmMs: number;
+  lastRenderMs: number;
+  p50InputToRedrawMs: number;
+  p95InputToRedrawMs: number;
+}
+
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
   sessionId: () => string;
@@ -130,6 +139,7 @@ export interface WebNvimDebugApi {
   setBackdropBlur: (enabled: boolean) => void;
   isBackdropBlurEnabled: () => boolean;
   animationState: () => WebNvimAnimationState;
+  latencyStats: () => WebNvimLatencyStats;
 }
 
 declare global {
@@ -153,6 +163,25 @@ export function computeAnimationStepDt(nowMs: number, lastFrameTimeMs: number): 
   if (!Number.isFinite(rawDt)) return 0.0001;
   if (rawDt > STALLED_FRAME_THRESHOLD_SECS) return STALLED_FRAME_SETTLE_DT_SECS;
   return Math.min(0.10, Math.max(0.0001, rawDt));
+}
+
+/**
+ * Computes the initial Frame 1 simulation step (in seconds) when a redraw
+ * activates an animation from idle, clamped to [0.0001, 0.05]s.
+ */
+export function computeInitialAnimationStepDt(nowMs: number, redrawReceivedMs: number): number {
+  const rawDt = (nowMs - redrawReceivedMs) / 1000;
+  if (!Number.isFinite(rawDt)) return 0.0001;
+  return Math.min(0.05, Math.max(0.0001, rawDt));
+}
+
+function computeLatencyPercentile(sortedSamples: number[], quantile: number): number {
+  if (sortedSamples.length === 0) return 0;
+  const idx = Math.min(
+    sortedSamples.length - 1,
+    Math.max(0, Math.ceil(sortedSamples.length * quantile) - 1),
+  );
+  return sortedSamples[idx];
 }
 
 export interface MultigridResyncOptions {
@@ -525,6 +554,13 @@ export async function mountEditorView(
   let rafId: number | null = null;
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
+  let pendingAnimStartMs: number | null = null;
+  let pendingInputSentAtMs: number | null = null;
+  let lastInputToRedrawMs = 0;
+  let lastWasmMs = 0;
+  let lastRenderMs = 0;
+  const MAX_LATENCY_SAMPLES = 512;
+  const inputToRedrawSamples: number[] = [];
   let renderCount = 0;
   let connected = false;
   let splitZoomed = false;
@@ -548,15 +584,22 @@ export async function mountEditorView(
     let shouldDraw = needsRender;
     needsRender = false;
 
-    if (lastFrameTimeMs !== null && core.has_active_animations()) {
-      const dt = computeAnimationStepDt(nowMs, lastFrameTimeMs);
+    const animOriginMs = lastFrameTimeMs ?? pendingAnimStartMs;
+    pendingAnimStartMs = null;
+    if (animOriginMs !== null && core.has_active_animations()) {
+      const dt =
+        lastFrameTimeMs !== null
+          ? computeAnimationStepDt(nowMs, lastFrameTimeMs)
+          : computeInitialAnimationStepDt(nowMs, animOriginMs);
       if (core.step_animations(dt)) {
         shouldDraw = true;
       }
     }
 
     if (shouldDraw) {
+      const renderStartMs = performance.now();
       renderer.render(core, imageManager);
+      lastRenderMs = Math.max(0, performance.now() - renderStartMs);
       renderCount += 1;
     }
 
@@ -568,11 +611,13 @@ export async function mountEditorView(
     }
   };
 
-  const scheduleRender = (): void => {
+  const scheduleRender = (triggerMs = performance.now()): void => {
     if (disposed) return;
     needsRender = true;
+    if (lastFrameTimeMs === null) {
+      pendingAnimStartMs = triggerMs;
+    }
     if (rafId !== null) return;
-    lastFrameTimeMs = null;
     rafId = requestAnimationFrame(tickFrame);
   };
 
@@ -735,12 +780,24 @@ export async function mountEditorView(
     onBinaryFrame: (bytes) => {
       if (disposed || resync.isResyncInFlight()) return;
       const prevMode = core.mode_name();
+      const wasmStartMs = performance.now();
       const flushed = core.process_rpc_frame(bytes);
+      const wasmEndMs = performance.now();
       const nextMode = core.mode_name();
       if (nextMode !== prevMode) {
         notifyModeChange(nextMode);
       }
       if (flushed) {
+        lastWasmMs = Math.max(0, wasmEndMs - wasmStartMs);
+        if (pendingInputSentAtMs !== null) {
+          const elapsed = Math.max(0, wasmEndMs - pendingInputSentAtMs);
+          pendingInputSentAtMs = null;
+          lastInputToRedrawMs = elapsed;
+          inputToRedrawSamples.push(elapsed);
+          if (inputToRedrawSamples.length > MAX_LATENCY_SAMPLES) {
+            inputToRedrawSamples.shift();
+          }
+        }
         const started = resync.onRedrawFlush(
           core.needs_multigrid_resync(),
           rpc.isOpen(),
@@ -782,7 +839,7 @@ export async function mountEditorView(
         if (started) {
           return;
         }
-        scheduleRender();
+        scheduleRender(wasmEndMs);
       }
     },
     onNotification: (method, params) => {
@@ -1071,12 +1128,19 @@ export async function mountEditorView(
   window.addEventListener('pointerup', onSheetSwipeEnd);
   window.addEventListener('pointercancel', onSheetSwipeEnd);
 
+  const sendTrackedInput = (keys: string): void => {
+    if (rpc.isOpen()) {
+      pendingInputSentAtMs = performance.now();
+    }
+    rpc.sendInput(keys);
+  };
+
   const keyboard = new KeyboardController({
     target: window,
     inputElement: editorInput,
     isPaused: () => drawerOpen,
     onInput: (keys) => {
-      rpc.sendInput(keys);
+      sendTrackedInput(keys);
     },
   });
 
@@ -1117,15 +1181,15 @@ export async function mountEditorView(
     switch (action) {
       case 'copy':
         if (curMode === 'visual') {
-          rpc.sendInput('"+y');
+          sendTrackedInput('"+y');
         } else if (curMode === 'normal') {
-          rpc.sendInput('"+yy');
+          sendTrackedInput('"+yy');
         } else {
-          rpc.sendInput('<C-\\><C-n>"+yy');
+          sendTrackedInput('<C-\\><C-n>"+yy');
         }
         break;
       case 'paste':
-        rpc.sendInput(curMode.startsWith('insert') ? '<C-r>+' : '"+p');
+        sendTrackedInput(curMode.startsWith('insert') ? '<C-r>+' : '"+p');
         break;
       case 'visual':
         enterVisualMode('v');
@@ -1220,7 +1284,7 @@ export async function mountEditorView(
       rpc.sendMouseInput('left', 'press', '', hit.gridId, hit.row, hit.col);
       rpc.sendMouseInput('left', 'release', '', hit.gridId, hit.row, hit.col);
       if (core.mode_name() === 'normal') {
-        rpc.sendInput('v');
+        sendTrackedInput('v');
       }
       touchMenu.show(clientX, clientY);
     },
@@ -1420,6 +1484,17 @@ export async function mountEditorView(
         cursorShape: core.cursor_shape(),
         scrollOffsets,
         renderCount,
+      };
+    },
+    latencyStats: () => {
+      const sorted = [...inputToRedrawSamples].sort((a, b) => a - b);
+      return {
+        sampleCount: inputToRedrawSamples.length,
+        lastInputToRedrawMs,
+        lastWasmMs,
+        lastRenderMs,
+        p50InputToRedrawMs: computeLatencyPercentile(sorted, 0.5),
+        p95InputToRedrawMs: computeLatencyPercentile(sorted, 0.95),
       };
     },
   };

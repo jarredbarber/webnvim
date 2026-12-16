@@ -73,8 +73,14 @@ impl CursorSpring {
         self.active = false;
     }
 
-    fn set_target(&mut self, rect: [f32; 4], animate: bool) {
+    fn set_target(&mut self, rect: [f32; 4], animate: bool, cell_height: f32) {
         if !self.initialized || !animate {
+            self.snap_to(rect);
+            return;
+        }
+        let cur_cy = (self.edges[1].value + self.edges[3].value) * 0.5;
+        let tgt_cy = (rect[1] + rect[3]) * 0.5;
+        if (cur_cy - tgt_cy).abs() >= 0.5 * cell_height {
             self.snap_to(rect);
             return;
         }
@@ -156,7 +162,7 @@ impl Default for AnimationState {
     fn default() -> Self {
         Self {
             smooth_scroll: true,
-            cursor_animation: true,
+            cursor_animation: false,
             scrolls: HashMap::new(),
             cursor: CursorSpring::default(),
         }
@@ -304,7 +310,7 @@ impl AnimationState {
         }
 
         if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
-            self.cursor.set_target(target, self.cursor_animation);
+            self.cursor.set_target(target, self.cursor_animation, ch);
         } else {
             self.cursor.active = false;
             self.cursor.initialized = false;

@@ -37,7 +37,7 @@ export function createDefaultDeviceSettings(): DeviceSettings {
     fontFamily: 'JetBrains Mono',
     fontSize: DEFAULT_FONT_SIZE,
     smoothScroll: true,
-    cursorAnimation: true,
+    cursorAnimation: false,
     accessoryKeys: DEFAULT_ACCESSORY_KEYS.map((entry) => ({ ...entry })),
   };
 }

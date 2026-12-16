@@ -119,8 +119,96 @@ pub fn shape_grid_row(
     }
 }
 
+#[inline]
+fn is_ligature_candidate_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'-' | b'='
+            | b'>'
+            | b'<'
+            | b'!'
+            | b':'
+            | b'/'
+            | b'*'
+            | b'+'
+            | b'~'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'#'
+            | b'$'
+            | b'@'
+            | b'^'
+            | b'%'
+            | b'\\'
+    )
+}
+
+#[inline]
+fn can_use_ascii_fast_path(font_id: u8, run_text: &str, byte_to_col: &[(usize, usize)]) -> bool {
+    if font_id != FONT_PRIMARY {
+        return false;
+    }
+    let bytes = run_text.as_bytes();
+    if bytes.is_empty() || byte_to_col.len() != bytes.len() {
+        return false;
+    }
+    if bytes.len() == 1 {
+        return (0x21..=0x7E).contains(&bytes[0]);
+    }
+    bytes
+        .iter()
+        .all(|&b| (0x21..=0x7E).contains(&b) && !is_ligature_candidate_byte(b))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_run_into(
+    atlas: &GlyphAtlas,
+    font_id: u8,
+    run_text: &str,
+    byte_to_col: &[(usize, usize)],
+    cw: f32,
+    fg: u32,
+    bold: bool,
+    italic: bool,
+    scratch_buf: &mut Option<UnicodeBuffer>,
+    out: &mut Vec<ShapedPlacement>,
+) {
+    if can_use_ascii_fast_path(font_id, run_text, byte_to_col) {
+        for (&b, &(_, col)) in run_text.as_bytes().iter().zip(byte_to_col.iter()) {
+            let glyph_id = atlas.ascii_glyph_ids[b as usize];
+            if glyph_id != 0 {
+                out.push(ShapedPlacement {
+                    font_id: FONT_PRIMARY,
+                    glyph_id,
+                    col,
+                    x_px: col as f32 * cw,
+                    y_offset_px: 0.0,
+                    fg,
+                    bold,
+                    italic,
+                });
+            }
+        }
+        return;
+    }
+
+    shape_run_rustybuzz(
+        atlas,
+        font_id,
+        run_text,
+        byte_to_col,
+        cw,
+        fg,
+        bold,
+        italic,
+        scratch_buf,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_run_rustybuzz(
     atlas: &GlyphAtlas,
     font_id: u8,
     run_text: &str,
@@ -184,4 +272,142 @@ fn shape_run_into(
     }
 
     *scratch_buf = Some(glyph_buf.clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atlas::FONT_NERD_SYMBOLS;
+
+    fn assert_placements_match_rustybuzz(atlas: &GlyphAtlas, text: &str, cw: f32) {
+        let mut grid = Grid::new(text.chars().count().max(1), 1);
+        for (col, ch) in text.chars().enumerate() {
+            grid.set_cell(0, col, ch.to_string(), 0);
+        }
+        let resolve = |_col: usize, _hl: u64, _cur: bool| ResolvedStyle {
+            fg: 0xFFFFFF,
+            bg: 0x000000,
+            sp: 0xFFFFFF,
+            bold: false,
+            italic: false,
+            underline: crate::grid::UnderlineStyle::None,
+            strikethrough: false,
+        };
+        let mut fast_out = Vec::new();
+        let mut scratch = None;
+        shape_grid_row(&grid, 0, cw, None, false, resolve, atlas, &mut scratch, &mut fast_out);
+
+        let mut rb_out = Vec::new();
+        let mut col = 0;
+        for part in text.split(' ') {
+            if !part.is_empty() {
+                let mut byte_to_col = Vec::new();
+                for (off, _) in part.char_indices() {
+                    byte_to_col.push((off, col));
+                    col += 1;
+                }
+                shape_run_rustybuzz(
+                    atlas,
+                    FONT_PRIMARY,
+                    part,
+                    &byte_to_col,
+                    cw,
+                    0xFFFFFF,
+                    false,
+                    false,
+                    &mut scratch,
+                    &mut rb_out,
+                );
+            }
+            col += 1;
+        }
+        assert_eq!(fast_out, rb_out, "mismatch for text: {text:?}");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_rustybuzz_for_single_chars_and_non_ligature_runs() {
+        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let cw = atlas.cell_width;
+
+        // Every single printable ASCII character (len == 1) matches rustybuzz
+        for b in 0x21_u8..=0x7E_u8 {
+            let s = String::from(b as char);
+            assert_eq!(atlas.resolve_font(&s), FONT_PRIMARY);
+            assert_placements_match_rustybuzz(&atlas, &s, cw);
+        }
+
+        // Multi-character non-ligature ASCII runs match rustybuzz identically
+        assert_placements_match_rustybuzz(
+            &atlas,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 _()[]{}\"';.,",
+            cw,
+        );
+    }
+
+    #[test]
+    fn ascii_fast_path_preserves_ligatures_and_nerd_font_fallback() {
+        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let cw = atlas.cell_width;
+
+        // Ligature runs still route through rustybuzz::shape() and produce ligature glyphs
+        let mut grid = Grid::new(10, 1);
+        for (col, ch) in "-> !== ==>".chars().enumerate() {
+            grid.set_cell(0, col, ch.to_string(), 0);
+        }
+        let mut scratch = None;
+        let mut out = Vec::new();
+        shape_grid_row(
+            &grid,
+            0,
+            cw,
+            None,
+            false,
+            |_, _, _| ResolvedStyle {
+                fg: 0xFFFFFF,
+                bg: 0x000000,
+                sp: 0xFFFFFF,
+                bold: false,
+                italic: false,
+                underline: crate::grid::UnderlineStyle::None,
+                strikethrough: false,
+            },
+            &atlas,
+            &mut scratch,
+            &mut out,
+        );
+        let unshaped_hyphen = atlas.ascii_glyph_ids[b'-' as usize];
+        let unshaped_gt = atlas.ascii_glyph_ids[b'>' as usize];
+        assert!(
+            out.iter()
+                .any(|p| p.glyph_id != unshaped_hyphen && p.glyph_id != unshaped_gt),
+            "expected ligature glyph in {out:?}"
+        );
+
+        // Nerd Font icon resolves to FONT_NERD_SYMBOLS and shapes cleanly
+        assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
+        let mut nerd_grid = Grid::new(2, 1);
+        nerd_grid.set_cell(0, 0, "\u{f121}".to_string(), 0);
+        out.clear();
+        shape_grid_row(
+            &nerd_grid,
+            0,
+            cw,
+            None,
+            false,
+            |_, _, _| ResolvedStyle {
+                fg: 0xFFFFFF,
+                bg: 0x000000,
+                sp: 0xFFFFFF,
+                bold: false,
+                italic: false,
+                underline: crate::grid::UnderlineStyle::None,
+                strikethrough: false,
+            },
+            &atlas,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].font_id, FONT_NERD_SYMBOLS);
+    }
 }

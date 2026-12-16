@@ -450,6 +450,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 if let Some(sp) = value_to_rgb(&args[2]) {
                     state.default_colors.sp = sp;
                 }
+                state.hl_version = state.hl_version.wrapping_add(1);
             }
         }
         "hl_attr_define" => {
@@ -489,6 +490,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                     }
                 }
                 state.hl_attrs.insert(id, attr);
+                state.hl_version = state.hl_version.wrapping_add(1);
             }
         }
         "mode_info_set" => {
@@ -538,6 +540,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                         state.modes = modes;
                     }
                 }
+                state.hl_version = state.hl_version.wrapping_add(1);
             }
         }
         "mode_change" if args.len() >= 2 => {

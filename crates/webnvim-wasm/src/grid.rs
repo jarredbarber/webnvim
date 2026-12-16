@@ -108,6 +108,9 @@ pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
+    pub row_gens: Vec<u64>,
+    pub epoch: u64,
+    next_row_gen: u64,
 }
 
 impl Grid {
@@ -116,6 +119,24 @@ impl Grid {
             cols,
             rows,
             cells: vec![Cell::default(); cols.saturating_mul(rows)],
+            row_gens: vec![1; rows],
+            epoch: 0,
+            next_row_gen: 2,
+        }
+    }
+
+    #[inline]
+    fn alloc_row_gen(&mut self) -> u64 {
+        let gen = self.next_row_gen;
+        self.next_row_gen = self.next_row_gen.wrapping_add(1);
+        gen
+    }
+
+    #[inline]
+    fn bump_row(&mut self, row: usize) {
+        if row < self.row_gens.len() {
+            let gen = self.alloc_row_gen();
+            self.row_gens[row] = gen;
         }
     }
 
@@ -123,6 +144,8 @@ impl Grid {
         let mut next = vec![Cell::default(); cols.saturating_mul(rows)];
         let copy_rows = self.rows.min(rows);
         let copy_cols = self.cols.min(cols);
+        let resized_gen = self.alloc_row_gen();
+        let next_gens = vec![resized_gen; rows];
         for r in 0..copy_rows {
             for c in 0..copy_cols {
                 next[r * cols + c] = self.cells[r * self.cols + c].clone();
@@ -131,6 +154,7 @@ impl Grid {
         self.cols = cols;
         self.rows = rows;
         self.cells = next;
+        self.row_gens = next_gens;
     }
 
     pub fn clear(&mut self) {
@@ -139,6 +163,8 @@ impl Grid {
             cell.text.push(' ');
             cell.hl_id = 0;
         }
+        let cleared_gen = self.alloc_row_gen();
+        self.row_gens.fill(cleared_gen);
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
@@ -154,6 +180,7 @@ impl Grid {
             let idx = row * self.cols + col;
             self.cells[idx].text = text;
             self.cells[idx].hl_id = hl_id;
+            self.bump_row(row);
         }
     }
 
@@ -194,6 +221,7 @@ impl Grid {
                     let src = self.cells[src_r * self.cols + c].clone();
                     self.cells[r * self.cols + c] = src;
                 }
+                self.bump_row(r);
             }
             for r in (bot - shift)..bot {
                 for c in left..right {
@@ -207,6 +235,7 @@ impl Grid {
                     let src = self.cells[src_r * self.cols + c].clone();
                     self.cells[r * self.cols + c] = src;
                 }
+                self.bump_row(r);
             }
             for r in top..(top + shift) {
                 for c in left..right {
@@ -364,6 +393,7 @@ pub struct EditorState {
     pub viewport_margins: HashMap<u64, WinViewportMargins>,
     pub default_colors: DefaultColors,
     pub hl_attrs: HashMap<u64, HlAttr>,
+    pub hl_version: u64,
     pub modes: Vec<ModeInfo>,
     pub current_mode_idx: usize,
     pub current_mode_name: String,
@@ -378,15 +408,18 @@ pub struct EditorState {
     pub batch_scroll: HashMap<u64, BatchScrollInfo>,
     pub removed_anim_grids: Vec<u64>,
     pub pending_anim_reset: bool,
+    next_grid_epoch: u64,
 }
 
 impl Default for EditorState {
     fn default() -> Self {
         let mut grids = BTreeMap::new();
+        let mut root_grid = Grid::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize);
+        root_grid.epoch = 1;
         grids.insert(
             1,
             GridEntry {
-                grid: Grid::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize),
+                grid: root_grid,
                 explicitly_resized: true,
                 has_received_lines: true,
             },
@@ -406,6 +439,7 @@ impl Default for EditorState {
             viewport_margins: HashMap::new(),
             default_colors: DefaultColors::default(),
             hl_attrs: HashMap::new(),
+            hl_version: 1,
             modes: vec![ModeInfo::default()],
             current_mode_idx: 0,
             current_mode_name: "normal".to_string(),
@@ -420,11 +454,18 @@ impl Default for EditorState {
             batch_scroll: HashMap::new(),
             removed_anim_grids: Vec::new(),
             pending_anim_reset: false,
+            next_grid_epoch: 2,
         }
     }
 }
 
 impl EditorState {
+    fn alloc_grid_epoch(&mut self) -> u64 {
+        let epoch = self.next_grid_epoch;
+        self.next_grid_epoch = self.next_grid_epoch.wrapping_add(1);
+        epoch
+    }
+
     pub fn root_grid(&self) -> &Grid {
         &self
             .grids
@@ -439,25 +480,37 @@ impl EditorState {
 
     /// Ensures a grid exists, initializing any newly seen grid to root dimensions.
     pub fn ensure_grid(&mut self, grid_id: u64) -> &mut Grid {
-        let root_cols = self.root_grid().cols;
-        let root_rows = self.root_grid().rows;
-        &mut self
-            .grids
-            .entry(grid_id)
-            .or_insert_with(|| GridEntry {
-                grid: Grid::new(root_cols, root_rows),
-                explicitly_resized: false,
-                has_received_lines: grid_id == 1,
-            })
-            .grid
+        if !self.grids.contains_key(&grid_id) {
+            let root_cols = self.root_grid().cols;
+            let root_rows = self.root_grid().rows;
+            let mut grid = Grid::new(root_cols, root_rows);
+            grid.epoch = self.alloc_grid_epoch();
+            self.grids.insert(
+                grid_id,
+                GridEntry {
+                    grid,
+                    explicitly_resized: false,
+                    has_received_lines: grid_id == 1,
+                },
+            );
+        }
+        &mut self.grids.get_mut(&grid_id).expect("grid exists").grid
     }
 
     pub fn resize_grid(&mut self, grid_id: u64, cols: usize, rows: usize) {
-        let entry = self.grids.entry(grid_id).or_insert_with(|| GridEntry {
-            grid: Grid::new(cols, rows),
-            explicitly_resized: true,
-            has_received_lines: grid_id == 1,
-        });
+        if !self.grids.contains_key(&grid_id) {
+            let mut grid = Grid::new(cols, rows);
+            grid.epoch = self.alloc_grid_epoch();
+            self.grids.insert(
+                grid_id,
+                GridEntry {
+                    grid,
+                    explicitly_resized: true,
+                    has_received_lines: grid_id == 1,
+                },
+            );
+        }
+        let entry = self.grids.get_mut(&grid_id).expect("grid exists");
         entry.grid.resize(cols, rows);
         entry.explicitly_resized = true;
         self.batch_scroll.entry(grid_id).or_default().had_resize = true;
@@ -497,6 +550,7 @@ impl EditorState {
         let root_cols = self.root_grid().cols;
         let root_rows = self.root_grid().rows;
         let mut root_grid = Grid::new(root_cols, root_rows);
+        root_grid.epoch = self.alloc_grid_epoch();
         root_grid.clear();
 
         self.grids.clear();
@@ -519,6 +573,7 @@ impl EditorState {
         self.viewports.clear();
         self.viewport_margins.clear();
         self.hl_attrs.clear();
+        self.hl_version = self.hl_version.wrapping_add(1);
         self.cursor_grid = 1;
         self.cursor_row = 0;
         self.cursor_col = 0;
