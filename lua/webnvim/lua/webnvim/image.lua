@@ -5,7 +5,9 @@ local M = {}
 local ns = vim.api.nvim_create_namespace("webnvim_image")
 local augroup_name = "WebnvimImage"
 local next_seq = 0
+local next_order = 0
 local placements = {}
+local placement_order = {}
 local setup_done = false
 
 function M.is_enabled()
@@ -133,8 +135,45 @@ local function build_payload(action, placement)
   return payload
 end
 
-local function emit_image_event(action, payload)
-  return rpc.notify(rpc.methods.image, payload)
+local function emit_image_event(action, payload, chan)
+  return rpc.notify(rpc.methods.image, payload, chan)
+end
+
+local function is_placement_valid(placement)
+  if placement.bufnr ~= nil and (type(placement.bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(placement.bufnr)) then
+    return false
+  end
+  if placement.win_id ~= nil and (type(placement.win_id) ~= "number" or not vim.api.nvim_win_is_valid(placement.win_id)) then
+    return false
+  end
+  return true
+end
+
+local function refresh_extmark_row(placement)
+  if placement.anchor ~= "buffer" or not placement.extmark_id then
+    return false
+  end
+  if type(placement.bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(placement.bufnr) then
+    return false
+  end
+  local pos = vim.api.nvim_buf_get_extmark_by_id(placement.bufnr, ns, placement.extmark_id, {})
+  if type(pos) == "table" and pos[1] ~= nil and pos[1] ~= placement.row then
+    placement.row = pos[1]
+    return true
+  end
+  return false
+end
+
+local function refresh_view_info(placement, view_info)
+  local info = view_info or get_win_view_info(placement.win_id)
+  local next_textoff = placement.anchor == "buffer" and info.textoff or 0
+  local changed = placement.topline ~= info.topline
+    or placement.leftcol ~= info.leftcol
+    or placement.textoff ~= next_textoff
+  placement.topline = info.topline
+  placement.leftcol = info.leftcol
+  placement.textoff = next_textoff
+  return changed
 end
 
 local function resolve_win_and_buf(opts)
@@ -205,6 +244,8 @@ function M.place(opts)
 
   placement.extmark_id = set_placement_extmark(placement)
   placements[image_id] = placement
+  next_order = next_order + 1
+  placement_order[image_id] = next_order
 
   emit_image_event(rpc.image_actions.place, build_payload(rpc.image_actions.place, placement))
   return image_id
@@ -304,6 +345,7 @@ function M.clear(id_or_opts)
     if existing then
       remove_placement_extmark(existing)
       placements[image_id] = nil
+      placement_order[image_id] = nil
     end
     emit_image_event(rpc.image_actions.clear, {
       action = rpc.image_actions.clear,
@@ -336,6 +378,7 @@ function M.clear(id_or_opts)
       if match then
         remove_placement_extmark(p)
         placements[id] = nil
+        placement_order[id] = nil
         removed_any = true
         emit_image_event(rpc.image_actions.clear, {
           action = rpc.image_actions.clear,
@@ -349,6 +392,7 @@ function M.clear(id_or_opts)
   for id, p in pairs(placements) do
     remove_placement_extmark(p)
     placements[id] = nil
+    placement_order[id] = nil
   end
   emit_image_event(rpc.image_actions.clear, {
     action = rpc.image_actions.clear,
@@ -364,25 +408,74 @@ function M.get_placements()
   return copy
 end
 
+--- Prunes invalidated placements and re-emits `place` notifications for all active placements.
+function M.resync(opts_or_chan)
+  if not M.is_enabled() then
+    return 0
+  end
+
+  local chan = nil
+  if type(opts_or_chan) == "number" then
+    chan = opts_or_chan
+  elseif type(opts_or_chan) == "table" and opts_or_chan.chan ~= nil then
+    chan = tonumber(opts_or_chan.chan)
+  end
+
+  local active = {}
+  local invalid_ids = {}
+  for id, p in pairs(placements) do
+    if is_placement_valid(p) then
+      table.insert(active, p)
+    else
+      table.insert(invalid_ids, id)
+    end
+  end
+
+  for _, id in ipairs(invalid_ids) do
+    local p = placements[id]
+    if p then
+      remove_placement_extmark(p)
+      placements[id] = nil
+      placement_order[id] = nil
+    end
+  end
+
+  table.sort(active, function(a, b)
+    local oa = placement_order[a.image_id] or 0
+    local ob = placement_order[b.image_id] or 0
+    if oa ~= ob then
+      return oa < ob
+    end
+    return tostring(a.image_id) < tostring(b.image_id)
+  end)
+
+  local view_cache = {}
+  for _, p in ipairs(active) do
+    refresh_extmark_row(p)
+    local view_info = nil
+    if type(p.win_id) == "number" then
+      view_info = view_cache[p.win_id]
+      if not view_info then
+        view_info = get_win_view_info(p.win_id)
+        view_cache[p.win_id] = view_info
+      end
+    end
+    refresh_view_info(p, view_info)
+    emit_image_event(rpc.image_actions.place, build_payload(rpc.image_actions.place, p), chan)
+  end
+
+  return #active
+end
+
 local function sync_window_placements(win_id)
   if not M.is_enabled() then
     return
   end
   local view_info = get_win_view_info(win_id)
   for _, p in pairs(placements) do
-    if p.win_id == win_id and p.anchor == "buffer" then
-      local row_changed = false
-      if p.extmark_id and type(p.bufnr) == "number" and vim.api.nvim_buf_is_valid(p.bufnr) then
-        local pos = vim.api.nvim_buf_get_extmark_by_id(p.bufnr, ns, p.extmark_id, {})
-        if type(pos) == "table" and pos[1] ~= nil and pos[1] ~= p.row then
-          p.row = pos[1]
-          row_changed = true
-        end
-      end
-      local view_changed = p.leftcol ~= view_info.leftcol or p.textoff ~= view_info.textoff
-      p.topline = view_info.topline
-      p.leftcol = view_info.leftcol
-      p.textoff = view_info.textoff
+    if p.win_id == win_id and p.anchor == "buffer" and is_placement_valid(p) then
+      local row_changed = refresh_extmark_row(p)
+      local view_changed = refresh_view_info(p, view_info)
       if row_changed or view_changed then
         emit_image_event(rpc.image_actions.update, build_payload(rpc.image_actions.update, p))
       end
@@ -395,10 +488,8 @@ local function sync_buffer_placements(bufnr)
     return
   end
   for _, p in pairs(placements) do
-    if p.bufnr == bufnr and p.anchor == "buffer" and p.extmark_id then
-      local pos = vim.api.nvim_buf_get_extmark_by_id(bufnr, ns, p.extmark_id, {})
-      if type(pos) == "table" and pos[1] ~= nil and pos[1] ~= p.row then
-        p.row = pos[1]
+    if p.bufnr == bufnr and p.anchor == "buffer" then
+      if refresh_extmark_row(p) then
         emit_image_event(rpc.image_actions.update, build_payload(rpc.image_actions.update, p))
       end
     end
@@ -574,6 +665,17 @@ function M.setup()
       if type(args.buf) == "number" then
         sync_buffer_placements(args.buf)
       end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("UIEnter", {
+    group = group,
+    callback = function(args)
+      local chan = type(vim.v.event) == "table" and tonumber(vim.v.event.chan) or nil
+      if (not chan or chan <= 0) and type(args) == "table" and type(args.data) == "table" then
+        chan = tonumber(args.data.chan)
+      end
+      M.resync(chan)
     end,
   })
 end

@@ -32,11 +32,11 @@ function M.active_ui_channel()
   return nil
 end
 
---- Emits a fire-and-forget custom RPC notification to the active attached UI channel,
+--- Emits a fire-and-forget custom RPC notification to the specified or active attached UI channel,
 --- or broadcasts on channel 0 when no UI is attached yet.
-function M.notify(method, payload)
-  local chan = M.active_ui_channel() or 0
-  return pcall(vim.rpcnotify, chan, method, payload)
+function M.notify(method, payload, chan)
+  local target_chan = (type(chan) == "number" and chan > 0) and chan or M.active_ui_channel() or 0
+  return pcall(vim.rpcnotify, target_chan, method, payload)
 end
 
 --- Issues a synchronous custom RPC request to the active attached UI channel.
