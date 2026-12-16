@@ -33,14 +33,6 @@ export type PreviewEventKind =
   | typeof PREVIEW_EVENT_CHANGE
   | typeof PREVIEW_EVENT_SAVE;
 
-export interface PreviewNotificationPayload {
-  event: PreviewEventKind;
-  path: string;
-  content?: string;
-  bufnr?: number;
-  session_id?: string;
-}
-
 export type ImageAnchor = 'buffer' | 'grid';
 export type ImageFit = 'contain' | 'fill';
 

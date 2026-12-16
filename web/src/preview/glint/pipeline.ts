@@ -15,13 +15,10 @@ import rehypeAutolinkHeadings from 'rehype-autolink-headings';
 import rehypeStringify from 'rehype-stringify';
 import rehypeRaw from 'rehype-raw';
 import rehypeKatex from 'rehype-katex';
-import { rehypeExtractHeadings } from './rehype-extract-headings';
 import { remarkMermaidGlint } from './remark-mermaid-glint';
 import { remarkCsvGlint } from './remark-csv-glint';
 import { remarkWikiLinkGlint } from './remark-wiki-link-glint';
 import { remarkGlintWidgets } from './remark-glint-widgets';
-import { rehypeSourceLines } from './rehype-source-lines';
-import { rehypeGlintSections } from './rehype-glint-sections';
 import { rehypeGlintImage } from './rehype-glint-image';
 import { rehypeGlintCodeBlocks } from './rehype-glint-code-blocks';
 import { remarkGlintCitations } from './remark-glint-citations';
@@ -33,7 +30,6 @@ import {
   rehypeClassifyAuthorHtml,
   rehypeCustomEmbeds,
   rehypeSanitizeAuthorHtml,
-  type CustomEmbedMode,
 } from './rehype-content-policy';
 import type { GlintConfig } from './config';
 
@@ -49,7 +45,6 @@ function getProcessedMacros(config: GlintConfig): Record<string, string> {
 export function createProcessor(
   config: GlintConfig,
   linkValidator?: (path: string) => boolean,
-  customEmbedMode: CustomEmbedMode = 'spa',
 ) {
   const macros = getProcessedMacros(config);
 
@@ -67,9 +62,7 @@ export function createProcessor(
     .use(rehypeClassifyAuthorHtml)
     .use(rehypeRaw, rawHtmlOptions)
     .use(rehypeSanitizeAuthorHtml)
-    .use(rehypeCustomEmbeds, customEmbedMode)
-    .use(rehypeSourceLines)
-    .use(rehypeGlintSections)
+    .use(rehypeCustomEmbeds)
     .use(rehypeGlintImage)
     .use(rehypeGlintCitations)
     .use(rehypeKatex, { macros, throwOnError: false, trust: false, strict: false })
@@ -80,7 +73,6 @@ export function createProcessor(
     })
     .use(rehypeGlintCodeBlocks)
     .use(rehypeSlug)
-    .use(rehypeExtractHeadings)
     .use(rehypeAutolinkHeadings, {
       behavior: 'prepend',
       properties: { className: ['heading-anchor'] },

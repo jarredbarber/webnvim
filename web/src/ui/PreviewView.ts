@@ -11,6 +11,7 @@ import {
 } from '../net';
 import { drawContentBehaviors, renderMarkdown } from '../preview/glint/browser';
 import { AVAILABLE_COLOR_SCHEMES } from '../preview/glint/config';
+import { createAlertBanner } from './formControls';
 import type { ViewHandle } from './router';
 
 const COLOR_SCHEME_LABELS: Record<string, string> = {
@@ -91,11 +92,10 @@ export async function mountPreviewView(
   body.id = 'preview-body';
   body.className = 'preview-body';
 
-  const errorBanner = document.createElement('div');
-  errorBanner.id = 'preview-error';
-  errorBanner.className = 'settings-banner settings-banner-error preview-error';
-  errorBanner.setAttribute('role', 'alert');
-  errorBanner.hidden = true;
+  const errorBanner = createAlertBanner({
+    id: 'preview-error',
+    extraClass: 'preview-error',
+  });
 
   const markdownWrap = document.createElement('div');
   markdownWrap.id = 'preview-markdown-wrap';
@@ -117,7 +117,7 @@ export async function mountPreviewView(
   htmlFrame.title = 'Sandboxed HTML preview';
   htmlFrame.hidden = true;
 
-  body.append(errorBanner, markdownWrap, htmlFrame);
+  body.append(errorBanner.element, markdownWrap, htmlFrame);
   shell.append(toolbar, body);
   root.replaceChildren(shell);
 
@@ -126,8 +126,7 @@ export async function mountPreviewView(
   });
 
   const showError = (message: string): void => {
-    errorBanner.textContent = message;
-    errorBanner.hidden = false;
+    errorBanner.show(message);
     markdownWrap.hidden = true;
     htmlFrame.hidden = true;
     liveStatus.textContent = 'Unavailable';
@@ -137,7 +136,7 @@ export async function mountPreviewView(
   const renderContent = async (kind: PreviewKind, content: string): Promise<void> => {
     const token = ++renderSeq;
     activeKind = kind;
-    errorBanner.hidden = true;
+    errorBanner.clear();
 
     if (kind === 'html') {
       kindBadge.textContent = 'HTML (Sandboxed)';

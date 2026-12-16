@@ -10,6 +10,7 @@ import {
   type SessionBufferInfo,
   type SessionInfo,
 } from '../net';
+import { createAlertBanner } from './formControls';
 
 export type FileNavigatorTab = 'files' | 'buffers' | 'search';
 
@@ -29,8 +30,6 @@ export interface FileNavigatorHandle {
   setTab: (tab: FileNavigatorTab) => void;
   setPath: (path: string) => void;
   refresh: () => void;
-  getCurrentPath: () => string;
-  getTargetSessionId: () => string | undefined;
   dispose: () => void;
 }
 
@@ -148,10 +147,7 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   const searchTabBtn = createTabBtn('search', 'Fuzzy Find');
   tabList.append(filesTabBtn, buffersTabBtn, searchTabBtn);
 
-  const errorBanner = document.createElement('div');
-  errorBanner.className = 'settings-banner settings-banner-error file-nav-error';
-  errorBanner.setAttribute('role', 'alert');
-  errorBanner.hidden = true;
+  const errorBanner = createAlertBanner({ extraClass: 'file-nav-error' });
 
   // Files panel
   const filesPanel = document.createElement('div');
@@ -210,17 +206,10 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
   searchListEl.className = 'file-entries-list';
   searchPanel.append(searchBar, searchStatus, searchListEl);
 
-  container.append(tabList, errorBanner, filesPanel, buffersPanel, searchPanel);
+  container.append(tabList, errorBanner.element, filesPanel, buffersPanel, searchPanel);
 
-  const showError = (msg: string): void => {
-    errorBanner.textContent = msg;
-    errorBanner.hidden = false;
-  };
-
-  const clearError = (): void => {
-    errorBanner.hidden = true;
-    errorBanner.textContent = '';
-  };
+  const showError = errorBanner.show;
+  const clearError = errorBanner.clear;
 
   const runAction = async (fn: () => Promise<void>): Promise<void> => {
     if (busy || disposed) return;
@@ -642,8 +631,6 @@ export function createFileNavigator(options: FileNavigatorOptions): FileNavigato
     setTab,
     setPath,
     refresh,
-    getCurrentPath: () => currentPath,
-    getTargetSessionId: () => targetSessionId,
     dispose: () => {
       disposed = true;
       filesAbort?.abort();

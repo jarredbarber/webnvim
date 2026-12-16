@@ -53,7 +53,6 @@ export {
   type ImageNotificationPayload,
   type OpenInSessionRequest,
   type PreviewEventKind,
-  type PreviewNotificationPayload,
   type SessionBufferInfo,
   type SessionBuffersResponse,
   type SplitZoomNotificationPayload,

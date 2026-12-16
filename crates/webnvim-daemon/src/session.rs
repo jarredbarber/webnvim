@@ -602,15 +602,6 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Initializes the multi-session manager with a `"default"` session and starts the TTL reaper.
-    pub async fn new_with_default(
-        config: &NvimSessionConfig,
-        settings: Arc<SettingsStore>,
-        reaper: ReaperConfig,
-    ) -> Result<Arc<Self>> {
-        Self::new_with_default_and_preview(config, settings, reaper, None).await
-    }
-
     pub async fn new_with_default_and_preview(
         config: &NvimSessionConfig,
         settings: Arc<SettingsStore>,

@@ -21,7 +21,7 @@ use crate::path_guard::{
 const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_CACHE_MAX_ENTRIES: usize = 256;
 const IMAGE_CACHE_CONTROL: &str = "private, max-age=60, must-revalidate";
-pub(crate) const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 
 /// Supported inline image formats served by `/api/images`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,22 +377,36 @@ fn map_guard_error_status(err: &PathGuardError) -> StatusCode {
     }
 }
 
-fn apply_common_image_headers(headers: &mut HeaderMap, etag: &str, cache_hit: bool) {
+fn apply_cache_headers(headers: &mut HeaderMap, etag: &str, cache_hit: bool) {
     if let Ok(v) = HeaderValue::from_str(etag) {
         headers.insert(header::ETAG, v);
     }
     headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(IMAGE_CACHE_CONTROL),
+        "X-Webnvim-Cache",
+        HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }),
+    );
+}
+
+pub(crate) fn apply_image_response_headers(
+    headers: &mut HeaderMap,
+    format: ImageFormat,
+    cache_control: &'static str,
+) {
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.mime_type()),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        "X-Webnvim-Cache",
-        HeaderValue::from_static(if cache_hit { "HIT" } else { "MISS" }),
-    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if format == ImageFormat::Svg {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(SVG_CSP),
+        );
+    }
 }
 
 /// Axum handler for `GET /api/images`.
@@ -455,24 +469,24 @@ pub async fn get_image_handler(
     if etag_matches(&headers, &entry.etag) {
         let mut resp = Response::new(Body::empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        apply_common_image_headers(resp.headers_mut(), &entry.etag, cache_hit);
+        let h = resp.headers_mut();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(IMAGE_CACHE_CONTROL),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        apply_cache_headers(h, &entry.etag, cache_hit);
         return resp;
     }
 
     let mut resp = Response::new(Body::from(entry.bytes));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(entry.format.mime_type()),
-    );
-    apply_common_image_headers(h, &entry.etag, cache_hit);
-    if entry.format == ImageFormat::Svg {
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SVG_CSP),
-        );
-    }
+    apply_image_response_headers(h, entry.format, IMAGE_CACHE_CONTROL);
+    apply_cache_headers(h, &entry.etag, cache_hit);
     resp
 }
 

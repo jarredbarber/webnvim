@@ -15,10 +15,8 @@ use tokio::sync::broadcast;
 use webnvim_protocol::{PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PreviewEventKind};
 
 use crate::file_service::normalized_rel_string;
-use crate::image_service::{ImageFormat, SVG_CSP, map_str};
-use crate::path_guard::{
-    PathGuardError, resolve_candidate_within_root, resolve_within_root,
-};
+use crate::image_service::{ImageFormat, apply_image_response_headers, map_str};
+use crate::path_guard::{resolve_candidate_within_root, resolve_within_root};
 use crate::{
     AppState, json_error, missing_static_handler, path_guard_error_response, resolve_static_dir,
 };
@@ -100,16 +98,9 @@ impl PreviewHub {
         let Some(kind) = PreviewKind::from_path(&canon_path) else {
             return;
         };
-        let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        let Ok(Some(rel_path)) = canonical_rel_path(base_dir, &canon_path) else {
             return;
         };
-        let Ok(rel) = canon_path.strip_prefix(&canon_base) else {
-            return;
-        };
-        let rel_path = normalized_rel_string(rel);
-        if rel_path.is_empty() {
-            return;
-        }
 
         let mut content = map_str(payload, "content").map(ToOwned::to_owned);
         if content.is_none() && event == PreviewEventKind::Save {
@@ -139,58 +130,95 @@ pub struct PreviewContentResponse {
     pub content: String,
 }
 
+enum PreviewResolveError {
+    NotFound,
+    Response(Response),
+}
+
+impl PreviewResolveError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::NotFound => json_error(StatusCode::NOT_FOUND, "path not found"),
+            Self::Response(resp) => resp,
+        }
+    }
+}
+
+fn canonical_rel_path(base_dir: &Path, canon_path: &Path) -> Result<Option<String>, std::io::Error> {
+    let canon_base = std::fs::canonicalize(base_dir)?;
+    let Ok(rel) = canon_path.strip_prefix(&canon_base) else {
+        return Ok(None);
+    };
+    let rel_path = normalized_rel_string(rel);
+    if rel_path.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(rel_path))
+}
+
 async fn resolve_preview_file(
     state: &AppState,
     raw_path: Option<&str>,
-) -> Result<(PathBuf, String, PreviewKind), Response> {
+) -> Result<(PathBuf, String, PreviewKind), PreviewResolveError> {
     let trimmed = raw_path.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
-        return Err(json_error(StatusCode::BAD_REQUEST, "empty path"));
+        return Err(PreviewResolveError::Response(json_error(
+            StatusCode::BAD_REQUEST,
+            "empty path",
+        )));
     }
 
     let base_dir_str = state.settings.get().await.default_base_dir;
     let base_dir = Path::new(&base_dir_str);
     let canon_path = match resolve_within_root(base_dir, Path::new(trimmed)) {
         Ok(p) => p,
-        Err(err) => return Err(path_guard_error_response(err)),
+        Err(crate::path_guard::PathGuardError::NotFound) => {
+            return Err(PreviewResolveError::NotFound);
+        }
+        Err(err) => return Err(PreviewResolveError::Response(path_guard_error_response(err))),
     };
 
     let meta = match tokio::fs::metadata(&canon_path).await {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(json_error(StatusCode::NOT_FOUND, "path not found"));
+            return Err(PreviewResolveError::NotFound);
         }
         Err(err) => {
-            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
+            return Err(PreviewResolveError::Response(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )));
         }
     };
     if !meta.is_file() {
-        return Err(json_error(StatusCode::FORBIDDEN, "path is not a regular file"));
+        return Err(PreviewResolveError::Response(json_error(
+            StatusCode::FORBIDDEN,
+            "path is not a regular file",
+        )));
     }
 
     let Some(kind) = PreviewKind::from_path(&canon_path) else {
-        return Err(json_error(StatusCode::FORBIDDEN, "unsupported preview file type"));
+        return Err(PreviewResolveError::Response(json_error(
+            StatusCode::FORBIDDEN,
+            "unsupported preview file type",
+        )));
     };
 
-    let canon_base = match std::fs::canonicalize(base_dir) {
-        Ok(b) => b,
+    let rel_path = match canonical_rel_path(base_dir, &canon_path) {
+        Ok(Some(rel)) => rel,
+        Ok(None) => {
+            return Err(PreviewResolveError::Response(json_error(
+                StatusCode::FORBIDDEN,
+                "path resolves outside allowed root",
+            )));
+        }
         Err(err) => {
-            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()));
+            return Err(PreviewResolveError::Response(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )));
         }
     };
-    let Ok(rel) = canon_path.strip_prefix(&canon_base) else {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "path resolves outside allowed root",
-        ));
-    };
-    let rel_path = normalized_rel_string(rel);
-    if rel_path.is_empty() {
-        return Err(json_error(
-            StatusCode::FORBIDDEN,
-            "path resolves outside allowed root",
-        ));
-    }
 
     Ok((canon_path, rel_path, kind))
 }
@@ -205,25 +233,10 @@ pub async fn preview_page_handler(
     AxumPath(raw_path): AxumPath<String>,
     State(state): State<AppState>,
 ) -> Response {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "empty path");
-    }
-
-    let base_dir_str = state.settings.get().await.default_base_dir;
-    let base_dir = Path::new(&base_dir_str);
-    let status = match resolve_within_root(base_dir, Path::new(trimmed)) {
-        Ok(canon_path) => {
-            let Ok(meta) = tokio::fs::metadata(&canon_path).await else {
-                return json_error(StatusCode::NOT_FOUND, "path not found");
-            };
-            if !meta.is_file() || PreviewKind::from_path(&canon_path).is_none() {
-                return json_error(StatusCode::FORBIDDEN, "unsupported preview file type");
-            }
-            StatusCode::OK
-        }
-        Err(PathGuardError::NotFound) => StatusCode::NOT_FOUND,
-        Err(err) => return path_guard_error_response(err),
+    let status = match resolve_preview_file(&state, Some(&raw_path)).await {
+        Ok(_) => StatusCode::OK,
+        Err(PreviewResolveError::NotFound) => StatusCode::NOT_FOUND,
+        Err(PreviewResolveError::Response(resp)) => return resp,
     };
 
     if let Some(html) = read_spa_index_html(&state).await {
@@ -243,7 +256,7 @@ pub async fn get_preview_content_handler(
     let (canon_path, rel_path, kind) =
         match resolve_preview_file(&state, query.path.as_deref()).await {
             Ok(ok) => ok,
-            Err(resp) => return resp,
+            Err(err) => return err.into_response(),
         };
 
     let content = match tokio::fs::read_to_string(&canon_path).await {
@@ -313,22 +326,7 @@ pub async fn get_preview_asset_handler(
 
     let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(format.mime_type()),
-    );
-    h.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if format == ImageFormat::Svg {
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(SVG_CSP),
-        );
-    }
+    apply_image_response_headers(resp.headers_mut(), format, "no-store");
     resp
 }
 
@@ -340,7 +338,7 @@ pub async fn preview_events_handler(
     let (canon_path, _rel_path, _kind) =
         match resolve_preview_file(&state, query.path.as_deref()).await {
             Ok(ok) => ok,
-            Err(resp) => return resp,
+            Err(err) => return err.into_response(),
         };
 
     let rx = state.preview_hub.subscribe();
@@ -412,5 +410,27 @@ mod tests {
         assert_eq!(ev.path, "docs/note.md");
         assert_eq!(ev.kind, PreviewKind::Markdown);
         assert_eq!(ev.content.as_deref(), Some("# Updated"));
+
+        // Save notification without inline content falls back to reading from disk,
+        // and explicit Nil optional fields deserialize cleanly.
+        let save_no_content = Value::Map(vec![
+            (Value::from("event"), Value::from("save")),
+            (Value::from("path"), Value::from("docs/note.md")),
+            (Value::from("content"), Value::Nil),
+            (Value::from("bufnr"), Value::from(4)),
+        ]);
+        hub.handle_rpc_notification("default", root.path(), &save_no_content);
+        let save_ev = rx.try_recv().expect("expected save preview event");
+        assert_eq!(save_ev.event, PreviewEventKind::Save);
+        assert_eq!(save_ev.path, "docs/note.md");
+        assert_eq!(save_ev.content.as_deref(), Some("# Hello"));
+
+        // Unknown event is ignored.
+        let bad_event = Value::Map(vec![
+            (Value::from("event"), Value::from("unknown")),
+            (Value::from("path"), Value::from("docs/note.md")),
+        ]);
+        hub.handle_rpc_notification("default", root.path(), &bad_event);
+        assert!(rx.try_recv().is_err());
     }
 }

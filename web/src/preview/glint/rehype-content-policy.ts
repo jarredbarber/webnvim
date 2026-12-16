@@ -13,8 +13,6 @@ import type { Node, Parent } from 'unist';
 import { visit } from 'unist-util-visit';
 import type { VFile } from 'vfile';
 
-export type CustomEmbedMode = 'portable' | 'spa';
-
 interface RawRange {
   start: number;
   end: number;
@@ -309,28 +307,23 @@ function portableSrcdoc(fragment: string): string {
   return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${EMBED_CSP}"><meta name="viewport" content="width=device-width,initial-scale=1">${fragment}`;
 }
 
-function createEmbedElement(node: CustomEmbedNode, mode: CustomEmbedMode): Element {
+function createEmbedElement(node: CustomEmbedNode): Element {
   const properties: Element['properties'] = {
     className: ['glint-custom-embed'],
     sandbox: EMBED_SANDBOX,
     title: 'Embedded custom content',
     loading: 'lazy',
+    srcDoc: portableSrcdoc(node.value),
   };
-  if (mode === 'spa') {
-    properties['data-glint-embed'] = encodeURIComponent(node.value);
-  } else {
-    properties.srcDoc = portableSrcdoc(node.value);
-  }
   return { type: 'element', tagName: 'iframe', properties, children: [], position: node.position };
 }
 
-export function rehypeCustomEmbeds(mode: CustomEmbedMode) {
+export function rehypeCustomEmbeds() {
   return (tree: Root) => {
     visit(tree, 'glintCustomEmbed' as 'element', (node: unknown, index, parent) => {
       if (!parent || index === undefined) return;
       (parent as Parent).children[index] = createEmbedElement(
         node as CustomEmbedNode,
-        mode,
       ) as unknown as Node;
     });
   };

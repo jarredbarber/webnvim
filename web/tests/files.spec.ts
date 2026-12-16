@@ -204,6 +204,7 @@ test('Standalone /f/<path> shows an error banner for invalid traversal paths', a
 
     const errBanner = page.locator('.file-nav-error');
     await expect(errBanner).toBeVisible();
+    await expect(errBanner).toHaveAttribute('role', 'alert');
     await expect(errBanner).toContainText('traversal');
   } finally {
     await daemon.stop();
