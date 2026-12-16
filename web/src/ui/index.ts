@@ -19,9 +19,31 @@ export {
   type FileNavigatorOptions,
   type FileNavigatorTab,
 } from './FileNavigator';
+export {
+  EditorSheetControls,
+  type EditorSheetControlsOptions,
+} from './EditorSheetControls';
 export { mountLandingView } from './LandingView';
 export { mountPreviewView } from './PreviewView';
 export { mountSettingsView } from './SettingsView';
+export {
+  TouchContextMenu,
+  type TouchContextMenuOptions,
+  type TouchMenuAction,
+} from './TouchContextMenu';
+export {
+  DeviceModeController,
+  PHONE_LANDSCAPE_MAX_HEIGHT_PX,
+  PHONE_MAX_WIDTH_PX,
+  TABLET_MAX_WIDTH_PX,
+  classifyDeviceMode,
+  computeDeviceLayoutState,
+  readDeviceViewportMetrics,
+  type DeviceLayoutState,
+  type DeviceMode,
+  type DeviceViewportMetrics,
+  type HingeOrientation,
+} from './deviceMode';
 export {
   AppRouter,
   buildFilesRoute,

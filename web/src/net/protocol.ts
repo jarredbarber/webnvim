@@ -8,6 +8,7 @@ export {
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
   NOTIFY_PREVIEW,
+  NOTIFY_SPLIT_ZOOM,
   NVIM_INPUT_MOUSE,
   PREVIEW_ASSET_ROUTE,
   PREVIEW_CONTENT_ROUTE,
@@ -37,6 +38,7 @@ export {
   type PreviewNotificationPayload,
   type SessionBufferInfo,
   type SessionBuffersResponse,
+  type SplitZoomNotificationPayload,
 } from './protocol.generated';
 import {
   IMAGE_ACTION_CLEAR,
@@ -46,6 +48,7 @@ import {
   type ImageAnchor,
   type ImageFit,
   type ImageNotificationPayload,
+  type SplitZoomNotificationPayload,
 } from './protocol.generated';
 
 export interface ClipboardSetPayload {
@@ -152,5 +155,23 @@ export function parseImageNotificationPayload(params: unknown[]): ImageNotificat
     topline: asFiniteNumber(record.topline),
     leftcol: asFiniteNumber(record.leftcol),
     textoff: asFiniteNumber(record.textoff),
+  };
+}
+
+export function parseSplitZoomPayload(params: unknown[]): SplitZoomNotificationPayload | null {
+  const first = params[0];
+  if (!first || typeof first !== 'object') {
+    return null;
+  }
+  const record = first as Record<string, unknown>;
+  if (typeof record.zoomed !== 'boolean') {
+    return null;
+  }
+  const tabpage = asFiniteNumber(record.tabpage) ?? 0;
+  const win_id = asFiniteNumber(record.win_id) ?? 0;
+  return {
+    zoomed: record.zoomed,
+    tabpage,
+    win_id,
   };
 }

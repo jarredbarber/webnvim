@@ -1,7 +1,7 @@
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { openEditor, startDaemon, type DaemonHandle } from './helpers';
+import { assertMinTouchHeight, openEditor, startDaemon, type DaemonHandle } from './helpers';
 
 async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
   const resp = await fetch(`${daemon.url}/api/settings`, {
@@ -13,19 +13,6 @@ async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
     }),
   });
   expect(resp.ok).toBe(true);
-}
-
-async function assertMinTouchHeight(locator: Locator, minPx = 44): Promise<void> {
-  await expect(locator.first()).toBeVisible();
-  const count = await locator.count();
-  expect(count).toBeGreaterThan(0);
-  for (let i = 0; i < count; i += 1) {
-    const item = locator.nth(i);
-    await expect(item).toBeVisible();
-    const box = await item.boundingBox();
-    expect(box).not.toBeNull();
-    expect(box!.height).toBeGreaterThanOrEqual(minPx);
-  }
 }
 
 async function waitForCanvasText(
@@ -151,7 +138,10 @@ for (const viewport of [
         expectedText: 'INITIAL_NOTE_TEXT',
       });
 
-      const drawerBtn = page.locator('#editor-files-drawer-btn');
+      const drawerBtn =
+        viewport.name === 'mobile'
+          ? page.locator('#editor-sheet-pill')
+          : page.locator('#editor-files-drawer-btn');
       await assertMinTouchHeight(drawerBtn);
       await drawerBtn.click();
 

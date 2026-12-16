@@ -28,6 +28,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         "lua/webnvim/preview.lua",
         include_str!("../../../lua/webnvim/lua/webnvim/preview.lua"),
     ),
+    (
+        "lua/webnvim/split_zoom.lua",
+        include_str!("../../../lua/webnvim/lua/webnvim/split_zoom.lua"),
+    ),
 ];
 
 /// Managed runtime directory holding the extracted `lua/webnvim/` companion plugin.
@@ -93,6 +97,7 @@ mod tests {
             assert_eq!(&extracted, expected);
         }
         assert!(runtime.rtp_cmd().starts_with("set rtp+="));
+        assert!(runtime.path().join("lua/webnvim/split_zoom.lua").is_file());
     }
 
     #[test]

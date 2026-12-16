@@ -21,6 +21,7 @@ export {
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
   NOTIFY_PREVIEW,
+  NOTIFY_SPLIT_ZOOM,
   NVIM_INPUT_MOUSE,
   PREVIEW_ASSET_ROUTE,
   PREVIEW_CONTENT_ROUTE,
@@ -36,6 +37,7 @@ export {
   clipboardLinesToText,
   parseClipboardSetPayload,
   parseImageNotificationPayload,
+  parseSplitZoomPayload,
   textToClipboardPasteResult,
   type ClipboardGetResult,
   type ClipboardSetPayload,
@@ -54,6 +56,7 @@ export {
   type PreviewNotificationPayload,
   type SessionBufferInfo,
   type SessionBuffersResponse,
+  type SplitZoomNotificationPayload,
 } from './protocol';
 export {
   ApiError,
