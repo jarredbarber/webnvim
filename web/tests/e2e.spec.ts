@@ -4,12 +4,18 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { startDaemon } from './helpers';
+import {
+  openEditor,
+  runNvimLua,
+  sampleCanvasCellRects,
+  startDaemon,
+} from './helpers';
 import {
   encodeKeyboardEvent,
   encodeMouseModifiers,
   KeyboardLockController,
   mapPointerButton,
+  MouseController,
   WheelAccumulator,
 } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
@@ -998,6 +1004,228 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
   }
 });
 
+test('renders procedural shader primitives PRIM_ARC, PRIM_DIAGONAL, PRIM_SHADE, PRIM_UNDERDOTTED, and PRIM_UNDERDASHED', async ({
+  page,
+}) => {
+  const sample = [
+    '╭╮╯╰',
+    '╱╲╳',
+    '░░░░ ▒▒▒▒ ▓▓▓▓ ████',
+    '                    ',
+    '                    ',
+    'cursor_park',
+  ].join('\n');
+  const daemon = await startDaemon({ initialContent: `${sample}\n` });
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    const luaPath = path.join(daemon.workdir, 'prim_shaders.lua');
+    fs.writeFileSync(
+      luaPath,
+      [
+        'vim.opt.termguicolors = true',
+        'vim.opt.cursorline = false',
+        'vim.opt.ruler = false',
+        'vim.opt.showcmd = false',
+        'vim.opt.laststatus = 0',
+        'vim.api.nvim_set_hl(0, "Normal", { bg = "#000000", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "DotUl", { underdotted = true, sp = "#ff2222", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "DashUl", { underdashed = true, sp = "#22ff22", fg = "#ffffff" })',
+        'local ns = vim.api.nvim_create_namespace("prim_shaders")',
+        'vim.api.nvim_buf_add_highlight(0, ns, "DotUl", 3, 0, 12)',
+        'vim.api.nvim_buf_add_highlight(0, ns, "DashUl", 4, 0, 12)',
+        'vim.api.nvim_win_set_cursor(0, { 6, 0 })',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'cursor_park',
+    });
+
+    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      return w !== undefined && w.cursorRow() === 5 && w.primitiveCount() > 15;
+    });
+
+    const shadeStats = await sampleCanvasCellRects(page, {
+      shade25: { colStart: 0, rowStart: 2, cols: 4, rows: 1 },
+      shade50: { colStart: 5, rowStart: 2, cols: 4, rows: 1 },
+      shade75: { colStart: 10, rowStart: 2, cols: 4, rows: 1 },
+      solid100: { colStart: 15, rowStart: 2, cols: 4, rows: 1 },
+    });
+
+    expect(shadeStats.glError).toBe(0);
+    expect(shadeStats.rects.shade25.avgR).toBeGreaterThan(25);
+    expect(shadeStats.rects.shade25.avgR).toBeLessThan(105);
+    expect(shadeStats.rects.shade50.avgR).toBeGreaterThan(shadeStats.rects.shade25.avgR + 25);
+    expect(shadeStats.rects.shade50.avgR).toBeLessThan(175);
+    expect(shadeStats.rects.shade75.avgR).toBeGreaterThan(shadeStats.rects.shade50.avgR + 25);
+    expect(shadeStats.rects.shade75.avgR).toBeLessThan(230);
+    expect(shadeStats.rects.solid100.avgR).toBeGreaterThan(shadeStats.rects.shade75.avgR + 25);
+
+    const probes = await page.evaluate(async () => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+      const gl = canvas.getContext('webgl2')!;
+      const api = window.__webnvim!;
+      const cw = api.cellWidth();
+      const ch = api.cellHeight();
+
+      const readRect = (x0: number, yTop: number, w: number, h: number) => {
+        const rx = Math.max(0, Math.floor(x0));
+        const ryTop = Math.max(0, Math.floor(yTop));
+        const rw = Math.max(1, Math.min(canvas.width - rx, Math.floor(w)));
+        const rh = Math.max(1, Math.min(canvas.height - ryTop, Math.floor(h)));
+        const ryBottom = Math.max(0, canvas.height - (ryTop + rh));
+        const buf = new Uint8Array(rw * rh * 4);
+        gl.readPixels(rx, ryBottom, rw, rh, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        return { buf, rw, rh };
+      };
+
+      const cellProbes = (row: number, col: number) => {
+        const { buf, rw, rh } = readRect(col * cw, row * ch, cw, ch);
+        const avgBox = (xStart: number, xEnd: number, yStart: number, yEnd: number) => {
+          let sum = 0;
+          let count = 0;
+          const xs = Math.max(0, xStart);
+          const xe = Math.min(rw, xEnd);
+          const ys = Math.max(0, yStart);
+          const ye = Math.min(rh, yEnd);
+          for (let y = ys; y < ye; y += 1) {
+            // readPixels returns bottom-to-top rows; invert y to top-down cell coordinates
+            const glRow = rh - 1 - y;
+            for (let x = xs; x < xe; x += 1) {
+              const idx = (glRow * rw + x) * 4;
+              sum += buf[idx];
+              count += 1;
+            }
+          }
+          return count > 0 ? sum / count : 0;
+        };
+        const mx = Math.floor(rw / 2);
+        const my = Math.floor(rh / 2);
+        return {
+          topEdge: avgBox(mx - 1, mx + 2, 0, 2),
+          bottomEdge: avgBox(mx - 1, mx + 2, rh - 2, rh),
+          leftEdge: avgBox(0, 2, my - 1, my + 2),
+          rightEdge: avgBox(rw - 2, rw, my - 1, my + 2),
+          center: avgBox(mx - 1, mx + 2, my - 1, my + 2),
+          topLeft: avgBox(0, 3, 0, 3),
+          topRight: avgBox(rw - 3, rw, 0, 3),
+          bottomLeft: avgBox(0, 3, rh - 3, rh),
+          bottomRight: avgBox(rw - 3, rw, rh - 3, rh),
+        };
+      };
+
+      const scanUnderlineRow = (row: number, cols: number, channelIdx: 0 | 1) => {
+        const { buf, rw, rh } = readRect(0, row * ch, cols * cw, ch);
+        const colMax: number[] = [];
+        for (let x = 0; x < rw; x += 1) {
+          let maxVal = 0;
+          for (let y = 0; y < rh; y += 1) {
+            const idx = (y * rw + x) * 4;
+            if (buf[idx + channelIdx] > maxVal) {
+              maxVal = buf[idx + channelIdx];
+            }
+          }
+          colMax.push(maxVal);
+        }
+        let litCols = 0;
+        let darkCols = 0;
+        let risingEdges = 0;
+        for (let x = 0; x < colMax.length; x += 1) {
+          if (colMax[x] > 140) litCols += 1;
+          if (colMax[x] < 30) darkCols += 1;
+          if (x > 0 && colMax[x - 1] < 40 && colMax[x] > 140) risingEdges += 1;
+        }
+        return { widthPx: rw, litCols, darkCols, risingEdges };
+      };
+
+      return {
+        glError: gl.getError(),
+        arcTL: cellProbes(0, 0),
+        arcTR: cellProbes(0, 1),
+        arcBR: cellProbes(0, 2),
+        arcBL: cellProbes(0, 3),
+        diagFwd: cellProbes(1, 0),
+        diagBack: cellProbes(1, 1),
+        diagCross: cellProbes(1, 2),
+        dotted: scanUnderlineRow(3, 8, 0),
+        dashed: scanUnderlineRow(4, 8, 1),
+      };
+    });
+
+    expect(probes.glError).toBe(0);
+
+    // PRIM_ARC: ╭ ╮ ╯ ╰ arms and outer corner clearances
+    expect(probes.arcTL.bottomEdge).toBeGreaterThan(80);
+    expect(probes.arcTL.rightEdge).toBeGreaterThan(80);
+    expect(probes.arcTL.topEdge).toBeLessThan(20);
+    expect(probes.arcTL.leftEdge).toBeLessThan(20);
+    expect(probes.arcTL.topLeft).toBeLessThan(20);
+
+    expect(probes.arcTR.bottomEdge).toBeGreaterThan(80);
+    expect(probes.arcTR.leftEdge).toBeGreaterThan(80);
+    expect(probes.arcTR.topEdge).toBeLessThan(20);
+    expect(probes.arcTR.rightEdge).toBeLessThan(20);
+    expect(probes.arcTR.topRight).toBeLessThan(20);
+
+    expect(probes.arcBR.topEdge).toBeGreaterThan(80);
+    expect(probes.arcBR.leftEdge).toBeGreaterThan(80);
+    expect(probes.arcBR.bottomEdge).toBeLessThan(20);
+    expect(probes.arcBR.rightEdge).toBeLessThan(20);
+    expect(probes.arcBR.bottomRight).toBeLessThan(20);
+
+    expect(probes.arcBL.topEdge).toBeGreaterThan(80);
+    expect(probes.arcBL.rightEdge).toBeGreaterThan(80);
+    expect(probes.arcBL.bottomEdge).toBeLessThan(20);
+    expect(probes.arcBL.leftEdge).toBeLessThan(20);
+    expect(probes.arcBL.bottomLeft).toBeLessThan(20);
+
+    // PRIM_DIAGONAL: ╱ ╲ ╳
+    expect(probes.diagFwd.topRight).toBeGreaterThan(60);
+    expect(probes.diagFwd.bottomLeft).toBeGreaterThan(60);
+    expect(probes.diagFwd.center).toBeGreaterThan(60);
+    expect(probes.diagFwd.topLeft).toBeLessThan(20);
+    expect(probes.diagFwd.bottomRight).toBeLessThan(20);
+
+    expect(probes.diagBack.topLeft).toBeGreaterThan(60);
+    expect(probes.diagBack.bottomRight).toBeGreaterThan(60);
+    expect(probes.diagBack.center).toBeGreaterThan(60);
+    expect(probes.diagBack.topRight).toBeLessThan(20);
+    expect(probes.diagBack.bottomLeft).toBeLessThan(20);
+
+    expect(probes.diagCross.topLeft).toBeGreaterThan(60);
+    expect(probes.diagCross.topRight).toBeGreaterThan(60);
+    expect(probes.diagCross.bottomLeft).toBeGreaterThan(60);
+    expect(probes.diagCross.bottomRight).toBeGreaterThan(60);
+    expect(probes.diagCross.center).toBeGreaterThan(60);
+    expect(probes.diagCross.topEdge).toBeLessThan(25);
+    expect(probes.diagCross.bottomEdge).toBeLessThan(25);
+
+    // PRIM_UNDERDOTTED & PRIM_UNDERDASHED: alternating lit strokes and dark gaps across 8 cells
+    expect(probes.dotted.litCols).toBeGreaterThan(6);
+    expect(probes.dotted.darkCols).toBeGreaterThan(6);
+    expect(probes.dotted.risingEdges).toBeGreaterThanOrEqual(4);
+
+    expect(probes.dashed.litCols).toBeGreaterThan(6);
+    expect(probes.dashed.darkCols).toBeGreaterThan(6);
+    expect(probes.dashed.risingEdges).toBeGreaterThanOrEqual(4);
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('KeyboardController ignores interactive UI controls outside #editor-canvas and allows Enter nav to /settings', async ({
   page,
 }) => {
@@ -1475,6 +1703,26 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
   expect(wheel.consume(0, 85, 0)).toEqual(['right', 'right']);
   expect(wheel.consume(0, -45, 0)).toEqual(['left']);
 
+  // DOM_DELTA_LINE (1): scale = stepPx / 3 = 16 for stepPx = 48
+  const lineWheel = new WheelAccumulator(48);
+  expect(lineWheel.consume(2, 0, 1)).toEqual([]);
+  expect(lineWheel.consume(1, 0, 1)).toEqual(['down']);
+  expect(lineWheel.consume(-3, 0, 1)).toEqual(['up']);
+  expect(lineWheel.consume(0, 6, 1)).toEqual(['right', 'right']);
+  // Direction reversal discards residual opposite-sign accumulation
+  expect(lineWheel.consume(2, 0, 1)).toEqual([]);
+  expect(lineWheel.consume(-3, 0, 1)).toEqual(['up']);
+
+  // DOM_DELTA_PAGE (2): scale = stepPx * 4 = 192 for stepPx = 48
+  const pageWheel = new WheelAccumulator(48);
+  expect(pageWheel.consume(1, 0, 2)).toEqual(['down', 'down', 'down', 'down']);
+  expect(pageWheel.consume(-1, 0, 2)).toEqual(['up', 'up', 'up', 'up']);
+  expect(pageWheel.consume(0, 1, 2)).toEqual(['right', 'right', 'right', 'right']);
+  // Capped at maxStepsPerAxis (12) and accumulator resets cleanly
+  const capped = pageWheel.consume(5, 0, 2);
+  expect(capped).toHaveLength(12);
+  expect(pageWheel.consume(10, 0, 0)).toEqual([]);
+
   // Verify RpcClient.attachUi sends ext_multigrid: true and sendMouseInput sends nvim_input_mouse
   const sentFrames: Uint8Array[] = [];
   class CaptureWebSocket {
@@ -1526,6 +1774,202 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
   } finally {
     (globalThis as { WebSocket: unknown }).WebSocket = origWs;
   }
+});
+
+test('MouseController unit: pointer capture, hitTestGrid lock, dedup, cancel, wheel modes, and dispose', () => {
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+  const capturedPointers = new Set<number>();
+  const captureCalls: number[] = [];
+  const releaseCalls: number[] = [];
+  let focusCalls = 0;
+
+  const fakeCanvas = {
+    width: 800,
+    height: 600,
+    addEventListener(type: string, cb: (ev: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev: unknown) => void) {
+      listeners.get(type)?.delete(cb);
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, width: 800, height: 600 };
+    },
+    focus() {
+      focusCalls += 1;
+    },
+    setPointerCapture(pointerId: number) {
+      capturedPointers.add(pointerId);
+      captureCalls.push(pointerId);
+    },
+    hasPointerCapture(pointerId: number) {
+      return capturedPointers.has(pointerId);
+    },
+    releasePointerCapture(pointerId: number) {
+      capturedPointers.delete(pointerId);
+      releaseCalls.push(pointerId);
+    },
+  };
+
+  const dispatch = (type: string, overrides: Record<string, unknown> = {}) => {
+    let defaultPrevented = false;
+    const ev = {
+      pointerType: 'mouse',
+      pointerId: 11,
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+      deltaX: 0,
+      deltaY: 0,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      preventDefault() {
+        defaultPrevented = true;
+      },
+      ...overrides,
+    };
+    for (const cb of [...(listeners.get(type) ?? [])]) {
+      cb(ev);
+    }
+    return { defaultPrevented };
+  };
+
+  const mouseEvents: Array<{
+    button: string;
+    action: string;
+    mod: string;
+    grid: number;
+    row: number;
+    col: number;
+  }> = [];
+  const hitTestGridCalls: number[] = [];
+  let ignoreClick = false;
+  let splitGrid = 2;
+
+  const controller = new MouseController({
+    canvas: fakeCanvas as unknown as HTMLCanvasElement,
+    wheelStepPx: 48,
+    onFocusEditor: () => {
+      focusCalls += 1;
+    },
+    shouldIgnoreClick: () => ignoreClick,
+    hitTest: (xPx, yPx) => ({
+      gridId: splitGrid,
+      row: Math.floor(yPx / 20),
+      col: Math.floor(xPx / 10),
+    }),
+    hitTestGrid: (gridId, xPx, yPx) => {
+      hitTestGridCalls.push(gridId);
+      return {
+        gridId,
+        row: Math.floor(yPx / 20),
+        col: Math.floor(xPx / 10),
+      };
+    },
+    onMouseInput: (button, action, mod, grid, row, col) => {
+      mouseEvents.push({ button, action, mod, grid, row, col });
+    },
+  });
+
+  // Unmapped pointer button does not capture or emit
+  const unmapped = dispatch('pointerdown', { pointerId: 9, button: 5, clientX: 25, clientY: 45 });
+  expect(unmapped.defaultPrevented).toBe(false);
+  expect(captureCalls).toEqual([]);
+  expect(mouseEvents).toEqual([]);
+
+  // pointerdown captures pointer and emits 'press' on hitTest grid (2)
+  const down = dispatch('pointerdown', {
+    pointerId: 11,
+    button: 0,
+    ctrlKey: true,
+    clientX: 25,
+    clientY: 45,
+  });
+  expect(down.defaultPrevented).toBe(true);
+  expect(captureCalls).toEqual([11]);
+  expect(mouseEvents).toEqual([
+    { button: 'left', action: 'press', mod: 'C', grid: 2, row: 2, col: 2 },
+  ]);
+
+  // Same-cell pointermove is deduplicated; mismatched pointerId is ignored; cross-split move locks to grid 2
+  splitGrid = 9;
+  dispatch('pointermove', { pointerId: 11, clientX: 29, clientY: 59 });
+  dispatch('pointermove', { pointerId: 99, clientX: 55, clientY: 65 });
+  dispatch('pointermove', { pointerId: 11, clientX: 55, clientY: 65 });
+  expect(hitTestGridCalls).toEqual([2, 2]);
+  expect(mouseEvents.slice(1)).toEqual([
+    { button: 'left', action: 'drag', mod: '', grid: 2, row: 3, col: 5 },
+  ]);
+
+  // pointerup releases capture, clears active drag, and emits 'release' on locked grid 2
+  dispatch('pointerup', { pointerId: 11, clientX: 65, clientY: 85 });
+  expect(releaseCalls).toEqual([11]);
+  expect(capturedPointers.has(11)).toBe(false);
+  expect(mouseEvents[2]).toEqual({
+    button: 'left',
+    action: 'release',
+    mod: '',
+    grid: 2,
+    row: 4,
+    col: 6,
+  });
+
+  // pointermove after pointerup does nothing
+  dispatch('pointermove', { pointerId: 11, clientX: 95, clientY: 105 });
+  expect(mouseEvents).toHaveLength(3);
+
+  // pointercancel also releases capture and emits 'release'
+  splitGrid = 3;
+  dispatch('pointerdown', { pointerId: 22, button: 2, clientX: 15, clientY: 25 });
+  dispatch('pointercancel', { pointerId: 22, clientX: 15, clientY: 25 });
+  expect(captureCalls).toEqual([11, 22]);
+  expect(releaseCalls).toEqual([11, 22]);
+  expect(mouseEvents.slice(3)).toEqual([
+    { button: 'right', action: 'press', mod: '', grid: 3, row: 1, col: 1 },
+    { button: 'right', action: 'release', mod: '', grid: 3, row: 1, col: 1 },
+  ]);
+
+  // wheel uses hitTest and forwards deltaMode=1 (line) and deltaMode=2 (page)
+  const w1 = dispatch('wheel', { clientX: 35, clientY: 45, deltaY: 3, deltaX: 0, deltaMode: 1 });
+  const w2 = dispatch('wheel', { clientX: 35, clientY: 45, deltaY: -1, deltaX: 0, deltaMode: 2 });
+  expect(w1.defaultPrevented).toBe(true);
+  expect(w2.defaultPrevented).toBe(true);
+  expect(mouseEvents.slice(5)).toEqual([
+    { button: 'wheel', action: 'down', mod: '', grid: 3, row: 2, col: 3 },
+    { button: 'wheel', action: 'up', mod: '', grid: 3, row: 2, col: 3 },
+    { button: 'wheel', action: 'up', mod: '', grid: 3, row: 2, col: 3 },
+    { button: 'wheel', action: 'up', mod: '', grid: 3, row: 2, col: 3 },
+    { button: 'wheel', action: 'up', mod: '', grid: 3, row: 2, col: 3 },
+  ]);
+
+  // contextmenu is suppressed and click honors shouldIgnoreClick
+  const ctxEv = dispatch('contextmenu');
+  expect(ctxEv.defaultPrevented).toBe(true);
+  const focusBeforeClick = focusCalls;
+  ignoreClick = true;
+  dispatch('click');
+  expect(focusCalls).toBe(focusBeforeClick);
+  ignoreClick = false;
+  dispatch('click');
+  expect(focusCalls).toBe(focusBeforeClick + 1);
+
+  // dispose() detaches all listeners so subsequent events are ignored
+  controller.dispose();
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click', 'wheel', 'contextmenu']) {
+    expect(listeners.get(type)?.size ?? 0).toBe(0);
+  }
+  const countBeforeDispose = mouseEvents.length;
+  dispatch('pointerdown', { pointerId: 33, button: 0, clientX: 15, clientY: 25 });
+  dispatch('wheel', { clientX: 15, clientY: 25, deltaY: 100, deltaMode: 0 });
+  expect(mouseEvents).toHaveLength(countBeforeDispose);
 });
 
 test('ClipboardBridge handles sync gating, linewise/charwise formatting, missing API, and permission denial', async () => {
@@ -3005,6 +3449,129 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
       },
     );
     expect(opaqueColors).toBeGreaterThanOrEqual(2);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('focusable = false floating window renders pixels while hit-testing and clicks pass through to underlying grid', async ({
+  page,
+}) => {
+  const lines = Array.from({ length: 20 }, (_, i) => `under_row_${String(i + 1).padStart(2, '0')} 0123456789abcdef`);
+  const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
+
+  try {
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+      expectedText: 'under_row_01',
+    });
+
+    await page.keyboard.type(':vsplit', { delay: 5 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const splits = (window.__webnvim?.getLayers() ?? []).filter((l) => l.kind === 1);
+      return splits.length >= 2;
+    });
+
+    const splitSetup = await page.evaluate(() => {
+      const layers = window.__webnvim!.getLayers();
+      const splits = layers.filter((l) => l.kind === 1).sort((a, b) => a.col - b.col);
+      return {
+        left: splits[0],
+        right: splits[1],
+        cw: window.__webnvim!.cellWidth(),
+        ch: window.__webnvim!.cellHeight(),
+        dpr: window.devicePixelRatio || 1,
+      };
+    });
+
+    // Park cursor in left split first
+    await page.mouse.click(
+      (splitSetup.left.clipX + 2.5 * splitSetup.cw) / splitSetup.dpr,
+      (splitSetup.left.clipY + 1.5 * splitSetup.ch) / splitSetup.dpr,
+    );
+    await page.waitForFunction(
+      (gid) => window.__webnvim?.cursorGrid() === gid,
+      splitSetup.left.gridId,
+    );
+
+    const floatRow = 2;
+    const floatCol = splitSetup.right.col + 2;
+    await runNvimLua(
+      page,
+      [
+        'vim.opt.termguicolors = true',
+        'vim.api.nvim_set_hl(0, "NonFocusFloat", { bg = "#00c800", fg = "#ffffff" })',
+        'local b = vim.api.nvim_create_buf(false, true)',
+        'vim.api.nvim_buf_set_lines(b, 0, -1, true, { "PASS_THROUGH_1", "PASS_THROUGH_2", "PASS_THROUGH_3" })',
+        `local w = vim.api.nvim_open_win(b, false, { relative = "editor", width = 20, height = 5, row = ${floatRow}, col = ${floatCol}, anchor = "NW", border = "single", focusable = false, zindex = 70 })`,
+        'vim.wo[w].winhighlight = "NormalFloat:NonFocusFloat"',
+      ].join('; '),
+    );
+
+    await page.waitForFunction(() =>
+      (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 70),
+    );
+
+    const probe = await page.evaluate(
+      ({ rightGridId }) => {
+        const api = window.__webnvim!;
+        const cw = api.cellWidth();
+        const ch = api.cellHeight();
+        const dpr = window.devicePixelRatio || 1;
+        const floatLayer = api.getLayers().find((l) => l.isFloating && l.zindex === 70)!;
+        const rightLayer = api.getLayers().find((l) => l.gridId === rightGridId)!;
+        const pxX = floatLayer.clipX + 4.5 * cw;
+        const pxY = floatLayer.clipY + 2.5 * ch;
+        return {
+          floatFocusable: floatLayer.focusable,
+          floatGridId: floatLayer.gridId,
+          hit: api.hitTest(pxX, pxY),
+          clickCssX: pxX / dpr,
+          clickCssY: pxY / dpr,
+          expectedRow: Math.floor((pxY - rightLayer.clipY) / ch),
+          expectedCol: Math.floor((pxX - rightLayer.clipX) / cw),
+        };
+      },
+      { rightGridId: splitSetup.right.gridId },
+    );
+
+    expect(probe.floatFocusable).toBe(false);
+    expect(probe.hit.gridId).toBe(splitSetup.right.gridId);
+    expect(probe.hit.isFloating).toBe(false);
+    expect(probe.hit.row).toBe(probe.expectedRow);
+    expect(probe.hit.col).toBe(probe.expectedCol);
+
+    // Non-focusable float pixels still render over the right split
+    const floatPixels = await sampleCanvasCellRects(page, {
+      floatBody: { colStart: floatCol + 2, rowStart: floatRow + 2, cols: 10, rows: 1 },
+    });
+    expect(floatPixels.glError).toBe(0);
+    expect(floatPixels.rects.floatBody.greenBgPixels).toBeGreaterThan(20);
+
+    // Real pointer click inside the focusable=false float passes through to the right split
+    await page.mouse.click(probe.clickCssX, probe.clickCssY);
+    await page.waitForFunction(
+      ({ targetGrid, targetRow, targetCol }) => {
+        const w = window.__webnvim;
+        return (
+          w !== undefined &&
+          w.cursorGrid() === targetGrid &&
+          w.cursorRow() === targetRow &&
+          w.cursorCol() === targetCol
+        );
+      },
+      {
+        targetGrid: splitSetup.right.gridId,
+        targetRow: probe.expectedRow,
+        targetCol: probe.expectedCol,
+      },
+    );
+
+    const finalGrid = await page.evaluate(() => window.__webnvim!.cursorGrid());
+    expect(finalGrid).toBe(splitSetup.right.gridId);
+    expect(finalGrid).not.toBe(probe.floatGridId);
   } finally {
     await daemon.stop();
   }

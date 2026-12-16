@@ -133,6 +133,106 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
   }
 });
 
+test('resizing viewport with backdropBlur enabled reallocates FBO targets without GL errors and preserves float rendering', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const luaPath = path.join(daemon.workdir, 'resize_blur.lua');
+    fs.writeFileSync(
+      luaPath,
+      [
+        'vim.opt.termguicolors = true',
+        'vim.opt.cursorline = false',
+        'vim.api.nvim_set_hl(0, "Normal", { bg = "#080818", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "GreenBackdrop", { bg = "#00e000", fg = "#ffffff" })',
+        'vim.api.nvim_set_hl(0, "ResizeFloatBg", { bg = "#080818", fg = "#ffffff" })',
+        'local root_buf = vim.api.nvim_get_current_buf()',
+        'local lines = {}',
+        'for i = 1, 30 do lines[i] = string.rep(" ", 60) end',
+        'vim.api.nvim_buf_set_lines(root_buf, 0, -1, true, lines)',
+        'local ns = vim.api.nvim_create_namespace("green_backdrop")',
+        'for r = 2, 16 do',
+        '  vim.api.nvim_buf_add_highlight(root_buf, ns, "GreenBackdrop", r, 4, 40)',
+        'end',
+        'local fbuf = vim.api.nvim_create_buf(false, true)',
+        'local flines = {}',
+        'for i = 1, 8 do',
+        '  flines[i] = (i == 2) and "  RESIZE_BLUR_CRISP     " or "                        "',
+        'end',
+        'vim.api.nvim_buf_set_lines(fbuf, 0, -1, true, flines)',
+        'local fwin = vim.api.nvim_open_win(fbuf, false, {',
+        '  relative = "editor", width = 24, height = 8, row = 3, col = 6,',
+        '  anchor = "NW", border = "none", zindex = 50,',
+        '})',
+        'vim.wo[fwin].winhighlight = "NormalFloat:ResizeFloatBg"',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await openEditor(page, daemon.url, { width: 1024, height: 700 });
+    await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
+    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
+
+    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() =>
+      (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 50),
+    );
+
+    const assertFloatBlurComposite = async () => {
+      const sample = await sampleCanvasCellRects(page, {
+        floatBlurBg: { colStart: 10, rowStart: 6, cols: 12, rows: 3 },
+        floatCrispText: { colStart: 8, rowStart: 4, cols: 17, rows: 1 },
+      });
+      expect(sample.glError).toBe(0);
+      expect(sample.rects.floatBlurBg.avgG).toBeGreaterThan(20);
+      expect(sample.rects.floatBlurBg.avgG).toBeLessThan(80);
+      expect(sample.rects.floatCrispText.whitePixels).toBeGreaterThan(10);
+    };
+
+    const resizeAndWait = async (width: number, height: number) => {
+      await page.setViewportSize({ width, height });
+      await page.waitForFunction(
+        ({ w, h }) => {
+          const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement | null;
+          const api = window.__webnvim;
+          if (!canvas || !api) return false;
+          const dpr = window.devicePixelRatio || 1;
+          return (
+            Math.abs(canvas.width - Math.floor(w * dpr)) <= 2 &&
+            Math.abs(canvas.height - Math.floor(h * dpr)) <= 2 &&
+            api.cols() === Math.floor(canvas.width / api.cellWidth()) &&
+            api.rows() === Math.floor(canvas.height / api.cellHeight()) &&
+            api.getLayers().some((l) => l.isFloating && l.zindex === 50)
+          );
+        },
+        { w: width, h: height },
+      );
+    };
+
+    await assertFloatBlurComposite();
+
+    // Shrink viewport while backdropBlur is active -> reallocates FBOs cleanly
+    await resizeAndWait(720, 480);
+    await assertFloatBlurComposite();
+
+    // Expand viewport while backdropBlur is active -> reallocates FBOs cleanly
+    await resizeAndWait(1180, 780);
+    await assertFloatBlurComposite();
+
+    // Toggle backdropBlur off, resize, then re-enable -> blur targets reallocate cleanly
+    await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
+    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
+    await resizeAndWait(900, 600);
+    await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
+    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
+    await assertFloatBlurComposite();
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('MultigridResyncController guards resyncInFlight across reconnect generations', async () => {
   const createDeferred = () => {
     let resolve!: () => void;
