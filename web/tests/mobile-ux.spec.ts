@@ -1,7 +1,16 @@
 import { expect, test, type CDPSession } from '@playwright/test';
 import { MouseController, TouchController } from '../src/input';
-import { classifyDeviceMode } from '../src/ui/deviceMode';
-import { DEVICE_SETTINGS_STORAGE_KEY } from '../src/ui/settingsStore';
+import {
+  DeviceModeController,
+  classifyDeviceMode,
+  computeDeviceLayoutState,
+  readDeviceViewportMetrics,
+} from '../src/ui/deviceMode';
+import {
+  DEVICE_SETTINGS_STORAGE_KEY,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+} from '../src/ui/settingsStore';
 import {
   assertMinTouchHeight,
   installMockVisualViewport,
@@ -1071,6 +1080,622 @@ test('E2E: TouchContextMenu copy, visual, and line-visual exit Insert, Replace, 
       expect(allRows).not.toContain('"+yy');
       expect(allRows).not.toMatch(/^\s*[vV]\s*$/m);
     }
+  } finally {
+    await context.close();
+    await daemon.stop();
+  }
+});
+
+test('unit: TouchController pointercancel cleans up pending tap, scroll inertia, and pinch cooldown, and clamps font size at 8..72', async () => {
+  const fakeCanvas = createFakeCanvas();
+  const events: Array<{ button: string; action: string }> = [];
+  const fontUpdates: Array<{ size: number; persist: boolean }> = [];
+  let focusCount = 0;
+  let longPressCount = 0;
+  let currentFontSize = 14;
+
+  const controller = new TouchController({
+    canvas: fakeCanvas as unknown as HTMLCanvasElement,
+    hitTest: (xPx, yPx) => ({ gridId: 1, row: Math.floor(yPx / 20), col: Math.floor(xPx / 10) }),
+    hitTestGrid: (gridId, xPx, yPx) => ({
+      gridId,
+      row: Math.floor(yPx / 20),
+      col: Math.floor(xPx / 10),
+    }),
+    getFontSize: () => currentFontSize,
+    minFontSize: MIN_FONT_SIZE,
+    maxFontSize: MAX_FONT_SIZE,
+    onFontSizeChange: (nextSize, persist) => {
+      currentFontSize = nextSize;
+      fontUpdates.push({ size: nextSize, persist });
+    },
+    onFocusEditor: () => {
+      focusCount += 1;
+    },
+    onLongPress: () => {
+      longPressCount += 1;
+    },
+    onMouseInput: (button, action) => {
+      events.push({ button, action });
+    },
+    longPressMs: 45,
+    moveSlopPx: 10,
+    wheelStepPx: 20,
+  });
+
+  // 1. Single-finger pending pointercancel: no tap, no focus, cancels longPressTimer
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 1, clientX: 50, clientY: 50 });
+  fakeCanvas.dispatch('pointercancel', { pointerType: 'touch', pointerId: 1, clientX: 52, clientY: 52 });
+  await new Promise((r) => setTimeout(r, 70));
+  expect(events).toEqual([]);
+  expect(focusCount).toBe(0);
+  expect(longPressCount).toBe(0);
+
+  // 2. Single-finger scroll pointercancel: emits wheel during drag, stops inertia cleanly on cancel
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 2, clientX: 100, clientY: 400 });
+  for (let i = 1; i <= 4; i += 1) {
+    await new Promise((r) => setTimeout(r, 8));
+    fakeCanvas.dispatch('pointermove', {
+      pointerType: 'touch',
+      pointerId: 2,
+      clientX: 100,
+      clientY: 400 - i * 35,
+    });
+  }
+  const wheelBeforeCancel = events.length;
+  expect(wheelBeforeCancel).toBeGreaterThanOrEqual(4);
+  fakeCanvas.dispatch('pointercancel', { pointerType: 'touch', pointerId: 2, clientX: 100, clientY: 260 });
+  await new Promise((r) => setTimeout(r, 120));
+  expect(events.length).toBe(wheelBeforeCancel);
+
+  // 3. Unchanged pinch pointercancel skips persist, ignores cooldown move, and resets on second pointercancel
+  events.length = 0;
+  fontUpdates.length = 0;
+  currentFontSize = 14;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 3, clientX: 100, clientY: 200 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 4, clientX: 200, clientY: 200 });
+  fakeCanvas.dispatch('pointercancel', { pointerType: 'touch', pointerId: 3, clientX: 100, clientY: 200 });
+  expect(fontUpdates).toEqual([]);
+
+  // Remaining finger in pinch_cooldown must not emit wheel scroll or font updates
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 4, clientX: 200, clientY: 350 });
+  expect(events).toEqual([]);
+  expect(fontUpdates).toEqual([]);
+  fakeCanvas.dispatch('pointercancel', { pointerType: 'touch', pointerId: 4, clientX: 200, clientY: 350 });
+
+  // After full reset, a subsequent tap works normally
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 5, clientX: 40, clientY: 60 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 5, clientX: 40, clientY: 60 });
+  expect(focusCount).toBe(1);
+  expect(events).toEqual([
+    { button: 'left', action: 'press' },
+    { button: 'left', action: 'release' },
+  ]);
+
+  // 4. Pinch font size clamps cleanly at MIN_FONT_SIZE (8) and MAX_FONT_SIZE (72)
+  fontUpdates.length = 0;
+  currentFontSize = 14;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 6, clientX: 100, clientY: 200 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 7, clientX: 300, clientY: 200 });
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 7, clientX: 110, clientY: 200 }); // 14 * (10/200) -> 8
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 6, clientX: 100, clientY: 200 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 7, clientX: 110, clientY: 200 });
+  expect(currentFontSize).toBe(MIN_FONT_SIZE);
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([{ size: MIN_FONT_SIZE, persist: true }]);
+
+  fontUpdates.length = 0;
+  currentFontSize = 60;
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 8, clientX: 150, clientY: 200 });
+  fakeCanvas.dispatch('pointerdown', { pointerType: 'touch', pointerId: 9, clientX: 250, clientY: 200 });
+  fakeCanvas.dispatch('pointermove', { pointerType: 'touch', pointerId: 9, clientX: 450, clientY: 200 }); // 60 * 3 -> 72
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 8, clientX: 150, clientY: 200 });
+  fakeCanvas.dispatch('pointerup', { pointerType: 'touch', pointerId: 9, clientX: 450, clientY: 200 });
+  expect(currentFontSize).toBe(MAX_FONT_SIZE);
+  expect(fontUpdates.filter((u) => u.persist)).toEqual([{ size: MAX_FONT_SIZE, persist: true }]);
+
+  controller.dispose();
+});
+
+test('unit: DeviceModeController & computeDeviceLayoutState track horizontal/vertical viewport segments and fallback API', () => {
+  expect(
+    computeDeviceLayoutState({
+      width: 841,
+      height: 701,
+      coarsePointer: true,
+      anyCoarsePointer: true,
+      horizontalSegments: 2,
+      verticalSegments: 1,
+    }),
+  ).toEqual({
+    mode: 'tablet',
+    segmentCount: 2,
+    hinge: 'vertical',
+    width: 841,
+    height: 701,
+  });
+
+  expect(
+    computeDeviceLayoutState({
+      width: 701,
+      height: 841,
+      coarsePointer: true,
+      anyCoarsePointer: true,
+      horizontalSegments: 1,
+      verticalSegments: 2,
+    }),
+  ).toEqual({
+    mode: 'tablet',
+    segmentCount: 2,
+    hinge: 'horizontal',
+    width: 701,
+    height: 841,
+  });
+
+  const origWin = (globalThis as { window?: unknown }).window;
+  const winListeners = new Map<string, Set<() => void>>();
+  const mqlListeners = new Map<string, Set<() => void>>();
+  const matchState: Record<string, boolean> = {
+    '(pointer: coarse)': true,
+    '(any-pointer: coarse)': true,
+    '(horizontal-viewport-segments: 2)': false,
+    '(vertical-viewport-segments: 2)': false,
+  };
+  let mockWidth = 841;
+  let mockHeight = 701;
+  let mockSegments: Array<{ x: number; y: number; width: number; height: number }> = [
+    { x: 0, y: 0, width: 841, height: 701 },
+  ];
+
+  (globalThis as { window: unknown }).window = {
+    get innerWidth() {
+      return mockWidth;
+    },
+    get innerHeight() {
+      return mockHeight;
+    },
+    viewport: {
+      get segments() {
+        return mockSegments;
+      },
+    },
+    matchMedia(query: string) {
+      return {
+        media: query,
+        get matches() {
+          return Boolean(matchState[query]);
+        },
+        addEventListener(type: string, cb: () => void) {
+          if (type !== 'change') return;
+          let set = mqlListeners.get(query);
+          if (!set) {
+            set = new Set();
+            mqlListeners.set(query, set);
+          }
+          set.add(cb);
+        },
+        removeEventListener(type: string, cb: () => void) {
+          if (type !== 'change') return;
+          mqlListeners.get(query)?.delete(cb);
+        },
+      };
+    },
+    addEventListener(type: string, cb: () => void) {
+      let set = winListeners.get(type);
+      if (!set) {
+        set = new Set();
+        winListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: () => void) {
+      winListeners.get(type)?.delete(cb);
+    },
+  };
+
+  try {
+    const ctrl = new DeviceModeController();
+    const transitions: Array<{ mode: string; segmentCount: number; hinge: string }> = [];
+    ctrl.subscribe((next) => {
+      transitions.push({
+        mode: next.mode,
+        segmentCount: next.segmentCount,
+        hinge: next.hinge,
+      });
+    });
+
+    expect(ctrl.getState()).toMatchObject({ mode: 'tablet', segmentCount: 1, hinge: 'none' });
+
+    // Live transition via (horizontal-viewport-segments: 2)
+    matchState['(horizontal-viewport-segments: 2)'] = true;
+    for (const cb of mqlListeners.get('(horizontal-viewport-segments: 2)') ?? []) cb();
+
+    // Live transition via (vertical-viewport-segments: 2)
+    matchState['(horizontal-viewport-segments: 2)'] = false;
+    matchState['(vertical-viewport-segments: 2)'] = true;
+    for (const cb of mqlListeners.get('(vertical-viewport-segments: 2)') ?? []) cb();
+
+    // Fallback to window.viewport.segments when media queries are false
+    matchState['(vertical-viewport-segments: 2)'] = false;
+    mockSegments = [
+      { x: 0, y: 0, width: 410, height: 701 },
+      { x: 431, y: 0, width: 410, height: 701 },
+    ];
+    for (const cb of winListeners.get('resize') ?? []) cb();
+    expect(readDeviceViewportMetrics()).toMatchObject({
+      horizontalSegments: 2,
+      verticalSegments: 1,
+    });
+
+    mockWidth = 701;
+    mockHeight = 841;
+    for (const cb of winListeners.get('resize') ?? []) cb();
+    expect(readDeviceViewportMetrics()).toMatchObject({
+      horizontalSegments: 1,
+      verticalSegments: 2,
+    });
+
+    expect(transitions).toEqual([
+      { mode: 'tablet', segmentCount: 2, hinge: 'vertical' },
+      { mode: 'tablet', segmentCount: 2, hinge: 'horizontal' },
+      { mode: 'tablet', segmentCount: 2, hinge: 'vertical' },
+      { mode: 'tablet', segmentCount: 2, hinge: 'horizontal' },
+    ]);
+
+    ctrl.dispose();
+  } finally {
+    (globalThis as { window: unknown }).window = origWin;
+  }
+});
+
+test('E2E: CDP touchCancel, sheet Escape/swipe dismissal, session switching, and font bounds 8px/72px', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'alpha beta\nsecond line\nthird line\n' });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+
+  try {
+    // Create a second live session before opening the editor
+    const createResp = await page.request.post(`${daemon.url}/api/sessions`, {
+      data: { title: 'Sheet Target' },
+    });
+    expect(createResp.ok()).toBe(true);
+    const createdSession = (await createResp.json()) as { id: string };
+    expect(createdSession.id).toBeTruthy();
+
+    await openEditor(page, daemon.url, { expectedText: 'alpha beta', focusCanvas: false });
+    const cdp = await context.newCDPSession(page);
+
+    // 1. CDP touchCancel during single-finger drag and 2-finger pinch resets cleanly
+    await dispatchCdpTouch(cdp, 'touchStart', [{ x: 180, y: 500, id: 1 }]);
+    await dispatchCdpTouch(cdp, 'touchMove', [{ x: 180, y: 440, id: 1 }]);
+    await dispatchCdpTouch(cdp, 'touchCancel', []);
+    await expect(page.locator('#editor-touch-menu')).toBeHidden();
+
+    await dispatchCdpTouch(cdp, 'touchStart', [
+      { x: 140, y: 400, id: 2 },
+      { x: 240, y: 400, id: 3 },
+    ]);
+    await dispatchCdpTouch(cdp, 'touchMove', [
+      { x: 120, y: 400, id: 2 },
+      { x: 260, y: 400, id: 3 },
+    ]);
+    await dispatchCdpTouch(cdp, 'touchCancel', []);
+
+    // Subsequent tap still focuses #editor-input
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.touchscreen.tap(40, 40);
+    await expect(page.locator('#editor-input')).toBeFocused();
+
+    // 2. Bottom sheet Escape dismissal and swipe-down (> 64px) on handle/header
+    const pill = page.locator('#editor-sheet-pill');
+    const drawer = page.locator('#editor-file-drawer');
+    await pill.click();
+    await expect(drawer).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+
+    // Short swipe (< 64px) on .editor-drawer-handle keeps drawer open
+    await pill.click();
+    await expect(drawer).toBeVisible();
+    const handleBox = await page.locator('.editor-drawer-handle').boundingBox();
+    expect(handleBox).not.toBeNull();
+    const handleX = handleBox!.x + handleBox!.width / 2;
+    const handleY = handleBox!.y + handleBox!.height / 2;
+    await dispatchCdpTouch(cdp, 'touchStart', [{ x: handleX, y: handleY, id: 10 }]);
+    await dispatchCdpTouch(cdp, 'touchMove', [{ x: handleX, y: handleY + 30, id: 10 }]);
+    await dispatchCdpTouch(cdp, 'touchEnd', [{ x: handleX, y: handleY + 30, id: 10 }]);
+    await expect(drawer).toBeVisible();
+
+    // Long swipe (> 64px) on .editor-drawer-handle dismisses drawer and refocuses editor
+    await dispatchCdpTouch(cdp, 'touchStart', [{ x: handleX, y: handleY, id: 11 }]);
+    await dispatchCdpTouch(cdp, 'touchMove', [{ x: handleX, y: handleY + 95, id: 11 }]);
+    await dispatchCdpTouch(cdp, 'touchEnd', [{ x: handleX, y: handleY + 95, id: 11 }]);
+    await expect(drawer).toBeHidden();
+    await expect(page.locator('#editor-input')).toBeFocused();
+
+    // Long swipe (> 64px) on .editor-drawer-header title area dismisses drawer
+    await pill.click();
+    await expect(drawer).toBeVisible();
+    const titleBox = await page.locator('.editor-drawer-title').boundingBox();
+    expect(titleBox).not.toBeNull();
+    const titleX = titleBox!.x + titleBox!.width / 2;
+    const titleY = titleBox!.y + titleBox!.height / 2;
+    await dispatchCdpTouch(cdp, 'touchStart', [{ x: titleX, y: titleY, id: 12 }]);
+    await dispatchCdpTouch(cdp, 'touchMove', [{ x: titleX, y: titleY + 95, id: 12 }]);
+    await dispatchCdpTouch(cdp, 'touchEnd', [{ x: titleX, y: titleY + 95, id: 12 }]);
+    await expect(drawer).toBeHidden();
+
+    // 3. Font size bounds: MIN_FONT_SIZE (8px) and MAX_FONT_SIZE (72px) + disabled steppers + pinch clamp
+    await page.evaluate(
+      ({ key }) => {
+        window.localStorage.setItem(key, JSON.stringify({ fontSize: 9 }));
+      },
+      { key: DEVICE_SETTINGS_STORAGE_KEY },
+    );
+    await page.reload();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await pill.click();
+    await expect(drawer).toBeVisible();
+    await expect(page.locator('#sheet-font-size-readout')).toHaveText('9px');
+    await expect(page.locator('#sheet-font-dec-btn')).toBeEnabled();
+    await page.locator('#sheet-font-dec-btn').click();
+    await expect(page.locator('#sheet-font-size-readout')).toHaveText(`${MIN_FONT_SIZE}px`);
+    await expect(page.locator('#sheet-font-dec-btn')).toBeDisabled();
+    await expect(page.locator('#sheet-font-inc-btn')).toBeEnabled();
+    await page.waitForFunction((minPx) => window.__webnvim?.fontSize() === minPx, MIN_FONT_SIZE);
+
+    // Close sheet and pinch-in -> stays clamped at MIN_FONT_SIZE (8)
+    await page.locator('#editor-file-drawer-close').click();
+    await expect(drawer).toBeHidden();
+    await dispatchCdpTouch(cdp, 'touchStart', [
+      { x: 90, y: 400, id: 20 },
+      { x: 290, y: 400, id: 21 },
+    ]);
+    await dispatchCdpTouch(cdp, 'touchMove', [
+      { x: 160, y: 400, id: 20 },
+      { x: 220, y: 400, id: 21 },
+    ]);
+    await dispatchCdpTouch(cdp, 'touchEnd', [
+      { x: 160, y: 400, id: 20 },
+      { x: 220, y: 400, id: 21 },
+    ]);
+    expect(await page.evaluate(() => window.__webnvim!.fontSize())).toBe(MIN_FONT_SIZE);
+
+    // Seed 71px and reload -> increment hits MAX_FONT_SIZE (72px) and disables inc stepper
+    await page.evaluate(
+      ({ key }) => {
+        window.localStorage.setItem(key, JSON.stringify({ fontSize: 71 }));
+      },
+      { key: DEVICE_SETTINGS_STORAGE_KEY },
+    );
+    await page.reload();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await pill.click();
+    await expect(drawer).toBeVisible();
+    await expect(page.locator('#sheet-font-size-readout')).toHaveText('71px');
+    await page.locator('#sheet-font-inc-btn').click();
+    await expect(page.locator('#sheet-font-size-readout')).toHaveText(`${MAX_FONT_SIZE}px`);
+    await expect(page.locator('#sheet-font-inc-btn')).toBeDisabled();
+    await expect(page.locator('#sheet-font-dec-btn')).toBeEnabled();
+    await page.waitForFunction((maxPx) => window.__webnvim?.fontSize() === maxPx, MAX_FONT_SIZE);
+
+    // 4. #sheet-session-select switches to another live session
+    const sessionSelect = page.locator('#sheet-session-select');
+    await expect(sessionSelect.locator(`option[value="${createdSession.id}"]`)).toHaveCount(1);
+    await sessionSelect.selectOption(createdSession.id);
+    await expect(drawer).toBeHidden();
+    await page.waitForURL(new RegExp(`/s/${createdSession.id}$`));
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await pill.click();
+    await expect(page.locator('#sheet-session-select')).toHaveValue(createdSession.id);
+  } finally {
+    await context.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: Foldable horizontal and vertical viewport segments update attributes, constrain drawer, and include CSS segment rules', async ({
+  browser,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'foldable segments\n' });
+  const context = await browser.newContext({
+    viewport: { width: 841, height: 701 },
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+
+  try {
+    await page.addInitScript(() => {
+      const mqlMap = new Map<string, Set<(ev: { matches: boolean; media: string }) => void>>();
+      const state = {
+        horizontal: false,
+        vertical: false,
+        segments: [{ x: 0, y: 0, width: 841, height: 701 }],
+      };
+      const origMatchMedia = window.matchMedia.bind(window);
+      window.matchMedia = ((query: string) => {
+        if (
+          query === '(horizontal-viewport-segments: 2)' ||
+          query === '(vertical-viewport-segments: 2)'
+        ) {
+          const isHoriz = query === '(horizontal-viewport-segments: 2)';
+          return {
+            media: query,
+            get matches() {
+              return isHoriz ? state.horizontal : state.vertical;
+            },
+            onchange: null,
+            addListener: () => {},
+            removeListener: () => {},
+            addEventListener(type: string, cb: (ev: { matches: boolean; media: string }) => void) {
+              if (type !== 'change') return;
+              let set = mqlMap.get(query);
+              if (!set) {
+                set = new Set();
+                mqlMap.set(query, set);
+              }
+              set.add(cb);
+            },
+            removeEventListener(
+              type: string,
+              cb: (ev: { matches: boolean; media: string }) => void,
+            ) {
+              if (type !== 'change') return;
+              mqlMap.get(query)?.delete(cb);
+            },
+            dispatchEvent: () => true,
+          } as unknown as MediaQueryList;
+        }
+        return origMatchMedia(query);
+      }) as typeof window.matchMedia;
+
+      Object.defineProperty(window, 'viewport', {
+        configurable: true,
+        get() {
+          return {
+            get segments() {
+              return state.segments;
+            },
+          };
+        },
+      });
+
+      (
+        window as unknown as {
+          __setMockFoldable: (next: {
+            horizontal: boolean;
+            vertical: boolean;
+            segments: Array<{ x: number; y: number; width: number; height: number }>;
+          }) => void;
+        }
+      ).__setMockFoldable = (next) => {
+        state.horizontal = next.horizontal;
+        state.vertical = next.vertical;
+        state.segments = next.segments;
+        for (const [q, cbs] of mqlMap.entries()) {
+          const matches = q === '(horizontal-viewport-segments: 2)' ? state.horizontal : state.vertical;
+          for (const cb of cbs) {
+            cb({ matches, media: q });
+          }
+        }
+      };
+    });
+
+    await openEditor(page, daemon.url, { expectedText: 'foldable segments', focusCanvas: false });
+
+    const shell = page.locator('.editor-shell');
+    await expect(shell).toHaveAttribute('data-device-mode', 'tablet');
+    await expect(shell).toHaveAttribute('data-viewport-segments', '1');
+    await expect(shell).toHaveAttribute('data-hinge', 'none');
+
+    // Verify stylesheet declares both horizontal and vertical viewport segment media rules
+    const cssSegmentRules = await page.evaluate(() => {
+      const texts: string[] = [];
+      for (const sheet of Array.from(document.styleSheets)) {
+        try {
+          for (const rule of Array.from(sheet.cssRules)) {
+            if (rule.cssText.includes('viewport-segments')) {
+              texts.push(rule.cssText);
+            }
+          }
+        } catch {
+          // Ignore cross-origin sheets if any
+        }
+      }
+      return texts.join('\n');
+    });
+    expect(cssSegmentRules).toContain('horizontal-viewport-segments: 2');
+    expect(cssSegmentRules).toContain('vertical-viewport-segments: 2');
+    expect(cssSegmentRules).toContain('viewport-segment-width');
+    expect(cssSegmentRules).toContain('viewport-segment-top');
+    expect(cssSegmentRules).toContain('viewport-segment-height');
+
+    // Open drawer and transition live to horizontal-viewport-segments: 2 (vertical hinge)
+    await page.locator('#editor-files-drawer-btn').click();
+    const drawer = page.locator('#editor-file-drawer');
+    await expect(drawer).toBeVisible();
+
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockFoldable: (next: {
+            horizontal: boolean;
+            vertical: boolean;
+            segments: Array<{ x: number; y: number; width: number; height: number }>;
+          }) => void;
+        }
+      ).__setMockFoldable({
+        horizontal: true,
+        vertical: false,
+        segments: [
+          { x: 0, y: 0, width: 410, height: 701 },
+          { x: 431, y: 0, width: 410, height: 701 },
+        ],
+      });
+    });
+
+    await expect(shell).toHaveAttribute('data-device-mode', 'tablet');
+    await expect(shell).toHaveAttribute('data-viewport-segments', '2');
+    await expect(shell).toHaveAttribute('data-hinge', 'vertical');
+    const horizBox = await drawer.boundingBox();
+    expect(horizBox).not.toBeNull();
+    expect(horizBox!.width).toBeLessThanOrEqual(465);
+    expect(horizBox!.x + horizBox!.width).toBeLessThanOrEqual(841);
+
+    // Transition live to vertical-viewport-segments: 2 (horizontal hinge, e.g. tabletop posture)
+    await page.setViewportSize({ width: 701, height: 841 });
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockFoldable: (next: {
+            horizontal: boolean;
+            vertical: boolean;
+            segments: Array<{ x: number; y: number; width: number; height: number }>;
+          }) => void;
+        }
+      ).__setMockFoldable({
+        horizontal: false,
+        vertical: true,
+        segments: [
+          { x: 0, y: 0, width: 701, height: 410 },
+          { x: 0, y: 431, width: 701, height: 410 },
+        ],
+      });
+    });
+
+    await expect(shell).toHaveAttribute('data-device-mode', 'tablet');
+    await expect(shell).toHaveAttribute('data-viewport-segments', '2');
+    await expect(shell).toHaveAttribute('data-hinge', 'horizontal');
+    const vertBox = await drawer.boundingBox();
+    expect(vertBox).not.toBeNull();
+    expect(vertBox!.y).toBeGreaterThanOrEqual(0);
+    expect(vertBox!.y + vertBox!.height).toBeLessThanOrEqual(841);
+    expect(vertBox!.x + vertBox!.width).toBeLessThanOrEqual(701);
+
+    // Return to single segment -> hinge resets to none
+    await page.evaluate(() => {
+      (
+        window as unknown as {
+          __setMockFoldable: (next: {
+            horizontal: boolean;
+            vertical: boolean;
+            segments: Array<{ x: number; y: number; width: number; height: number }>;
+          }) => void;
+        }
+      ).__setMockFoldable({
+        horizontal: false,
+        vertical: false,
+        segments: [{ x: 0, y: 0, width: 701, height: 841 }],
+      });
+    });
+    await expect(shell).toHaveAttribute('data-viewport-segments', '1');
+    await expect(shell).toHaveAttribute('data-hinge', 'none');
   } finally {
     await context.close();
     await daemon.stop();

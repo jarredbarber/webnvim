@@ -5,11 +5,14 @@ import {
   encodeKeyboardEvent,
   encodeTextForNvim,
 } from '../src/input';
+import { AccessoryBar, classifyNeovimMode } from '../src/ui/AccessoryBar';
+import { createDefaultDeviceSettings, saveDeviceSettings } from '../src/ui/settingsStore';
 import {
   installMockVisualViewport,
   openEditor,
   setMockVisualViewport,
   startDaemon,
+  waitForCanvasText,
 } from './helpers';
 
 test('input encoding unit expectations for text, sticky modifiers, and accessory keys', () => {
@@ -559,6 +562,472 @@ test('accessory bar swaps keys on mode_change, applies sticky Ctrl/Alt one-shot,
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
     await expect(bar).toHaveAttribute('data-mode-group', 'normal');
     await expect(page.locator('#editor-input')).toBeFocused();
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('unit: KeyboardController beforeinput insertFromPaste/insertReplacementText and classifyNeovimMode', () => {
+  expect(classifyNeovimMode('normal')).toBe('normal');
+  expect(classifyNeovimMode('visual')).toBe('normal');
+  expect(classifyNeovimMode('operator')).toBe('normal');
+  expect(classifyNeovimMode('insert')).toBe('insert');
+  expect(classifyNeovimMode('replace')).toBe('insert');
+  expect(classifyNeovimMode('cmdline_normal')).toBe('insert');
+  expect(classifyNeovimMode('cmdline_insert')).toBe('insert');
+  expect(classifyNeovimMode('terminal')).toBe('insert');
+
+  type Listener = (ev: unknown) => void;
+  const makeEmitter = () => {
+    const listeners = new Map<string, Set<Listener>>();
+    return {
+      addEventListener(type: string, cb: Listener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: Listener) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatch(type: string, event: Record<string, unknown> = {}) {
+        let defaultPrevented = false;
+        const ev = {
+          preventDefault() {
+            defaultPrevented = true;
+          },
+          stopPropagation() {},
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          isComposing: false,
+          ...event,
+        };
+        for (const cb of listeners.get(type) ?? []) {
+          cb(ev);
+        }
+        return defaultPrevented;
+      },
+    };
+  };
+
+  const target = makeEmitter();
+  const fakeInput = {
+    ...makeEmitter(),
+    value: '',
+    focus() {},
+    contains: (node: unknown) => node === fakeInput,
+    closest: () => null,
+  };
+
+  const sent: string[] = [];
+  const controller = new KeyboardController({
+    target: target as unknown as HTMLElement,
+    inputElement: fakeInput as unknown as HTMLTextAreaElement,
+    keyboardLock: false,
+    onInput: (keys) => sent.push(keys),
+  });
+
+  // insertFromPaste encodes special characters, clears textarea value, and prevents default
+  fakeInput.value = 'raw';
+  expect(
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertFromPaste',
+      data: 'a<b>\nc',
+    }),
+  ).toBe(true);
+  expect(fakeInput.value).toBe('');
+  expect(sent).toEqual(['a<lt>b><CR>c']);
+
+  // insertFromPaste consumes sticky modifier when set
+  controller.toggleStickyModifier('ctrl');
+  expect(
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertFromPaste',
+      data: 'v',
+    }),
+  ).toBe(true);
+  expect(controller.getStickyModifiers()).toEqual({ ctrl: false, alt: false });
+  expect(sent).toEqual(['a<lt>b><CR>c', '<C-v>']);
+
+  // insertReplacementText dispatches text and ignores empty payloads
+  fakeInput.value = 'old';
+  expect(
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertReplacementText',
+      data: 'replacement',
+    }),
+  ).toBe(true);
+  expect(fakeInput.value).toBe('');
+  expect(
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertReplacementText',
+      data: '',
+    }),
+  ).toBe(false);
+  expect(
+    fakeInput.dispatch('beforeinput', {
+      target: fakeInput,
+      inputType: 'insertFromPaste',
+      data: null,
+    }),
+  ).toBe(false);
+
+  expect(sent).toEqual(['a<lt>b><CR>c', '<C-v>', 'replacement']);
+  controller.dispose();
+});
+
+test('unit: AccessoryBar updates live on subscribeDeviceSettings accessoryKeys changes, leader updates, and terminal/cmdline modes', () => {
+  type Listener = (ev: unknown) => void;
+  interface FakeEl {
+    tagName: string;
+    id: string;
+    type: string;
+    tabIndex: number;
+    className: string;
+    textContent: string;
+    hidden: boolean;
+    scrollLeft: number;
+    value: string;
+    dataset: Record<string, string>;
+    style: Record<string, string>;
+    attributes: Record<string, string>;
+    children: FakeEl[];
+    classList: {
+      toggle: (name: string, force?: boolean) => boolean;
+      contains: (name: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    addEventListener: (type: string, cb: Listener) => void;
+    removeEventListener: (type: string, cb: Listener) => void;
+    dispatchEvent: (ev: { type: string; preventDefault?: () => void }) => boolean;
+    append: (...nodes: FakeEl[]) => void;
+    replaceChildren: (...nodes: FakeEl[]) => void;
+    remove: () => void;
+    getBoundingClientRect: () => { height: number; width: number; top: number; left: number };
+    contains: (node: unknown) => boolean;
+    closest: () => null;
+    focus: () => void;
+  }
+
+  const makeEl = (tagName: string): FakeEl => {
+    const listeners = new Map<string, Set<Listener>>();
+    const classes = new Set<string>();
+    const el: FakeEl = {
+      tagName: tagName.toUpperCase(),
+      id: '',
+      type: '',
+      tabIndex: 0,
+      className: '',
+      textContent: '',
+      hidden: false,
+      scrollLeft: 0,
+      value: '',
+      dataset: {},
+      style: {},
+      attributes: {},
+      children: [],
+      classList: {
+        toggle(name, force) {
+          if (force === undefined) {
+            if (classes.has(name)) {
+              classes.delete(name);
+              return false;
+            }
+            classes.add(name);
+            return true;
+          }
+          if (force) classes.add(name);
+          else classes.delete(name);
+          return force;
+        },
+        contains(name) {
+          return classes.has(name);
+        },
+      },
+      setAttribute(k, v) {
+        el.attributes[k] = v;
+      },
+      getAttribute(k) {
+        return el.attributes[k] ?? null;
+      },
+      addEventListener(type, cb) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type, cb) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatchEvent(ev) {
+        for (const cb of listeners.get(ev.type) ?? []) {
+          cb({ preventDefault() {}, stopPropagation() {}, ...ev });
+        }
+        return true;
+      },
+      append(...nodes) {
+        for (const node of nodes) {
+          if (node.tagName === '#FRAGMENT') {
+            el.children.push(...node.children);
+          } else {
+            el.children.push(node);
+          }
+        }
+      },
+      replaceChildren(...nodes) {
+        el.children = [];
+        el.append(...nodes);
+      },
+      remove() {},
+      getBoundingClientRect() {
+        return { height: 44, width: 390, top: 0, left: 0 };
+      },
+      contains: (node) => node === el,
+      closest: () => null,
+      focus() {},
+    };
+    return el;
+  };
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+
+  const docListeners = new Map<string, Set<Listener>>();
+  const winListeners = new Map<string, Set<Listener>>();
+  const storageMap = new Map<string, string>();
+  const fakeInput = makeEl('textarea');
+
+  (globalThis as { document: unknown }).document = {
+    body: makeEl('body'),
+    documentElement: makeEl('html'),
+    activeElement: fakeInput,
+    createElement: (tag: string) => makeEl(tag),
+    createDocumentFragment: () => makeEl('#FRAGMENT'),
+    addEventListener(type: string, cb: Listener) {
+      let set = docListeners.get(type);
+      if (!set) {
+        set = new Set();
+        docListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: Listener) {
+      docListeners.get(type)?.delete(cb);
+    },
+  };
+
+  const fakeVv = {
+    width: 390,
+    height: 500,
+    offsetTop: 0,
+    offsetLeft: 0,
+    scale: 1,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  (globalThis as { window: unknown }).window = {
+    innerHeight: 844,
+    visualViewport: fakeVv,
+    localStorage: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+    addEventListener(type: string, cb: Listener) {
+      let set = winListeners.get(type);
+      if (!set) {
+        set = new Set();
+        winListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: Listener) {
+      winListeners.get(type)?.delete(cb);
+    },
+  };
+
+  try {
+    const shell = makeEl('div');
+    const sent: string[] = [];
+    const keyboard = new KeyboardController({
+      target: fakeInput as unknown as HTMLElement,
+      inputElement: fakeInput as unknown as HTMLTextAreaElement,
+      keyboardLock: false,
+      onInput: (keys) => sent.push(keys),
+    });
+
+    const initialSettings = {
+      ...createDefaultDeviceSettings(),
+      accessoryKeys: [{ label: 'Save', keys: ':w<CR>' }],
+    };
+    const bar = new AccessoryBar({
+      shell: shell as unknown as HTMLElement,
+      keyboard,
+      initialMode: 'normal',
+      initialSettings,
+      leaderKeys: '<Space>',
+    });
+
+    const barEl = shell.children[0];
+    const findBtn = (label: string): FakeEl | undefined =>
+      barEl.children.find((btn) => btn.dataset.keyLabel === label);
+
+    expect(bar.isVisible()).toBe(true);
+    expect(barEl.dataset.modeGroup).toBe('normal');
+    expect(findBtn('Leader')?.dataset.keySeq).toBe('<Space>');
+    expect(findBtn('Save')?.dataset.keySeq).toBe(':w<CR>');
+
+    // Live DeviceSettings.accessoryKeys update while editor is mounted
+    saveDeviceSettings({
+      ...initialSettings,
+      accessoryKeys: [{ label: 'Fmt', keys: ':Format<CR>' }],
+    });
+    expect(findBtn('Save')).toBeUndefined();
+    const fmtBtn = findBtn('Fmt');
+    expect(fmtBtn?.dataset.keySeq).toBe(':Format<CR>');
+    fmtBtn!.dispatchEvent({ type: 'click' });
+    expect(sent).toEqual([':Format<CR>']);
+
+    // Custom leader update in normal mode
+    bar.setLeaderKeys(',');
+    const leaderBtn = findBtn('Leader');
+    expect(leaderBtn?.dataset.keySeq).toBe(',');
+    leaderBtn!.dispatchEvent({ type: 'click' });
+    expect(sent).toEqual([':Format<CR>', ',']);
+
+    // cmdline and terminal modes swap to insert group with C-n/C-p/C-y/punctuation
+    bar.setMode('cmdline_normal');
+    expect(barEl.dataset.modeGroup).toBe('insert');
+    expect(findBtn('C-n')?.dataset.keySeq).toBe('<C-n>');
+    expect(findBtn('C-p')?.dataset.keySeq).toBe('<C-p>');
+    expect(findBtn('C-y')?.dataset.keySeq).toBe('<C-y>');
+    expect(findBtn('{')?.dataset.keySeq).toBe('{');
+
+    bar.setMode('terminal');
+    expect(barEl.dataset.modeGroup).toBe('insert');
+    findBtn('C-n')!.dispatchEvent({ type: 'click' });
+    expect(sent).toEqual([':Format<CR>', ',', '<C-n>']);
+
+    bar.dispose();
+    // Updating settings after dispose must not throw or re-render
+    saveDeviceSettings(initialSettings);
+    keyboard.dispose();
+  } finally {
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
+  }
+});
+
+test('E2E: AccessoryBar switches to insert group in cmdline and terminal modes, queries custom mapleader on open, and handles insertFromPaste/insertReplacementText', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'alpha line\n' });
+  try {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installMockVisualViewport(page, { width: 390, height: 500, offsetTop: 0, offsetLeft: 0 });
+    await openEditor(page, daemon.url, {
+      expectedText: 'alpha line',
+      expectedRow: 0,
+    });
+
+    const bar = page.locator('#editor-accessory-bar');
+    await expect(bar).toBeVisible();
+    await expect(bar).toHaveAttribute('data-mode-group', 'normal');
+    await expect(bar.locator('button[data-key-label="Leader"]')).toHaveAttribute(
+      'data-key-seq',
+      '<Space>',
+    );
+
+    // 1. cmdline mode (pressing ':') switches AccessoryBar to insert group
+    await page.keyboard.press(':');
+    await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
+    await expect(bar).toHaveAttribute('data-mode-group', 'insert');
+    await expect(bar.locator('button[data-key-label="C-n"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="C-p"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="C-y"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="{"]')).toBeVisible();
+
+    await bar.locator('button[data-key-label="Esc"]').click();
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await expect(bar).toHaveAttribute('data-mode-group', 'normal');
+
+    // 2. terminal mode (:terminal cat + 'i') switches AccessoryBar to insert group
+    await page.keyboard.type(':terminal cat');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('i');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'terminal');
+    await expect(bar).toHaveAttribute('data-mode-group', 'insert');
+    await expect(bar).toHaveAttribute('data-mode', 'terminal');
+    await expect(bar.locator('button[data-key-label="C-n"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="C-p"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="C-y"]')).toBeVisible();
+    await expect(bar.locator('button[data-key-label="="]')).toBeVisible();
+
+    // Exit terminal job cleanly back to buffer 1
+    await page.keyboard.press('Control+Backslash');
+    await page.keyboard.press('Control+n');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await page.keyboard.type(':b1 | bd! #');
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, 'alpha line', { row: 0 });
+
+    // 3. Custom vim.g.mapleader (',') queried on RpcClient onOpen and dispatched by Leader button
+    await page.keyboard.type(":lua vim.g.mapleader = ','; vim.keymap.set('n', '<Leader>z', 'A_LEADER<Esc>')");
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    await page.reload();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await waitForCanvasText(page, 'alpha line', { row: 0 });
+    await page.locator('#editor-canvas').click();
+
+    const leaderBtn = bar.locator('button[data-key-label="Leader"]');
+    await expect(leaderBtn).toBeVisible();
+    await expect(leaderBtn).toHaveAttribute('data-key-seq', ',');
+    await leaderBtn.click();
+    await page.keyboard.press('z');
+    await waitForCanvasText(page, 'alpha line_LEADER', { row: 0 });
+
+    // 4. beforeinput insertFromPaste and insertReplacementText in Insert mode
+    await page.keyboard.press('o');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+    await page.evaluate(() => {
+      const el = document.getElementById('editor-input') as HTMLTextAreaElement;
+      el.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'insertFromPaste',
+          data: 'paste<1>',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      el.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'insertReplacementText',
+          data: '_repl',
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await waitForCanvasText(page, 'paste<1>_repl', { row: 1 });
+    await expect(page.locator('#editor-input')).toHaveValue('');
   } finally {
     await daemon.stop();
   }
