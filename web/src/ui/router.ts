@@ -26,7 +26,11 @@ export function matchRoute(pathname: string): AppRoute {
   if (normalized.startsWith('/s/')) {
     const rawId = normalized.slice('/s/'.length);
     if (rawId.length > 0 && !rawId.includes('/')) {
-      return { kind: 'editor', sessionId: decodeURIComponent(rawId) };
+      try {
+        return { kind: 'editor', sessionId: decodeURIComponent(rawId) };
+      } catch {
+        return { kind: 'landing' };
+      }
     }
   }
   return { kind: 'landing' };
@@ -120,12 +124,19 @@ export class AppRouter {
     this.disposeActiveView();
     this.root.replaceChildren();
 
-    const handle = await this.renderView(route, this.root, (nextPath) => this.navigate(nextPath));
-    if (token !== this.generation) {
-      handle.dispose();
-      return;
+    try {
+      const handle = await this.renderView(route, this.root, (nextPath) => this.navigate(nextPath));
+      if (token !== this.generation) {
+        handle.dispose();
+        return;
+      }
+      this.activeView = handle;
+    } catch (err) {
+      console.error('[AppRouter] Failed to render route', path, err);
+    } finally {
+      if (token === this.generation) {
+        this.renderingPath = null;
+      }
     }
-    this.renderingPath = null;
-    this.activeView = handle;
   }
 }

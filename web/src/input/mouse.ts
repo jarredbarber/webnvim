@@ -39,6 +39,7 @@ export class MouseController {
   private readonly onFocusEditor?: () => void;
   private readonly wheel: WheelAccumulator;
 
+  private disposed = false;
   private activeButton: MouseButton | null = null;
   private activePointerId: number | null = null;
   private activeGrid = 1;
@@ -82,10 +83,12 @@ export class MouseController {
   }
 
   private handleClick = (): void => {
+    if (this.disposed) return;
     this.focusEditor();
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
+    if (this.disposed) return;
     this.focusEditor();
     const button = mapPointerButton(e.button);
     if (!button) return;
@@ -115,6 +118,7 @@ export class MouseController {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    if (this.disposed) return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
@@ -140,6 +144,7 @@ export class MouseController {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    if (this.disposed) return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
@@ -171,6 +176,7 @@ export class MouseController {
   };
 
   private handleWheel = (e: WheelEvent): void => {
+    if (this.disposed) return;
     e.preventDefault();
     const { xPx, yPx } = this.eventToCanvasPx(e);
     const hit = this.hitTest(xPx, yPx);
@@ -184,10 +190,17 @@ export class MouseController {
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
+    if (this.disposed) return;
     e.preventDefault();
   };
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.activeButton = null;
+    this.activePointerId = null;
+    this.activeGrid = 1;
+    this.lastSent = null;
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointermove', this.handlePointerMove);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
