@@ -328,39 +328,126 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
       },
     );
 
+    // Ensure no trailing rAF tick is still pending before installing the deterministic clock hook.
+    await page.waitForTimeout(50);
+
     // Jump from right split -> left split (<C-w>h) and verify trail over right split is visible (not occluded).
-    // Register the rAF observer before pressing 'h' so slow CI frames never miss the mid-flight trail.
-    const rtlTrailPromise = page.waitForFunction(
+    // Step rAF timestamps deterministically in 16ms increments during the jump so SwiftShader frame
+    // jitter cannot skip the ~65ms crossing window, and readPixels synchronously after render draws.
+    await page.evaluate(
       ({ leftGrid, rightClipX, bg }) => {
-        const w = window.__webnvim;
-        if (!w || w.cursorGrid() !== leftGrid) return false;
-        const a = w.animationState();
-        if (!a.cursorAnimating) return false;
-        const trailEnd = a.cursorRect.x + a.cursorRect.w;
-        if (a.cursorRect.x >= rightClipX || trailEnd <= rightClipX + 6) {
-          return false;
-        }
-        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
-        const gl = canvas.getContext('webgl2')!;
-        const sampleX = Math.floor(rightClipX + 4);
-        const sampleY = Math.max(0, canvas.height - Math.floor(a.cursorRect.y + a.cursorRect.h * 0.5) - 1);
-        const buf = new Uint8Array(4);
-        gl.readPixels(sampleX, sampleY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-        const differs = buf[0] !== bg[0] || buf[1] !== bg[1] || buf[2] !== bg[2];
-        if (!differs) return false;
-        return {
-          x: a.cursorRect.x,
-          trailEnd,
-          pixel: [buf[0], buf[1], buf[2]],
+        const origRaf = window.requestAnimationFrame.bind(window);
+        const state = {
+          simNowMs: null as number | null,
+          lastPassedMs: null as number | null,
+          lastRenderCount: window.__webnvim?.animationState().renderCount ?? 0,
+          captured: null as { x: number; trailEnd: number; pixel: [number, number, number] } | null,
+          settledAfterJump: false,
+        };
+        (window as unknown as { __rtlTrailTest: typeof state }).__rtlTrailTest = state;
+
+        window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+          return origRaf((ts: number) => {
+            const w = window.__webnvim;
+            const before = w?.animationState();
+            const inJump =
+              w !== undefined &&
+              before !== undefined &&
+              w.cursorGrid() === leftGrid &&
+              before.cursorAnimating;
+
+            let passedTs: number;
+            if (inJump) {
+              if (state.simNowMs === null) {
+                state.simNowMs =
+                  state.lastPassedMs !== null ? state.lastPassedMs + 16 : ts;
+              }
+              passedTs = state.simNowMs;
+            } else {
+              passedTs =
+                state.lastPassedMs !== null ? Math.max(ts, state.lastPassedMs + 1) : ts;
+            }
+            state.lastPassedMs = passedTs;
+
+            cb(passedTs);
+
+            const after = w?.animationState();
+            if (inJump && after) {
+              if (after.renderCount > state.lastRenderCount) {
+                state.lastRenderCount = after.renderCount;
+                state.simNowMs = passedTs + 16;
+
+                if (state.captured === null) {
+                  const trailEnd = after.cursorRect.x + after.cursorRect.w;
+                  if (after.cursorRect.x < rightClipX && trailEnd > rightClipX + 6) {
+                    const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+                    const gl = canvas.getContext('webgl2')!;
+                    const sampleX = Math.floor(rightClipX + 4);
+                    const sampleY = Math.max(
+                      0,
+                      canvas.height - Math.floor(after.cursorRect.y + after.cursorRect.h * 0.5) - 1,
+                    );
+                    const buf = new Uint8Array(4);
+                    gl.readPixels(sampleX, sampleY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+                    if (buf[0] !== bg[0] || buf[1] !== bg[1] || buf[2] !== bg[2]) {
+                      state.captured = {
+                        x: after.cursorRect.x,
+                        trailEnd,
+                        pixel: [buf[0], buf[1], buf[2]],
+                      };
+                    }
+                  }
+                }
+              }
+              if (!after.hasActiveAnimations) {
+                state.settledAfterJump = true;
+                window.requestAnimationFrame = origRaf;
+              }
+            } else if (after) {
+              if (after.renderCount > state.lastRenderCount) {
+                state.lastRenderCount = after.renderCount;
+              }
+              if (
+                w !== undefined &&
+                w.cursorGrid() === leftGrid &&
+                !after.hasActiveAnimations &&
+                state.captured !== null
+              ) {
+                state.settledAfterJump = true;
+                window.requestAnimationFrame = origRaf;
+              }
+            }
+          });
         };
       },
       { leftGrid: splits.left.gridId, rightClipX: splits.right.clipX, bg: bgPixel },
-      { polling: 'raf' },
     );
+
     await page.keyboard.press('Control+w');
     await page.keyboard.press('h');
-    const rtlTrail = await rtlTrailPromise;
-    const rtlSnap = await rtlTrail.jsonValue();
+
+    await page.waitForFunction(
+      () => {
+        const s = (
+          window as unknown as {
+            __rtlTrailTest?: { settledAfterJump: boolean };
+          }
+        ).__rtlTrailTest;
+        return s?.settledAfterJump === true;
+      },
+      undefined,
+      { polling: 50 },
+    );
+
+    const rtlSnap = await page.evaluate(() => {
+      return (
+        window as unknown as {
+          __rtlTrailTest: {
+            captured: { x: number; trailEnd: number; pixel: [number, number, number] } | null;
+          };
+        }
+      ).__rtlTrailTest.captured;
+    });
     expect(rtlSnap).toBeTruthy();
 
     await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
