@@ -4,11 +4,20 @@ import {
   MouseController,
   createEditorInputElement,
 } from '../input';
-import { ClipboardBridge, RpcClient, listSessions, sessionWsUrl } from '../net';
+import {
+  ClipboardBridge,
+  RpcClient,
+  createSession,
+  listSessions,
+  openInSession,
+  sessionWsUrl,
+} from '../net';
 import { ImageManager, WebGL2Renderer } from '../renderer';
 import { AccessoryBar } from './AccessoryBar';
+import { mountFileBrowserView } from './FileBrowserView';
+import { createFileNavigator, type FileNavigatorHandle } from './FileNavigator';
 import { mountLandingView } from './LandingView';
-import { AppRouter, type ViewHandle } from './router';
+import { AppRouter, buildFilesRoute, type ViewHandle } from './router';
 import { mountSettingsView } from './SettingsView';
 import {
   DEFAULT_LINE_HEIGHT,
@@ -157,6 +166,7 @@ export class MultigridResyncController {
 
 export interface MountEditorOptions {
   onModeChange?: (mode: string) => void;
+  navigate?: (path: string) => void;
 }
 
 export async function mountEditorView(
@@ -164,7 +174,14 @@ export async function mountEditorView(
   sessionId: string,
   options?: MountEditorOptions,
 ): Promise<ViewHandle> {
+  const navigate =
+    options?.navigate ??
+    ((nextPath: string) => {
+      window.location.assign(nextPath);
+    });
   let disposed = false;
+  let drawerOpen = false;
+  let fileNavigator: FileNavigatorHandle | null = null;
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
@@ -177,6 +194,14 @@ export async function mountEditorView(
   const navBar = document.createElement('nav');
   navBar.className = 'editor-nav';
   navBar.setAttribute('aria-label', 'Editor navigation');
+
+  const filesDrawerBtn = document.createElement('button');
+  filesDrawerBtn.type = 'button';
+  filesDrawerBtn.id = 'editor-files-drawer-btn';
+  filesDrawerBtn.className = 'editor-nav-link editor-nav-btn';
+  filesDrawerBtn.textContent = 'Files';
+  filesDrawerBtn.setAttribute('aria-expanded', 'false');
+  filesDrawerBtn.setAttribute('aria-controls', 'editor-file-drawer');
 
   const sessionsLink = document.createElement('a');
   sessionsLink.href = '/';
@@ -192,7 +217,52 @@ export async function mountEditorView(
   settingsLink.className = 'editor-nav-link';
   settingsLink.textContent = 'Settings';
 
-  navBar.append(sessionsLink, settingsLink);
+  navBar.append(filesDrawerBtn, sessionsLink, settingsLink);
+
+  const drawerBackdrop = document.createElement('div');
+  drawerBackdrop.id = 'editor-file-drawer-backdrop';
+  drawerBackdrop.className = 'editor-drawer-backdrop';
+  drawerBackdrop.hidden = true;
+
+  const drawerPanel = document.createElement('aside');
+  drawerPanel.id = 'editor-file-drawer';
+  drawerPanel.className = 'editor-drawer';
+  drawerPanel.setAttribute('role', 'dialog');
+  drawerPanel.setAttribute('aria-modal', 'true');
+  drawerPanel.setAttribute('aria-label', 'Workspace files and buffers');
+  drawerPanel.tabIndex = -1;
+  drawerPanel.hidden = true;
+
+  const drawerHeader = document.createElement('div');
+  drawerHeader.className = 'editor-drawer-header';
+
+  const drawerTitle = document.createElement('h2');
+  drawerTitle.className = 'editor-drawer-title';
+  drawerTitle.textContent = 'Files & Buffers';
+
+  const drawerHeaderActions = document.createElement('div');
+  drawerHeaderActions.className = 'editor-drawer-header-actions';
+
+  const fullBrowserLink = document.createElement('a');
+  fullBrowserLink.id = 'drawer-full-files-link';
+  fullBrowserLink.href = buildFilesRoute('', sessionId);
+  fullBrowserLink.dataset.link = 'true';
+  fullBrowserLink.className = 'btn-secondary editor-drawer-link';
+  fullBrowserLink.textContent = 'Full View';
+
+  const drawerCloseBtn = document.createElement('button');
+  drawerCloseBtn.type = 'button';
+  drawerCloseBtn.id = 'editor-file-drawer-close';
+  drawerCloseBtn.className = 'btn-secondary editor-drawer-close';
+  drawerCloseBtn.setAttribute('aria-label', 'Close file drawer');
+  drawerCloseBtn.textContent = 'Close';
+
+  drawerHeaderActions.append(fullBrowserLink, drawerCloseBtn);
+  drawerHeader.append(drawerTitle, drawerHeaderActions);
+
+  const drawerBody = document.createElement('div');
+  drawerBody.className = 'editor-drawer-body';
+  drawerPanel.append(drawerHeader, drawerBody);
 
   const sessionErrorBox = document.createElement('div');
   sessionErrorBox.id = 'session-error';
@@ -220,10 +290,14 @@ export async function mountEditorView(
   sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
   sessionErrorBox.append(sessionErrorCard);
 
-  shell.append(canvas, navBar, sessionErrorBox);
+  shell.append(canvas, navBar, drawerBackdrop, drawerPanel, sessionErrorBox);
   root.replaceChildren(shell);
 
   const presentMissingSessionOverlay = (): void => {
+    drawerOpen = false;
+    drawerPanel.hidden = true;
+    drawerPanel.inert = true;
+    drawerBackdrop.hidden = true;
     canvas.blur();
     canvas.tabIndex = -1;
     canvas.inert = true;
@@ -489,9 +563,76 @@ export async function mountEditorView(
     },
   });
 
+  const closeDrawer = (refocusEditor = true): void => {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    drawerPanel.hidden = true;
+    drawerBackdrop.hidden = true;
+    filesDrawerBtn.setAttribute('aria-expanded', 'false');
+    if (refocusEditor && !disposed && !missingSessionShown) {
+      keyboard.focus();
+    }
+  };
+
+  const openDrawer = (): void => {
+    if (disposed || missingSessionShown) return;
+    if (!fileNavigator) {
+      fileNavigator = createFileNavigator({
+        mode: 'drawer',
+        targetSessionId: sessionId,
+        onPathChange: (nextPath) => {
+          fullBrowserLink.href = buildFilesRoute(nextPath, sessionId);
+        },
+        onOpenNewSession: async (relPath, workspaceRoot) => {
+          const created = await createSession({
+            file: relPath,
+            cwd: workspaceRoot || undefined,
+          });
+          closeDrawer(false);
+          navigate(`/s/${encodeURIComponent(created.id)}`);
+        },
+        onEditInSession: async (relPath) => {
+          await openInSession(sessionId, { path: relPath });
+          closeDrawer(true);
+        },
+        onSwitchBuffer: async (bufnr) => {
+          await openInSession(sessionId, { bufnr });
+          closeDrawer(true);
+        },
+      });
+      drawerBody.append(fileNavigator.element);
+    } else {
+      fileNavigator.refresh();
+    }
+    drawerOpen = true;
+    drawerBackdrop.hidden = false;
+    drawerPanel.hidden = false;
+    filesDrawerBtn.setAttribute('aria-expanded', 'true');
+    drawerPanel.focus();
+  };
+
+  filesDrawerBtn.addEventListener('click', () => {
+    if (drawerOpen) {
+      closeDrawer(true);
+    } else {
+      openDrawer();
+    }
+  });
+  drawerCloseBtn.addEventListener('click', () => closeDrawer(true));
+  drawerBackdrop.addEventListener('click', () => closeDrawer(true));
+  const onDrawerKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === 'Escape' && drawerOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDrawer(true);
+    }
+  };
+  drawerPanel.addEventListener('keydown', onDrawerKeyDown);
+
   const keyboard = new KeyboardController({
     target: window,
     inputElement: editorInput,
+    isPaused: () => drawerOpen,
     onInput: (keys) => {
       rpc.sendInput(keys);
     },
@@ -568,6 +709,8 @@ export async function mountEditorView(
     }
     unsubscribeDevice();
     window.removeEventListener('beforeunload', dispose);
+    drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
+    fileNavigator?.dispose();
     resizeObserver.disconnect();
     modeListeners.clear();
     accessoryBar.dispose();
@@ -669,12 +812,19 @@ export async function mountEditorView(
 }
 
 export function mountWebNvim(root: HTMLElement): AppRouter {
-  const router = new AppRouter(root, (route, mountRoot) => {
+  const router = new AppRouter(root, (route, mountRoot, navigate) => {
     if (route.kind === 'settings') {
       return mountSettingsView(mountRoot);
     }
+    if (route.kind === 'files') {
+      return mountFileBrowserView(mountRoot, {
+        initialPath: route.path,
+        targetSessionId: route.sessionId,
+        navigate,
+      });
+    }
     if (route.kind === 'editor') {
-      return mountEditorView(mountRoot, route.sessionId);
+      return mountEditorView(mountRoot, route.sessionId, { navigate });
     }
     return mountLandingView(mountRoot);
   });

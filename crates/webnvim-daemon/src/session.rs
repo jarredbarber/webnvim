@@ -17,11 +17,13 @@ use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{debug, warn};
 use webnvim_protocol::{
     CreateSessionRequest, DEFAULT_COLS, DEFAULT_ROWS, NVIM_EXEC_LUA, RPC_REQUEST, RPC_RESPONSE,
-    SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
+    SessionBufferInfo, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
 };
 
+use crate::file_service::normalized_rel_string;
 use crate::image_service::SessionImageRegistry;
 use crate::lua_runtime::LuaRuntime;
+use crate::path_guard::resolve_candidate_within_root;
 use crate::rpc_bridge::next_msgpack_frame_len;
 use crate::settings::SettingsStore;
 
@@ -36,6 +38,50 @@ for _, buf in ipairs(vim.api.nvim_list_bufs()) do
   end
 end
 return { dirty, vim.api.nvim_get_mode().mode, vim.fn.getcwd() }
+"#;
+const LUA_LIST_BUFFERS: &str = r#"
+local cur_buf = vim.api.nvim_get_current_buf()
+local out = {}
+for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+  local listed = vim.bo[buf].buflisted
+  local loaded = vim.api.nvim_buf_is_loaded(buf)
+  if listed or buf == cur_buf then
+    local name = vim.api.nvim_buf_get_name(buf)
+    table.insert(out, {
+      buf,
+      name,
+      listed,
+      loaded,
+      vim.bo[buf].modified,
+      buf == cur_buf,
+    })
+  end
+end
+return out
+"#;
+const LUA_OPEN_OR_SWITCH: &str = r#"
+local mode, arg = ...
+if mode == 'buffer' and not vim.api.nvim_buf_is_valid(arg) then
+  return false
+end
+local win = vim.api.nvim_get_current_win()
+if vim.api.nvim_win_get_config(win).relative ~= '' then
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_config(w).relative == '' then
+      vim.api.nvim_set_current_win(w)
+      break
+    end
+  end
+end
+if vim.fn.mode():sub(1, 1) ~= 'n' then
+  vim.cmd('stopinsert')
+end
+if mode == 'buffer' then
+  vim.api.nvim_set_current_buf(arg)
+else
+  vim.cmd.edit(arg)
+end
+return true
 "#;
 
 #[derive(Debug, Clone)]
@@ -336,21 +382,21 @@ impl NvimSession {
         matches!(child.try_wait(), Ok(None))
     }
 
-    /// Queries Neovim via its Unix RPC socket for unsaved modified buffers, active mode, and cwd.
-    pub async fn refresh_nvim_state(&self) -> Result<bool> {
+    /// Executes Lua inside this Neovim instance over its Unix RPC socket and returns the result.
+    pub async fn exec_lua(&self, code: &str, args: Vec<Value>) -> Result<Value> {
         let mut stream = self.connect().await?;
         let req = Value::Array(vec![
             Value::from(RPC_REQUEST),
             Value::from(1_u64),
             Value::from(NVIM_EXEC_LUA),
-            Value::Array(vec![Value::from(LUA_STATE_PROBE), Value::Array(vec![])]),
+            Value::Array(vec![Value::from(code), Value::Array(args)]),
         ]);
         let mut encoded = Vec::new();
-        rmpv::encode::write_value(&mut encoded, &req).context("encode lua probe request")?;
-        stream.write_all(&encoded).await.context("write lua probe")?;
-        stream.flush().await.context("flush lua probe")?;
+        rmpv::encode::write_value(&mut encoded, &req).context("encode nvim_exec_lua request")?;
+        stream.write_all(&encoded).await.context("write nvim_exec_lua")?;
+        stream.flush().await.context("flush nvim_exec_lua")?;
 
-        let result = tokio::time::timeout(PROBE_TIMEOUT, async {
+        tokio::time::timeout(PROBE_TIMEOUT, async {
             let mut buf = BytesMut::with_capacity(1024);
             let mut tmp = [0_u8; 1024];
             loop {
@@ -360,28 +406,33 @@ impl NvimSession {
                     let frame = buf.split_to(frame_len);
                     let mut cursor = Cursor::new(&frame[..]);
                     let val = rmpv::decode::read_value(&mut cursor)
-                        .context("decode nvim probe msgpack")?;
+                        .context("decode nvim_exec_lua msgpack")?;
                     if let Some(arr) = val.as_array() {
                         if arr.len() >= 4
                             && arr[0].as_u64() == Some(RPC_RESPONSE)
                             && arr[1].as_u64() == Some(1)
                         {
                             if !arr[2].is_nil() {
-                                bail!("nvim probe error: {:?}", arr[2]);
+                                bail!("nvim_exec_lua error: {:?}", arr[2]);
                             }
                             return Ok(arr[3].clone());
                         }
                     }
                 }
-                let n = stream.read(&mut tmp).await.context("read nvim probe")?;
+                let n = stream.read(&mut tmp).await.context("read nvim_exec_lua")?;
                 if n == 0 {
-                    bail!("nvim socket closed during probe");
+                    bail!("nvim socket closed during rpc");
                 }
                 buf.put_slice(&tmp[..n]);
             }
         })
         .await
-        .context("timed out probing nvim session state")??;
+        .context("timed out waiting for nvim_exec_lua response")?
+    }
+
+    /// Queries Neovim via its Unix RPC socket for unsaved modified buffers, active mode, and cwd.
+    pub async fn refresh_nvim_state(&self) -> Result<bool> {
+        let result = self.exec_lua(LUA_STATE_PROBE, Vec::new()).await?;
 
         let tuple = result
             .as_array()
@@ -410,6 +461,93 @@ impl NvimSession {
             };
         }
         Ok(dirty)
+    }
+
+    /// Queries open/listed buffers from this live Neovim session over its Unix RPC socket.
+    pub async fn list_buffers(&self, workspace_root: &Path) -> Result<Vec<SessionBufferInfo>> {
+        let result = self.exec_lua(LUA_LIST_BUFFERS, Vec::new()).await?;
+        let rows = result
+            .as_array()
+            .context("expected array from nvim buffer list")?;
+
+        let canon_root = std::fs::canonicalize(workspace_root).ok();
+        let mut buffers = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(cols) = row.as_array() else {
+                continue;
+            };
+            if cols.len() < 6 {
+                continue;
+            }
+            let Some(bufnr) = cols[0].as_u64() else {
+                continue;
+            };
+            let name = cols[1].as_str().unwrap_or("").to_string();
+            let listed = cols[2].as_bool().unwrap_or(false);
+            let loaded = cols[3].as_bool().unwrap_or(false);
+            let modified = cols[4].as_bool().unwrap_or(false);
+            let current = cols[5].as_bool().unwrap_or(false);
+
+            let rel_path = if name.is_empty() {
+                None
+            } else if let Some(root) = canon_root.as_deref() {
+                resolve_candidate_within_root(root, Path::new(&name))
+                    .ok()
+                    .and_then(|canon| canon.strip_prefix(root).ok().map(normalized_rel_string))
+            } else {
+                None
+            };
+
+            let display_path = if name.is_empty() {
+                "[No Name]".to_string()
+            } else if let Some(ref rel) = rel_path {
+                rel.clone()
+            } else {
+                name.clone()
+            };
+
+            buffers.push(SessionBufferInfo {
+                bufnr,
+                name,
+                display_path,
+                rel_path,
+                listed,
+                loaded,
+                modified,
+                current,
+            });
+        }
+        buffers.sort_by(|a, b| b.current.cmp(&a.current).then_with(|| a.bufnr.cmp(&b.bufnr)));
+        Ok(buffers)
+    }
+
+    /// Opens a canonicalized file path in this Neovim session via `:edit`.
+    pub async fn open_file(&self, canonical_path: &Path) -> Result<()> {
+        let target = canonical_path.to_string_lossy().into_owned();
+        self.exec_lua(
+            LUA_OPEN_OR_SWITCH,
+            vec![Value::from("file"), Value::from(target)],
+        )
+        .await?;
+        self.on_client_activity();
+        Ok(())
+    }
+
+    /// Switches the active window in this Neovim session to `bufnr`.
+    pub async fn switch_buffer(&self, bufnr: u64) -> Result<(), SessionError> {
+        let switched = self
+            .exec_lua(
+                LUA_OPEN_OR_SWITCH,
+                vec![Value::from("buffer"), Value::from(bufnr)],
+            )
+            .await?
+            .as_bool()
+            .unwrap_or(false);
+        if !switched {
+            return Err(SessionError::NotFound(format!("unknown buffer: {bufnr}")));
+        }
+        self.on_client_activity();
+        Ok(())
     }
 
     pub fn info(&self) -> SessionInfo {

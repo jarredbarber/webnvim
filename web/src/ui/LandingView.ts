@@ -96,6 +96,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
   const filesLink = document.createElement('a');
   filesLink.id = 'nav-files-link';
   filesLink.href = '/f/';
+  filesLink.dataset.link = 'true';
   filesLink.className = 'btn-secondary nav-btn';
   filesLink.textContent = 'Files';
 

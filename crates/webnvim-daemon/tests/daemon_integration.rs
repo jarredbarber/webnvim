@@ -13,12 +13,13 @@ use webnvim_daemon::session::{NvimSessionConfig, ReaperConfig};
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS,
-    IMAGE_ACTION_CLEAR, IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE,
-    NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE,
-    NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST,
-    RPC_RESPONSE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode,
-    UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, FILES_ROUTE,
+    FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse, FileSearchResponse, IMAGE_ACTION_CLEAR,
+    IMAGE_ACTION_PLACE, IMAGE_ACTION_UPDATE, IMAGES_ROUTE, NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
+    NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE,
+    OpenInSessionRequest, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
+    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo,
+    SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -3712,6 +3713,276 @@ async fn lua_image_topline_scroll_emits_update() {
     );
 
     let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn files_listing_search_and_session_buffers_enforce_root_guard_and_query_live_nvim() {
+    let root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    // Workspace files & directories
+    std::fs::create_dir_all(root.path().join("src/ui")).unwrap();
+    std::fs::create_dir_all(root.path().join("docs")).unwrap();
+    std::fs::create_dir_all(root.path().join(".git/objects")).unwrap();
+    std::fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(root.path().join("target/debug")).unwrap();
+
+    let readme = root.path().join("README.md");
+    let app_ts = root.path().join("src/ui/App.ts");
+    let router_ts = root.path().join("src/ui/router.ts");
+    let guide_md = root.path().join("docs/guide.md");
+    std::fs::write(&readme, "# webnvim\n").unwrap();
+    std::fs::write(&app_ts, "// app\n").unwrap();
+    std::fs::write(&router_ts, "// router\n").unwrap();
+    std::fs::write(&guide_md, "guide content\n").unwrap();
+    std::fs::write(root.path().join(".git/objects/head"), "ignored").unwrap();
+    std::fs::write(root.path().join("node_modules/pkg/index.js"), "ignored").unwrap();
+    std::fs::write(root.path().join("target/debug/bin"), "ignored").unwrap();
+
+    let outside_secret = outside.path().join("secret.txt");
+    std::fs::write(&outside_secret, "TOP SECRET\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside_secret, root.path().join("escape_file.txt")).unwrap();
+        symlink(outside.path(), root.path().join("escape_dir")).unwrap();
+    }
+
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("settings.json");
+    let settings = ServerSettings {
+        default_base_dir: root.path().to_string_lossy().into_owned(),
+        ephemeral_ttl_secs: DEFAULT_EPHEMERAL_TTL_SECS,
+    };
+    std::fs::write(&config_path, serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+    let (base_url, state, handle) = spawn_test_server_with_config(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(root.path().to_path_buf()),
+            initial_file: Some(readme.clone()),
+            ..Default::default()
+        },
+        None,
+        config_path,
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/files (omitted path defaults to root)
+    let root_resp = client
+        .get(format!("{base_url}{FILES_ROUTE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), 200);
+    let root_list: FileListResponse = root_resp.json().await.unwrap();
+    assert_eq!(root_list.path, "");
+    assert_eq!(root_list.breadcrumbs.len(), 1);
+    assert_eq!(root_list.breadcrumbs[0].path, "");
+    // Directories come before files; escaping symlinks are never returned
+    let names: Vec<&str> = root_list.entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"docs"));
+    assert!(names.contains(&"src"));
+    assert!(names.contains(&"README.md"));
+    assert!(!names.contains(&"escape_file.txt"));
+    assert!(!names.contains(&"escape_dir"));
+    let docs_idx = names.iter().position(|&n| n == "docs").unwrap();
+    let readme_idx = names.iter().position(|&n| n == "README.md").unwrap();
+    assert!(docs_idx < readme_idx);
+
+    // 2. GET /api/files?path=src/ui returns nested entries + breadcrumbs
+    let nested_resp = client
+        .get(format!("{base_url}{FILES_ROUTE}?path=src/ui"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nested_resp.status(), 200);
+    let nested_list: FileListResponse = nested_resp.json().await.unwrap();
+    assert_eq!(nested_list.path, "src/ui");
+    assert_eq!(
+        nested_list
+            .breadcrumbs
+            .iter()
+            .map(|b| b.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["", "src", "src/ui"]
+    );
+    assert_eq!(nested_list.entries.len(), 2);
+    assert_eq!(nested_list.entries[0].name, "App.ts");
+    assert_eq!(nested_list.entries[0].path, "src/ui/App.ts");
+    assert_eq!(nested_list.entries[0].kind, FileEntryKind::File);
+
+    // 3. Traversal, absolute paths, and symlink escapes are rejected with 400 or 403 JSON error
+    for bad_path in [
+        "../outside",
+        "src/../../etc",
+        "/etc/passwd",
+        "escape_dir",
+        "escape_dir/secret.txt",
+        "escape_file.txt",
+    ] {
+        let resp = client
+            .get(format!("{base_url}{FILES_ROUTE}"))
+            .query(&[("path", bad_path)])
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        assert!(
+            status == 400 || status == 403,
+            "expected 400/403 for {bad_path:?}, got {status}"
+        );
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            body.get("error").and_then(|v| v.as_str()).is_some(),
+            "expected JSON error for {bad_path:?}"
+        );
+    }
+
+    // Non-existent path returns 404
+    let missing_resp = client
+        .get(format!("{base_url}{FILES_ROUTE}?path=does/not/exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), 404);
+
+    // 4. GET /api/files/search?q=appts returns fuzzy matches and skips .git / node_modules / target / escaping symlinks
+    let search_resp = client
+        .get(format!("{base_url}{FILES_SEARCH_ROUTE}"))
+        .query(&[("q", "appts")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status(), 200);
+    let search: FileSearchResponse = search_resp.json().await.unwrap();
+    assert!(
+        search.hits.iter().any(|h| h.path == "src/ui/App.ts"),
+        "expected src/ui/App.ts in fuzzy hits: {:?}",
+        search.hits
+    );
+    assert!(!search.hits[0].positions.is_empty());
+
+    let empty_q_resp = client
+        .get(format!("{base_url}{FILES_SEARCH_ROUTE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_q_resp.status(), 200);
+    let all_hits: FileSearchResponse = empty_q_resp.json().await.unwrap();
+    let hit_paths: Vec<&str> = all_hits.hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(hit_paths.contains(&"README.md"));
+    assert!(hit_paths.contains(&"docs/guide.md"));
+    assert!(!hit_paths.iter().any(|p| p.contains(".git/")));
+    assert!(!hit_paths.iter().any(|p| p.contains("node_modules/")));
+    assert!(!hit_paths.iter().any(|p| p.contains("target/")));
+    assert!(!hit_paths.iter().any(|p| p.contains("escape")));
+    assert!(!hit_paths.iter().any(|p| p.contains("secret.txt")));
+
+    // 5. GET /api/sessions/:id/buffers queries live nvim over RPC and returns 404 for unknown sessions
+    let unknown_bufs = client
+        .get(format!("{base_url}/api/sessions/nonexistent-id/buffers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_bufs.status(), 404);
+
+    let bufs_resp = client
+        .get(format!("{base_url}/api/sessions/default/buffers"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bufs_resp.status(), 200);
+    let bufs: SessionBuffersResponse = bufs_resp.json().await.unwrap();
+    assert_eq!(bufs.session_id, "default");
+    assert!(
+        bufs.buffers
+            .iter()
+            .any(|b| b.rel_path.as_deref() == Some("README.md") && b.current),
+        "expected README.md as current buffer: {:?}",
+        bufs.buffers
+    );
+
+    // 6. POST /api/sessions/:id/open switches file in live session via :edit and updates buffer list
+    let bad_open = client
+        .post(format!("{base_url}/api/sessions/default/open"))
+        .json(&OpenInSessionRequest {
+            path: Some("../secret.txt".to_string()),
+            bufnr: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(bad_open.status() == 400 || bad_open.status() == 403);
+
+    let open_resp = client
+        .post(format!("{base_url}/api/sessions/default/open"))
+        .json(&OpenInSessionRequest {
+            path: Some("docs/guide.md".to_string()),
+            bufnr: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_resp.status(), 200);
+
+    let bufs_after_open: SessionBuffersResponse = client
+        .get(format!("{base_url}/api/sessions/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bufs_after_open
+            .buffers
+            .iter()
+            .any(|b| b.rel_path.as_deref() == Some("docs/guide.md") && b.current),
+        "expected docs/guide.md to become current buffer: {:?}",
+        bufs_after_open.buffers
+    );
+
+    let readme_bufnr = bufs_after_open
+        .buffers
+        .iter()
+        .find(|b| b.rel_path.as_deref() == Some("README.md"))
+        .expect("README.md still listed in buffers")
+        .bufnr;
+
+    let switch_resp = client
+        .post(format!("{base_url}/api/sessions/default/open"))
+        .json(&OpenInSessionRequest {
+            path: None,
+            bufnr: Some(readme_bufnr),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), 200);
+
+    let bufs_after_switch: SessionBuffersResponse = client
+        .get(format!("{base_url}/api/sessions/default/buffers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        bufs_after_switch
+            .buffers
+            .iter()
+            .any(|b| b.bufnr == readme_bufnr && b.current),
+        "expected README.md buffer to be active again: {:?}",
+        bufs_after_switch.buffers
+    );
+
     state.sessions.shutdown_all().await;
     handle.abort();
 }

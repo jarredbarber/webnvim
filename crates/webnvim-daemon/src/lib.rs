@@ -1,3 +1,4 @@
+pub mod file_service;
 pub mod image_service;
 pub mod lua_runtime;
 pub mod path_guard;
@@ -5,23 +6,27 @@ pub mod rpc_bridge;
 pub mod session;
 pub mod settings;
 
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 use webnvim_protocol::{
-    CreateSessionRequest, HEALTH_ROUTE, IMAGES_ROUTE, SESSION_ROUTE, SESSIONS_ROUTE,
-    SETTINGS_ROUTE, ServerSettings, UpdateSessionRequest, WS_ROUTE, WS_SESSION_ROUTE,
+    CreateSessionRequest, FILES_ROUTE, FILES_SEARCH_ROUTE, HEALTH_ROUTE, IMAGES_ROUTE,
+    OpenInSessionRequest, SESSION_BUFFERS_ROUTE, SESSION_OPEN_ROUTE, SESSION_ROUTE,
+    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, UpdateSessionRequest,
+    WS_ROUTE, WS_SESSION_ROUTE,
 };
 
+use crate::file_service::{list_files_handler, search_files_handler};
 use crate::image_service::{ImageCache, get_image_handler};
+use crate::path_guard::{PathGuardError, resolve_within_root};
 use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_guard};
 use crate::session::{NvimSessionConfig, ReaperConfig, SessionError, SessionManager};
 use crate::settings::{SettingsError, SettingsStore};
@@ -73,6 +78,8 @@ pub fn build_router(state: AppState) -> Router {
         .route(WS_SESSION_ROUTE, get(ws_session_handler))
         .route(HEALTH_ROUTE, get(health_handler))
         .route(IMAGES_ROUTE, get(get_image_handler))
+        .route(FILES_ROUTE, get(list_files_handler))
+        .route(FILES_SEARCH_ROUTE, get(search_files_handler))
         .route(
             SESSIONS_ROUTE,
             get(list_sessions_handler).post(create_session_handler),
@@ -83,6 +90,8 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_session_handler)
                 .delete(delete_session_handler),
         )
+        .route(SESSION_BUFFERS_ROUTE, get(list_session_buffers_handler))
+        .route(SESSION_OPEN_ROUTE, post(open_in_session_handler))
         .route(
             SETTINGS_ROUTE,
             get(get_settings_handler).put(put_settings_handler),
@@ -122,8 +131,18 @@ fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf> {
     }
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+pub(crate) fn path_guard_error_response(err: PathGuardError) -> Response {
+    let status = match err {
+        PathGuardError::InvalidPath | PathGuardError::Traversal => StatusCode::BAD_REQUEST,
+        PathGuardError::OutsideRoot | PathGuardError::NotRegularFile => StatusCode::FORBIDDEN,
+        PathGuardError::NotFound => StatusCode::NOT_FOUND,
+        PathGuardError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_error(status, err.to_string())
 }
 
 fn extract_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
@@ -229,6 +248,70 @@ async fn delete_session_handler(
     match state.sessions.delete_session(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => session_error_response(err),
+    }
+}
+
+async fn list_session_buffers_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(session) = state.sessions.get_session(&id).await else {
+        return json_error(StatusCode::NOT_FOUND, format!("unknown session: {id}"));
+    };
+    let settings = state.settings.get().await;
+    let base = PathBuf::from(&settings.default_base_dir);
+    match session.list_buffers(&base).await {
+        Ok(buffers) => (
+            StatusCode::OK,
+            Json(SessionBuffersResponse {
+                session_id: id,
+                buffers,
+            }),
+        )
+            .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn open_in_session_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Result<Json<OpenInSessionRequest>, JsonRejection>,
+) -> Response {
+    let req = match extract_json(payload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(session) = state.sessions.get_session(&id).await else {
+        return json_error(StatusCode::NOT_FOUND, format!("unknown session: {id}"));
+    };
+
+    if let Some(bufnr) = req.bufnr {
+        return match session.switch_buffer(bufnr).await {
+            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+            Err(err) => session_error_response(err),
+        };
+    }
+
+    let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return json_error(StatusCode::BAD_REQUEST, "path or bufnr is required");
+    };
+
+    let settings = state.settings.get().await;
+    let base = PathBuf::from(&settings.default_base_dir);
+    let canon_path = match resolve_within_root(&base, StdPath::new(raw_path)) {
+        Ok(p) => p,
+        Err(err) => return path_guard_error_response(err),
+    };
+    match tokio::fs::metadata(&canon_path).await {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return json_error(StatusCode::BAD_REQUEST, "path is not a regular file"),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+
+    match session.open_file(&canon_path).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
