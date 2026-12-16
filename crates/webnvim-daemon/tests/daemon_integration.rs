@@ -14,9 +14,9 @@ use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
     DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, NOTIFY_CLIPBOARD_SET, NVIM_COMMAND,
-    NVIM_EVAL, NVIM_INPUT, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET,
-    RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings,
-    SessionInfo, SessionMode, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    NVIM_EVAL, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE,
+    REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE, SESSIONS_ROUTE,
+    SETTINGS_ROUTE, ServerSettings, SessionInfo, SessionMode, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -353,7 +353,7 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
                 match decode_rpc_frame(&bytes, &mut editor) {
                     Ok(FrameKind::Response { msgid: 1 }) => got_attach_ok = true,
                     Ok(FrameKind::Redraw { flushed: true })
-                        if editor.grid.row_text(0).contains("initial") =>
+                        if editor.root_grid().row_text(0).contains("initial") =>
                     {
                         got_initial_flush = true;
                     }
@@ -368,9 +368,9 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
     .await
     .expect("timeout waiting for initial nvim redraw");
 
-    assert!(editor.grid.row_text(0).contains("initial"));
-    assert_eq!(editor.grid.cols, 80);
-    assert_eq!(editor.grid.rows, 24);
+    assert!(editor.root_grid().row_text(0).contains("initial"));
+    assert_eq!(editor.root_grid().cols, 80);
+    assert_eq!(editor.root_grid().rows, 24);
 
     // 2. Edit in Insert mode and save with :w
     ws.send(Message::Binary(
@@ -390,7 +390,7 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
             if let Message::Binary(bytes) = msg {
                 if let Ok(FrameKind::Redraw { flushed: true }) = decode_rpc_frame(&bytes, &mut editor)
                 {
-                    if editor.grid.row_text(1).contains("edited from webnvim") {
+                    if editor.root_grid().row_text(1).contains("edited from webnvim") {
                         let disk = std::fs::read_to_string(&target_file).unwrap_or_default();
                         if disk.contains("edited from webnvim") {
                             break;
@@ -418,7 +418,7 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 if let Ok(FrameKind::Redraw { .. }) = decode_rpc_frame(&bytes, &mut editor) {
-                    if editor.grid.cols == 100 && editor.grid.rows == 32 {
+                    if editor.root_grid().cols == 100 && editor.root_grid().rows == 32 {
                         break;
                     }
                 }
@@ -428,8 +428,8 @@ async fn attaches_ui_edits_file_saves_to_disk_and_resizes() {
     .await
     .expect("timeout waiting for grid_resize 100x32");
 
-    assert_eq!(editor.grid.cols, 100);
-    assert_eq!(editor.grid.rows, 32);
+    assert_eq!(editor.root_grid().cols, 100);
+    assert_eq!(editor.root_grid().rows, 32);
 
     let _ = ws.close(None).await;
     state.sessions.shutdown_all().await;
@@ -487,7 +487,7 @@ async fn eval_nvim(
 }
 
 fn grid_contains_text(editor: &EditorState, needle: &str) -> bool {
-    (0..editor.grid.rows).any(|r| editor.grid.row_text(r).contains(needle))
+    (0..editor.root_grid().rows).any(|r| editor.root_grid().row_text(r).contains(needle))
 }
 
 #[tokio::test]
@@ -1478,6 +1478,153 @@ async fn missing_static_dir_returns_404_fallback_while_api_remains_available() {
         .unwrap();
     assert_eq!(health_resp.status(), 200);
 
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn attaches_with_ext_multigrid_and_routes_mouse_input_to_split() {
+    let workdir = TempDir::new().unwrap();
+    let target_file = workdir.path().join("split.txt");
+    std::fs::write(&target_file, "row0_text\nrow1_text\nrow2_text\n").unwrap();
+
+    let (base_url, state, handle, _settings_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(target_file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    if editor.composited_row_text(0).contains("row0_text") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial ext_multigrid attach");
+
+    ws.send(Message::Binary(
+        encode_rpc_request(2, NVIM_COMMAND, vec![Value::from("vsplit")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    let split_count = editor
+                        .visible_layers()
+                        .iter()
+                        .filter(|l| l.kind == webnvim_wasm::grid::LayerKind::Split)
+                        .count();
+                    if split_count >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("wait for vsplit layers");
+
+    // Pick a split that does NOT currently hold cursor_grid and click row 2, col 3 inside it
+    let target_split_grid = editor
+        .visible_layers()
+        .into_iter()
+        .find(|l| l.kind == webnvim_wasm::grid::LayerKind::Split && l.grid_id != editor.cursor_grid)
+        .expect("non-active split layer")
+        .grid_id;
+
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_INPUT_MOUSE,
+            vec![
+                Value::from("left"),
+                Value::from("press"),
+                Value::from(""),
+                Value::from(target_split_grid),
+                Value::from(2),
+                Value::from(3),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            4,
+            NVIM_INPUT_MOUSE,
+            vec![
+                Value::from("left"),
+                Value::from("release"),
+                Value::from(""),
+                Value::from(target_split_grid),
+                Value::from(2),
+                Value::from(3),
+            ],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    if editor.cursor_grid == target_split_grid && editor.cursor_row == 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("wait for nvim_input_mouse to focus clicked split grid and move cursor");
+
+    assert_eq!(editor.cursor_grid, target_split_grid);
+    assert_eq!(editor.cursor_row, 2);
+
+    let _ = ws.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
 }

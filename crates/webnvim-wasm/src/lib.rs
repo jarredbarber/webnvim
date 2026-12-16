@@ -11,7 +11,30 @@ use crate::atlas::GlyphAtlas;
 use crate::decoder::{decode_rpc_frame, FrameKind};
 use crate::grid::EditorState;
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
-use crate::renderer_data::{rgb_to_rgba_f32, InstanceBuffers, GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS};
+use crate::renderer_data::{
+    rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
+    QUAD_STRIDE_FLOATS,
+};
+
+#[wasm_bindgen]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HitTestResult {
+    pub grid_id: u32,
+    pub row: u32,
+    pub col: u32,
+    pub is_floating: bool,
+}
+
+impl From<HitTestCoords> for HitTestResult {
+    fn from(c: HitTestCoords) -> Self {
+        Self {
+            grid_id: c.grid_id,
+            row: c.row,
+            col: c.col,
+            is_floating: c.is_floating,
+        }
+    }
+}
 
 #[wasm_bindgen]
 pub struct WebNvimCore {
@@ -70,11 +93,15 @@ impl WebNvimCore {
     }
 
     pub fn cols(&self) -> u32 {
-        self.state.grid.cols as u32
+        self.state.root_grid().cols as u32
     }
 
     pub fn rows(&self) -> u32 {
-        self.state.grid.rows as u32
+        self.state.root_grid().rows as u32
+    }
+
+    pub fn cursor_grid(&self) -> u32 {
+        self.state.cursor_grid as u32
     }
 
     pub fn cursor_row(&self) -> u32 {
@@ -90,7 +117,151 @@ impl WebNvimCore {
     }
 
     pub fn row_text(&self, row: u32) -> String {
-        self.state.grid.row_text(row as usize)
+        self.state.composited_row_text(row as usize)
+    }
+
+    pub fn grid_exists(&self, grid_id: u32) -> bool {
+        self.state.grid(grid_id as u64).is_some()
+    }
+
+    pub fn grid_cols(&self, grid_id: u32) -> u32 {
+        self.state
+            .grid(grid_id as u64)
+            .map_or(0, |g| g.cols as u32)
+    }
+
+    pub fn grid_rows(&self, grid_id: u32) -> u32 {
+        self.state
+            .grid(grid_id as u64)
+            .map_or(0, |g| g.rows as u32)
+    }
+
+    pub fn grid_row_text(&self, grid_id: u32, row: u32) -> String {
+        self.state
+            .grid(grid_id as u64)
+            .map_or_else(String::new, |g| g.row_text(row as usize))
+    }
+
+    pub fn layer_count(&self) -> u32 {
+        self.buffers.layers.len() as u32
+    }
+
+    pub fn has_unplaced_grids(&self) -> bool {
+        self.state.has_unplaced_grids()
+    }
+
+    pub fn needs_multigrid_resync(&self) -> bool {
+        self.state.needs_multigrid_resync()
+    }
+
+    fn layer(&self, idx: u32) -> Option<&RenderLayer> {
+        self.buffers.layers.get(idx as usize)
+    }
+
+    pub fn layer_grid_id(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.grid_id as u32)
+    }
+
+    pub fn layer_kind(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.kind as u32)
+    }
+
+    pub fn layer_is_floating(&self, idx: u32) -> bool {
+        self.layer(idx).is_some_and(|l| l.is_floating)
+    }
+
+    pub fn layer_focusable(&self, idx: u32) -> bool {
+        self.layer(idx).is_some_and(|l| l.focusable)
+    }
+
+    pub fn layer_zindex(&self, idx: u32) -> i32 {
+        self.layer(idx).map_or(0, |l| l.zindex as i32)
+    }
+
+    pub fn layer_msg_scrolled(&self, idx: u32) -> bool {
+        self.layer(idx).is_some_and(|l| l.msg_scrolled)
+    }
+
+    pub fn layer_grid_row(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.grid_row)
+    }
+
+    pub fn layer_grid_col(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.grid_col)
+    }
+
+    pub fn layer_grid_width(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.grid_width)
+    }
+
+    pub fn layer_grid_height(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.grid_height)
+    }
+
+    pub fn layer_clip_x(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.clip_x)
+    }
+
+    pub fn layer_clip_y(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.clip_y)
+    }
+
+    pub fn layer_clip_w(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.clip_w)
+    }
+
+    pub fn layer_clip_h(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.clip_h)
+    }
+
+    pub fn layer_bg_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.bg_start)
+    }
+
+    pub fn layer_bg_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.bg_count)
+    }
+
+    pub fn layer_primitive_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.primitive_start)
+    }
+
+    pub fn layer_primitive_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.primitive_count)
+    }
+
+    pub fn layer_glyph_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.glyph_start)
+    }
+
+    pub fn layer_glyph_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.glyph_count)
+    }
+
+    pub fn layer_overlay_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.overlay_start)
+    }
+
+    pub fn layer_overlay_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.overlay_count)
+    }
+
+    pub fn hit_test(&self, x_px: f32, y_px: f32) -> HitTestResult {
+        self.buffers
+            .hit_test(x_px, y_px, self.atlas.cell_width, self.atlas.cell_height)
+            .into()
+    }
+
+    pub fn hit_test_grid(&self, grid_id: u32, x_px: f32, y_px: f32) -> HitTestResult {
+        self.buffers
+            .hit_test_grid(
+                grid_id as u64,
+                x_px,
+                y_px,
+                self.atlas.cell_width,
+                self.atlas.cell_height,
+            )
+            .into()
     }
 
     pub fn default_bg_r(&self) -> f32 {
@@ -782,5 +953,419 @@ mod tests {
             core.primitive_len(),
             core.primitive_count() as usize * crate::primitives::PRIMITIVE_STRIDE_FLOATS
         );
+    }
+
+    fn ext_win(id: u16) -> Value {
+        let mut buf = Vec::new();
+        rmpv::encode::write_value(&mut buf, &Value::from(id)).expect("encode win id");
+        Value::Ext(1, buf)
+    }
+
+    fn text_cells(s: &str) -> Vec<Value> {
+        s.chars()
+            .map(|c| Value::Array(vec![Value::from(c.to_string()), Value::from(0)]))
+            .collect()
+    }
+
+    #[test]
+    fn decodes_win_pos_splits_z_order_clip_bounds_and_hit_testing() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(40), Value::from(22)]),
+                Value::Array(vec![Value::from(4), Value::from(39), Value::from(22)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(40),
+                    Value::Array(vec![Value::Array(vec![Value::from("|"), Value::from(0)])]),
+                ]),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("LEFT")),
+                ]),
+                Value::Array(vec![
+                    Value::from(4),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("RIGHT")),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(40),
+                    Value::from(22),
+                ]),
+                Value::Array(vec![
+                    Value::from(4),
+                    ext_win(1001),
+                    Value::from(0),
+                    Value::from(41),
+                    Value::from(39),
+                    Value::from(22),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(4), Value::from(2), Value::from(3)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        assert_eq!(core.cursor_grid(), 4);
+        assert_eq!(core.cursor_row(), 2);
+        assert_eq!(core.cursor_col(), 3);
+        assert_eq!(core.layer_count(), 3);
+        assert_eq!(core.layer_grid_id(0), 1);
+        assert_eq!(core.layer_kind(0), 0); // root
+        assert_eq!(core.layer_kind(1), 1); // split
+        assert_eq!(core.layer_kind(2), 1); // split
+
+        assert!(core.grid_row_text(2, 0).starts_with("LEFT"));
+        assert!(core.grid_row_text(4, 0).starts_with("RIGHT"));
+        assert!(core.row_text(0).contains("LEFT"));
+        assert!(core.row_text(0).contains("RIGHT"));
+
+        // Verify exact pixel clip rect for right split at col 41
+        let right_idx = if core.layer_grid_id(1) == 4 { 1 } else { 2 };
+        assert!((core.layer_clip_x(right_idx) - 41.0 * cw).abs() < 0.01);
+        assert!((core.layer_clip_w(right_idx) - 39.0 * cw).abs() < 0.01);
+        assert!((core.layer_clip_h(right_idx) - 22.0 * ch).abs() < 0.01);
+        assert!(core.layer_glyph_count(right_idx) >= 5);
+
+        // Hit-test inside left split, separator on grid 1, and right split
+        let hit_left = core.hit_test(5.0 * cw + 1.0, 2.0 * ch + 1.0);
+        assert_eq!((hit_left.grid_id, hit_left.row, hit_left.col), (2, 2, 5));
+
+        let hit_sep = core.hit_test(40.0 * cw + 1.0, 5.0 * ch + 1.0);
+        assert_eq!((hit_sep.grid_id, hit_sep.row, hit_sep.col), (1, 5, 40));
+
+        let hit_right = core.hit_test(43.0 * cw + 1.0, 1.0 * ch + 1.0);
+        assert_eq!((hit_right.grid_id, hit_right.row, hit_right.col), (4, 1, 2));
+    }
+
+    #[test]
+    fn decodes_win_float_pos_all_anchors_zindex_clamping_and_focusable_hittest() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(80), Value::from(22)]),
+                Value::Array(vec![Value::from(10), Value::from(10), Value::from(4)]),
+                Value::Array(vec![Value::from(11), Value::from(10), Value::from(4)]),
+                Value::Array(vec![Value::from(12), Value::from(10), Value::from(4)]),
+                Value::Array(vec![Value::from(13), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(80),
+                    Value::from(22),
+                ]),
+            ]),
+            // NW anchor at (5, 10) -> top-left (5, 10), zindex 60, focusable true
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(10),
+                    ext_win(1010),
+                    Value::from("NW"),
+                    Value::from(2),
+                    Value::from(5.0),
+                    Value::from(10.0),
+                    Value::from(true),
+                    Value::from(60),
+                ]),
+                // NE anchor at (5, 30) with width 10 -> top-left (5, 20), zindex 40, focusable true
+                Value::Array(vec![
+                    Value::from(11),
+                    ext_win(1011),
+                    Value::from("NE"),
+                    Value::from(2),
+                    Value::from(5.0),
+                    Value::from(30.0),
+                    Value::from(true),
+                    Value::from(40),
+                ]),
+                // SW anchor at (10, 12) with height 4 -> top-left (6, 12), zindex 80, focusable FALSE (click-through)
+                Value::Array(vec![
+                    Value::from(12),
+                    ext_win(1012),
+                    Value::from("SW"),
+                    Value::from(2),
+                    Value::from(10.0),
+                    Value::from(12.0),
+                    Value::from(false),
+                    Value::from(80),
+                ]),
+                // SE anchor at (26, 82) -> top-left (22, 72) clamped to max (20, 70), zindex 50
+                Value::Array(vec![
+                    Value::from(13),
+                    ext_win(1013),
+                    Value::from("SE"),
+                    Value::from(1),
+                    Value::from(26.0),
+                    Value::from(82.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame));
+        // Layers: root(1), split(2), then floats sorted by zindex: 11(40), 13(50), 10(60), 12(80)
+        assert_eq!(core.layer_count(), 6);
+        assert_eq!(core.layer_grid_id(2), 11);
+        assert_eq!(core.layer_grid_id(3), 13);
+        assert_eq!(core.layer_grid_id(4), 10);
+        assert_eq!(core.layer_grid_id(5), 12);
+        assert!(core.layer_is_floating(2));
+        assert!(!core.layer_focusable(5));
+
+        // Verify NW(10), NE(11), SW(12), SE(13 clamped) positions
+        assert!((core.layer_grid_row(4) - 5.0).abs() < 0.01);
+        assert!((core.layer_grid_col(4) - 10.0).abs() < 0.01);
+        assert!((core.layer_grid_row(2) - 5.0).abs() < 0.01);
+        assert!((core.layer_grid_col(2) - 20.0).abs() < 0.01);
+        assert!((core.layer_grid_row(5) - 6.0).abs() < 0.01);
+        assert!((core.layer_grid_col(5) - 12.0).abs() < 0.01);
+        assert!((core.layer_grid_row(3) - 20.0).abs() < 0.01);
+        assert!((core.layer_grid_col(3) - 70.0).abs() < 0.01);
+
+        // Hit-test at (row=6, col=13): covered by non-focusable float 12 (z=80) AND focusable float 10 (z=60).
+        // Must pass through float 12 and hit float 10 at local (1, 3).
+        let hit = core.hit_test(13.0 * cw + 1.0, 6.0 * ch + 1.0);
+        assert_eq!((hit.grid_id, hit.row, hit.col, hit.is_floating), (10, 1, 3, true));
+    }
+
+    #[test]
+    fn decodes_msg_set_pos_win_hide_win_close_win_external_pos_win_viewport_and_grid_destroy() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+
+        let frame1 = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(80), Value::from(22)]),
+                Value::Array(vec![Value::from(5), Value::from(20), Value::from(5)]),
+                Value::Array(vec![Value::from(6), Value::from(30), Value::from(10)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(80),
+                    Value::from(22),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(2),
+                    Value::from(4),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_external_pos"),
+                Value::Array(vec![Value::from(6), ext_win(1006)]),
+            ]),
+            // Real Neovim emits msg_set_pos without a prior grid_resize for grid 3!
+            Value::Array(vec![
+                Value::from("msg_set_pos"),
+                Value::Array(vec![Value::from(3), Value::from(21), Value::from(true), Value::from(" ")]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(3),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("MSG_OK"), Value::from(0)])]),
+                ]),
+                Value::Array(vec![
+                    Value::from(5),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("SAVED_FLOAT"), Value::from(0)])]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport"),
+                Value::Array(vec![
+                    Value::from(2),
+                    ext_win(1000),
+                    Value::from(10),
+                    Value::from(32),
+                    Value::from(15),
+                    Value::from(4),
+                    Value::from(200),
+                    Value::from(-3),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(core.process_rpc_frame(&frame1));
+        // Visible layers: root(1), split(2), msg(3), float(5); external(6) is excluded from canvas layers
+        assert_eq!(core.layer_count(), 4);
+        assert_eq!(core.layer_grid_id(2), 3);
+        assert_eq!(core.layer_kind(2), 2); // message
+        assert!(core.layer_msg_scrolled(2));
+        assert_eq!(core.layer_grid_height(2), 3); // rows 21..24
+        assert!(core.grid_row_text(3, 0).starts_with("MSG_OK"));
+        let vp = core.state.viewports.get(&2).expect("win_viewport stored");
+        assert_eq!((vp.topline, vp.botline, vp.curline, vp.curcol, vp.line_count, vp.scroll_delta), (10, 32, 15, 4, 200, -3));
+
+        // Hide float 5: removed from layers, cell contents retained
+        let hide_frame = encode_redraw(vec![
+            Value::Array(vec![Value::from("win_hide"), Value::Array(vec![Value::from(5)])]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&hide_frame));
+        assert_eq!(core.layer_count(), 3);
+        assert!(core.grid_exists(5));
+        assert!(core.grid_row_text(5, 0).starts_with("SAVED_FLOAT"));
+
+        // Re-show float 5 via win_float_pos, then close and destroy
+        let reshow_frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(5),
+                    ext_win(1005),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(2),
+                    Value::from(4),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&reshow_frame));
+        assert_eq!(core.layer_count(), 4);
+
+        let close_destroy = encode_redraw(vec![
+            Value::Array(vec![Value::from("win_close"), Value::Array(vec![Value::from(5)])]),
+            Value::Array(vec![Value::from("grid_destroy"), Value::Array(vec![Value::from(5)])]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&close_destroy));
+        assert_eq!(core.layer_count(), 3);
+        assert!(!core.grid_exists(5));
+
+        // prepare_reattach preserves multi-grid layers until next redraw arrives, then clears stale subgrids
+        core.prepare_reattach();
+        assert_eq!(core.layer_count(), 3);
+        let reattach = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&reattach));
+        assert_eq!(core.layer_count(), 1);
+        assert!(!core.grid_exists(2));
+        assert!(!core.grid_exists(3));
+        assert!(!core.has_unplaced_grids());
+
+        // If reattach receives grid_resize for a subgrid without win_pos, flag unplaced grids
+        let reattach_missing_win_pos = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(4), Value::from(80), Value::from(11)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&reattach_missing_win_pos));
+        assert!(core.has_unplaced_grids());
+
+        // Once win_pos arrives, unplaced flag clears
+        let got_win_pos = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(4),
+                    ext_win(1004),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(80),
+                    Value::from(11),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&got_win_pos));
+        assert!(!core.has_unplaced_grids());
+        // Still awaiting grid_line until initial cells arrive for grid 4
+        assert!(core.needs_multigrid_resync());
+        let got_lines = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(4),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("OK")),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&got_lines));
+        assert!(!core.needs_multigrid_resync());
+
+        // Second concurrent UI client attaching may receive grid_resize + grid_cursor_goto
+        // for active window grid 2 before win_pos or grid_line arrive.
+        core.state.reset_for_resync();
+        let concurrent_attach = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(2), Value::from(80), Value::from(23)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(2), Value::from(0), Value::from(0)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame(&concurrent_attach));
+        assert!(core.needs_multigrid_resync());
     }
 }

@@ -3,7 +3,10 @@ use std::io::Cursor;
 use rmpv::Value;
 use webnvim_protocol::{REDRAW_METHOD, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE};
 
-use crate::grid::{CursorShape, EditorState, HlAttr, ModeInfo, UnderlineStyle};
+use crate::grid::{
+    CursorShape, EditorState, FloatAnchor, HlAttr, ModeInfo, PlacementKind, UnderlineStyle,
+    WinViewport, WinViewportMargins, WindowPlacement,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameKind {
@@ -15,20 +18,56 @@ pub enum FrameKind {
 
 fn value_to_u64(v: &Value) -> Option<u64> {
     match v {
-        Value::Integer(i) => i.as_u64().or_else(|| i.as_i64().filter(|&n| n >= 0).map(|n| n as u64)),
+        Value::Integer(i) => i
+            .as_u64()
+            .or_else(|| i.as_i64().filter(|&n| n >= 0).map(|n| n as u64)),
         _ => None,
     }
 }
 
 fn value_to_i64(v: &Value) -> Option<i64> {
     match v {
-        Value::Integer(i) => i.as_i64().or_else(|| i.as_u64().and_then(|n| i64::try_from(n).ok())),
+        Value::Integer(i) => i
+            .as_i64()
+            .or_else(|| i.as_u64().and_then(|n| i64::try_from(n).ok())),
         _ => None,
     }
 }
 
+fn value_to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::F64(f) => Some(*f),
+        Value::F32(f) => Some(*f as f64),
+        Value::Integer(_) => value_to_i64(v).map(|n| n as f64),
+        _ => None,
+    }
+}
+
+fn value_to_handle(v: &Value) -> u64 {
+    if let Some(id) = value_to_u64(v) {
+        return id;
+    }
+    if let Value::Ext(_, data) = v {
+        let mut cursor = Cursor::new(data.as_slice());
+        if let Ok(inner) = rmpv::decode::read_value(&mut cursor) {
+            if let Some(id) = value_to_u64(&inner) {
+                return id;
+            }
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in data {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        return hash;
+    }
+    0
+}
+
 fn value_to_rgb(v: &Value) -> Option<u32> {
-    value_to_i64(v).filter(|&n| n >= 0).map(|n| (n as u32) & 0x00FF_FFFF)
+    value_to_i64(v)
+        .filter(|&n| n >= 0)
+        .map(|n| (n as u32) & 0x00FF_FFFF)
 }
 
 /// Decodes a single Msgpack-RPC binary frame and updates `EditorState` for `redraw` notifications.
@@ -112,29 +151,32 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
         "grid_resize" => {
             if args.len() >= 3 {
                 let grid_id = value_to_u64(&args[0]).unwrap_or(1);
-                if grid_id == 1 {
-                    let width = value_to_u64(&args[1]).unwrap_or(80) as usize;
-                    let height = value_to_u64(&args[2]).unwrap_or(24) as usize;
-                    state.grid.resize(width, height);
-                }
+                let width = value_to_u64(&args[1]).unwrap_or(80) as usize;
+                let height = value_to_u64(&args[2]).unwrap_or(24) as usize;
+                state.resize_grid(grid_id, width, height);
             }
         }
         "grid_clear" => {
-            if !args.is_empty() && value_to_u64(&args[0]).unwrap_or(1) == 1 {
-                state.grid.clear();
+            if !args.is_empty() {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(1);
+                if let Some(entry) = state.grids.get_mut(&grid_id) {
+                    entry.grid.clear();
+                }
             }
         }
         "grid_line" => {
             if args.len() >= 4 {
                 let grid_id = value_to_u64(&args[0]).unwrap_or(1);
-                if grid_id != 1 {
-                    return;
-                }
                 let row = value_to_u64(&args[1]).unwrap_or(0) as usize;
                 let mut col = value_to_u64(&args[2]).unwrap_or(0) as usize;
                 let Some(cells) = args[3].as_array() else {
                     return;
                 };
+                state.ensure_grid(grid_id);
+                if let Some(entry) = state.grids.get_mut(&grid_id) {
+                    entry.has_received_lines = true;
+                }
+                let grid = &mut state.grids.get_mut(&grid_id).expect("grid ensured").grid;
                 let mut current_hl = 0_u64;
                 for cell_val in cells {
                     let Some(cell_arr) = cell_val.as_array() else {
@@ -155,7 +197,7 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                         1
                     };
                     for _ in 0..repeat {
-                        state.grid.set_cell(row, col, text.clone(), current_hl);
+                        grid.set_cell(row, col, text.clone(), current_hl);
                         col += 1;
                     }
                 }
@@ -164,16 +206,15 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
         "grid_scroll" => {
             if args.len() >= 7 {
                 let grid_id = value_to_u64(&args[0]).unwrap_or(1);
-                if grid_id != 1 {
-                    return;
-                }
                 let top = value_to_u64(&args[1]).unwrap_or(0) as usize;
                 let bot = value_to_u64(&args[2]).unwrap_or(0) as usize;
                 let left = value_to_u64(&args[3]).unwrap_or(0) as usize;
                 let right = value_to_u64(&args[4]).unwrap_or(0) as usize;
                 let rows = value_to_i64(&args[5]).unwrap_or(0) as isize;
                 let cols = value_to_i64(&args[6]).unwrap_or(0) as isize;
-                state.grid.scroll(top, bot, left, right, rows, cols);
+                if let Some(entry) = state.grids.get_mut(&grid_id) {
+                    entry.grid.scroll(top, bot, left, right, rows, cols);
+                }
             }
         }
         "grid_cursor_goto" => {
@@ -184,6 +225,197 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                 state.cursor_grid = grid_id;
                 state.cursor_row = row;
                 state.cursor_col = col;
+            }
+        }
+        "grid_destroy" => {
+            if !args.is_empty() {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id > 1 {
+                    state.placements.remove(&grid_id);
+                    state.grids.remove(&grid_id);
+                    state.viewports.remove(&grid_id);
+                    state.viewport_margins.remove(&grid_id);
+                    state.pending_placements.remove(&grid_id);
+                }
+            }
+        }
+        "win_pos" => {
+            if args.len() >= 6 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id == 0 {
+                    return;
+                }
+                let win = value_to_handle(&args[1]);
+                let start_row = value_to_u64(&args[2]).unwrap_or(0) as usize;
+                let start_col = value_to_u64(&args[3]).unwrap_or(0) as usize;
+                let width = value_to_u64(&args[4]).unwrap_or(0) as usize;
+                let height = value_to_u64(&args[5]).unwrap_or(0) as usize;
+                state.ensure_grid(grid_id);
+                state.pending_placements.remove(&grid_id);
+                state.placements.insert(
+                    grid_id,
+                    WindowPlacement {
+                        kind: PlacementKind::Split {
+                            win,
+                            start_row,
+                            start_col,
+                            width,
+                            height,
+                        },
+                        hidden: false,
+                    },
+                );
+            }
+        }
+        "win_float_pos" => {
+            if args.len() >= 8 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id == 0 {
+                    return;
+                }
+                let win = value_to_handle(&args[1]);
+                let anchor = FloatAnchor::parse(args[2].as_str().unwrap_or("NW"));
+                let anchor_grid = value_to_u64(&args[3]).unwrap_or(1);
+                let anchor_row = value_to_f64(&args[4]).unwrap_or(0.0);
+                let anchor_col = value_to_f64(&args[5]).unwrap_or(0.0);
+                let focusable = args[6].as_bool().unwrap_or(true);
+                let zindex = value_to_i64(&args[7]).unwrap_or(50);
+                let compindex = args.get(8).and_then(value_to_i64).unwrap_or(0);
+                let screen_row = args.get(9).and_then(value_to_f64);
+                let screen_col = args.get(10).and_then(value_to_f64);
+                let order = state.next_seq();
+                state.ensure_grid(grid_id);
+                state.pending_placements.remove(&grid_id);
+                state.placements.insert(
+                    grid_id,
+                    WindowPlacement {
+                        kind: PlacementKind::Float {
+                            win,
+                            anchor,
+                            anchor_grid,
+                            anchor_row,
+                            anchor_col,
+                            focusable,
+                            zindex,
+                            compindex,
+                            screen_row,
+                            screen_col,
+                            order,
+                        },
+                        hidden: false,
+                    },
+                );
+            }
+        }
+        "win_external_pos" => {
+            if args.len() >= 2 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id > 1 {
+                    let win = value_to_handle(&args[1]);
+                    state.pending_placements.remove(&grid_id);
+                    state.placements.insert(
+                        grid_id,
+                        WindowPlacement {
+                            kind: PlacementKind::External { win },
+                            hidden: false,
+                        },
+                    );
+                }
+            }
+        }
+        "win_hide" => {
+            if !args.is_empty() {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id > 1 {
+                    if let Some(p) = state.placements.get_mut(&grid_id) {
+                        p.hidden = true;
+                    }
+                }
+            }
+        }
+        "win_close" => {
+            if !args.is_empty() {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id > 1 {
+                    state.placements.remove(&grid_id);
+                    state.pending_placements.remove(&grid_id);
+                }
+            }
+        }
+        "win_viewport" => {
+            if args.len() >= 6 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id == 0 {
+                    return;
+                }
+                let win = value_to_handle(&args[1]);
+                let topline = value_to_u64(&args[2]).unwrap_or(0);
+                let botline = value_to_u64(&args[3]).unwrap_or(0);
+                let curline = value_to_u64(&args[4]).unwrap_or(0);
+                let curcol = value_to_u64(&args[5]).unwrap_or(0);
+                let line_count = args.get(6).and_then(value_to_u64).unwrap_or(0);
+                let scroll_delta = args.get(7).and_then(value_to_i64).unwrap_or(0);
+                state.viewports.insert(
+                    grid_id,
+                    WinViewport {
+                        win,
+                        topline,
+                        botline,
+                        curline,
+                        curcol,
+                        line_count,
+                        scroll_delta,
+                    },
+                );
+            }
+        }
+        "win_viewport_margins" => {
+            if args.len() >= 6 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id == 0 {
+                    return;
+                }
+                let win = value_to_handle(&args[1]);
+                let top = value_to_u64(&args[2]).unwrap_or(0) as u16;
+                let bottom = value_to_u64(&args[3]).unwrap_or(0) as u16;
+                let left = value_to_u64(&args[4]).unwrap_or(0) as u16;
+                let right = value_to_u64(&args[5]).unwrap_or(0) as u16;
+                state.viewport_margins.insert(
+                    grid_id,
+                    WinViewportMargins {
+                        win,
+                        top,
+                        bottom,
+                        left,
+                        right,
+                    },
+                );
+            }
+        }
+        "msg_set_pos" => {
+            if args.len() >= 4 {
+                let grid_id = value_to_u64(&args[0]).unwrap_or(0);
+                if grid_id <= 1 {
+                    return;
+                }
+                let row = value_to_u64(&args[1]).unwrap_or(0) as usize;
+                let scrolled = args[2].as_bool().unwrap_or(false);
+                let sep_char = args[3].as_str().unwrap_or(" ").to_string();
+                let zindex = args.get(4).and_then(value_to_i64).unwrap_or(200);
+                state.ensure_grid(grid_id);
+                state.pending_placements.remove(&grid_id);
+                state.placements.insert(
+                    grid_id,
+                    WindowPlacement {
+                        kind: PlacementKind::Message {
+                            row,
+                            scrolled,
+                            sep_char,
+                            zindex,
+                        },
+                        hidden: false,
+                    },
+                );
             }
         }
         "default_colors_set" => {
@@ -438,8 +670,8 @@ mod tests {
             FrameKind::Redraw { flushed: false }
         );
         assert_eq!(state.flush_count, 0);
-        assert_eq!(state.grid.cols, 12);
-        assert_eq!(state.grid.rows, 4);
+        assert_eq!(state.grid(1).unwrap().cols, 12);
+        assert_eq!(state.grid(1).unwrap().rows, 4);
     }
 
     #[test]
@@ -503,9 +735,9 @@ mod tests {
             FrameKind::Redraw { flushed: true }
         );
         // "TOP" shifted down from row 0 to row 1; row 0 cleared to spaces
-        assert_eq!(state.grid.row_text(0), "      ");
-        assert!(state.grid.row_text(1).starts_with("TOP"));
-        assert_eq!(state.grid.cell(1, 0).unwrap().hl_id, 4);
+        assert_eq!(state.grid(1).unwrap().row_text(0), "      ");
+        assert!(state.grid(1).unwrap().row_text(1).starts_with("TOP"));
+        assert_eq!(state.grid(1).unwrap().cell(1, 0).unwrap().hl_id, 4);
         // reverse: true swapped default fg/bg
         assert_eq!(state.resolve_colors(4), (0x10_20_30, 0xDD_EE_FF));
 
@@ -525,7 +757,7 @@ mod tests {
             decode_rpc_frame(&clear_other_then_primary, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        assert!(state.grid.row_text(1).starts_with("TOP"));
+        assert!(state.grid(1).unwrap().row_text(1).starts_with("TOP"));
 
         let clear_primary = encode_val(&Value::Array(vec![
             Value::from(RPC_NOTIFICATION),
@@ -543,9 +775,9 @@ mod tests {
             FrameKind::Redraw { flushed: true }
         );
         for r in 0..4 {
-            assert_eq!(state.grid.row_text(r), "      ");
+            assert_eq!(state.grid(1).unwrap().row_text(r), "      ");
             for c in 0..6 {
-                assert_eq!(state.grid.cell(r, c).unwrap().hl_id, 0);
+                assert_eq!(state.grid(1).unwrap().cell(r, c).unwrap().hl_id, 0);
             }
         }
     }

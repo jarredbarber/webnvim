@@ -1,0 +1,182 @@
+import type { MouseAction, MouseButton } from '../net';
+import {
+  WheelAccumulator,
+  encodeMouseModifiers,
+  mapPointerButton,
+} from './mouseEncode';
+
+export interface GridHitCoords {
+  gridId: number;
+  row: number;
+  col: number;
+}
+
+export interface MouseControllerOptions {
+  canvas: HTMLCanvasElement;
+  hitTest: (xPx: number, yPx: number) => GridHitCoords;
+  hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
+  onMouseInput: (
+    button: MouseButton,
+    action: MouseAction,
+    modifier: string,
+    grid: number,
+    row: number,
+    col: number,
+  ) => void;
+  wheelStepPx?: number;
+}
+
+/**
+ * Handles desktop pointer clicks, drags, wheel scrolling, and contextmenu suppression
+ * on the editor canvas as the single source of truth for pointer input.
+ */
+export class MouseController {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly hitTest: (xPx: number, yPx: number) => GridHitCoords;
+  private readonly hitTestGrid: (gridId: number, xPx: number, yPx: number) => GridHitCoords;
+  private readonly onMouseInput: MouseControllerOptions['onMouseInput'];
+  private readonly wheel: WheelAccumulator;
+
+  private activeButton: MouseButton | null = null;
+  private activePointerId: number | null = null;
+  private activeGrid = 1;
+  private lastSent: GridHitCoords | null = null;
+
+  constructor(options: MouseControllerOptions) {
+    this.canvas = options.canvas;
+    this.hitTest = options.hitTest;
+    this.hitTestGrid = options.hitTestGrid;
+    this.onMouseInput = options.onMouseInput;
+    this.wheel = new WheelAccumulator(options.wheelStepPx ?? 48);
+
+    this.canvas.addEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.addEventListener('pointermove', this.handlePointerMove);
+    this.canvas.addEventListener('pointerup', this.handlePointerUp);
+    this.canvas.addEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.addEventListener('wheel', this.handleWheel, { passive: false });
+    this.canvas.addEventListener('contextmenu', this.handleContextMenu);
+  }
+
+  private eventToCanvasPx(e: { clientX: number; clientY: number }): { xPx: number; yPx: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const scaleX =
+      rect.width > 0 ? this.canvas.width / rect.width : window.devicePixelRatio || 1;
+    const scaleY =
+      rect.height > 0 ? this.canvas.height / rect.height : window.devicePixelRatio || 1;
+    return {
+      xPx: (e.clientX - rect.left) * scaleX,
+      yPx: (e.clientY - rect.top) * scaleY,
+    };
+  }
+
+  private handlePointerDown = (e: PointerEvent): void => {
+    this.canvas.focus();
+    const button = mapPointerButton(e.button);
+    if (!button) return;
+    e.preventDefault();
+
+    try {
+      this.canvas.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Synthetic events in tests may not have an active browser pointerId
+    }
+
+    const { xPx, yPx } = this.eventToCanvasPx(e);
+    const hit = this.hitTest(xPx, yPx);
+    this.activeButton = button;
+    this.activePointerId = e.pointerId;
+    this.activeGrid = hit.gridId;
+    this.lastSent = hit;
+
+    this.onMouseInput(
+      button,
+      'press',
+      encodeMouseModifiers(e),
+      hit.gridId,
+      hit.row,
+      hit.col,
+    );
+  };
+
+  private handlePointerMove = (e: PointerEvent): void => {
+    if (this.activeButton === null || e.pointerId !== this.activePointerId) {
+      return;
+    }
+    const { xPx, yPx } = this.eventToCanvasPx(e);
+    const hit = this.hitTestGrid(this.activeGrid, xPx, yPx);
+    if (
+      this.lastSent &&
+      this.lastSent.gridId === hit.gridId &&
+      this.lastSent.row === hit.row &&
+      this.lastSent.col === hit.col
+    ) {
+      return;
+    }
+    this.lastSent = hit;
+    this.onMouseInput(
+      this.activeButton,
+      'drag',
+      encodeMouseModifiers(e),
+      hit.gridId,
+      hit.row,
+      hit.col,
+    );
+  };
+
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (this.activeButton === null || e.pointerId !== this.activePointerId) {
+      return;
+    }
+    const button = this.activeButton;
+    const gridId = this.activeGrid;
+    this.activeButton = null;
+    this.activePointerId = null;
+    this.activeGrid = 1;
+    this.lastSent = null;
+
+    try {
+      if (this.canvas.hasPointerCapture?.(e.pointerId)) {
+        this.canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic pointerId cleanup
+    }
+
+    const { xPx, yPx } = this.eventToCanvasPx(e);
+    const hit = this.hitTestGrid(gridId, xPx, yPx);
+    this.onMouseInput(
+      button,
+      'release',
+      encodeMouseModifiers(e),
+      hit.gridId,
+      hit.row,
+      hit.col,
+    );
+  };
+
+  private handleWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    const { xPx, yPx } = this.eventToCanvasPx(e);
+    const hit = this.hitTest(xPx, yPx);
+    const actions = this.wheel.consume(e.deltaY, e.deltaX, e.deltaMode);
+    if (actions.length === 0) return;
+
+    const mods = encodeMouseModifiers(e);
+    for (const action of actions) {
+      this.onMouseInput('wheel', action, mods, hit.gridId, hit.row, hit.col);
+    }
+  };
+
+  private handleContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
+  dispose(): void {
+    this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
+    this.canvas.removeEventListener('pointermove', this.handlePointerMove);
+    this.canvas.removeEventListener('pointerup', this.handlePointerUp);
+    this.canvas.removeEventListener('pointercancel', this.handlePointerUp);
+    this.canvas.removeEventListener('wheel', this.handleWheel);
+    this.canvas.removeEventListener('contextmenu', this.handleContextMenu);
+  }
+}
