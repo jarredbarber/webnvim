@@ -159,7 +159,6 @@ declare global {
 }
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
-export const PREDICTION_EXPIRY_TIMER_MS = 1550;
 export const PREDICTION_EXPIRY_SLACK_MS = 20;
 export const PREDICTION_EXPIRY_MIN_DELAY_MS = 10;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
