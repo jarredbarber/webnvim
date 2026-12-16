@@ -868,7 +868,7 @@ mod tests {
         state.cursor_row = 1;
         let grid = &mut state.grids.get_mut(&1).unwrap().grid;
         for (col, hl_id) in [1_u64, 1, 2, 0, 1, 1].into_iter().enumerate() {
-            grid.set_cell(0, col, "a".to_string(), hl_id);
+            grid.set_cell(0, col, "a", hl_id);
         }
 
         let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);

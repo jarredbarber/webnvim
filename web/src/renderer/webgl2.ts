@@ -394,17 +394,20 @@ export class WebGL2Renderer {
   private readonly quadAlphaScaleLoc: WebGLUniformLocation | null;
   private readonly quadVao: WebGLVertexArrayObject;
   private readonly quadInstanceVbo: WebGLBuffer;
+  private quadVboCapacityBytes = 0;
 
   private readonly glyphProgram: WebGLProgram;
   private readonly glyphResolutionLoc: WebGLUniformLocation | null;
   private readonly glyphAtlasLoc: WebGLUniformLocation | null;
   private readonly glyphVao: WebGLVertexArrayObject;
   private readonly glyphInstanceVbo: WebGLBuffer;
+  private glyphVboCapacityBytes = 0;
 
   private readonly primitiveProgram: WebGLProgram;
   private readonly primitiveResolutionLoc: WebGLUniformLocation | null;
   private readonly primitiveVao: WebGLVertexArrayObject;
   private readonly primitiveInstanceVbo: WebGLBuffer;
+  private primitiveVboCapacityBytes = 0;
 
   private readonly shadowProgram: WebGLProgram;
   private readonly shadowResolutionLoc: WebGLUniformLocation | null;
@@ -428,10 +431,24 @@ export class WebGL2Renderer {
   private readonly screenQuadVao: WebGLVertexArrayObject;
   private readonly unitQuadVbo: WebGLBuffer;
   private readonly atlasTexture: WebGLTexture;
+  private atlasTexWidth = 0;
+  private atlasTexHeight = 0;
   private readonly imageTextures = new Map<string, { tex: WebGLTexture; version: number }>();
   private disposed = false;
 
+  private readonly emptyFloat32 = new Float32Array(0);
+  private readonly borderQuadScratch = new Float32Array(4 * 8);
+  private readonly chromeQuadScratch = new Float32Array(2 * 8);
+
   private backdropBlurExplicit: boolean | undefined;
+  private reducedTransparencyMql: MediaQueryList | null = null;
+  private reducedMotionMql: MediaQueryList | null = null;
+  private reducedPrefMatched = false;
+  private readonly onReducedPrefChange = (): void => {
+    this.reducedPrefMatched = Boolean(
+      this.reducedTransparencyMql?.matches || this.reducedMotionMql?.matches,
+    );
+  };
   private floatingOpacity: number;
   private currentDpr = 1;
 
@@ -526,6 +543,14 @@ export class WebGL2Renderer {
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.reducedTransparencyMql = window.matchMedia('(prefers-reduced-transparency: reduce)');
+      this.reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.onReducedPrefChange();
+      this.reducedTransparencyMql?.addEventListener?.('change', this.onReducedPrefChange);
+      this.reducedMotionMql?.addEventListener?.('change', this.onReducedPrefChange);
+    }
   }
 
   setBackdropBlur(enabled: boolean): void {
@@ -536,15 +561,7 @@ export class WebGL2Renderer {
     if (this.backdropBlurExplicit !== undefined) {
       return this.backdropBlurExplicit;
     }
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      if (
-        window.matchMedia('(prefers-reduced-transparency: reduce)').matches ||
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      ) {
-        return false;
-      }
-    }
-    return true;
+    return !this.reducedPrefMatched;
   }
 
   measureAndResizeCanvas(core: WebNvimCore, fontSizeCss: number, lineHeight: number): GridDimensions {
@@ -613,21 +630,55 @@ export class WebGL2Renderer {
   private uploadAtlasIfDirty(core: WebNvimCore): void {
     if (!core.atlas_dirty()) return;
     const gl = this.gl;
-    const atlasBytes = new Uint8Array(this.memory.buffer, core.atlas_ptr(), core.atlas_len());
+    const w = core.atlas_width();
+    const h = core.atlas_height();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.R8,
-      core.atlas_width(),
-      core.atlas_height(),
-      0,
-      gl.RED,
-      gl.UNSIGNED_BYTE,
-      atlasBytes,
-    );
+
+    const needsFull =
+      this.atlasTexWidth !== w ||
+      this.atlasTexHeight !== h ||
+      core.atlas_needs_full_upload();
+
+    if (needsFull) {
+      const atlasBytes = new Uint8Array(this.memory.buffer, core.atlas_ptr(), core.atlas_len());
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8,
+        w,
+        h,
+        0,
+        gl.RED,
+        gl.UNSIGNED_BYTE,
+        atlasBytes,
+      );
+      this.atlasTexWidth = w;
+      this.atlasTexHeight = h;
+    } else {
+      const yMin = core.atlas_dirty_y_min();
+      const yMax = Math.min(h, core.atlas_dirty_y_max());
+      if (yMax > yMin) {
+        const rowCount = yMax - yMin;
+        const subBytes = new Uint8Array(
+          this.memory.buffer,
+          core.atlas_ptr() + yMin * w,
+          rowCount * w,
+        );
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          yMin,
+          w,
+          rowCount,
+          gl.RED,
+          gl.UNSIGNED_BYTE,
+          subBytes,
+        );
+      }
+    }
     core.clear_atlas_dirty();
   }
 
@@ -649,29 +700,38 @@ export class WebGL2Renderer {
     resolutionLoc: WebGLUniformLocation | null,
     vao: WebGLVertexArrayObject,
     instanceVbo: WebGLBuffer,
+    currentCapBytes: number,
     data: Float32Array,
     w: number,
     h: number,
     count: number,
     configure?: (gl: WebGL2RenderingContext) => void,
-  ): void {
-    if (count <= 0) return;
+  ): number {
+    if (count <= 0) return currentCapBytes;
     const gl = this.gl;
     gl.useProgram(program);
     gl.uniform2f(resolutionLoc, w, h);
     configure?.(gl);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    let nextCap = currentCapBytes;
+    const neededBytes = data.byteLength;
+    if (neededBytes > nextCap) {
+      nextCap = Math.max(neededBytes, nextCap * 2, 1024);
+      gl.bufferData(gl.ARRAY_BUFFER, nextCap, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    return nextCap;
   }
 
   private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
-    this.drawInstancedPass(
+    this.quadVboCapacityBytes = this.drawInstancedPass(
       this.quadProgram,
       this.quadResolutionLoc,
       this.quadVao,
       this.quadInstanceVbo,
+      this.quadVboCapacityBytes,
       data,
       w,
       h,
@@ -683,11 +743,12 @@ export class WebGL2Renderer {
   }
 
   private drawGlyphs(data: Float32Array, w: number, h: number, count: number): void {
-    this.drawInstancedPass(
+    this.glyphVboCapacityBytes = this.drawInstancedPass(
       this.glyphProgram,
       this.glyphResolutionLoc,
       this.glyphVao,
       this.glyphInstanceVbo,
+      this.glyphVboCapacityBytes,
       data,
       w,
       h,
@@ -701,11 +762,12 @@ export class WebGL2Renderer {
   }
 
   private drawPrimitives(data: Float32Array, w: number, h: number, count: number): void {
-    this.drawInstancedPass(
+    this.primitiveVboCapacityBytes = this.drawInstancedPass(
       this.primitiveProgram,
       this.primitiveResolutionLoc,
       this.primitiveVao,
       this.primitiveInstanceVbo,
+      this.primitiveVboCapacityBytes,
       data,
       w,
       h,
@@ -729,6 +791,29 @@ export class WebGL2Renderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
+  private writeScratchQuad(
+    buf: Float32Array,
+    quadIdx: number,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    r: number,
+    g: number,
+    b: number,
+    a: number,
+  ): void {
+    const off = quadIdx * 8;
+    buf[off] = x;
+    buf[off + 1] = y;
+    buf[off + 2] = w;
+    buf[off + 3] = h;
+    buf[off + 4] = r;
+    buf[off + 5] = g;
+    buf[off + 6] = b;
+    buf[off + 7] = a;
+  }
+
   private drawBorderRect(
     x: number,
     y: number,
@@ -740,14 +825,13 @@ export class WebGL2Renderer {
   ): void {
     const t = Math.max(1, Math.round(this.currentDpr));
     const [r, g, b, a] = rgba;
-    const quads = new Float32Array([
-      x - t, y - t, bw + t * 2, t, r, g, b, a,
-      x - t, y + bh, bw + t * 2, t, r, g, b, a,
-      x - t, y, t, bh, r, g, b, a,
-      x + bw, y, t, bh, r, g, b, a,
-    ]);
+    const q = this.borderQuadScratch;
+    this.writeScratchQuad(q, 0, x - t, y - t, bw + t * 2, t, r, g, b, a);
+    this.writeScratchQuad(q, 1, x - t, y + bh, bw + t * 2, t, r, g, b, a);
+    this.writeScratchQuad(q, 2, x - t, y, t, bh, r, g, b, a);
+    this.writeScratchQuad(q, 3, x + bw, y, t, bh, r, g, b, a);
     this.gl.disable(this.gl.SCISSOR_TEST);
-    this.drawQuads(quads, w, h, 4, 1.0);
+    this.drawQuads(q, w, h, 4, 1.0);
   }
 
   private drawLayerChromeBefore(core: WebNvimCore, idx: number, w: number, h: number): void {
@@ -757,22 +841,26 @@ export class WebGL2Renderer {
     const cw = core.layer_clip_w(idx);
     const ch = core.layer_clip_h(idx);
     const t = Math.max(1, Math.round(this.currentDpr));
+    const q = this.chromeQuadScratch;
 
     if (kind === LAYER_KIND_SPLIT) {
-      const quads: number[] = [];
+      let quadCount = 0;
       if (cx > 0.5) {
-        quads.push(cx - t, cy, t, ch, 0.58, 0.6, 0.7, 0.35);
+        this.writeScratchQuad(q, quadCount, cx - t, cy, t, ch, 0.58, 0.6, 0.7, 0.35);
+        quadCount += 1;
       }
       if (cy > 0.5) {
-        quads.push(cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.35);
+        this.writeScratchQuad(q, quadCount, cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.35);
+        quadCount += 1;
       }
-      if (quads.length > 0) {
+      if (quadCount > 0) {
         this.gl.disable(this.gl.SCISSOR_TEST);
-        this.drawQuads(new Float32Array(quads), w, h, quads.length / 8, 1.0);
+        this.drawQuads(q.subarray(0, quadCount * 8), w, h, quadCount, 1.0);
       }
     } else if (kind === LAYER_KIND_MESSAGE && core.layer_msg_scrolled(idx) && cy > 0.5) {
+      this.writeScratchQuad(q, 0, cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.45);
       this.gl.disable(this.gl.SCISSOR_TEST);
-      this.drawQuads(new Float32Array([cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.45]), w, h, 1, 1.0);
+      this.drawQuads(q.subarray(0, 8), w, h, 1, 1.0);
     }
   }
 
@@ -928,7 +1016,42 @@ export class WebGL2Renderer {
     return null;
   }
 
-  private blurSceneToOut(w: number, h: number): void {
+  private setBlurScissorTopLeft(
+    x: number,
+    y: number,
+    rw: number,
+    rh: number,
+    fullW: number,
+    fullH: number,
+    padXFull: number,
+    padYFull: number,
+  ): boolean {
+    const bw = this.blurWidth;
+    const bh = this.blurHeight;
+    if (bw <= 0 || bh <= 0 || fullW <= 0 || fullH <= 0) return false;
+    const scaleX = bw / fullW;
+    const scaleY = bh / fullH;
+    const x0 = Math.max(0, Math.floor((x - padXFull) * scaleX) - 1);
+    const x1 = Math.min(bw, Math.ceil((x + rw + padXFull) * scaleX) + 1);
+    const yTop0 = Math.max(0, Math.floor((y - padYFull) * scaleY) - 1);
+    const yTop1 = Math.min(bh, Math.ceil((y + rh + padYFull) * scaleY) + 1);
+    const sw = Math.max(0, x1 - x0);
+    const sh = Math.max(0, yTop1 - yTop0);
+    if (sw === 0 || sh === 0) return false;
+    const sy = Math.max(0, bh - yTop1);
+    this.gl.enable(this.gl.SCISSOR_TEST);
+    this.gl.scissor(x0, sy, sw, sh);
+    return true;
+  }
+
+  private blurSceneToOut(
+    w: number,
+    h: number,
+    clipX: number,
+    clipY: number,
+    clipW: number,
+    clipH: number,
+  ): void {
     const gl = this.gl;
     if (
       !this.sceneFbo ||
@@ -939,7 +1062,6 @@ export class WebGL2Renderer {
     ) {
       return;
     }
-    gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.screenQuadVao);
     gl.useProgram(this.blurProgram);
@@ -948,24 +1070,31 @@ export class WebGL2Renderer {
     const blurRadiusPx = 1.5 * normalizeDpr(this.currentDpr);
     const safeW = Math.max(1, w);
     const safeH = Math.max(1, h);
+    const padVertFull = Math.ceil(blurRadiusPx * 3.5) + 10;
+    const padOutFull = 4;
 
-    // Horizontal pass: sceneTex (full-res w x h) -> blurTempFbo
+    // Horizontal pass: sceneTex (full-res w x h) -> blurTempFbo (scissored with vertical tap padding)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurTempFbo);
     gl.viewport(0, 0, this.blurWidth, this.blurHeight);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
-    gl.uniform2f(this.blurTexelDirLoc, blurRadiusPx / safeW, 0.0);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (this.setBlurScissorTopLeft(clipX, clipY, clipW, clipH, safeW, safeH, padOutFull, padVertFull)) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+      gl.uniform2f(this.blurTexelDirLoc, blurRadiusPx / safeW, 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
 
-    // Vertical pass: blurTempTex (covering full-res w x h UV domain) -> blurOutFbo
+    // Vertical pass: blurTempTex (covering full-res w x h UV domain) -> blurOutFbo (scissored to float bounds)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurOutFbo);
-    gl.bindTexture(gl.TEXTURE_2D, this.blurTempTex);
-    gl.uniform2f(this.blurTexelDirLoc, 0.0, blurRadiusPx / safeH);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (this.setBlurScissorTopLeft(clipX, clipY, clipW, clipH, safeW, safeH, padOutFull, padOutFull)) {
+      gl.bindTexture(gl.TEXTURE_2D, this.blurTempTex);
+      gl.uniform2f(this.blurTexelDirLoc, 0.0, blurRadiusPx / safeH);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
 
     // Restore sceneFbo so subsequent layers composite back-to-front into the accumulated scene
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
     gl.viewport(0, 0, w, h);
+    gl.disable(gl.SCISSOR_TEST);
     gl.enable(gl.BLEND);
   }
 
@@ -997,7 +1126,7 @@ export class WebGL2Renderer {
   }
 
   private wasmFloatSlice(ptr: number, len: number): Float32Array {
-    return len > 0 ? new Float32Array(this.memory.buffer, ptr, len) : new Float32Array(0);
+    return len > 0 ? new Float32Array(this.memory.buffer, ptr, len) : this.emptyFloat32;
   }
 
   render(core: WebNvimCore, imageManager?: ImageManager): void {
@@ -1063,7 +1192,7 @@ export class WebGL2Renderer {
       if (floatClip) {
         if (useBlur) {
           // Blur the accumulated scene beneath this float (base layers + any lower overlays)
-          this.blurSceneToOut(w, h);
+          this.blurSceneToOut(w, h, floatClip.x, floatClip.y, floatClip.w, floatClip.h);
         }
         this.drawFloatShadow(floatClip.x, floatClip.y, floatClip.w, floatClip.h, w, h);
         if (useBlur) {
@@ -1115,6 +1244,11 @@ export class WebGL2Renderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+
+    this.reducedTransparencyMql?.removeEventListener?.('change', this.onReducedPrefChange);
+    this.reducedMotionMql?.removeEventListener?.('change', this.onReducedPrefChange);
+    this.reducedTransparencyMql = null;
+    this.reducedMotionMql = null;
 
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);

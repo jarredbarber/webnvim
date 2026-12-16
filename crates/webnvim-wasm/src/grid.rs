@@ -88,16 +88,141 @@ impl Default for ModeInfo {
     }
 }
 
+/// Compact cell text: stores 0-4 UTF-8 bytes inline (covering empty wide-char
+/// continuations, ASCII, BMP, and single non-BMP codepoints) without heap allocation,
+/// spilling to `Box<str>` only for multi-codepoint grapheme clusters > 4 UTF-8 bytes.
+#[derive(Clone, Eq)]
+pub enum CellText {
+    Inline { bytes: [u8; 4], len: u8 },
+    Heap(Box<str>),
+}
+
+impl CellText {
+    pub const SPACE: Self = Self::Inline {
+        bytes: [b' ', 0, 0, 0],
+        len: 1,
+    };
+
+    #[inline]
+    pub fn from_text(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.len() <= 4 {
+            let mut bytes = [0_u8; 4];
+            bytes[..b.len()].copy_from_slice(b);
+            Self::Inline {
+                bytes,
+                len: b.len() as u8,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { bytes, len } => {
+                let n = (*len as usize).min(4);
+                std::str::from_utf8(&bytes[..n]).unwrap_or("")
+            }
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline { .. })
+    }
+}
+
+impl Default for CellText {
+    #[inline]
+    fn default() -> Self {
+        Self::SPACE
+    }
+}
+
+impl std::ops::Deref for CellText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CellText {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for CellText {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_text(s)
+    }
+}
+
+impl PartialEq for CellText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<&str> for CellText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for CellText {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<String> for CellText {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl std::fmt::Debug for CellText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl std::fmt::Display for CellText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
-    pub text: String,
+    pub text: CellText,
     pub hl_id: u64,
 }
 
+impl Cell {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
 impl Default for Cell {
+    #[inline]
     fn default() -> Self {
         Self {
-            text: " ".to_string(),
+            text: CellText::SPACE,
             hl_id: 0,
         }
     }
@@ -159,9 +284,7 @@ impl Grid {
 
     pub fn clear(&mut self) {
         for cell in &mut self.cells {
-            cell.text.clear();
-            cell.text.push(' ');
-            cell.hl_id = 0;
+            *cell = Cell::default();
         }
         let cleared_gen = self.alloc_row_gen();
         self.row_gens.fill(cleared_gen);
@@ -175,13 +298,18 @@ impl Grid {
         }
     }
 
-    pub fn set_cell(&mut self, row: usize, col: usize, text: String, hl_id: u64) {
+    #[inline]
+    pub fn set_cell_text(&mut self, row: usize, col: usize, text: CellText, hl_id: u64) {
         if row < self.rows && col < self.cols {
             let idx = row * self.cols + col;
             self.cells[idx].text = text;
             self.cells[idx].hl_id = hl_id;
             self.bump_row(row);
         }
+    }
+
+    pub fn set_cell(&mut self, row: usize, col: usize, text: impl AsRef<str>, hl_id: u64) {
+        self.set_cell_text(row, col, CellText::from_text(text.as_ref()), hl_id);
     }
 
     /// Implements Neovim `grid_scroll`: shifts cells inside `[top..bot, left..right]`
@@ -208,8 +336,9 @@ impl Grid {
         if shift >= height {
             for r in top..bot {
                 for c in left..right {
-                    self.set_cell(r, c, " ".to_string(), 0);
+                    self.cells[r * self.cols + c] = Cell::default();
                 }
+                self.bump_row(r);
             }
             return;
         }
@@ -225,8 +354,9 @@ impl Grid {
             }
             for r in (bot - shift)..bot {
                 for c in left..right {
-                    self.set_cell(r, c, " ".to_string(), 0);
+                    self.cells[r * self.cols + c] = Cell::default();
                 }
+                self.bump_row(r);
             }
         } else {
             for r in ((top + shift)..bot).rev() {
@@ -239,8 +369,9 @@ impl Grid {
             }
             for r in top..(top + shift) {
                 for c in left..right {
-                    self.set_cell(r, c, " ".to_string(), 0);
+                    self.cells[r * self.cols + c] = Cell::default();
                 }
+                self.bump_row(r);
             }
         }
     }
@@ -251,7 +382,7 @@ impl Grid {
         }
         let mut out = String::with_capacity(self.cols);
         for c in 0..self.cols {
-            let t = &self.cells[row * self.cols + c].text;
+            let t = self.cells[row * self.cols + c].as_str();
             if t.is_empty() {
                 continue;
             }
@@ -907,7 +1038,7 @@ impl EditorState {
         if row >= root_rows || root_cols == 0 {
             return String::new();
         }
-        let mut cells = vec![" ".to_string(); root_cols];
+        let mut cells = vec![CellText::SPACE; root_cols];
         for layer in self.visible_layers() {
             let Some(grid) = self.grid(layer.grid_id) else {
                 continue;
@@ -930,9 +1061,10 @@ impl EditorState {
             }
         }
         let mut out = String::with_capacity(root_cols);
-        for t in cells {
-            if !t.is_empty() {
-                out.push_str(&t);
+        for t in &cells {
+            let s = t.as_str();
+            if !s.is_empty() {
+                out.push_str(s);
             }
         }
         out
@@ -946,9 +1078,9 @@ mod tests {
     #[test]
     fn grid_clear_resets_all_cells_to_space_and_hl_zero() {
         let mut grid = Grid::new(4, 3);
-        grid.set_cell(0, 0, "A".to_string(), 5);
-        grid.set_cell(1, 2, "B".to_string(), 9);
-        grid.set_cell(2, 3, "C".to_string(), 3);
+        grid.set_cell(0, 0, "A", 5);
+        grid.set_cell(1, 2, "B", 9);
+        grid.set_cell(2, 3, "C", 3);
 
         grid.clear();
 
@@ -1010,7 +1142,7 @@ mod tests {
             let mut grid = Grid::new(4, 5);
             for r in 0..5 {
                 for c in 0..4 {
-                    grid.set_cell(r, c, "X".to_string(), 7);
+                    grid.set_cell(r, c, "X", 7);
                 }
             }
 
@@ -1131,5 +1263,50 @@ mod tests {
         state.resize_grid(3, 35, 22);
         assert!(!state.has_unplaced_grids());
         assert!(!state.needs_multigrid_resync());
+    }
+
+    #[test]
+    fn compact_cell_stores_1_to_4_byte_utf8_inline_and_spills_graphemes_to_heap() {
+        let default_cell = Cell::default();
+        assert_eq!(default_cell.as_str(), " ");
+        assert!(default_cell.text.is_inline());
+
+        let mut grid = Grid::new(6, 2);
+        // 1-byte ASCII, 2-byte Latin, 3-byte CJK/BMP, 4-byte emoji (all inline), >4-byte ZWJ cluster (heap)
+        let flag = "\u{1F1FA}\u{1F1F8}"; // 8 UTF-8 bytes
+        grid.set_cell(0, 0, "A", 1);
+        grid.set_cell(0, 1, "\u{00E9}", 2); // 2 bytes
+        grid.set_cell(0, 2, "\u{4E2D}", 3); // 3 bytes
+        grid.set_cell(0, 3, "\u{1F680}", 4); // 4 bytes
+        grid.set_cell(0, 4, flag, 5); // 8 bytes -> heap
+        grid.set_cell(0, 5, "", 6); // 0 bytes (wide continuation) -> inline
+
+        assert!(grid.cell(0, 0).unwrap().text.is_inline());
+        assert!(grid.cell(0, 1).unwrap().text.is_inline());
+        assert!(grid.cell(0, 2).unwrap().text.is_inline());
+        assert!(grid.cell(0, 3).unwrap().text.is_inline());
+        assert!(!grid.cell(0, 4).unwrap().text.is_inline());
+        assert!(grid.cell(0, 5).unwrap().text.is_inline());
+
+        assert_eq!(grid.cell(0, 0).unwrap().as_str(), "A");
+        assert_eq!(grid.cell(0, 1).unwrap().as_str(), "\u{00E9}");
+        assert_eq!(grid.cell(0, 2).unwrap().as_str(), "\u{4E2D}");
+        assert_eq!(grid.cell(0, 3).unwrap().as_str(), "\u{1F680}");
+        assert_eq!(grid.cell(0, 4).unwrap().as_str(), flag);
+        assert_eq!(grid.cell(0, 5).unwrap().as_str(), "");
+        assert_eq!(grid.row_text(0), format!("A\u{00E9}\u{4E2D}\u{1F680}{flag}"));
+
+        // Scroll downward preserves inline & heap cells and resets exposed top row to inline spaces
+        grid.scroll(0, 2, 0, 6, -1, 0);
+        assert_eq!(grid.row_text(0), "      ");
+        assert!(grid.cell(0, 4).unwrap().text.is_inline());
+        assert_eq!(grid.cell(1, 0).unwrap().as_str(), "A");
+        assert_eq!(grid.cell(1, 3).unwrap().as_str(), "\u{1F680}");
+        assert_eq!(grid.cell(1, 4).unwrap().as_str(), flag);
+        assert_eq!(grid.cell(1, 4).unwrap().hl_id, 5);
+
+        grid.clear();
+        assert_eq!(grid.row_text(1), "      ");
+        assert!(grid.cell(1, 4).unwrap().text.is_inline());
     }
 }
