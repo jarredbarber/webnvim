@@ -113,6 +113,20 @@ export function mountSettingsForm(container: HTMLElement): ViewHandle {
   );
   cursorAnimToggle.input.checked = initialDevice.cursorAnimation;
 
+  const localEchoToggle = createToggleRow(
+    'setting-local-echo',
+    'Predictive Local Echo',
+    'Speculatively render typed characters and cursor motion before server confirmation.',
+  );
+  localEchoToggle.input.checked = initialDevice.localEcho;
+
+  const localEchoUnderlineToggle = createToggleRow(
+    'setting-local-echo-underline',
+    'Underline Unconfirmed Echo',
+    'Draw a dotted underline under speculatively echoed characters until confirmed.',
+  );
+  localEchoUnderlineToggle.input.checked = initialDevice.localEchoUnderline;
+
   deviceSection.append(
     deviceTitle,
     clipboardToggle.row,
@@ -120,6 +134,8 @@ export function mountSettingsForm(container: HTMLElement): ViewHandle {
     fontSizeField.row,
     smoothScrollToggle.row,
     cursorAnimToggle.row,
+    localEchoToggle.row,
+    localEchoUnderlineToggle.row,
   );
 
   // Accessory bar keys section
@@ -292,6 +308,8 @@ export function mountSettingsForm(container: HTMLElement): ViewHandle {
       fontSize: fontSizeRaw.length === 0 ? Number.NaN : Number(fontSizeRaw),
       smoothScroll: smoothScrollToggle.input.checked,
       cursorAnimation: cursorAnimToggle.input.checked,
+      localEcho: localEchoToggle.input.checked,
+      localEchoUnderline: localEchoUnderlineToggle.input.checked,
       accessoryKeys: readAccessoryRows(),
     };
 

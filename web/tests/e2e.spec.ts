@@ -267,6 +267,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: true,
       cursorAnimation: false,
+      localEcho: true,
+      localEchoUnderline: false,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
 
@@ -279,6 +281,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
         fontSize: DEFAULT_FONT_SIZE,
         smoothScroll: true,
         cursorAnimation: false,
+        localEcho: true,
+        localEchoUnderline: false,
         accessoryKeys: DEFAULT_ACCESSORY_KEYS,
       });
     }
@@ -292,6 +296,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
         fontSize: 4,
         smoothScroll: 1,
         cursorAnimation: null,
+        localEcho: 'on',
+        localEchoUnderline: 1,
         accessoryKeys: [{ label: '', keys: ':w<CR>' }],
       }),
     );
@@ -301,6 +307,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: true,
       cursorAnimation: false,
+      localEcho: true,
+      localEchoUnderline: false,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
 
@@ -313,6 +321,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
         fontSize: 999,
         smoothScroll: false,
         cursorAnimation: 'nope',
+        localEcho: false,
+        localEchoUnderline: true,
         accessoryKeys: 'not-an-array',
       }),
     );
@@ -322,6 +332,8 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
       fontSize: DEFAULT_FONT_SIZE,
       smoothScroll: false,
       cursorAnimation: false,
+      localEcho: false,
+      localEchoUnderline: true,
       accessoryKeys: DEFAULT_ACCESSORY_KEYS,
     });
   } finally {
@@ -600,7 +612,9 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     ] as const) {
       await page.keyboard.press(ch);
       await page.waitForFunction(
-        (needle) => window.__webnvim?.getRowText(2).includes(needle),
+        (needle) =>
+          window.__webnvim?.getRowText(2).includes(needle) === true &&
+          window.__webnvim.pendingPredictionCount() === 0,
         expected,
       );
     }
@@ -619,7 +633,11 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     await page.waitForTimeout(300);
     const singleKeyStartMs = await page.evaluate(() => performance.now());
     await page.keyboard.press('k');
-    await page.waitForFunction(() => window.__webnvim?.cursorRow() === 1);
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.cursorRow() === 1 &&
+        window.__webnvim.pendingPredictionCount() === 0,
+    );
     const singleKeyEndMs = await page.evaluate(() => performance.now());
     const singleKeyWallMs = Math.max(0, singleKeyEndMs - singleKeyStartMs);
 
@@ -980,6 +998,8 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     const fontSizeInput = page.locator('#setting-font-size');
     const smoothScrollInput = page.locator('#setting-smooth-scroll');
     const cursorAnimInput = page.locator('#setting-cursor-animation');
+    const localEchoInput = page.locator('#setting-local-echo');
+    const localEchoUnderlineInput = page.locator('#setting-local-echo-underline');
     const saveBtn = page.locator('#save-settings-btn');
     const errorBanner = page.locator('#settings-error');
     const statusBanner = page.locator('#settings-status');
@@ -1050,6 +1070,10 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await smoothScrollInput.uncheck();
     await expect(cursorAnimInput).not.toBeChecked();
     await cursorAnimInput.check();
+    await expect(localEchoInput).toBeChecked();
+    await localEchoInput.uncheck();
+    await expect(localEchoUnderlineInput).not.toBeChecked();
+    await localEchoUnderlineInput.check();
 
     await saveBtn.click();
     await expect(errorBanner).toBeHidden();
@@ -1066,6 +1090,8 @@ test('/settings validates inputs, persists across reload and daemon restart, and
     await expect(fontSizeInput).toHaveValue('22');
     await expect(smoothScrollInput).not.toBeChecked();
     await expect(cursorAnimInput).toBeChecked();
+    await expect(localEchoInput).not.toBeChecked();
+    await expect(localEchoUnderlineInput).toBeChecked();
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-label-input')).toHaveValue('Quit');
     await expect(page.locator('.accessory-key-row').last().locator('.accessory-keys-input')).toHaveValue(':q<CR>');
 
