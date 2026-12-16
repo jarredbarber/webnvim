@@ -1191,11 +1191,12 @@ mod tests {
         assert!(core.process_rpc_frame(&frame));
         assert_eq!(core.primitive_count(), 8);
 
-        let prims: Vec<&[f32]> = core
+        let (prim_chunks, prim_rem) = core
             .buffers
             .primitive_instances
-            .chunks_exact(crate::primitives::PRIMITIVE_STRIDE_FLOATS)
-            .collect();
+            .as_chunks::<PRIMITIVE_STRIDE_FLOATS>();
+        assert!(prim_rem.is_empty());
+        let prims: Vec<&[f32]> = prim_chunks.iter().map(AsRef::as_ref).collect();
 
         let assert_span = |p: &[f32], start_col: f32, cols: f32, kind: f32, rgb: u32| {
             let er = ((rgb >> 16) & 0xFF) as f32 / 255.0;
@@ -2400,7 +2401,9 @@ mod tests {
 
         let quads = &core.buffers.bg_instances[bg_start * 8..(bg_start + bg_count) * 8];
         // Verify no full-layer backdrop quad (6*cw by 4*ch) exists in the float's bg instances
-        for q in quads.chunks_exact(8) {
+        let (quad_chunks, quad_rem) = quads.as_chunks::<QUAD_STRIDE_FLOATS>();
+        assert!(quad_rem.is_empty());
+        for q in quad_chunks {
             assert!(
                 (q[2] - cw).abs() < 0.01 && (q[3] - ch).abs() < 0.01,
                 "float quad must be single-cell sized, got {}x{}",
