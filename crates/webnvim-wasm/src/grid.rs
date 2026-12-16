@@ -25,6 +25,17 @@ impl Default for DefaultColors {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curl,
+    Dotted,
+    Dashed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HlAttr {
     pub fg: Option<u32>,
@@ -33,7 +44,18 @@ pub struct HlAttr {
     pub reverse: bool,
     pub bold: bool,
     pub italic: bool,
-    pub underline: bool,
+    pub underline: UnderlineStyle,
+    pub strikethrough: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedStyle {
+    pub fg: u32,
+    pub bg: u32,
+    pub sp: u32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: UnderlineStyle,
     pub strikethrough: bool,
 }
 
@@ -257,13 +279,28 @@ impl EditorState {
     }
     /// Resolves effective `(fg, bg)` 24-bit RGB colors for a highlight id.
     pub fn resolve_colors(&self, hl_id: u64) -> (u32, u32) {
+        let style = self.resolve_style(hl_id);
+        (style.fg, style.bg)
+    }
+
+    /// Resolves full visual attributes for a highlight id, applying reverse video and `sp -> fg` fallback.
+    pub fn resolve_style(&self, hl_id: u64) -> ResolvedStyle {
         let attr = self.hl_attrs.get(&hl_id);
         let mut fg = attr.and_then(|a| a.fg).unwrap_or(self.default_colors.fg);
         let mut bg = attr.and_then(|a| a.bg).unwrap_or(self.default_colors.bg);
         if attr.is_some_and(|a| a.reverse) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        (fg, bg)
+        let sp = attr.and_then(|a| a.sp).unwrap_or(fg);
+        ResolvedStyle {
+            fg,
+            bg,
+            sp,
+            bold: attr.is_some_and(|a| a.bold),
+            italic: attr.is_some_and(|a| a.italic),
+            underline: attr.map_or(UnderlineStyle::None, |a| a.underline),
+            strikethrough: attr.is_some_and(|a| a.strikethrough),
+        }
     }
 
     pub fn current_mode(&self) -> ModeInfo {

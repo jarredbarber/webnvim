@@ -58,6 +58,118 @@ void main() {
 }
 `;
 
+const PRIMITIVE_VS = `#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_rect;
+layout(location = 2) in vec4 a_color;
+layout(location = 3) in vec4 a_meta;
+
+uniform vec2 u_resolution;
+out vec2 v_local;
+out vec2 v_size;
+out vec4 v_color;
+out vec4 v_meta;
+
+void main() {
+  vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  vec2 clip = (px / u_resolution) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_local = a_pos;
+  v_size = a_rect.zw;
+  v_color = a_color;
+  v_meta = a_meta;
+}
+`;
+
+const PRIMITIVE_FS = `#version 300 es
+precision highp float;
+in vec2 v_local;
+in vec2 v_size;
+in vec4 v_color;
+in vec4 v_meta;
+out vec4 outColor;
+
+void main() {
+  int kind = int(v_meta.x + 0.5);
+  float alpha = 1.0;
+
+  if (kind == 1) {
+    // Shade block (░ 25%, ▒ 50%, ▓ 75%)
+    vec2 cell = mod(floor(gl_FragCoord.xy), 2.0);
+    if (v_meta.y < 0.35) {
+      alpha = (cell.x < 0.5 && cell.y < 0.5) ? 1.0 : 0.0;
+    } else if (v_meta.y < 0.65) {
+      alpha = (abs(cell.x - cell.y) < 0.5) ? 1.0 : 0.0;
+    } else {
+      alpha = (cell.x < 0.5 && cell.y < 0.5) ? 0.0 : 1.0;
+    }
+  } else if (kind == 2) {
+    // Diagonal box drawing (╱ or ╲)
+    vec2 p = v_local * v_size;
+    float half_t = max(0.5, v_meta.z * 0.5);
+    vec2 a = v_meta.y < 0.5 ? vec2(0.0, v_size.y) : vec2(0.0, 0.0);
+    vec2 b = v_meta.y < 0.5 ? vec2(v_size.x, 0.0) : v_size;
+    vec2 ab = b - a;
+    float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
+    float dist = length(p - (a + ab * t));
+    alpha = 1.0 - smoothstep(half_t - 0.55, half_t + 0.55, dist);
+  } else if (kind == 3) {
+    // Rounded box corners (╭ ╮ ╯ ╰)
+    int corner = int(v_meta.y + 0.5);
+    vec2 p = v_local * v_size;
+    float half_t = max(0.5, v_meta.z * 0.5);
+    bool flip_x = (corner == 1 || corner == 2);
+    bool flip_y = (corner == 2 || corner == 3);
+    vec2 q = vec2(flip_x ? (v_size.x - p.x) : p.x, flip_y ? (v_size.y - p.y) : p.y);
+    vec2 mid = v_size * 0.5;
+    float r = min(mid.x, mid.y);
+    vec2 c = mid + vec2(r);
+    float dist;
+    if (q.x <= c.x && q.y <= c.y) {
+      dist = abs(length(q - c) - r);
+    } else {
+      float d_h = (q.x >= c.x && q.x <= v_size.x) ? abs(q.y - mid.y) : length(q - vec2(c.x, mid.y));
+      float d_v = (q.y >= c.y && q.y <= v_size.y) ? abs(q.x - mid.x) : length(q - vec2(mid.x, c.y));
+      dist = min(d_h, d_v);
+    }
+    alpha = 1.0 - smoothstep(half_t - 0.55, half_t + 0.55, dist);
+  } else if (kind == 4) {
+    // Undercurl sine wave
+    vec2 p = v_local * v_size;
+    float period = max(v_meta.y, 2.0);
+    float half_t = max(0.5, v_meta.z * 0.5);
+    float amp = max(0.5, v_size.y * 0.5 - half_t - 0.5);
+    float freq = 6.2831853 / period;
+    float phase = (p.x + v_meta.w) * freq;
+    float wave_y = v_size.y * 0.5 + amp * sin(phase);
+    float slope = amp * freq * cos(phase);
+    float dist = abs(p.y - wave_y) / sqrt(1.0 + slope * slope);
+    alpha = 1.0 - smoothstep(half_t - 0.55, half_t + 0.55, dist);
+  } else if (kind == 5) {
+    // Underdotted
+    vec2 p = v_local * v_size;
+    float pitch = max(v_meta.y, 2.0);
+    float radius = max(0.6, v_meta.z);
+    float cell_x = mod(p.x + v_meta.w, pitch) - pitch * 0.5;
+    float dist = length(vec2(cell_x, p.y - v_size.y * 0.5));
+    alpha = 1.0 - smoothstep(radius - 0.5, radius + 0.5, dist);
+  } else if (kind == 6) {
+    // Underdashed
+    vec2 p = v_local * v_size;
+    float pitch = max(v_meta.y, 2.0);
+    float dash_w = pitch * v_meta.z;
+    float local_x = mod(p.x + v_meta.w, pitch);
+    float dist = max(local_x - dash_w, -local_x);
+    alpha = 1.0 - smoothstep(-0.5, 0.5, dist);
+  }
+
+  if (alpha <= 0.0) {
+    discard;
+  }
+  outColor = vec4(v_color.rgb, v_color.a * alpha);
+}
+`;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
@@ -97,6 +209,29 @@ function createProgram(
   return program;
 }
 
+function createInstancedQuadVao(
+  gl: WebGL2RenderingContext,
+  unitQuadVbo: WebGLBuffer,
+  instanceVbo: WebGLBuffer,
+  vec4AttrCount: number,
+): WebGLVertexArrayObject {
+  const vao = gl.createVertexArray()!;
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, unitQuadVbo);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const strideBytes = vec4AttrCount * 16;
+  gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
+  for (let i = 0; i < vec4AttrCount; i++) {
+    const loc = i + 1;
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, strideBytes, i * 16);
+    gl.vertexAttribDivisor(loc, 1);
+  }
+  return vao;
+}
+
 export interface GridDimensions {
   cols: number;
   rows: number;
@@ -120,6 +255,11 @@ export class WebGL2Renderer {
   private readonly glyphAtlasLoc: WebGLUniformLocation | null;
   private readonly glyphVao: WebGLVertexArrayObject;
   private readonly glyphInstanceVbo: WebGLBuffer;
+
+  private readonly primitiveProgram: WebGLProgram;
+  private readonly primitiveResolutionLoc: WebGLUniformLocation | null;
+  private readonly primitiveVao: WebGLVertexArrayObject;
+  private readonly primitiveInstanceVbo: WebGLBuffer;
 
   private readonly unitQuadVbo: WebGLBuffer;
   private readonly atlasTexture: WebGLTexture;
@@ -145,45 +285,25 @@ export class WebGL2Renderer {
     this.glyphResolutionLoc = gl.getUniformLocation(this.glyphProgram, 'u_resolution');
     this.glyphAtlasLoc = gl.getUniformLocation(this.glyphProgram, 'u_atlas');
 
+    this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
+    this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
+
     const unitQuad = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
     this.unitQuadVbo = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.unitQuadVbo);
     gl.bufferData(gl.ARRAY_BUFFER, unitQuad, gl.STATIC_DRAW);
 
-    // Quad VAO (bg + overlay instances: 8 floats = 32 bytes)
-    this.quadVao = gl.createVertexArray()!;
+    // Quad VAO (bg + overlay instances: 8 floats = 2 vec4)
     this.quadInstanceVbo = gl.createBuffer()!;
-    gl.bindVertexArray(this.quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitQuadVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    this.quadVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.quadInstanceVbo, 2);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadInstanceVbo);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0);
-    gl.vertexAttribDivisor(1, 1);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16);
-    gl.vertexAttribDivisor(2, 1);
-
-    // Glyph VAO (glyph instances: 12 floats = 48 bytes)
-    this.glyphVao = gl.createVertexArray()!;
+    // Glyph VAO (glyph instances: 12 floats = 3 vec4)
     this.glyphInstanceVbo = gl.createBuffer()!;
-    gl.bindVertexArray(this.glyphVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitQuadVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    this.glyphVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.glyphInstanceVbo, 3);
 
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphInstanceVbo);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 48, 0);
-    gl.vertexAttribDivisor(1, 1);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 16);
-    gl.vertexAttribDivisor(2, 1);
-    gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 32);
-    gl.vertexAttribDivisor(3, 1);
+    // Primitive VAO (box-drawing, block elements, text decorations: 12 floats = 3 vec4)
+    this.primitiveInstanceVbo = gl.createBuffer()!;
+    this.primitiveVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.primitiveInstanceVbo, 3);
 
     gl.bindVertexArray(null);
 
@@ -270,7 +390,23 @@ export class WebGL2Renderer {
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, glyphCount);
     }
 
-    // 3. Overlay quads (vertical/horizontal cursor)
+    // 3. Procedural GPU primitives (box-drawing, block elements, underlines, undercurls, strikethroughs)
+    const primitiveCount = core.primitive_count();
+    if (primitiveCount > 0) {
+      const primitiveData = new Float32Array(
+        this.memory.buffer,
+        core.primitive_ptr(),
+        core.primitive_len(),
+      );
+      gl.useProgram(this.primitiveProgram);
+      gl.uniform2f(this.primitiveResolutionLoc, w, h);
+      gl.bindVertexArray(this.primitiveVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.primitiveInstanceVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, primitiveData, gl.DYNAMIC_DRAW);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, primitiveCount);
+    }
+
+    // 4. Overlay quads (vertical/horizontal cursor)
     const overlayCount = core.overlay_count();
     if (overlayCount > 0) {
       const overlayData = new Float32Array(

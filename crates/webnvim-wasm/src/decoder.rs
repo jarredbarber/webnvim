@@ -3,7 +3,7 @@ use std::io::Cursor;
 use rmpv::Value;
 use webnvim_protocol::{REDRAW_METHOD, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE};
 
-use crate::grid::{CursorShape, EditorState, HlAttr, ModeInfo};
+use crate::grid::{CursorShape, EditorState, HlAttr, ModeInfo, UnderlineStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameKind {
@@ -215,7 +215,21 @@ fn apply_redraw_event(name: &str, args: &[Value], state: &mut EditorState) {
                             "reverse" => attr.reverse = v.as_bool().unwrap_or(false),
                             "bold" => attr.bold = v.as_bool().unwrap_or(false),
                             "italic" => attr.italic = v.as_bool().unwrap_or(false),
-                            "underline" => attr.underline = v.as_bool().unwrap_or(false),
+                            "underline" if v.as_bool().unwrap_or(false) => {
+                                attr.underline = UnderlineStyle::Single;
+                            }
+                            "underdouble" if v.as_bool().unwrap_or(false) => {
+                                attr.underline = UnderlineStyle::Double;
+                            }
+                            "undercurl" if v.as_bool().unwrap_or(false) => {
+                                attr.underline = UnderlineStyle::Curl;
+                            }
+                            "underdotted" if v.as_bool().unwrap_or(false) => {
+                                attr.underline = UnderlineStyle::Dotted;
+                            }
+                            "underdashed" if v.as_bool().unwrap_or(false) => {
+                                attr.underline = UnderlineStyle::Dashed;
+                            }
                             "strikethrough" => attr.strikethrough = v.as_bool().unwrap_or(false),
                             _ => {}
                         }

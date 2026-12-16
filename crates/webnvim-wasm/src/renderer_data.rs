@@ -1,5 +1,11 @@
-use crate::atlas::GlyphAtlas;
-use crate::grid::{CursorShape, EditorState};
+use rustybuzz::UnicodeBuffer;
+
+use crate::atlas::{GlyphAtlas, GlyphKey};
+use crate::grid::{CursorShape, EditorState, ResolvedStyle, UnderlineStyle};
+use crate::primitives::{
+    emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
+};
+use crate::shaper::{shape_grid_row, ShapedPlacement};
 
 /// Floats per background or overlay quad: `[x, y, w, h, r, g, b, a]`.
 pub const QUAD_STRIDE_FLOATS: usize = 8;
@@ -19,7 +25,10 @@ pub fn rgb_to_rgba_f32(rgb: u32) -> [f32; 4] {
 pub struct InstanceBuffers {
     pub bg_instances: Vec<f32>,
     pub glyph_instances: Vec<f32>,
+    pub primitive_instances: Vec<f32>,
     pub overlay_instances: Vec<f32>,
+    #[cfg(test)]
+    shaped_glyphs: Vec<ShapedPlacement>,
 }
 
 impl InstanceBuffers {
@@ -28,7 +37,10 @@ impl InstanceBuffers {
             let start_gen = atlas.generation;
             self.bg_instances.clear();
             self.glyph_instances.clear();
+            self.primitive_instances.clear();
             self.overlay_instances.clear();
+            #[cfg(test)]
+            self.shaped_glyphs.clear();
 
             if self.rebuild_pass(state, atlas, start_gen) {
                 return;
@@ -36,63 +48,149 @@ impl InstanceBuffers {
         }
     }
 
+    #[cfg(test)]
+    pub fn last_shaped_glyphs_for_test(&self) -> &[ShapedPlacement] {
+        &self.shaped_glyphs
+    }
+
+    fn resolve_cell_style(
+        state: &EditorState,
+        hl_id: u64,
+        is_block_cursor: bool,
+        mode_attr_id: u64,
+    ) -> ResolvedStyle {
+        let mut style = state.resolve_style(hl_id);
+        if is_block_cursor {
+            let explicit_sp = state.hl_attrs.get(&hl_id).and_then(|a| a.sp);
+            if mode_attr_id > 0 {
+                let (cfg, cbg) = state.resolve_colors(mode_attr_id);
+                style.fg = cbg;
+                style.bg = cfg;
+            } else {
+                style.fg = state.default_colors.bg;
+                style.bg = state.default_colors.fg;
+            }
+            if explicit_sp.is_none() {
+                style.sp = style.fg;
+            }
+        }
+        style
+    }
+
     fn rebuild_pass(&mut self, state: &EditorState, atlas: &mut GlyphAtlas, start_gen: u64) -> bool {
         let cw = atlas.cell_width;
         let ch = atlas.cell_height;
         let baseline = atlas.baseline;
+        let prim_metrics = PrimitiveMetrics {
+            cw,
+            ch,
+            baseline,
+            font_size_px: atlas.font_size_px,
+        };
         let default_bg = state.default_colors.bg;
         let default_fg = state.default_colors.fg;
         let mode = state.current_mode();
-        let is_block_cursor = !state.cursor_style_enabled || mode.cursor_shape == CursorShape::Block;
+        let is_block_cursor =
+            !state.cursor_style_enabled || mode.cursor_shape == CursorShape::Block;
+
+        let mut scratch_buf: Option<UnicodeBuffer> = None;
+        let mut row_placements: Vec<ShapedPlacement> = Vec::new();
 
         for row in 0..state.grid.rows {
             let y = row as f32 * ch;
+            let cursor_col = if state.cursor_grid == 1 && row == state.cursor_row {
+                Some(state.cursor_col)
+            } else {
+                None
+            };
+
+            let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
+            let mut strike_span: Option<(u32, usize, usize)> = None;
+
             for col in 0..state.grid.cols {
                 let Some(cell) = state.grid.cell(row, col) else {
                     continue;
                 };
                 let x = col as f32 * cw;
-                let (mut fg, mut bg) = state.resolve_colors(cell.hl_id);
+                let is_cursor = cursor_col == Some(col);
+                let style = Self::resolve_cell_style(
+                    state,
+                    cell.hl_id,
+                    is_cursor && is_block_cursor,
+                    mode.attr_id,
+                );
 
-                let is_cursor = state.cursor_grid == 1
-                    && row == state.cursor_row
-                    && col == state.cursor_col;
-
-                if is_cursor && is_block_cursor {
-                    // Block cursor swaps/highlights the cell
-                    if mode.attr_id > 0 {
-                        let (cfg, cbg) = state.resolve_colors(mode.attr_id);
-                        fg = cbg;
-                        bg = cfg;
-                    } else {
-                        bg = default_fg;
-                        fg = default_bg;
-                    }
-                }
-
-                if bg != default_bg || (is_cursor && is_block_cursor) {
-                    let c = rgb_to_rgba_f32(bg);
+                if style.bg != default_bg || (is_cursor && is_block_cursor) {
+                    let c = rgb_to_rgba_f32(style.bg);
                     self.bg_instances
                         .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], c[3]]);
                 }
 
                 if let Some(first_ch) = cell.text.chars().next() {
-                    if first_ch != ' ' && first_ch != '\0' {
-                        let glyph = atlas.get_or_rasterize(first_ch);
-                        if atlas.generation != start_gen {
-                            return false;
+                    if is_box_or_block(first_ch) {
+                        let fc = rgb_to_rgba_f32(style.fg);
+                        emit_box_or_block(
+                            first_ch,
+                            x,
+                            y,
+                            &prim_metrics,
+                            fc,
+                            &mut self.primitive_instances,
+                        );
+                    }
+                }
+
+                // Coalesce contiguous underline spans with matching (style, sp)
+                match (ul_span, style.underline) {
+                    (Some((cur_style, cur_sp, start_col, end_col)), next_style)
+                        if cur_style == next_style && cur_sp == style.sp && end_col == col =>
+                    {
+                        ul_span = Some((cur_style, cur_sp, start_col, col + 1));
+                    }
+                    (prev, next_style) => {
+                        if let Some((cur_style, cur_sp, start_col, end_col)) = prev {
+                            let sx = start_col as f32 * cw;
+                            let sw = (end_col - start_col) as f32 * cw;
+                            emit_underline(
+                                cur_style,
+                                [sx, y, sw],
+                                &prim_metrics,
+                                sx,
+                                rgb_to_rgba_f32(cur_sp),
+                                &mut self.primitive_instances,
+                            );
                         }
-                        if glyph.width > 0 && glyph.height > 0 {
-                            let gx = x + glyph.left as f32;
-                            let gy = y + baseline - glyph.top as f32;
-                            let gw = glyph.width as f32;
-                            let gh = glyph.height as f32;
-                            let fc = rgb_to_rgba_f32(fg);
-                            self.glyph_instances.extend_from_slice(&[
-                                gx, gy, gw, gh, glyph.u0, glyph.v0, glyph.u1, glyph.v1, fc[0],
-                                fc[1], fc[2], fc[3],
-                            ]);
+                        ul_span = if next_style != UnderlineStyle::None {
+                            Some((next_style, style.sp, col, col + 1))
+                        } else {
+                            None
+                        };
+                    }
+                }
+
+                // Coalesce contiguous strikethrough spans with matching fg
+                match (strike_span, style.strikethrough) {
+                    (Some((cur_fg, start_col, end_col)), true)
+                        if cur_fg == style.fg && end_col == col =>
+                    {
+                        strike_span = Some((cur_fg, start_col, col + 1));
+                    }
+                    (prev, next_strike) => {
+                        if let Some((cur_fg, start_col, end_col)) = prev {
+                            let sx = start_col as f32 * cw;
+                            let sw = (end_col - start_col) as f32 * cw;
+                            emit_strikethrough(
+                                [sx, y, sw],
+                                &prim_metrics,
+                                rgb_to_rgba_f32(cur_fg),
+                                &mut self.primitive_instances,
+                            );
                         }
+                        strike_span = if next_strike {
+                            Some((style.fg, col, col + 1))
+                        } else {
+                            None
+                        };
                     }
                 }
 
@@ -120,6 +218,70 @@ impl InstanceBuffers {
                         }
                         CursorShape::Block => {}
                     }
+                }
+            }
+
+            if let Some((cur_style, cur_sp, start_col, end_col)) = ul_span {
+                let sx = start_col as f32 * cw;
+                let sw = (end_col - start_col) as f32 * cw;
+                emit_underline(
+                    cur_style,
+                    [sx, y, sw],
+                    &prim_metrics,
+                    sx,
+                    rgb_to_rgba_f32(cur_sp),
+                    &mut self.primitive_instances,
+                );
+            }
+            if let Some((cur_fg, start_col, end_col)) = strike_span {
+                let sx = start_col as f32 * cw;
+                let sw = (end_col - start_col) as f32 * cw;
+                emit_strikethrough(
+                    [sx, y, sw],
+                    &prim_metrics,
+                    rgb_to_rgba_f32(cur_fg),
+                    &mut self.primitive_instances,
+                );
+            }
+
+            row_placements.clear();
+            shape_grid_row(
+                &state.grid,
+                row,
+                cw,
+                cursor_col,
+                is_block_cursor,
+                |_col, hl_id, cursor_block| {
+                    Self::resolve_cell_style(state, hl_id, cursor_block, mode.attr_id)
+                },
+                atlas,
+                &mut scratch_buf,
+                &mut row_placements,
+            );
+
+            #[cfg(test)]
+            self.shaped_glyphs.extend_from_slice(&row_placements);
+
+            for p in &row_placements {
+                let glyph = atlas.get_or_rasterize_glyph(GlyphKey {
+                    font_id: p.font_id,
+                    glyph_id: p.glyph_id,
+                    bold: p.bold,
+                    italic: p.italic,
+                });
+                if atlas.generation != start_gen {
+                    return false;
+                }
+                if glyph.width > 0 && glyph.height > 0 {
+                    let gx = p.x_px + glyph.left as f32;
+                    let gy = y + baseline - glyph.top as f32 - p.y_offset_px;
+                    let gw = glyph.width as f32;
+                    let gh = glyph.height as f32;
+                    let fc = rgb_to_rgba_f32(p.fg);
+                    self.glyph_instances.extend_from_slice(&[
+                        gx, gy, gw, gh, glyph.u0, glyph.v0, glyph.u1, glyph.v1, fc[0], fc[1], fc[2],
+                        fc[3],
+                    ]);
                 }
             }
         }
