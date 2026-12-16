@@ -410,17 +410,20 @@ impl<'a> MsgpackCursor<'a> {
             }
             0xc7 => {
                 let len = self.read_u8()? as usize;
-                self.read_slice(1 + len)?;
+                self.read_u8()?;
+                self.read_slice(len)?;
                 Ok(())
             }
             0xc8 => {
                 let len = self.read_u16()? as usize;
-                self.read_slice(1 + len)?;
+                self.read_u8()?;
+                self.read_slice(len)?;
                 Ok(())
             }
             0xc9 => {
                 let len = self.read_u32()? as usize;
-                self.read_slice(1 + len)?;
+                self.read_u8()?;
+                self.read_slice(len)?;
                 Ok(())
             }
             0x90..=0x9f => {
@@ -585,7 +588,9 @@ fn apply_redraw_event(
         "grid_line" if args_len >= 4 => {
             let grid_id = c.read_u64()?.unwrap_or(1);
             let row = c.read_u64()?.unwrap_or(0) as usize;
-            let mut col = c.read_u64()?.unwrap_or(0) as usize;
+            let mut col = c
+                .read_u64()?
+                .map_or(0, |v| usize::try_from(v).unwrap_or(usize::MAX));
             consumed = 4;
             let Some(cells_len) = c.read_array_len()? else {
                 return c.skip_remaining(args_len - consumed);
@@ -613,22 +618,23 @@ fn apply_redraw_event(
                 }
                 let repeat = if cell_len >= 3 {
                     cell_consumed = 3;
-                    c.read_u64()?.unwrap_or(1) as usize
+                    c.read_u64()?
+                        .map_or(1, |v| usize::try_from(v).unwrap_or(usize::MAX))
                 } else {
                     1
                 };
                 c.skip_remaining(cell_len - cell_consumed)?;
 
-                if repeat == 1 {
+                let count = repeat.min(grid.cols.saturating_sub(col));
+                if count == 1 {
                     grid.set_cell(row, col, text, current_hl);
-                    col += 1;
-                } else if repeat > 1 {
+                } else if count > 1 {
                     let cell_text = CellText::from_text(text);
-                    for _ in 0..repeat {
-                        grid.set_cell_text(row, col, cell_text.clone(), current_hl);
-                        col += 1;
+                    for offset in 0..count {
+                        grid.set_cell_text(row, col + offset, cell_text.clone(), current_hl);
                     }
                 }
+                col = col.saturating_add(repeat);
             }
         }
         "grid_scroll" if args_len >= 7 => {
@@ -948,7 +954,8 @@ fn apply_redraw_event(
             state.cursor_style_enabled = c.read_bool()?.unwrap_or(true);
             consumed = 2;
             if let Some(list_len) = c.read_array_len()? {
-                let mut modes = Vec::with_capacity(list_len);
+                let bounded_cap = list_len.min(c.buf.len().saturating_sub(c.pos));
+                let mut modes = Vec::with_capacity(bounded_cap);
                 for _ in 0..list_len {
                     let mut info = ModeInfo::default();
                     if let Some(map_len) = c.read_map_len()? {
@@ -1436,5 +1443,73 @@ mod tests {
         assert!(!state.needs_multigrid_resync());
         assert!(state.grid(4).unwrap().row_text(0).starts_with("FLT"));
         assert_eq!(state.visible_layers().len(), 4);
+    }
+
+    #[test]
+    fn decode_rpc_frame_guards_ext32_overflow_mode_info_set_oom_and_grid_line_repeat_bounds() {
+        let mut state = EditorState::default();
+
+        // 1. ext32 (0xc9) claiming u32::MAX bytes inside skipped event args must return Err (no usize wrap)
+        // Frame: [2, "redraw", [["unknown_ev", [<ext32 type=0 len=u32::MAX>]]]]
+        let mut ext32_frame = vec![
+            0x93, 0x02, 0xa6, b'r', b'e', b'd', b'r', b'a', b'w', 0x91, 0x92, 0xaa, b'u', b'n',
+            b'k', b'n', b'o', b'w', b'n', b'_', b'e', b'v', 0x91, 0xc9, 0xff, 0xff, 0xff, 0xff,
+            0x00,
+        ];
+        assert!(decode_rpc_frame(&ext32_frame, &mut state).is_err());
+        // Truncated before ext type byte also returns Err
+        ext32_frame.pop();
+        assert!(decode_rpc_frame(&ext32_frame, &mut state).is_err());
+
+        // 2. Truncated mode_info_set with array32 (0xdd) claiming u32::MAX modes must return Err without OOM
+        // Frame: [2, "redraw", [["mode_info_set", [true, <array32 len=u32::MAX>]]]]
+        let mode_oom_frame = vec![
+            0x93, 0x02, 0xa6, b'r', b'e', b'd', b'r', b'a', b'w', 0x91, 0x92, 0xad, b'm', b'o',
+            b'd', b'e', b'_', b'i', b'n', b'f', b'o', b'_', b's', b'e', b't', 0x92, 0xc3, 0xdd,
+            0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(decode_rpc_frame(&mode_oom_frame, &mut state).is_err());
+
+        // 3. grid_line with huge repeat and near-u32::MAX col must stay bounded and never wrap col
+        let huge_repeat = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_resize"),
+                    Value::Array(vec![Value::from(1), Value::from(8), Value::from(2)]),
+                ]),
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from(0),
+                        Value::from(2),
+                        Value::Array(vec![Value::Array(vec![
+                            Value::from("Z"),
+                            Value::from(1),
+                            Value::from(u64::MAX),
+                        ])]),
+                    ]),
+                    Value::Array(vec![
+                        Value::from(1),
+                        Value::from(1),
+                        Value::from(u32::MAX as u64 - 1),
+                        Value::Array(vec![Value::Array(vec![
+                            Value::from("W"),
+                            Value::from(1),
+                            Value::from(10),
+                        ])]),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+        assert_eq!(
+            decode_rpc_frame(&huge_repeat, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        assert_eq!(state.grid(1).unwrap().row_text(0), "  ZZZZZZ");
+        assert_eq!(state.grid(1).unwrap().row_text(1), "        ");
     }
 }
