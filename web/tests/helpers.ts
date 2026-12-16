@@ -106,14 +106,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
 
 export interface WaitForCanvasTextOptions {
   row?: number;
+  timeout?: number;
 }
 
-export async function waitForCanvasText(
+export async function waitForEditorConnected(page: Page, timeout?: number): Promise<void> {
+  await page.waitForFunction(
+    () => window.__webnvim?.isConnected() === true,
+    undefined,
+    timeout !== undefined ? { timeout } : undefined,
+  );
+}
+
+export async function hasCanvasText(
   page: Page,
   needle: string,
-  options: WaitForCanvasTextOptions = {},
-): Promise<void> {
-  await page.waitForFunction(
+  options: { row?: number } = {},
+): Promise<boolean> {
+  return page.evaluate(
     ({ text, row }) => {
       const w = window.__webnvim;
       if (!w || !w.isConnected()) return false;
@@ -126,6 +135,32 @@ export async function waitForCanvasText(
       return false;
     },
     { text: needle, row: options.row },
+  );
+}
+
+export async function waitForCanvasText(
+  page: Page,
+  needle: string | string[],
+  options: WaitForCanvasTextOptions = {},
+): Promise<void> {
+  const needles = Array.isArray(needle) ? needle : [needle];
+  await page.waitForFunction(
+    ({ texts, row }) => {
+      const w = window.__webnvim;
+      if (!w || !w.isConnected()) return false;
+      if (typeof row === 'number') {
+        const line = w.getRowText(row);
+        return texts.every((t) => line.includes(t));
+      }
+      return texts.every((t) => {
+        for (let r = 0; r < w.rows(); r += 1) {
+          if (w.getRowText(r).includes(t)) return true;
+        }
+        return false;
+      });
+    },
+    { texts: needles, row: options.row },
+    options.timeout !== undefined ? { timeout: options.timeout } : undefined,
   );
 }
 
@@ -151,7 +186,7 @@ export async function openEditor(
   }
   const sessionId = options.sessionId ?? 'default';
   await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}`);
-  await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+  await waitForEditorConnected(page);
   if (options.expectedText !== undefined) {
     await waitForCanvasText(page, options.expectedText, { row: options.expectedRow });
   }
@@ -188,8 +223,26 @@ export interface CanvasRectStats {
   greenBgPixels: number;
 }
 
+export interface CanvasUniqueColorsOptions {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  maxColors?: number;
+}
+
+export interface CanvasUniqueColorsResult {
+  width: number;
+  height: number;
+  glError: number;
+  uniqueColors: number;
+  glyphCount: number;
+  primitiveCount: number;
+}
+
 type CanvasReadRequest =
   | { kind: 'pixel'; px: number; py: number }
+  | { kind: 'uniqueColors'; x: number; y: number; width: number; height: number; maxColors: number }
   | { kind: 'cellRects'; rects: Record<string, CellRect> };
 
 async function readWebglCanvas(
@@ -197,6 +250,7 @@ async function readWebglCanvas(
   request: CanvasReadRequest,
 ): Promise<
   | { kind: 'pixel'; rgba: [number, number, number, number] }
+  | ({ kind: 'uniqueColors' } & CanvasUniqueColorsResult)
   | { kind: 'cellRects'; glError: number; rects: Record<string, CanvasRectStats> }
 > {
   return page.evaluate(async (req) => {
@@ -216,8 +270,8 @@ async function readWebglCanvas(
     ): Uint8Array => {
       const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(topLeftX)));
       const yTop = Math.max(0, Math.min(canvas.height - 1, Math.floor(topLeftY)));
-      const clampedW = Math.max(1, Math.min(canvas.width - x, w));
-      const clampedH = Math.max(1, Math.min(canvas.height - yTop, h));
+      const clampedW = Math.max(1, Math.min(canvas.width - x, Math.floor(w)));
+      const clampedH = Math.max(1, Math.min(canvas.height - yTop, Math.floor(h)));
       const yBottom = Math.max(0, canvas.height - (yTop + clampedH));
       const buf = new Uint8Array(clampedW * clampedH * 4);
       gl.readPixels(x, yBottom, clampedW, clampedH, gl.RGBA, gl.UNSIGNED_BYTE, buf);
@@ -229,6 +283,25 @@ async function readWebglCanvas(
       return {
         kind: 'pixel' as const,
         rgba: [buf[0], buf[1], buf[2], buf[3]] as [number, number, number, number],
+      };
+    }
+
+    if (req.kind === 'uniqueColors') {
+      const buf = readTopLeftRect(req.x, req.y, req.width, req.height);
+      const uniqueColors = new Set<string>();
+      for (let i = 0; i < buf.length; i += 4) {
+        uniqueColors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
+        if (uniqueColors.size >= req.maxColors) break;
+      }
+      const api = window.__webnvim;
+      return {
+        kind: 'uniqueColors' as const,
+        width: canvas.width,
+        height: canvas.height,
+        glError: gl.getError(),
+        uniqueColors: uniqueColors.size,
+        glyphCount: api?.glyphCount() ?? 0,
+        primitiveCount: api?.primitiveCount() ?? 0,
       };
     }
 
@@ -296,6 +369,30 @@ export async function readCanvasPixel(
   const res = await readWebglCanvas(page, { kind: 'pixel', px: topLeftX, py: topLeftY });
   if (res.kind !== 'pixel') throw new Error('unexpected canvas read result');
   return res.rgba;
+}
+
+/** Sample WebGL2 unique RGB colors and grid stats for a top-left `#editor-canvas` region. */
+export async function sampleCanvasUniqueColors(
+  page: Page,
+  options: CanvasUniqueColorsOptions = {},
+): Promise<CanvasUniqueColorsResult> {
+  const res = await readWebglCanvas(page, {
+    kind: 'uniqueColors',
+    x: options.x ?? 0,
+    y: options.y ?? 0,
+    width: options.width ?? 400,
+    height: options.height ?? 200,
+    maxColors: options.maxColors ?? 8,
+  });
+  if (res.kind !== 'uniqueColors') throw new Error('unexpected canvas read result');
+  return {
+    width: res.width,
+    height: res.height,
+    glError: res.glError,
+    uniqueColors: res.uniqueColors,
+    glyphCount: res.glyphCount,
+    primitiveCount: res.primitiveCount,
+  };
 }
 
 /** Sample WebGL2 pixel stats for named cell rectangles on `#editor-canvas`. */
@@ -418,4 +515,129 @@ export async function installMockVisualViewport(
       mockVv.dispatchEvent(new Event('scroll'));
     };
   }, initial);
+}
+
+export class MockRpcWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  static instances: MockRpcWebSocket[] = [];
+
+  readonly url: string;
+  binaryType = 'blob';
+  readyState = MockRpcWebSocket.CONNECTING;
+  readonly sent: Uint8Array[] = [];
+  private listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+    MockRpcWebSocket.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: unknown) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
+
+  emit(type: string, ev: unknown = {}): void {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb(ev);
+    }
+  }
+
+  emitBinary(bytes: Uint8Array): void {
+    const buf = bytes.slice().buffer;
+    this.emit('message', { data: buf });
+  }
+
+  open(): void {
+    this.readyState = MockRpcWebSocket.OPEN;
+    this.emit('open', {});
+  }
+
+  drop(): void {
+    this.readyState = MockRpcWebSocket.CLOSED;
+    this.emit('close', { code: 1006, reason: 'drop' });
+  }
+
+  send(data: unknown): void {
+    if (data instanceof Uint8Array) {
+      this.sent.push(data.slice());
+    } else if (data instanceof ArrayBuffer) {
+      this.sent.push(new Uint8Array(data.slice(0)));
+    }
+  }
+
+  close(): void {
+    this.readyState = MockRpcWebSocket.CLOSED;
+    this.emit('close', { code: 1000, reason: 'normal' });
+  }
+}
+
+export interface MockRpcEnv {
+  setVisibility: (next: 'visible' | 'hidden') => void;
+  dispatchVisibilityChange: () => void;
+  dispatchOnline: () => void;
+}
+
+export async function withMockRpcEnv(fn: (env: MockRpcEnv) => Promise<void>): Promise<void> {
+  MockRpcWebSocket.instances = [];
+  const docListeners = new Map<string, Array<() => void>>();
+  const winListeners = new Map<string, Array<() => void>>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+
+  const origWs = globalThis.WebSocket;
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+
+  (globalThis as { WebSocket: unknown }).WebSocket = MockRpcWebSocket;
+  (globalThis as { document: unknown }).document = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    addEventListener: (type: string, cb: () => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(cb);
+      docListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      docListeners.set(
+        type,
+        (docListeners.get(type) ?? []).filter((fnItem) => fnItem !== cb),
+      );
+    },
+  };
+  (globalThis as { window: unknown }).window = {
+    addEventListener: (type: string, cb: () => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(cb);
+      winListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      winListeners.set(
+        type,
+        (winListeners.get(type) ?? []).filter((fnItem) => fnItem !== cb),
+      );
+    },
+  };
+
+  try {
+    await fn({
+      setVisibility: (next) => {
+        visibilityState = next;
+      },
+      dispatchVisibilityChange: () => {
+        for (const cb of docListeners.get('visibilitychange') ?? []) cb();
+      },
+      dispatchOnline: () => {
+        for (const cb of winListeners.get('online') ?? []) cb();
+      },
+    });
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
+  }
 }

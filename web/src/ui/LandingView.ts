@@ -6,7 +6,7 @@ import {
   updateSession,
   type SessionInfo,
 } from '../net';
-import { createLabeledInputRow, createToggleRow } from './formControls';
+import { createAlertBanner, createLabeledInputRow, createToggleRow } from './formControls';
 import { type ViewHandle } from './router';
 import { refreshServerSettings } from './settingsStore';
 
@@ -110,11 +110,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
   nav.append(filesLink, settingsLink);
   header.append(titleWrap, nav);
 
-  const errorBanner = document.createElement('div');
-  errorBanner.id = 'landing-error';
-  errorBanner.className = 'settings-banner settings-banner-error';
-  errorBanner.setAttribute('role', 'alert');
-  errorBanner.hidden = true;
+  const errorBanner = createAlertBanner({ id: 'landing-error' });
 
   // Create session card
   const createCard = document.createElement('section');
@@ -181,19 +177,9 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
   sessionsListEl.className = 'sessions-list';
 
   listSection.append(listHeader, sessionsListEl);
-  shell.append(header, errorBanner, createCard, listSection);
+  shell.append(header, errorBanner.element, createCard, listSection);
   container.append(shell);
   root.replaceChildren(container);
-
-  const showError = (msg: string): void => {
-    errorBanner.textContent = msg;
-    errorBanner.hidden = false;
-  };
-
-  const clearError = (): void => {
-    errorBanner.hidden = true;
-    errorBanner.textContent = '';
-  };
 
   const runMutation = (
     button: HTMLButtonElement,
@@ -208,7 +194,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
         if (disposed) return;
         const msg =
           err instanceof ApiError || err instanceof Error ? err.message : fallbackErrorMsg;
-        showError(msg);
+        errorBanner.show(msg);
       })
       .finally(() => {
         activeMutations = Math.max(0, activeMutations - 1);
@@ -239,7 +225,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
     cancelBtn.textContent = 'Cancel';
     cancelBtn.addEventListener('click', () => {
       editingId = null;
-      clearError();
+      errorBanner.clear();
       renderSessions();
     });
 
@@ -247,10 +233,10 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
       event.preventDefault();
       const nextTitle = input.value.trim();
       if (!nextTitle) {
-        showError('Session title must not be empty.');
+        errorBanner.show('Session title must not be empty.');
         return;
       }
-      clearError();
+      errorBanner.clear();
       const sessionId = refs.session.id;
       runMutation(saveBtn, 'Failed to rename session.', async () => {
         await updateSession(sessionId, { title: nextTitle });
@@ -345,13 +331,13 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
       const nextEditingId = editingId === refs.session.id ? null : refs.session.id;
       editingId = nextEditingId;
       if (nextEditingId === null) {
-        clearError();
+        errorBanner.clear();
       }
       renderSessions();
     });
 
     pinBtn.addEventListener('click', () => {
-      clearError();
+      errorBanner.clear();
       const sessionId = refs.session.id;
       const nextPinned = !refs.session.pinned;
       runMutation(pinBtn, 'Failed to update session.', async () => {
@@ -362,7 +348,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
     });
 
     killBtn.addEventListener('click', () => {
-      clearError();
+      errorBanner.clear();
       const sessionId = refs.session.id;
       runMutation(killBtn, 'Failed to kill session.', async () => {
         await deleteSession(sessionId);
@@ -513,7 +499,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
       return true;
     } catch (err: unknown) {
       if (disposed || seq !== loadSeq) return false;
-      showError(err instanceof Error ? err.message : 'Failed to load sessions.');
+      errorBanner.show(err instanceof Error ? err.message : 'Failed to load sessions.');
       return false;
     }
   };
@@ -531,7 +517,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
 
   createForm.addEventListener('submit', (event) => {
     event.preventDefault();
-    clearError();
+    errorBanner.clear();
 
     const title = titleField.input.value.trim();
     const cwd = cwdField.input.value.trim();
@@ -553,7 +539,7 @@ export function mountLandingView(root: HTMLElement): ViewHandle {
   });
 
   refreshBtn.addEventListener('click', () => {
-    clearError();
+    errorBanner.clear();
     void reloadSessions();
   });
 
