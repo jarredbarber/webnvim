@@ -43,6 +43,7 @@ pub const NVIM_UI_ATTACH: &str = "nvim_ui_attach";
 pub const NVIM_UI_DETACH: &str = "nvim_ui_detach";
 pub const NVIM_UI_TRY_RESIZE: &str = "nvim_ui_try_resize";
 pub const NVIM_INPUT: &str = "nvim_input";
+pub const NVIM_INPUT_MOUSE: &str = "nvim_input_mouse";
 pub const NVIM_COMMAND: &str = "nvim_command";
 pub const NVIM_EVAL: &str = "nvim_eval";
 pub const NVIM_GET_MODE: &str = "nvim_get_mode";
@@ -69,6 +70,7 @@ pub fn render_ts_protocol_constants() -> String {
          export const RPC_REQUEST = {RPC_REQUEST};\n\
          export const RPC_RESPONSE = {RPC_RESPONSE};\n\
          export const RPC_NOTIFICATION = {RPC_NOTIFICATION};\n\
+         export const NVIM_INPUT_MOUSE = '{NVIM_INPUT_MOUSE}';\n\
          export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
          export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
          export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"

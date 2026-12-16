@@ -1,5 +1,6 @@
 import { decode, encode } from '@msgpack/msgpack';
 import {
+  NVIM_INPUT_MOUSE,
   REDRAW_METHOD,
   RPC_NOTIFICATION,
   RPC_REQUEST,
@@ -19,6 +20,9 @@ function isRedrawNotificationFrame(bytes: Uint8Array): boolean {
   }
   return true;
 }
+
+export type MouseButton = 'left' | 'right' | 'middle' | 'wheel' | 'move' | 'x1' | 'x2';
+export type MouseAction = 'press' | 'drag' | 'release' | 'up' | 'down' | 'left' | 'right';
 
 const DEFAULT_INITIAL_BACKOFF_MS = 250;
 const DEFAULT_MAX_BACKOFF_MS = 15_000;
@@ -133,7 +137,7 @@ export class RpcClient {
     return this.sendRequest('nvim_ui_attach', [
       cols,
       rows,
-      { ext_linegrid: true, rgb: true },
+      { ext_linegrid: true, ext_multigrid: true, rgb: true },
     ]);
   }
 
@@ -162,6 +166,27 @@ export class RpcClient {
     }
     const payload = encode([RPC_RESPONSE, msgid, error ?? null, result ?? null]);
     this.ws.send(payload);
+  }
+
+  sendMouseInput(
+    button: MouseButton,
+    action: MouseAction,
+    modifier: string,
+    grid: number,
+    row: number,
+    col: number,
+  ): void {
+    if (!this.isOpen()) return;
+    void this.sendRequest(NVIM_INPUT_MOUSE, [
+      button,
+      action,
+      modifier,
+      grid,
+      row,
+      col,
+    ]).catch(() => {
+      // Errors surface via socket close and automatic reconnect
+    });
   }
 
   close(): void {

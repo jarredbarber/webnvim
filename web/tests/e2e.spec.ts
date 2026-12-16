@@ -5,8 +5,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { encodeKeyboardEvent } from '../src/input/keyEncode';
-import { KeyboardLockController } from '../src/input/keyboard';
+import {
+  encodeKeyboardEvent,
+  encodeMouseModifiers,
+  KeyboardLockController,
+  mapPointerButton,
+  WheelAccumulator,
+} from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { RpcClient } from '../src/net/rpcClient';
@@ -1073,8 +1078,10 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
 
     // Move cursor onto `=>` in row 0 (col 16) in Normal mode to verify live ligature splitting
     const glyphsBeforeSplit = stats.glyphCount;
-    await page.keyboard.type('016l', { delay: 10 });
-    await page.waitForFunction(() => window.__webnvim?.cursorCol() === 16);
+    await page.keyboard.type('gg016l', { delay: 10 });
+    await page.waitForFunction(
+      () => window.__webnvim?.cursorRow() === 0 && window.__webnvim?.cursorCol() === 16,
+    );
     await page.waitForFunction(
       (prev) => (window.__webnvim?.glyphCount() ?? 0) === prev + 1,
       glyphsBeforeSplit,
@@ -1193,8 +1200,8 @@ test('KeyboardController ignores interactive UI controls outside #editor-canvas 
       document.getElementById('test-ui-overlay')?.remove();
     });
 
-    // Focus #editor-canvas and confirm canvas input still reaches Neovim
-    await page.locator('#editor-canvas').click();
+    // Focus #editor-canvas at cell (0, 0) and confirm canvas input still reaches Neovim
+    await page.locator('#editor-canvas').click({ position: { x: 2, y: 2 } });
     await page.keyboard.type('iZ', { delay: 10 });
     await page.keyboard.press('Escape');
     await page.waitForFunction(() =>
@@ -1536,6 +1543,75 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes 
   }
 });
 
+test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mouse', async () => {
+  expect(encodeMouseModifiers({ shiftKey: false, ctrlKey: false, altKey: false, metaKey: false })).toBe('');
+  expect(encodeMouseModifiers({ shiftKey: true, ctrlKey: true, altKey: true, metaKey: true })).toBe('SCAD');
+  expect(mapPointerButton(0)).toBe('left');
+  expect(mapPointerButton(1)).toBe('middle');
+  expect(mapPointerButton(2)).toBe('right');
+  expect(mapPointerButton(5)).toBeNull();
+
+  const wheel = new WheelAccumulator(40);
+  expect(wheel.consume(15, 0, 0)).toEqual([]);
+  expect(wheel.consume(15, 0, 0)).toEqual([]);
+  expect(wheel.consume(15, 0, 0)).toEqual(['down']);
+  expect(wheel.consume(-50, 0, 0)).toEqual(['up']);
+  expect(wheel.consume(0, 85, 0)).toEqual(['right', 'right']);
+  expect(wheel.consume(0, -45, 0)).toEqual(['left']);
+
+  // Verify RpcClient.attachUi sends ext_multigrid: true and sendMouseInput sends nvim_input_mouse
+  const sentFrames: Uint8Array[] = [];
+  class CaptureWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    binaryType = 'blob';
+    readyState = CaptureWebSocket.OPEN;
+    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+    addEventListener(type: string, cb: (ev: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(cb);
+      this.listeners.set(type, list);
+      if (type === 'open') cb({});
+    }
+    send(data: Uint8Array): void {
+      sentFrames.push(data);
+    }
+    close(): void {
+      this.readyState = CaptureWebSocket.CLOSED;
+    }
+  }
+  const origWs = globalThis.WebSocket;
+  (globalThis as { WebSocket: unknown }).WebSocket = CaptureWebSocket;
+  try {
+    const rpc = new RpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      onBinaryFrame: () => {},
+      autoReconnect: false,
+    });
+    rpc.connect();
+    void rpc.attachUi(80, 24).catch(() => {});
+    rpc.sendMouseInput('left', 'press', 'C', 4, 3, 7);
+
+    const { decode } = await import('@msgpack/msgpack');
+    const attachReq = decode(sentFrames[0]) as unknown[];
+    expect(attachReq[2]).toBe('nvim_ui_attach');
+    expect((attachReq[3] as unknown[])[2]).toEqual({
+      ext_linegrid: true,
+      ext_multigrid: true,
+      rgb: true,
+    });
+
+    const mouseReq = decode(sentFrames[1]) as unknown[];
+    expect(mouseReq[2]).toBe('nvim_input_mouse');
+    expect(mouseReq[3]).toEqual(['left', 'press', 'C', 4, 3, 7]);
+    rpc.close();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
+  }
+});
+
 test('ClipboardBridge handles sync gating, linewise/charwise formatting, missing API, and permission denial', async () => {
   let syncEnabled = true;
   let storedText = 'first\r\nsecond\r\n';
@@ -1713,7 +1789,10 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
     DYNAMIC_DRAW: 0x88e8,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
+    FRAMEBUFFER: 0x8d40,
     TEXTURE0: 0x84c0,
+    bindFramebuffer: () => {},
+    deleteFramebuffer: () => {},
     TEXTURE_MIN_FILTER: 0x2801,
     TEXTURE_MAG_FILTER: 0x2800,
     TEXTURE_WRAP_S: 0x2802,
@@ -1803,21 +1882,25 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
   } as unknown as HTMLCanvasElement;
 
   const renderer = new WebGL2Renderer(mockCanvas, new WebAssembly.Memory({ initial: 1 }));
-  expect(createdPrograms).toHaveLength(3);
-  expect(createdVaos).toHaveLength(3);
+  expect(createdPrograms).toHaveLength(6);
+  expect(createdVaos).toHaveLength(4);
   expect(createdBuffers).toHaveLength(4);
   expect(createdTextures).toHaveLength(1);
 
   renderer.dispose();
-  expect(deletedPrograms).toEqual(createdPrograms);
-  expect(deletedVaos).toEqual(createdVaos);
-  expect(deletedBuffers).toEqual(createdBuffers);
-  expect(deletedTextures).toEqual(createdTextures);
+  expect(new Set(deletedPrograms)).toEqual(new Set(createdPrograms));
+  expect(deletedPrograms).toHaveLength(createdPrograms.length);
+  expect(new Set(deletedVaos)).toEqual(new Set(createdVaos));
+  expect(deletedVaos).toHaveLength(createdVaos.length);
+  expect(new Set(deletedBuffers)).toEqual(new Set(createdBuffers));
+  expect(deletedBuffers).toHaveLength(createdBuffers.length);
+  expect(new Set(deletedTextures)).toEqual(new Set(createdTextures));
+  expect(deletedTextures).toHaveLength(createdTextures.length);
 
   // Calling dispose() again must be a safe no-op
   renderer.dispose();
-  expect(deletedPrograms).toHaveLength(3);
-  expect(deletedVaos).toHaveLength(3);
+  expect(deletedPrograms).toHaveLength(6);
+  expect(deletedVaos).toHaveLength(4);
   expect(deletedBuffers).toHaveLength(4);
   expect(deletedTextures).toHaveLength(1);
 
@@ -2162,7 +2245,7 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
       expect(statsOnSettings.liveVaos).toBe(0);
       expect(statsOnSettings.liveBuffers).toBe(0);
       expect(statsOnSettings.liveTextures).toBe(0);
-      expect(statsOnSettings.totalDeletedPrograms).toBe(round * 3);
+      expect(statsOnSettings.totalDeletedPrograms).toBe(round * 6);
       expect(statsOnSettings.contextLostCount).toBe(0);
       expect(statsOnSettings.drawAfterDisposeCount).toBe(0);
       expect(statsOnSettings.rafNotCancelledBeforeDelete).toBe(0);
@@ -2183,7 +2266,7 @@ test('repeated / <-> /settings navigation disposes WebGL2 and WASM resources cle
     }
 
     // Verify WebGL2 rendering and Neovim editing remain functional after 10 round-trips
-    await page.locator('#editor-canvas').click();
+    await page.locator('#editor-canvas').click({ position: { x: 2, y: 2 } });
     await page.keyboard.type('iroundtrip_ok ', { delay: 10 });
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
@@ -2622,6 +2705,218 @@ test('executes interactive :terminal commands and exits Terminal mode via <C-\\>
     await page.waitForFunction(() =>
       window.__webnvim?.getRowText(0).includes('hello world'),
     );
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/wheel interaction', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    // Populate multi-line content in note.txt so scrolling can be verified cleanly
+    const lines = Array.from({ length: 60 }, (_, i) => `line_${String(i + 1).padStart(2, '0')} alpha_beta_gamma`);
+    fs.writeFileSync(daemon.targetFile, `${lines.join('\n')}\n`, 'utf8');
+
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.keyboard.type(':e!', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__webnvim?.getRowText(0).includes('line_01'));
+
+    // 1. Open vertical split (:vsplit) and verify distinct clipped split layers + border
+    await page.keyboard.type(':vsplit', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const layers = window.__webnvim?.getLayers() ?? [];
+      const splits = layers.filter((l) => l.kind === 1);
+      return splits.length >= 2;
+    });
+
+    const splitInfo = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      const layers = w.getLayers();
+      const splits = layers.filter((l) => l.kind === 1).sort((a, b) => a.col - b.col);
+      return {
+        left: splits[0],
+        right: splits[1],
+        cw: w.cellWidth(),
+        ch: w.cellHeight(),
+        dpr: window.devicePixelRatio || 1,
+      };
+    });
+    expect(splitInfo.left.col).toBe(0);
+    expect(splitInfo.right.col).toBe(splitInfo.left.width + 1);
+
+    // Click inside right split at row 3, col 5 -> cursor must jump to right split grid
+    const rightClickCssX = (splitInfo.right.clipX + 5.5 * splitInfo.cw) / splitInfo.dpr;
+    const rightClickCssY = (splitInfo.right.clipY + 3.5 * splitInfo.ch) / splitInfo.dpr;
+    await page.mouse.click(rightClickCssX, rightClickCssY);
+    await page.waitForFunction(
+      ({ expectedGrid }) => {
+        const w = window.__webnvim;
+        return w !== undefined && w.cursorGrid() === expectedGrid && w.cursorRow() === 3;
+      },
+      { expectedGrid: splitInfo.right.gridId },
+    );
+
+    // 2. Drag the vertical split separator right by 8 columns and confirm split resize
+    const sepCol = splitInfo.left.width;
+    const sepCssX = ((sepCol + 0.5) * splitInfo.cw) / splitInfo.dpr;
+    const sepCssY = (5.5 * splitInfo.ch) / splitInfo.dpr;
+    const targetCssX = ((sepCol + 8.5) * splitInfo.cw) / splitInfo.dpr;
+
+    await page.mouse.move(sepCssX, sepCssY);
+    await page.mouse.down();
+    await page.mouse.move(targetCssX, sepCssY, { steps: 6 });
+    await page.mouse.up();
+
+    await page.waitForFunction(
+      ({ leftGrid, oldWidth }) => {
+        const layers = window.__webnvim?.getLayers() ?? [];
+        const left = layers.find((l) => l.gridId === leftGrid);
+        return left !== undefined && left.width > oldWidth + 2;
+      },
+      { leftGrid: splitInfo.left.gridId, oldWidth: splitInfo.left.width },
+    );
+
+    // 3. Drag inside left split text to create a Visual selection
+    const dragStartX = (2.5 * splitInfo.cw) / splitInfo.dpr;
+    const dragStartY = (1.5 * splitInfo.ch) / splitInfo.dpr;
+    const dragEndX = (10.5 * splitInfo.cw) / splitInfo.dpr;
+    const dragEndY = (2.5 * splitInfo.ch) / splitInfo.dpr;
+    await page.mouse.move(dragStartX, dragStartY);
+    await page.mouse.down();
+    await page.mouse.move(dragEndX, dragEndY, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'visual');
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    // 4. Mouse wheel over right split scrolls hovered split without changing left split line_01
+    const updatedRight = await page.evaluate(
+      (gid) => window.__webnvim!.getLayers().find((l) => l.gridId === gid)!,
+      splitInfo.right.gridId,
+    );
+    const wheelX = (updatedRight.clipX + 3 * splitInfo.cw) / splitInfo.dpr;
+    const wheelY = (updatedRight.clipY + 3 * splitInfo.ch) / splitInfo.dpr;
+    await page.mouse.move(wheelX, wheelY);
+    await page.mouse.wheel(0, 120);
+    await page.waitForFunction(
+      ({ gid }) => {
+        const t = window.__webnvim?.getGridRowText(gid, 0) ?? '';
+        return t.length > 0 && !t.includes('line_01');
+      },
+      { gid: splitInfo.right.gridId },
+    );
+
+    // 5. Open a floating window via Lua, verify z-order & non-blank pixels & click into float
+    await page.keyboard.type(
+      `:lua local b=vim.api.nvim_create_buf(false,true); vim.api.nvim_buf_set_lines(b,0,-1,true,{"FLOAT_TOP","FLOAT_BTN"}); vim.api.nvim_open_win(b,false,{relative="editor",width=18,height=4,row=3,col=12,anchor="NW",border="single",zindex=60})`,
+      { delay: 2 },
+    );
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => {
+      const layers = window.__webnvim?.getLayers() ?? [];
+      return layers.some((l) => l.isFloating);
+    });
+
+    const floatLayer = await page.evaluate(() => {
+      const layers = window.__webnvim!.getLayers();
+      const floatL = layers[layers.length - 1];
+      return {
+        ...floatL,
+        cw: window.__webnvim!.cellWidth(),
+        ch: window.__webnvim!.cellHeight(),
+        dpr: window.devicePixelRatio || 1,
+        row1Text: window.__webnvim!.getGridRowText(floatL.gridId, 1),
+      };
+    });
+    expect(floatLayer.isFloating).toBe(true);
+    expect(floatLayer.zindex).toBe(60);
+    expect(floatLayer.row1Text).toContain('FLOAT_TOP');
+
+    // Click inside floating window row 2 (FLOAT_BTN) and confirm focus moves to the float grid
+    const floatClickX = (floatLayer.clipX + 3.5 * floatLayer.cw) / floatLayer.dpr;
+    const floatClickY = (floatLayer.clipY + 2.5 * floatLayer.ch) / floatLayer.dpr;
+    await page.mouse.click(floatClickX, floatClickY);
+    await page.waitForFunction(
+      (gid) => window.__webnvim?.cursorGrid() === gid,
+      floatLayer.gridId,
+    );
+
+    // Verify right-click suppresses browser contextmenu on canvas
+    const contextMenuDefaultPrevented = await page.evaluate(() => {
+      const canvas = document.getElementById('editor-canvas')!;
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+      canvas.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    });
+    expect(contextMenuDefaultPrevented).toBe(true);
+
+    // Verify WebGL2 floating region has non-blank pixels and backdrop blur toggle renders cleanly
+    const floatPixels = await page.evaluate(
+      ({ clipX, clipY, clipW, clipH }) => {
+        const readStats = (): number => {
+          const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+          const gl = canvas.getContext('webgl2')!;
+          const x = Math.max(0, Math.floor(clipX));
+          const w = Math.min(canvas.width - x, Math.floor(clipW));
+          const h = Math.min(canvas.height, Math.floor(clipH));
+          const yBottom = Math.max(0, canvas.height - Math.floor(clipY + h));
+          const buf = new Uint8Array(w * h * 4);
+          gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+          const colors = new Set<string>();
+          for (let i = 0; i < buf.length; i += 4) {
+            colors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
+            if (colors.size >= 8) break;
+          }
+          return colors.size;
+        };
+
+        const withBlur = readStats();
+        window.__webnvim!.setBackdropBlur(false);
+        return { withBlur, blurDisabled: !window.__webnvim!.isBackdropBlurEnabled() };
+      },
+      {
+        clipX: floatLayer.clipX,
+        clipY: floatLayer.clipY,
+        clipW: floatLayer.clipW,
+        clipH: floatLayer.clipH,
+      },
+    );
+    expect(floatPixels.withBlur).toBeGreaterThanOrEqual(2);
+    expect(floatPixels.blurDisabled).toBe(true);
+
+    // Confirm rendering still produces multi-color WebGL2 pixels with backdrop blur disabled
+    await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === false);
+    const opaqueColors = await page.evaluate(
+      ({ clipX, clipY, clipW, clipH }) => {
+        const canvas = document.getElementById('editor-canvas') as HTMLCanvasElement;
+        const gl = canvas.getContext('webgl2')!;
+        const x = Math.max(0, Math.floor(clipX));
+        const w = Math.min(canvas.width - x, Math.floor(clipW));
+        const h = Math.min(canvas.height, Math.floor(clipH));
+        const yBottom = Math.max(0, canvas.height - Math.floor(clipY + h));
+        const buf = new Uint8Array(w * h * 4);
+        gl.readPixels(x, yBottom, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        const colors = new Set<string>();
+        for (let i = 0; i < buf.length; i += 4) {
+          colors.add(`${buf[i]},${buf[i + 1]},${buf[i + 2]}`);
+          if (colors.size >= 8) break;
+        }
+        return colors.size;
+      },
+      {
+        clipX: floatLayer.clipX,
+        clipY: floatLayer.clipY,
+        clipW: floatLayer.clipW,
+        clipH: floatLayer.clipH,
+      },
+    );
+    expect(opaqueColors).toBeGreaterThanOrEqual(2);
   } finally {
     await daemon.stop();
   }

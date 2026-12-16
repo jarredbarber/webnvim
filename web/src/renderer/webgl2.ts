@@ -18,11 +18,12 @@ void main() {
 
 const QUAD_FS = `#version 300 es
 precision mediump float;
+uniform float u_alpha_scale;
 in vec4 v_color;
 out vec4 outColor;
 
 void main() {
-  outColor = v_color;
+  outColor = vec4(v_color.rgb, v_color.a * u_alpha_scale);
 }
 `;
 
@@ -170,6 +171,80 @@ void main() {
 }
 `;
 
+const SHADOW_VS = `#version 300 es
+layout(location = 0) in vec2 a_pos;
+uniform vec2 u_resolution;
+uniform vec4 u_quad_rect;
+out vec2 v_px;
+
+void main() {
+  vec2 px = u_quad_rect.xy + a_pos * u_quad_rect.zw;
+  vec2 clip = (px / u_resolution) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_px = px;
+}
+`;
+
+const SHADOW_FS = `#version 300 es
+precision mediump float;
+uniform vec4 u_box_rect;
+uniform float u_blur;
+uniform vec4 u_color;
+in vec2 v_px;
+out vec4 outColor;
+
+void main() {
+  vec2 center = u_box_rect.xy + u_box_rect.zw * 0.5;
+  vec2 halfSize = u_box_rect.zw * 0.5;
+  vec2 d = abs(v_px - center) - halfSize;
+  float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+  float sigma = max(u_blur, 1.0);
+  float dPos = max(dist, 0.0);
+  float alpha = u_color.a * exp(-(dPos * dPos) / (2.0 * sigma * sigma));
+  alpha *= smoothstep(sigma * 2.6, 0.0, dPos);
+  outColor = vec4(u_color.rgb, alpha);
+}
+`;
+
+const FULLSCREEN_VS = `#version 300 es
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+
+void main() {
+  vec2 clip = a_pos * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, clip.y, 0.0, 1.0);
+  v_uv = a_pos;
+}
+`;
+
+const BLUR_FS = `#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+uniform vec2 u_texel_dir;
+in vec2 v_uv;
+out vec4 outColor;
+
+void main() {
+  vec4 sum = texture(u_tex, v_uv) * 0.227027;
+  sum += texture(u_tex, v_uv + u_texel_dir * 1.384615) * 0.316216;
+  sum += texture(u_tex, v_uv - u_texel_dir * 1.384615) * 0.316216;
+  sum += texture(u_tex, v_uv + u_texel_dir * 3.230769) * 0.070270;
+  sum += texture(u_tex, v_uv - u_texel_dir * 3.230769) * 0.070270;
+  outColor = vec4(sum.rgb, 1.0);
+}
+`;
+
+const BLIT_FS = `#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 outColor;
+
+void main() {
+  outColor = vec4(texture(u_tex, v_uv).rgb, 1.0);
+}
+`;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
@@ -232,6 +307,34 @@ function createInstancedQuadVao(
   return vao;
 }
 
+function createRgbaTexture(
+  gl: WebGL2RenderingContext,
+  width: number,
+  height: number,
+): WebGLTexture {
+  const tex = gl.createTexture()!;
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  return tex;
+}
+
+function createFramebufferWithTexture(
+  gl: WebGL2RenderingContext,
+  width: number,
+  height: number,
+): { fbo: WebGLFramebuffer; tex: WebGLTexture } {
+  const tex = createRgbaTexture(gl, width, height);
+  const fbo = gl.createFramebuffer()!;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fbo, tex };
+}
+
 export interface GridDimensions {
   cols: number;
   rows: number;
@@ -240,6 +343,15 @@ export interface GridDimensions {
   dpr: number;
 }
 
+export interface WebGL2RendererOptions {
+  backdropBlur?: boolean;
+  floatingOpacity?: number;
+}
+
+const LAYER_KIND_SPLIT = 1;
+const LAYER_KIND_MESSAGE = 2;
+const LAYER_KIND_FLOAT = 3;
+
 export class WebGL2Renderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
@@ -247,6 +359,7 @@ export class WebGL2Renderer {
 
   private readonly quadProgram: WebGLProgram;
   private readonly quadResolutionLoc: WebGLUniformLocation | null;
+  private readonly quadAlphaScaleLoc: WebGLUniformLocation | null;
   private readonly quadVao: WebGLVertexArrayObject;
   private readonly quadInstanceVbo: WebGLBuffer;
 
@@ -261,13 +374,49 @@ export class WebGL2Renderer {
   private readonly primitiveVao: WebGLVertexArrayObject;
   private readonly primitiveInstanceVbo: WebGLBuffer;
 
+  private readonly shadowProgram: WebGLProgram;
+  private readonly shadowResolutionLoc: WebGLUniformLocation | null;
+  private readonly shadowQuadRectLoc: WebGLUniformLocation | null;
+  private readonly shadowBoxRectLoc: WebGLUniformLocation | null;
+  private readonly shadowBlurLoc: WebGLUniformLocation | null;
+  private readonly shadowColorLoc: WebGLUniformLocation | null;
+
+  private readonly blurProgram: WebGLProgram;
+  private readonly blurTexLoc: WebGLUniformLocation | null;
+  private readonly blurTexelDirLoc: WebGLUniformLocation | null;
+
+  private readonly blitProgram: WebGLProgram;
+  private readonly blitTexLoc: WebGLUniformLocation | null;
+
+  private readonly screenQuadVao: WebGLVertexArrayObject;
   private readonly unitQuadVbo: WebGLBuffer;
   private readonly atlasTexture: WebGLTexture;
   private disposed = false;
 
-  constructor(canvas: HTMLCanvasElement, memory: WebAssembly.Memory) {
+  private backdropBlurExplicit: boolean | undefined;
+  private floatingOpacity: number;
+  private currentDpr = 1;
+
+  private fboWidth = 0;
+  private fboHeight = 0;
+  private blurWidth = 0;
+  private blurHeight = 0;
+  private sceneFbo: WebGLFramebuffer | null = null;
+  private sceneTex: WebGLTexture | null = null;
+  private blurTempFbo: WebGLFramebuffer | null = null;
+  private blurTempTex: WebGLTexture | null = null;
+  private blurOutFbo: WebGLFramebuffer | null = null;
+  private blurOutTex: WebGLTexture | null = null;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    memory: WebAssembly.Memory,
+    options: WebGL2RendererOptions = {},
+  ) {
     this.canvas = canvas;
     this.memory = memory;
+    this.backdropBlurExplicit = options.backdropBlur;
+    this.floatingOpacity = options.floatingOpacity ?? 0.85;
 
     const gl = canvas.getContext('webgl2', {
       alpha: false,
@@ -281,6 +430,7 @@ export class WebGL2Renderer {
 
     this.quadProgram = createProgram(gl, QUAD_VS, QUAD_FS);
     this.quadResolutionLoc = gl.getUniformLocation(this.quadProgram, 'u_resolution');
+    this.quadAlphaScaleLoc = gl.getUniformLocation(this.quadProgram, 'u_alpha_scale');
 
     this.glyphProgram = createProgram(gl, GLYPH_VS, GLYPH_FS);
     this.glyphResolutionLoc = gl.getUniformLocation(this.glyphProgram, 'u_resolution');
@@ -289,10 +439,31 @@ export class WebGL2Renderer {
     this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
     this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
 
+    this.shadowProgram = createProgram(gl, SHADOW_VS, SHADOW_FS);
+    this.shadowResolutionLoc = gl.getUniformLocation(this.shadowProgram, 'u_resolution');
+    this.shadowQuadRectLoc = gl.getUniformLocation(this.shadowProgram, 'u_quad_rect');
+    this.shadowBoxRectLoc = gl.getUniformLocation(this.shadowProgram, 'u_box_rect');
+    this.shadowBlurLoc = gl.getUniformLocation(this.shadowProgram, 'u_blur');
+    this.shadowColorLoc = gl.getUniformLocation(this.shadowProgram, 'u_color');
+
+    this.blurProgram = createProgram(gl, FULLSCREEN_VS, BLUR_FS);
+    this.blurTexLoc = gl.getUniformLocation(this.blurProgram, 'u_tex');
+    this.blurTexelDirLoc = gl.getUniformLocation(this.blurProgram, 'u_texel_dir');
+
+    this.blitProgram = createProgram(gl, FULLSCREEN_VS, BLIT_FS);
+    this.blitTexLoc = gl.getUniformLocation(this.blitProgram, 'u_tex');
+
     const unitQuad = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
     this.unitQuadVbo = gl.createBuffer()!;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.unitQuadVbo);
     gl.bufferData(gl.ARRAY_BUFFER, unitQuad, gl.STATIC_DRAW);
+
+    // Simple unit-quad VAO for shadow, blur, and blit passes
+    this.screenQuadVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.screenQuadVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.unitQuadVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
     // Quad VAO (bg + overlay instances: 8 floats = 2 vec4)
     this.quadInstanceVbo = gl.createBuffer()!;
@@ -319,8 +490,28 @@ export class WebGL2Renderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 
+  setBackdropBlur(enabled: boolean): void {
+    this.backdropBlurExplicit = enabled;
+  }
+
+  isBackdropBlurEnabled(): boolean {
+    if (this.backdropBlurExplicit !== undefined) {
+      return this.backdropBlurExplicit;
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      if (
+        window.matchMedia('(prefers-reduced-transparency: reduce)').matches ||
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   measureAndResizeCanvas(core: WebNvimCore, fontSizeCss: number, lineHeight: number): GridDimensions {
     const dpr = window.devicePixelRatio || 1;
+    this.currentDpr = dpr;
     const rect = this.canvas.getBoundingClientRect();
     const widthPx = Math.max(1, Math.floor(rect.width * dpr));
     const heightPx = Math.max(1, Math.floor(rect.height * dpr));
@@ -336,94 +527,381 @@ export class WebGL2Renderer {
     return { cols, rows, widthPx, heightPx, dpr };
   }
 
+  private ensureBlurTargets(w: number, h: number): boolean {
+    const gl = this.gl;
+    const bw = Math.max(1, Math.floor(w / 2));
+    const bh = Math.max(1, Math.floor(h / 2));
+    if (this.fboWidth === w && this.fboHeight === h && this.sceneFbo) {
+      return true;
+    }
+    this.disposeBlurTargets();
+
+    const scene = createFramebufferWithTexture(gl, w, h);
+    const temp = createFramebufferWithTexture(gl, bw, bh);
+    const out = createFramebufferWithTexture(gl, bw, bh);
+    this.sceneFbo = scene.fbo;
+    this.sceneTex = scene.tex;
+    this.blurTempFbo = temp.fbo;
+    this.blurTempTex = temp.tex;
+    this.blurOutFbo = out.fbo;
+    this.blurOutTex = out.tex;
+    this.fboWidth = w;
+    this.fboHeight = h;
+    this.blurWidth = bw;
+    this.blurHeight = bh;
+    return true;
+  }
+
+  private disposeBlurTargets(): void {
+    const gl = this.gl;
+    if (this.sceneFbo) gl.deleteFramebuffer(this.sceneFbo);
+    if (this.sceneTex) gl.deleteTexture(this.sceneTex);
+    if (this.blurTempFbo) gl.deleteFramebuffer(this.blurTempFbo);
+    if (this.blurTempTex) gl.deleteTexture(this.blurTempTex);
+    if (this.blurOutFbo) gl.deleteFramebuffer(this.blurOutFbo);
+    if (this.blurOutTex) gl.deleteTexture(this.blurOutTex);
+    this.sceneFbo = null;
+    this.sceneTex = null;
+    this.blurTempFbo = null;
+    this.blurTempTex = null;
+    this.blurOutFbo = null;
+    this.blurOutTex = null;
+    this.fboWidth = 0;
+    this.fboHeight = 0;
+  }
+
+  private uploadAtlasIfDirty(core: WebNvimCore): void {
+    if (!core.atlas_dirty()) return;
+    const gl = this.gl;
+    const atlasBytes = new Uint8Array(this.memory.buffer, core.atlas_ptr(), core.atlas_len());
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      core.atlas_width(),
+      core.atlas_height(),
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      atlasBytes,
+    );
+    core.clear_atlas_dirty();
+  }
+
+  private setScissorTopLeft(x: number, y: number, w: number, h: number, canvasW: number, canvasH: number): void {
+    const gl = this.gl;
+    const sx = Math.max(0, Math.floor(x));
+    const syTop = Math.max(0, Math.floor(y));
+    const sxEnd = Math.min(canvasW, Math.ceil(x + w));
+    const syBotFromTop = Math.min(canvasH, Math.ceil(y + h));
+    const sw = Math.max(0, sxEnd - sx);
+    const sh = Math.max(0, syBotFromTop - syTop);
+    const sy = Math.max(0, canvasH - syBotFromTop);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(sx, sy, sw, sh);
+  }
+
+  private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    gl.useProgram(this.quadProgram);
+    gl.uniform2f(this.quadResolutionLoc, w, h);
+    gl.uniform1f(this.quadAlphaScaleLoc, alphaScale);
+    gl.bindVertexArray(this.quadVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadInstanceVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  private drawGlyphs(data: Float32Array, w: number, h: number, count: number): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    gl.useProgram(this.glyphProgram);
+    gl.uniform2f(this.glyphResolutionLoc, w, h);
+    gl.uniform1i(this.glyphAtlasLoc, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+    gl.bindVertexArray(this.glyphVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphInstanceVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  private drawPrimitives(data: Float32Array, w: number, h: number, count: number): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    gl.useProgram(this.primitiveProgram);
+    gl.uniform2f(this.primitiveResolutionLoc, w, h);
+    gl.bindVertexArray(this.primitiveVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.primitiveInstanceVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  private drawFloatShadow(x: number, y: number, bw: number, bh: number, w: number, h: number): void {
+    const gl = this.gl;
+    const blur = 12.0 * this.currentDpr;
+    const offsetY = 4.0 * this.currentDpr;
+    const pad = blur * 2.6;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.useProgram(this.shadowProgram);
+    gl.uniform2f(this.shadowResolutionLoc, w, h);
+    gl.uniform4f(this.shadowQuadRectLoc, x - pad, y + offsetY - pad, bw + pad * 2, bh + pad * 2);
+    gl.uniform4f(this.shadowBoxRectLoc, x, y + offsetY, bw, bh);
+    gl.uniform1f(this.shadowBlurLoc, blur);
+    gl.uniform4f(this.shadowColorLoc, 0.0, 0.0, 0.0, 0.45);
+    gl.bindVertexArray(this.screenQuadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  private drawBorderRect(
+    x: number,
+    y: number,
+    bw: number,
+    bh: number,
+    w: number,
+    h: number,
+    rgba: [number, number, number, number],
+  ): void {
+    const t = Math.max(1, Math.round(this.currentDpr));
+    const [r, g, b, a] = rgba;
+    const quads = new Float32Array([
+      x - t, y - t, bw + t * 2, t, r, g, b, a,
+      x - t, y + bh, bw + t * 2, t, r, g, b, a,
+      x - t, y, t, bh, r, g, b, a,
+      x + bw, y, t, bh, r, g, b, a,
+    ]);
+    this.gl.disable(this.gl.SCISSOR_TEST);
+    this.drawQuads(quads, w, h, 4, 1.0);
+  }
+
+  private drawLayerChromeBefore(core: WebNvimCore, idx: number, w: number, h: number): void {
+    const kind = core.layer_kind(idx);
+    const cx = core.layer_clip_x(idx);
+    const cy = core.layer_clip_y(idx);
+    const cw = core.layer_clip_w(idx);
+    const ch = core.layer_clip_h(idx);
+    const t = Math.max(1, Math.round(this.currentDpr));
+
+    if (kind === LAYER_KIND_SPLIT) {
+      const quads: number[] = [];
+      if (cx > 0.5) {
+        quads.push(cx - t, cy, t, ch, 0.58, 0.6, 0.7, 0.35);
+      }
+      if (cy > 0.5) {
+        quads.push(cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.35);
+      }
+      if (quads.length > 0) {
+        this.gl.disable(this.gl.SCISSOR_TEST);
+        this.drawQuads(new Float32Array(quads), w, h, quads.length / 8, 1.0);
+      }
+    } else if (kind === LAYER_KIND_MESSAGE && core.layer_msg_scrolled(idx) && cy > 0.5) {
+      this.gl.disable(this.gl.SCISSOR_TEST);
+      this.drawQuads(new Float32Array([cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.45]), w, h, 1, 1.0);
+    }
+  }
+
+  private drawLayerContents(
+    core: WebNvimCore,
+    idx: number,
+    bgAll: Float32Array,
+    glyphAll: Float32Array,
+    primitiveAll: Float32Array,
+    overlayAll: Float32Array,
+    w: number,
+    h: number,
+    bgAlphaScale: number,
+  ): void {
+    const cx = core.layer_clip_x(idx);
+    const cy = core.layer_clip_y(idx);
+    const cw = core.layer_clip_w(idx);
+    const ch = core.layer_clip_h(idx);
+
+    this.setScissorTopLeft(cx, cy, cw, ch, w, h);
+
+    const bgStart = core.layer_bg_start(idx);
+    const bgCount = core.layer_bg_count(idx);
+    if (bgCount > 0) {
+      this.drawQuads(bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8), w, h, bgCount, bgAlphaScale);
+    }
+
+    const glyphStart = core.layer_glyph_start(idx);
+    const glyphCount = core.layer_glyph_count(idx);
+    if (glyphCount > 0) {
+      this.drawGlyphs(glyphAll.subarray(glyphStart * 12, (glyphStart + glyphCount) * 12), w, h, glyphCount);
+    }
+
+    const primStart = core.layer_primitive_start(idx);
+    const primCount = core.layer_primitive_count(idx);
+    if (primCount > 0) {
+      this.drawPrimitives(
+        primitiveAll.subarray(primStart * 12, (primStart + primCount) * 12),
+        w,
+        h,
+        primCount,
+      );
+    }
+
+    const overlayStart = core.layer_overlay_start(idx);
+    const overlayCount = core.layer_overlay_count(idx);
+    if (overlayCount > 0) {
+      this.drawQuads(
+        overlayAll.subarray(overlayStart * 8, (overlayStart + overlayCount) * 8),
+        w,
+        h,
+        overlayCount,
+        1.0,
+      );
+    }
+  }
+
+  private runBackdropBlur(w: number, h: number): void {
+    const gl = this.gl;
+    if (!this.sceneTex || !this.blurTempFbo || !this.blurTempTex || !this.blurOutFbo) return;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.screenQuadVao);
+    gl.useProgram(this.blurProgram);
+    gl.uniform1i(this.blurTexLoc, 0);
+
+    // Horizontal pass: sceneTex -> blurTempFbo
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurTempFbo);
+    gl.viewport(0, 0, this.blurWidth, this.blurHeight);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.uniform2f(this.blurTexelDirLoc, 1.5 / w, 0.0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // Vertical pass: blurTempTex -> blurOutFbo
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.blurOutFbo);
+    gl.bindTexture(gl.TEXTURE_2D, this.blurTempTex);
+    gl.uniform2f(this.blurTexelDirLoc, 0.0, 1.5 / this.blurHeight);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // Blit crisp base scene to default framebuffer
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(this.blitProgram);
+    gl.uniform1i(this.blitTexLoc, 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.enable(gl.BLEND);
+  }
+
+  private drawBlurredBackdropInRect(x: number, y: number, bw: number, bh: number, w: number, h: number): void {
+    if (!this.blurOutTex) return;
+    const gl = this.gl;
+    this.setScissorTopLeft(x, y, bw, bh, w, h);
+    gl.useProgram(this.blitProgram);
+    gl.uniform1i(this.blitTexLoc, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.blurOutTex);
+    gl.bindVertexArray(this.screenQuadVao);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
   render(core: WebNvimCore): void {
     if (this.disposed) return;
     const gl = this.gl;
     const w = this.canvas.width;
     const h = this.canvas.height;
-    gl.viewport(0, 0, w, h);
+    this.uploadAtlasIfDirty(core);
 
-    gl.clearColor(core.default_bg_r(), core.default_bg_g(), core.default_bg_b(), 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    const layerCount = core.layer_count();
+    const bgAll =
+      core.bg_len() > 0
+        ? new Float32Array(this.memory.buffer, core.bg_ptr(), core.bg_len())
+        : new Float32Array(0);
+    const glyphAll =
+      core.glyph_len() > 0
+        ? new Float32Array(this.memory.buffer, core.glyph_ptr(), core.glyph_len())
+        : new Float32Array(0);
+    const primitiveAll =
+      core.primitive_len() > 0
+        ? new Float32Array(this.memory.buffer, core.primitive_ptr(), core.primitive_len())
+        : new Float32Array(0);
+    const overlayAll =
+      core.overlay_len() > 0
+        ? new Float32Array(this.memory.buffer, core.overlay_ptr(), core.overlay_len())
+        : new Float32Array(0);
 
-    if (core.atlas_dirty()) {
-      const atlasBytes = new Uint8Array(this.memory.buffer, core.atlas_ptr(), core.atlas_len());
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.R8,
-        core.atlas_width(),
-        core.atlas_height(),
-        0,
-        gl.RED,
-        gl.UNSIGNED_BYTE,
-        atlasBytes,
-      );
-      core.clear_atlas_dirty();
+    let hasFloats = false;
+    for (let i = 0; i < layerCount; i += 1) {
+      if (core.layer_kind(i) === LAYER_KIND_FLOAT) {
+        hasFloats = true;
+        break;
+      }
     }
 
-    // 1. Background quads + block cursor
-    const bgCount = core.bg_count();
-    if (bgCount > 0) {
-      const bgData = new Float32Array(this.memory.buffer, core.bg_ptr(), core.bg_len());
-      gl.useProgram(this.quadProgram);
-      gl.uniform2f(this.quadResolutionLoc, w, h);
-      gl.bindVertexArray(this.quadVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadInstanceVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, bgData, gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, bgCount);
+    const useBlur = hasFloats && this.isBackdropBlurEnabled() && this.ensureBlurTargets(w, h);
+
+    if (useBlur && this.sceneFbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
+      gl.viewport(0, 0, w, h);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(core.default_bg_r(), core.default_bg_g(), core.default_bg_b(), 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      for (let i = 0; i < layerCount; i += 1) {
+        if (core.layer_kind(i) === LAYER_KIND_FLOAT) continue;
+        this.drawLayerChromeBefore(core, i, w, h);
+        this.drawLayerContents(core, i, bgAll, glyphAll, primitiveAll, overlayAll, w, h, 1.0);
+      }
+
+      this.runBackdropBlur(w, h);
+
+      for (let i = 0; i < layerCount; i += 1) {
+        if (core.layer_kind(i) !== LAYER_KIND_FLOAT) continue;
+        const cx = core.layer_clip_x(i);
+        const cy = core.layer_clip_y(i);
+        const cw = core.layer_clip_w(i);
+        const ch = core.layer_clip_h(i);
+
+        this.drawFloatShadow(cx, cy, cw, ch, w, h);
+        this.drawBlurredBackdropInRect(cx, cy, cw, ch, w, h);
+        this.drawLayerContents(
+          core,
+          i,
+          bgAll,
+          glyphAll,
+          primitiveAll,
+          overlayAll,
+          w,
+          h,
+          this.floatingOpacity,
+        );
+        this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
+      }
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(core.default_bg_r(), core.default_bg_g(), core.default_bg_b(), 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      for (let i = 0; i < layerCount; i += 1) {
+        const isFloat = core.layer_kind(i) === LAYER_KIND_FLOAT;
+        const cx = core.layer_clip_x(i);
+        const cy = core.layer_clip_y(i);
+        const cw = core.layer_clip_w(i);
+        const ch = core.layer_clip_h(i);
+
+        if (isFloat) {
+          this.drawFloatShadow(cx, cy, cw, ch, w, h);
+        } else {
+          this.drawLayerChromeBefore(core, i, w, h);
+        }
+        this.drawLayerContents(core, i, bgAll, glyphAll, primitiveAll, overlayAll, w, h, 1.0);
+        if (isFloat) {
+          this.drawBorderRect(cx, cy, cw, ch, w, h, [0.8, 0.84, 0.96, 0.22]);
+        }
+      }
     }
 
-    // 2. Glyphs from R8 atlas
-    const glyphCount = core.glyph_count();
-    if (glyphCount > 0) {
-      const glyphData = new Float32Array(this.memory.buffer, core.glyph_ptr(), core.glyph_len());
-      gl.useProgram(this.glyphProgram);
-      gl.uniform2f(this.glyphResolutionLoc, w, h);
-      gl.uniform1i(this.glyphAtlasLoc, 0);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-      gl.bindVertexArray(this.glyphVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphInstanceVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, glyphData, gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, glyphCount);
-    }
-
-    // 3. Procedural GPU primitives (box-drawing, block elements, underlines, undercurls, strikethroughs)
-    const primitiveCount = core.primitive_count();
-    if (primitiveCount > 0) {
-      const primitiveData = new Float32Array(
-        this.memory.buffer,
-        core.primitive_ptr(),
-        core.primitive_len(),
-      );
-      gl.useProgram(this.primitiveProgram);
-      gl.uniform2f(this.primitiveResolutionLoc, w, h);
-      gl.bindVertexArray(this.primitiveVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.primitiveInstanceVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, primitiveData, gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, primitiveCount);
-    }
-
-    // 4. Overlay quads (vertical/horizontal cursor)
-    const overlayCount = core.overlay_count();
-    if (overlayCount > 0) {
-      const overlayData = new Float32Array(
-        this.memory.buffer,
-        core.overlay_ptr(),
-        core.overlay_len(),
-      );
-      gl.useProgram(this.quadProgram);
-      gl.uniform2f(this.quadResolutionLoc, w, h);
-      gl.bindVertexArray(this.quadVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.quadInstanceVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, overlayData, gl.DYNAMIC_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, overlayCount);
-    }
-
+    gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(null);
   }
 
@@ -432,12 +910,20 @@ export class WebGL2Renderer {
     this.disposed = true;
 
     const gl = this.gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.useProgram(null);
 
-    for (const vao of [this.quadVao, this.glyphVao, this.primitiveVao]) {
+    this.disposeBlurTargets();
+
+    for (const vao of [
+      this.quadVao,
+      this.glyphVao,
+      this.primitiveVao,
+      this.screenQuadVao,
+    ]) {
       gl.deleteVertexArray(vao);
     }
     for (const buffer of [
@@ -449,7 +935,14 @@ export class WebGL2Renderer {
       gl.deleteBuffer(buffer);
     }
     gl.deleteTexture(this.atlasTexture);
-    for (const program of [this.quadProgram, this.glyphProgram, this.primitiveProgram]) {
+    for (const program of [
+      this.quadProgram,
+      this.glyphProgram,
+      this.primitiveProgram,
+      this.shadowProgram,
+      this.blurProgram,
+      this.blitProgram,
+    ]) {
       gl.deleteProgram(program);
     }
   }

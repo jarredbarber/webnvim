@@ -1,5 +1,5 @@
 import initWasm, { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
-import { KeyboardController } from '../input';
+import { KeyboardController, MouseController } from '../input';
 import { ClipboardBridge, RpcClient, defaultWsUrl } from '../net';
 import { WebGL2Renderer } from '../renderer';
 import { AppRouter, type ViewHandle } from './router';
@@ -10,20 +10,46 @@ import {
   subscribeDeviceSettings,
 } from './settingsStore';
 
+export interface WebNvimLayerInfo {
+  gridId: number;
+  kind: number;
+  isFloating: boolean;
+  focusable: boolean;
+  zindex: number;
+  row: number;
+  col: number;
+  width: number;
+  height: number;
+  clipX: number;
+  clipY: number;
+  clipW: number;
+  clipH: number;
+}
+
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
   cols: () => number;
   rows: () => number;
+  cursorGrid: () => number;
   cursorRow: () => number;
   cursorCol: () => number;
   mode: () => string;
   getRowText: (row: number) => string;
+  getGridRowText: (gridId: number, row: number) => string;
+  layerCount: () => number;
+  getLayers: () => WebNvimLayerInfo[];
+  hitTest: (
+    xPx: number,
+    yPx: number,
+  ) => { gridId: number; row: number; col: number; isFloating: boolean };
   glyphCount: () => number;
   bgCount: () => number;
   primitiveCount: () => number;
   fontSize: () => number;
   cellWidth: () => number;
   cellHeight: () => number;
+  setBackdropBlur: (enabled: boolean) => void;
+  isBackdropBlurEnabled: () => boolean;
 }
 
 declare global {
@@ -80,6 +106,8 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
   let rafId: number | null = null;
   let connected = false;
   let attachGeneration = 0;
+  let resyncedGeneration = 0;
+  let resyncInFlight = false;
 
   const scheduleRender = (): void => {
     if (disposed || rafId !== null) return;
@@ -115,6 +143,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     onOpen: () => {
       if (disposed) return;
       const gen = ++attachGeneration;
+      resyncInFlight = false;
       const currentDims = renderer.measureAndResizeCanvas(
         core,
         activeFontSize,
@@ -137,9 +166,57 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
         });
     },
     onBinaryFrame: (bytes) => {
-      if (disposed) return;
+      if (disposed || resyncInFlight) return;
       const flushed = core.process_rpc_frame(bytes);
       if (flushed) {
+        if (
+          core.needs_multigrid_resync() &&
+          resyncedGeneration !== attachGeneration &&
+          rpc.isOpen()
+        ) {
+          const gen = attachGeneration;
+          resyncedGeneration = gen;
+          resyncInFlight = true;
+          const tmpCols = lastCols > 11 ? lastCols - 1 : lastCols + 1;
+          void (async () => {
+            try {
+              await rpc.sendRequest('nvim_ui_detach', []);
+              await rpc.sendRequest('nvim_ui_attach', [
+                tmpCols,
+                lastRows,
+                { ext_linegrid: true, ext_multigrid: false, rgb: true },
+              ]);
+              await rpc.sendRequest('nvim_ui_detach', []);
+              if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
+              core.prepare_reattach();
+              resyncInFlight = false;
+              await rpc.attachUi(lastCols, lastRows);
+              if (
+                !disposed &&
+                gen === attachGeneration &&
+                rpc.isOpen() &&
+                core.needs_multigrid_resync()
+              ) {
+                // Multi-UI fallback: another attached UI kept ext_multigrid active in Neovim.
+                await rpc.tryResize(tmpCols, lastRows);
+                if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
+                await rpc.tryResize(lastCols, lastRows);
+                if (disposed || gen !== attachGeneration || !rpc.isOpen()) return;
+                await rpc.sendRequest('nvim_exec_lua', [
+                  'for _, w in ipairs(vim.api.nvim_list_wins()) do local o = vim.wo[w].number; vim.wo[w].number = not o; vim.cmd("redraw"); vim.wo[w].number = o end; vim.cmd("redraw")',
+                  [],
+                ]);
+              }
+            } catch {
+              // Socket closed while resync was in flight
+            } finally {
+              if (gen === attachGeneration) {
+                resyncInFlight = false;
+              }
+            }
+          })();
+          return;
+        }
         scheduleRender();
       }
     },
@@ -163,6 +240,7 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     },
     onClose: () => {
       attachGeneration += 1;
+      resyncInFlight = false;
       connected = false;
     },
   });
@@ -176,10 +254,42 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     },
   });
 
-  const onCanvasPointerDown = (): void => {
-    canvas.focus();
+  const hitTestCoords = (xPx: number, yPx: number) => {
+    const res = core.hit_test(xPx, yPx);
+    try {
+      return {
+        gridId: res.grid_id,
+        row: res.row,
+        col: res.col,
+        isFloating: res.is_floating,
+      };
+    } finally {
+      res.free();
+    }
   };
-  canvas.addEventListener('pointerdown', onCanvasPointerDown);
+
+  const hitTestGridCoords = (gridId: number, xPx: number, yPx: number) => {
+    const res = core.hit_test_grid(gridId, xPx, yPx);
+    try {
+      return {
+        gridId: res.grid_id,
+        row: res.row,
+        col: res.col,
+      };
+    } finally {
+      res.free();
+    }
+  };
+
+  const mouse = new MouseController({
+    canvas,
+    hitTest: hitTestCoords,
+    hitTestGrid: hitTestGridCoords,
+    onMouseInput: (button, action, modifier, grid, row, col) => {
+      rpc.sendMouseInput(button, action, modifier, grid, row, col);
+    },
+  });
+
   canvas.focus();
 
   const resizeObserver = new ResizeObserver(() => {
@@ -203,9 +313,9 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
       rafId = null;
     }
     unsubscribeDevice();
-    canvas.removeEventListener('pointerdown', onCanvasPointerDown);
     window.removeEventListener('beforeunload', dispose);
     resizeObserver.disconnect();
+    mouse.dispose();
     keyboard.dispose();
     rpc.close();
     delete window.__webnvim;
@@ -219,16 +329,47 @@ export async function mountEditorView(root: HTMLElement): Promise<ViewHandle> {
     isConnected: () => connected && rpc.isOpen(),
     cols: () => core.cols(),
     rows: () => core.rows(),
+    cursorGrid: () => core.cursor_grid(),
     cursorRow: () => core.cursor_row(),
     cursorCol: () => core.cursor_col(),
     mode: () => core.mode_name(),
     getRowText: (row: number) => core.row_text(row),
+    getGridRowText: (gridId: number, row: number) => core.grid_row_text(gridId, row),
+    layerCount: () => core.layer_count(),
+    getLayers: () => {
+      const count = core.layer_count();
+      const layers: WebNvimLayerInfo[] = [];
+      for (let i = 0; i < count; i += 1) {
+        layers.push({
+          gridId: core.layer_grid_id(i),
+          kind: core.layer_kind(i),
+          isFloating: core.layer_is_floating(i),
+          focusable: core.layer_focusable(i),
+          zindex: core.layer_zindex(i),
+          row: core.layer_grid_row(i),
+          col: core.layer_grid_col(i),
+          width: core.layer_grid_width(i),
+          height: core.layer_grid_height(i),
+          clipX: core.layer_clip_x(i),
+          clipY: core.layer_clip_y(i),
+          clipW: core.layer_clip_w(i),
+          clipH: core.layer_clip_h(i),
+        });
+      }
+      return layers;
+    },
+    hitTest: hitTestCoords,
     glyphCount: () => core.glyph_count(),
     bgCount: () => core.bg_count(),
     primitiveCount: () => core.primitive_count(),
     fontSize: () => activeFontSize,
     cellWidth: () => core.cell_width(),
     cellHeight: () => core.cell_height(),
+    setBackdropBlur: (enabled: boolean) => {
+      renderer.setBackdropBlur(enabled);
+      scheduleRender();
+    },
+    isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
   };
 
   scheduleRender();

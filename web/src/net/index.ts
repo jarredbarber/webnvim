@@ -1,4 +1,10 @@
-export { RpcClient, type RpcClientOptions, type RpcReplyFn } from './rpcClient';
+export {
+  RpcClient,
+  type RpcClientOptions,
+  type RpcReplyFn,
+  type MouseButton,
+  type MouseAction,
+} from './rpcClient';
 export {
   ClipboardBridge,
   type ClipboardApiLike,
@@ -7,6 +13,7 @@ export {
 export {
   EMPTY_CLIPBOARD_RESULT,
   NOTIFY_CLIPBOARD_SET,
+  NVIM_INPUT_MOUSE,
   REDRAW_METHOD,
   REQUEST_CLIPBOARD_GET,
   RPC_NOTIFICATION,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
 /// Default foreground color (Catppuccin Mocha text-like light gray).
@@ -188,7 +188,6 @@ impl Grid {
         }
 
         if rows > 0 {
-            // Scroll up: destination r gets source r + shift
             for r in top..(bot - shift) {
                 let src_r = r + shift;
                 for c in left..right {
@@ -202,7 +201,6 @@ impl Grid {
                 }
             }
         } else {
-            // Scroll down: destination r gets source r - shift (iterate bottom-up)
             for r in ((top + shift)..bot).rev() {
                 let src_r = r - shift;
                 for c in left..right {
@@ -235,8 +233,122 @@ impl Grid {
 }
 
 #[derive(Debug, Clone)]
-pub struct EditorState {
+pub struct GridEntry {
     pub grid: Grid,
+    pub explicitly_resized: bool,
+    pub has_received_lines: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatAnchor {
+    #[default]
+    NW,
+    NE,
+    SW,
+    SE,
+}
+
+impl FloatAnchor {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "NE" => Self::NE,
+            "SW" => Self::SW,
+            "SE" => Self::SE,
+            _ => Self::NW,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum LayerKind {
+    Root = 0,
+    Split = 1,
+    Message = 2,
+    Float = 3,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlacementKind {
+    Root,
+    Split {
+        win: u64,
+        start_row: usize,
+        start_col: usize,
+        width: usize,
+        height: usize,
+    },
+    Float {
+        win: u64,
+        anchor: FloatAnchor,
+        anchor_grid: u64,
+        anchor_row: f64,
+        anchor_col: f64,
+        focusable: bool,
+        zindex: i64,
+        compindex: i64,
+        screen_row: Option<f64>,
+        screen_col: Option<f64>,
+        order: u64,
+    },
+    Message {
+        row: usize,
+        scrolled: bool,
+        sep_char: String,
+        zindex: i64,
+    },
+    External {
+        win: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPlacement {
+    pub kind: PlacementKind,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinViewport {
+    pub win: u64,
+    pub topline: u64,
+    pub botline: u64,
+    pub curline: u64,
+    pub curcol: u64,
+    pub line_count: u64,
+    pub scroll_delta: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WinViewportMargins {
+    pub win: u64,
+    pub top: u16,
+    pub bottom: u16,
+    pub left: u16,
+    pub right: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLayer {
+    pub grid_id: u64,
+    pub kind: LayerKind,
+    pub row: f32,
+    pub col: f32,
+    pub width: usize,
+    pub height: usize,
+    pub focusable: bool,
+    pub zindex: i64,
+    pub compindex: i64,
+    pub order: u64,
+    pub msg_scrolled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorState {
+    pub grids: BTreeMap<u64, GridEntry>,
+    pub placements: BTreeMap<u64, WindowPlacement>,
+    pub viewports: HashMap<u64, WinViewport>,
+    pub viewport_margins: HashMap<u64, WinViewportMargins>,
     pub default_colors: DefaultColors,
     pub hl_attrs: HashMap<u64, HlAttr>,
     pub modes: Vec<ModeInfo>,
@@ -248,12 +360,34 @@ pub struct EditorState {
     pub cursor_style_enabled: bool,
     pub flush_count: u64,
     pub pending_resync: bool,
+    pub placement_seq: u64,
+    pub pending_placements: HashSet<u64>,
 }
 
 impl Default for EditorState {
     fn default() -> Self {
+        let mut grids = BTreeMap::new();
+        grids.insert(
+            1,
+            GridEntry {
+                grid: Grid::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize),
+                explicitly_resized: true,
+                has_received_lines: true,
+            },
+        );
+        let mut placements = BTreeMap::new();
+        placements.insert(
+            1,
+            WindowPlacement {
+                kind: PlacementKind::Root,
+                hidden: false,
+            },
+        );
         Self {
-            grid: Grid::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize),
+            grids,
+            placements,
+            viewports: HashMap::new(),
+            viewport_margins: HashMap::new(),
             default_colors: DefaultColors::default(),
             hl_attrs: HashMap::new(),
             modes: vec![ModeInfo::default()],
@@ -265,18 +399,151 @@ impl Default for EditorState {
             cursor_style_enabled: true,
             flush_count: 0,
             pending_resync: false,
+            placement_seq: 0,
+            pending_placements: HashSet::new(),
         }
     }
 }
 
 impl EditorState {
-    /// Clears stale grid cells and highlight attributes when the first `redraw` after
-    /// re-attaching arrives.
+    pub fn root_grid(&self) -> &Grid {
+        &self
+            .grids
+            .get(&1)
+            .expect("root grid 1 always exists")
+            .grid
+    }
+
+    pub fn grid(&self, grid_id: u64) -> Option<&Grid> {
+        self.grids.get(&grid_id).map(|e| &e.grid)
+    }
+
+    /// Ensures a grid exists, initializing any newly seen grid to root dimensions.
+    pub fn ensure_grid(&mut self, grid_id: u64) -> &mut Grid {
+        let root_cols = self.root_grid().cols;
+        let root_rows = self.root_grid().rows;
+        &mut self
+            .grids
+            .entry(grid_id)
+            .or_insert_with(|| GridEntry {
+                grid: Grid::new(root_cols, root_rows),
+                explicitly_resized: false,
+                has_received_lines: grid_id == 1,
+            })
+            .grid
+    }
+
+    pub fn resize_grid(&mut self, grid_id: u64, cols: usize, rows: usize) {
+        let entry = self.grids.entry(grid_id).or_insert_with(|| GridEntry {
+            grid: Grid::new(cols, rows),
+            explicitly_resized: true,
+            has_received_lines: grid_id == 1,
+        });
+        entry.grid.resize(cols, rows);
+        entry.explicitly_resized = true;
+
+        if grid_id > 1 && !self.placements.contains_key(&grid_id) {
+            self.pending_placements.insert(grid_id);
+        }
+
+        if grid_id == 1 {
+            // Keep implicitly sized message grids matched to root dimensions.
+            let msg_grids: Vec<u64> = self
+                .placements
+                .iter()
+                .filter_map(|(&gid, p)| match p.kind {
+                    PlacementKind::Message { .. } => Some(gid),
+                    _ => None,
+                })
+                .collect();
+            for gid in msg_grids {
+                if let Some(msg_entry) = self.grids.get_mut(&gid) {
+                    if !msg_entry.explicitly_resized {
+                        msg_entry.grid.resize(cols, rows);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn next_seq(&mut self) -> u64 {
+        self.placement_seq = self.placement_seq.wrapping_add(1);
+        self.placement_seq
+    }
+
+    /// Clears stale grid cells, subgrids, and highlight attributes when the first `redraw`
+    /// after re-attaching arrives.
     pub fn reset_for_resync(&mut self) {
-        self.grid.clear();
+        let root_cols = self.root_grid().cols;
+        let root_rows = self.root_grid().rows;
+        let mut root_grid = Grid::new(root_cols, root_rows);
+        root_grid.clear();
+
+        self.grids.clear();
+        self.grids.insert(
+            1,
+            GridEntry {
+                grid: root_grid,
+                explicitly_resized: true,
+                has_received_lines: true,
+            },
+        );
+        self.placements.clear();
+        self.placements.insert(
+            1,
+            WindowPlacement {
+                kind: PlacementKind::Root,
+                hidden: false,
+            },
+        );
+        self.viewports.clear();
+        self.viewport_margins.clear();
         self.hl_attrs.clear();
+        self.cursor_grid = 1;
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+        self.placement_seq = 0;
+        self.pending_placements.clear();
         self.pending_resync = false;
     }
+
+    pub fn has_unplaced_grids(&self) -> bool {
+        !self.pending_placements.is_empty()
+    }
+
+    pub fn needs_multigrid_resync(&self) -> bool {
+        if !self.pending_placements.is_empty() {
+            return true;
+        }
+        if self.cursor_grid > 1 {
+            let cursor_placed = self.placements.get(&self.cursor_grid).is_some_and(|p| {
+                !p.hidden
+                    && matches!(
+                        p.kind,
+                        PlacementKind::Split { .. } | PlacementKind::Float { .. }
+                    )
+            });
+            let cursor_has_lines = self
+                .grids
+                .get(&self.cursor_grid)
+                .is_some_and(|entry| entry.has_received_lines);
+            if !cursor_placed || !cursor_has_lines {
+                return true;
+            }
+        }
+        self.placements.iter().any(|(&gid, placement)| {
+            !placement.hidden
+                && matches!(
+                    placement.kind,
+                    PlacementKind::Split { .. } | PlacementKind::Float { .. }
+                )
+                && self
+                    .grids
+                    .get(&gid)
+                    .is_some_and(|entry| !entry.has_received_lines)
+        })
+    }
+
     /// Resolves effective `(fg, bg)` 24-bit RGB colors for a highlight id.
     pub fn resolve_colors(&self, hl_id: u64) -> (u32, u32) {
         let style = self.resolve_style(hl_id);
@@ -311,6 +578,237 @@ impl EditorState {
                 name: self.current_mode_name.clone(),
                 ..ModeInfo::default()
             })
+    }
+
+    fn resolve_origin(&self, grid_id: u64, depth: u8) -> (f64, f64) {
+        if grid_id == 1 || depth >= 8 {
+            return (0.0, 0.0);
+        }
+        let Some(placement) = self.placements.get(&grid_id) else {
+            return (0.0, 0.0);
+        };
+        match &placement.kind {
+            PlacementKind::Root | PlacementKind::External { .. } => (0.0, 0.0),
+            PlacementKind::Split {
+                start_row,
+                start_col,
+                ..
+            } => (*start_row as f64, *start_col as f64),
+            PlacementKind::Message { row, .. } => (*row as f64, 0.0),
+            PlacementKind::Float {
+                anchor,
+                anchor_grid,
+                anchor_row,
+                anchor_col,
+                screen_row,
+                screen_col,
+                ..
+            } => {
+                if let (Some(sr), Some(sc)) = (screen_row, screen_col) {
+                    return (*sr, *sc);
+                }
+                let Some(grid) = self.grid(grid_id) else {
+                    return (0.0, 0.0);
+                };
+                let (base_row, base_col) = self.resolve_origin(*anchor_grid, depth + 1);
+                let abs_row = base_row + anchor_row;
+                let abs_col = base_col + anchor_col;
+                let w = grid.cols as f64;
+                let h = grid.rows as f64;
+                let (raw_row, raw_col) = match anchor {
+                    FloatAnchor::NW => (abs_row, abs_col),
+                    FloatAnchor::NE => (abs_row, abs_col - w),
+                    FloatAnchor::SW => (abs_row - h, abs_col),
+                    FloatAnchor::SE => (abs_row - h, abs_col - w),
+                };
+                let root = self.root_grid();
+                let max_row = root.rows.saturating_sub(grid.rows) as f64;
+                let max_col = root.cols.saturating_sub(grid.cols) as f64;
+                (raw_row.clamp(0.0, max_row), raw_col.clamp(0.0, max_col))
+            }
+        }
+    }
+
+    /// Returns all visible layers sorted back-to-front:
+    /// Root (grid 1) -> Split windows -> Message grid -> Floating windows (by zindex, compindex, order).
+    pub fn visible_layers(&self) -> Vec<ResolvedLayer> {
+        let root = self.root_grid();
+        let root_cols = root.cols;
+        let root_rows = root.rows;
+        let mut layers = Vec::with_capacity(self.placements.len());
+
+        for (&grid_id, placement) in &self.placements {
+            if placement.hidden {
+                continue;
+            }
+            let Some(grid) = self.grid(grid_id) else {
+                continue;
+            };
+            match &placement.kind {
+                PlacementKind::Root => {
+                    if grid.cols == 0 || grid.rows == 0 {
+                        continue;
+                    }
+                    layers.push(ResolvedLayer {
+                        grid_id,
+                        kind: LayerKind::Root,
+                        row: 0.0,
+                        col: 0.0,
+                        width: grid.cols,
+                        height: grid.rows,
+                        focusable: true,
+                        zindex: 0,
+                        compindex: 0,
+                        order: 0,
+                        msg_scrolled: false,
+                    });
+                }
+                PlacementKind::Split {
+                    start_row,
+                    start_col,
+                    width,
+                    height,
+                    ..
+                } => {
+                    let w = (*width)
+                        .min(grid.cols)
+                        .min(root_cols.saturating_sub(*start_col));
+                    let h = (*height)
+                        .min(grid.rows)
+                        .min(root_rows.saturating_sub(*start_row));
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    layers.push(ResolvedLayer {
+                        grid_id,
+                        kind: LayerKind::Split,
+                        row: *start_row as f32,
+                        col: *start_col as f32,
+                        width: w,
+                        height: h,
+                        focusable: true,
+                        zindex: 0,
+                        compindex: 0,
+                        order: 0,
+                        msg_scrolled: false,
+                    });
+                }
+                PlacementKind::Message {
+                    row,
+                    scrolled,
+                    zindex,
+                    ..
+                } => {
+                    let r = (*row).min(root_rows.saturating_sub(1));
+                    let w = grid.cols.min(root_cols);
+                    let h = root_rows.saturating_sub(r).min(grid.rows);
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    layers.push(ResolvedLayer {
+                        grid_id,
+                        kind: LayerKind::Message,
+                        row: r as f32,
+                        col: 0.0,
+                        width: w,
+                        height: h,
+                        focusable: true,
+                        zindex: *zindex,
+                        compindex: 0,
+                        order: 0,
+                        msg_scrolled: *scrolled,
+                    });
+                }
+                PlacementKind::Float {
+                    focusable,
+                    zindex,
+                    compindex,
+                    order,
+                    ..
+                } => {
+                    let w = grid.cols.min(root_cols);
+                    let h = grid.rows.min(root_rows);
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let (row_f, col_f) = self.resolve_origin(grid_id, 0);
+                    let max_row = root_rows.saturating_sub(h) as f64;
+                    let max_col = root_cols.saturating_sub(w) as f64;
+                    layers.push(ResolvedLayer {
+                        grid_id,
+                        kind: LayerKind::Float,
+                        row: row_f.clamp(0.0, max_row) as f32,
+                        col: col_f.clamp(0.0, max_col) as f32,
+                        width: w,
+                        height: h,
+                        focusable: *focusable,
+                        zindex: *zindex,
+                        compindex: *compindex,
+                        order: *order,
+                        msg_scrolled: false,
+                    });
+                }
+                PlacementKind::External { .. } => {}
+            }
+        }
+
+        layers.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| match a.kind {
+                    LayerKind::Float => a
+                        .zindex
+                        .cmp(&b.zindex)
+                        .then_with(|| a.compindex.cmp(&b.compindex))
+                        .then_with(|| a.order.cmp(&b.order))
+                        .then_with(|| a.grid_id.cmp(&b.grid_id)),
+                    LayerKind::Split => (a.row as usize)
+                        .cmp(&(b.row as usize))
+                        .then_with(|| (a.col as usize).cmp(&(b.col as usize)))
+                        .then_with(|| a.grid_id.cmp(&b.grid_id)),
+                    _ => a.grid_id.cmp(&b.grid_id),
+                })
+        });
+
+        layers
+    }
+
+    /// Returns the composited visible text across all layers at root `row`.
+    pub fn composited_row_text(&self, row: usize) -> String {
+        let root_cols = self.root_grid().cols;
+        let root_rows = self.root_grid().rows;
+        if row >= root_rows || root_cols == 0 {
+            return String::new();
+        }
+        let mut cells = vec![" ".to_string(); root_cols];
+        for layer in self.visible_layers() {
+            let Some(grid) = self.grid(layer.grid_id) else {
+                continue;
+            };
+            let start_row = layer.row.round() as isize;
+            let start_col = layer.col.round() as isize;
+            let rel_r = row as isize - start_row;
+            if rel_r < 0 || rel_r >= layer.height as isize {
+                continue;
+            }
+            let local_r = rel_r as usize;
+            for local_c in 0..layer.width {
+                let global_c = start_col + local_c as isize;
+                if global_c < 0 || global_c >= root_cols as isize {
+                    continue;
+                }
+                if let Some(cell) = grid.cell(local_r, local_c) {
+                    cells[global_c as usize] = cell.text.clone();
+                }
+            }
+        }
+        let mut out = String::with_capacity(root_cols);
+        for t in cells {
+            if !t.is_empty() {
+                out.push_str(&t);
+            }
+        }
+        out
     }
 }
 
