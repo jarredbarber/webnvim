@@ -13,8 +13,9 @@ use webnvim_daemon::session::NvimSessionConfig;
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    DEFAULT_EPHEMERAL_TTL_SECS, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT, NVIM_UI_ATTACH,
-    NVIM_UI_TRY_RESIZE, RPC_REQUEST, RPC_RESPONSE, SETTINGS_ROUTE, ServerSettings,
+    DEFAULT_EPHEMERAL_TTL_SECS, NOTIFY_CLIPBOARD_SET, NVIM_COMMAND, NVIM_EVAL, NVIM_INPUT,
+    NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST,
+    RPC_RESPONSE, SETTINGS_ROUTE, ServerSettings, WEBNVIM_ENV_VAR,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -793,4 +794,441 @@ fn settings_store_fails_fast_on_malformed_or_invalid_existing_config() {
     )
     .unwrap();
     assert!(SettingsStore::load_or_default(&invalid_path).is_err());
+}
+
+fn encode_rpc_response(msgid: u64, error: Value, result: Value) -> Vec<u8> {
+    let resp = Value::Array(vec![
+        Value::from(RPC_RESPONSE),
+        Value::from(msgid),
+        error,
+        result,
+    ]);
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &resp).expect("encode rpc response");
+    buf
+}
+
+fn decode_rpc_message(bytes: &[u8]) -> Option<Vec<Value>> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let val = rmpv::decode::read_value(&mut cursor).ok()?;
+    val.as_array().cloned()
+}
+
+fn map_lookup<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    let entries = val.as_map()?;
+    entries
+        .iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+}
+
+#[tokio::test]
+async fn auto_injects_lua_runtime_and_webnvim_env_in_clean_and_custom_init_sessions() {
+    // 1. Clean session automatically injects WEBNVIM=1, rtp entry, and clipboard provider
+    let (base_url_clean, state_clean, handle_clean, _cfg_clean) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url_clean = format!("{}/ws", base_url_clean.replace("http://", "ws://"));
+    let (mut ws_clean, _) = connect_async(&ws_url_clean).await.expect("connect ws clean");
+
+    assert_eq!(
+        eval_nvim(&mut ws_clean, 1, &format!("${WEBNVIM_ENV_VAR}")).await.as_str(),
+        Some("1")
+    );
+    assert_eq!(
+        eval_nvim(&mut ws_clean, 2, "get(g:, 'loaded_webnvim', 0)").await.as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        eval_nvim(&mut ws_clean, 3, "get(get(g:, 'clipboard', {}), 'name', '')")
+            .await
+            .as_str(),
+        Some("webnvim-clipboard")
+    );
+    let found_plugin = eval_nvim(
+        &mut ws_clean,
+        4,
+        "len(nvim_get_runtime_file('plugin/webnvim.lua', v:true))",
+    )
+    .await;
+    assert!(
+        found_plugin.as_u64().unwrap_or(0) >= 1,
+        "expected managed runtime plugin/webnvim.lua on &runtimepath, got {found_plugin:?}"
+    );
+
+    let _ = ws_clean.close(None).await;
+    state_clean.sessions.shutdown_all().await;
+    handle_clean.abort();
+
+    // 2. Custom init.lua via isolated XDG_CONFIG_HOME sees WEBNVIM=1 and gets default clipboard
+    let xdg_default = TempDir::new().unwrap();
+    let nvim_dir_default = xdg_default.path().join("nvim");
+    std::fs::create_dir_all(&nvim_dir_default).unwrap();
+    let init_default_content = concat!(
+        "vim.g.saw_webnvim_in_init = vim.env.WEBNVIM\n",
+        "vim.g.saw_lua_module = (pcall(require, 'webnvim') and 1 or 0)\n",
+    );
+    let init_default_path = nvim_dir_default.join("init.lua");
+    std::fs::write(&init_default_path, init_default_content).unwrap();
+
+    let (base_url_xdg, state_xdg, handle_xdg, _cfg_xdg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: false,
+            xdg_config_home: Some(xdg_default.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url_xdg = format!("{}/ws", base_url_xdg.replace("http://", "ws://"));
+    let (mut ws_xdg, _) = connect_async(&ws_url_xdg).await.expect("connect ws xdg");
+    assert_eq!(
+        eval_nvim(&mut ws_xdg, 10, "g:saw_webnvim_in_init").await.as_str(),
+        Some("1")
+    );
+    assert_eq!(
+        eval_nvim(&mut ws_xdg, 11, "g:saw_lua_module").await.as_i64(),
+        Some(1)
+    );
+    assert_eq!(
+        eval_nvim(&mut ws_xdg, 12, "get(get(g:, 'clipboard', {}), 'name', '')")
+            .await
+            .as_str(),
+        Some("webnvim-clipboard")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&init_default_path).unwrap(),
+        init_default_content,
+        "user init.lua on disk must never be modified"
+    );
+
+    let _ = ws_xdg.close(None).await;
+    state_xdg.sessions.shutdown_all().await;
+    handle_xdg.abort();
+
+    // 3. Custom init.lua overriding vim.g.clipboard is preserved without errors
+    let xdg_override = TempDir::new().unwrap();
+    let nvim_dir_override = xdg_override.path().join("nvim");
+    std::fs::create_dir_all(&nvim_dir_override).unwrap();
+    std::fs::write(
+        nvim_dir_override.join("init.lua"),
+        concat!(
+            "if vim.env.WEBNVIM == '1' then\n",
+            "  vim.g.clipboard = {\n",
+            "    name = 'user-custom-clipboard',\n",
+            "    copy = { ['+'] = function() end, ['*'] = function() end },\n",
+            "    paste = { ['+'] = function() return {{}, 'v'} end, ['*'] = function() return {{}, 'v'} end },\n",
+            "  }\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+
+    let (base_url_ovr, state_ovr, handle_ovr, _cfg_ovr) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: false,
+            xdg_config_home: Some(xdg_override.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url_ovr = format!("{}/ws", base_url_ovr.replace("http://", "ws://"));
+    let (mut ws_ovr, _) = connect_async(&ws_url_ovr).await.expect("connect ws override");
+    assert_eq!(
+        eval_nvim(&mut ws_ovr, 20, "get(get(g:, 'clipboard', {}), 'name', '')")
+            .await
+            .as_str(),
+        Some("user-custom-clipboard")
+    );
+
+    let _ = ws_ovr.close(None).await;
+    state_ovr.sessions.shutdown_all().await;
+    handle_ovr.abort();
+}
+
+#[tokio::test]
+async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
+    let workdir = TempDir::new().unwrap();
+    let target_file = workdir.path().join("clip.txt");
+    std::fs::write(&target_file, "hello clipboard\nsecond line\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(target_file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
+
+    // Verify pasting before UI attach does not hang and returns safely
+    ws.send(Message::Binary(
+        encode_rpc_request(1, NVIM_INPUT, vec![Value::from("\"+p")]).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(eval_nvim(&mut ws, 2, "1 + 1").await.as_i64(), Some(2));
+
+    // Attach UI
+    let attach_opts = Value::Map(vec![
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("rgb"), Value::from(true)),
+    ]);
+    ws.send(Message::Binary(
+        encode_rpc_request(
+            3,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80), Value::from(24), attach_opts],
+        )
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut editor = EditorState::default();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    if grid_contains_text(&editor, "hello clipboard") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("wait for initial grid");
+
+    // 1. Yank linewise to + register -> NOTIFY_CLIPBOARD_SET
+    ws.send(Message::Binary(
+        encode_rpc_request(4, NVIM_INPUT, vec![Value::from("\"+yy")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let plus_payload = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, &mut editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 3
+                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                        && arr[1].as_str() == Some(NOTIFY_CLIPBOARD_SET)
+                    {
+                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
+                    }
+                }
+            }
+        }
+        panic!("ws closed before clipboard_set +");
+    })
+    .await
+    .expect("timeout waiting for NOTIFY_CLIPBOARD_SET (+)");
+
+    assert_eq!(
+        map_lookup(&plus_payload, "register").and_then(|v| v.as_str()),
+        Some("+")
+    );
+    assert_eq!(
+        map_lookup(&plus_payload, "regtype").and_then(|v| v.as_str()),
+        Some("V")
+    );
+    let plus_lines: Vec<&str> = map_lookup(&plus_payload, "lines")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(plus_lines, vec!["hello clipboard", ""]);
+
+    // 2. Yank charwise to * register -> NOTIFY_CLIPBOARD_SET
+    ws.send(Message::Binary(
+        encode_rpc_request(5, NVIM_INPUT, vec![Value::from("\"*yiw")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let star_payload = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, &mut editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 3
+                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
+                        && arr[1].as_str() == Some(NOTIFY_CLIPBOARD_SET)
+                    {
+                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
+                    }
+                }
+            }
+        }
+        panic!("ws closed before clipboard_set *");
+    })
+    .await
+    .expect("timeout waiting for NOTIFY_CLIPBOARD_SET (*)");
+
+    assert_eq!(
+        map_lookup(&star_payload, "register").and_then(|v| v.as_str()),
+        Some("*")
+    );
+    assert_eq!(
+        map_lookup(&star_payload, "regtype").and_then(|v| v.as_str()),
+        Some("v")
+    );
+    let star_lines: Vec<&str> = map_lookup(&star_payload, "lines")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(star_lines, vec!["hello"]);
+
+    // 3. Paste from + register -> REQUEST_CLIPBOARD_GET -> respond with [lines, regtype]
+    ws.send(Message::Binary(
+        encode_rpc_request(6, NVIM_INPUT, vec![Value::from("\"+p")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let (get_plus_msgid, get_plus_param) = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, &mut editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 4
+                        && arr[0].as_u64() == Some(RPC_REQUEST)
+                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
+                    {
+                        let msgid = arr[1].as_u64().unwrap();
+                        let param = arr[3].as_array().and_then(|p| p.first()).cloned().unwrap();
+                        return (msgid, param);
+                    }
+                }
+            }
+        }
+        panic!("ws closed before clipboard_get +");
+    })
+    .await
+    .expect("timeout waiting for REQUEST_CLIPBOARD_GET (+)");
+
+    assert_eq!(
+        map_lookup(&get_plus_param, "register").and_then(|v| v.as_str()),
+        Some("+")
+    );
+
+    let resp = encode_rpc_response(
+        get_plus_msgid,
+        Value::Nil,
+        Value::Array(vec![
+            Value::Array(vec![Value::from("pasted from os"), Value::from("")]),
+            Value::from("V"),
+        ]),
+    );
+    ws.send(Message::Binary(resp.into())).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Ok(FrameKind::Redraw { flushed: true }) =
+                    decode_rpc_frame(&bytes, &mut editor)
+                {
+                    if grid_contains_text(&editor, "pasted from os") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("pasted text should appear on grid");
+
+    // 4. Paste from * register with empty response -> does not hang
+    ws.send(Message::Binary(
+        encode_rpc_request(7, NVIM_INPUT, vec![Value::from("\"*p")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    let (get_star_msgid, get_star_param) = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                let _ = decode_rpc_frame(&bytes, &mut editor);
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 4
+                        && arr[0].as_u64() == Some(RPC_REQUEST)
+                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
+                    {
+                        let msgid = arr[1].as_u64().unwrap();
+                        let param = arr[3].as_array().and_then(|p| p.first()).cloned().unwrap();
+                        return (msgid, param);
+                    }
+                }
+            }
+        }
+        panic!("ws closed before clipboard_get *");
+    })
+    .await
+    .expect("timeout waiting for REQUEST_CLIPBOARD_GET (*)");
+
+    assert_eq!(
+        map_lookup(&get_star_param, "register").and_then(|v| v.as_str()),
+        Some("*")
+    );
+
+    let empty_resp = encode_rpc_response(
+        get_star_msgid,
+        Value::Nil,
+        Value::Array(vec![Value::Array(vec![]), Value::from("v")]),
+    );
+    ws.send(Message::Binary(empty_resp.into())).await.unwrap();
+    assert_eq!(eval_nvim(&mut ws, 8, "21 + 21").await.as_i64(), Some(42));
+
+    // 5. Paste when client intentionally never responds -> daemon bridge timeout unblocks Neovim
+    ws.send(Message::Binary(
+        encode_rpc_request(9, NVIM_INPUT, vec![Value::from("\"+p")]).into(),
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some(arr) = decode_rpc_message(&bytes) {
+                    if arr.len() >= 4
+                        && arr[0].as_u64() == Some(RPC_REQUEST)
+                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("ws closed before unanswered clipboard_get");
+    })
+    .await
+    .expect("expected clipboard_get request");
+
+    // Do NOT send any RPC_RESPONSE; Neovim must still unblock and answer nvim_eval within 6s
+    assert_eq!(eval_nvim(&mut ws, 10, "40 + 2").await.as_i64(), Some(42));
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
 }

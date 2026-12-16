@@ -1,3 +1,4 @@
+pub mod lua_runtime;
 pub mod rpc_bridge;
 pub mod session;
 pub mod settings;
