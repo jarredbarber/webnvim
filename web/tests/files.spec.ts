@@ -16,10 +16,13 @@ async function configureWorkspaceRoot(daemon: DaemonHandle): Promise<void> {
 }
 
 async function assertMinTouchHeight(locator: Locator, minPx = 44): Promise<void> {
+  await expect(locator.first()).toBeVisible();
   const count = await locator.count();
   expect(count).toBeGreaterThan(0);
   for (let i = 0; i < count; i += 1) {
-    const box = await locator.nth(i).boundingBox();
+    const item = locator.nth(i);
+    await expect(item).toBeVisible();
+    const box = await item.boundingBox();
     expect(box).not.toBeNull();
     expect(box!.height).toBeGreaterThanOrEqual(minPx);
   }
