@@ -1,9 +1,11 @@
 import { test, expect } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { encodeKeyboardEvent } from '../src/input/keyEncode';
+import { RpcClient } from '../src/net/rpcClient';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
@@ -205,6 +207,349 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     const row0AfterResize = await page.evaluate(() => window.__webnvim!.getRowText(0));
     expect(row0AfterResize).toContain('hello world');
   } finally {
+    await daemon.stop();
+  }
+});
+
+interface TcpProxyHandle {
+  url: string;
+  setAccepting: (accepting: boolean) => void;
+  dropAllConnections: () => void;
+  stop: () => Promise<void>;
+}
+
+async function startTcpProxy(targetUrl: string): Promise<TcpProxyHandle> {
+  const parsed = new URL(targetUrl);
+  const targetHost = parsed.hostname;
+  const targetPort = Number(parsed.port);
+
+  let accepting = true;
+  const sockets = new Set<net.Socket>();
+
+  const server = net.createServer((clientSocket) => {
+    if (!accepting) {
+      clientSocket.destroy();
+      return;
+    }
+    const upstream = net.connect(targetPort, targetHost);
+    sockets.add(clientSocket);
+    sockets.add(upstream);
+
+    const cleanup = (): void => {
+      sockets.delete(clientSocket);
+      sockets.delete(upstream);
+      clientSocket.destroy();
+      upstream.destroy();
+    };
+
+    clientSocket.on('error', cleanup);
+    upstream.on('error', cleanup);
+    clientSocket.on('close', cleanup);
+    upstream.on('close', cleanup);
+
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address() as net.AddressInfo;
+
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    setAccepting: (next) => {
+      accepting = next;
+    },
+    dropAllConnections: () => {
+      for (const s of [...sockets]) {
+        s.destroy();
+      }
+      sockets.clear();
+    },
+    stop: async () => {
+      for (const s of [...sockets]) {
+        s.destroy();
+      }
+      sockets.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('RpcClient reconnect backoff, visibilitychange/online resume, and close suppression', async () => {
+  class MockWebSocket {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    static instances: MockWebSocket[] = [];
+
+    readonly url: string;
+    binaryType = 'blob';
+    readyState = MockWebSocket.CONNECTING;
+    private listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+    constructor(url: string) {
+      this.url = url;
+      MockWebSocket.instances.push(this);
+    }
+
+    addEventListener(type: string, cb: (ev: unknown) => void): void {
+      const list = this.listeners.get(type) ?? [];
+      list.push(cb);
+      this.listeners.set(type, list);
+    }
+
+    emit(type: string, ev: unknown = {}): void {
+      for (const cb of this.listeners.get(type) ?? []) {
+        cb(ev);
+      }
+    }
+
+    open(): void {
+      this.readyState = MockWebSocket.OPEN;
+      this.emit('open', {});
+    }
+
+    drop(): void {
+      this.readyState = MockWebSocket.CLOSED;
+      this.emit('close', { code: 1006, reason: 'drop' });
+    }
+
+    send(_data: unknown): void {}
+
+    close(): void {
+      this.readyState = MockWebSocket.CLOSED;
+      this.emit('close', { code: 1000, reason: 'normal' });
+    }
+  }
+
+  const docListeners = new Map<string, Array<() => void>>();
+  const winListeners = new Map<string, Array<() => void>>();
+  let visibilityState: 'visible' | 'hidden' = 'visible';
+
+  const origWs = globalThis.WebSocket;
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origWin = (globalThis as { window?: unknown }).window;
+
+  (globalThis as { WebSocket: unknown }).WebSocket = MockWebSocket;
+  (globalThis as { document: unknown }).document = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    addEventListener: (type: string, cb: () => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(cb);
+      docListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      docListeners.set(
+        type,
+        (docListeners.get(type) ?? []).filter((fn) => fn !== cb),
+      );
+    },
+  };
+  (globalThis as { window: unknown }).window = {
+    addEventListener: (type: string, cb: () => void) => {
+      const list = winListeners.get(type) ?? [];
+      list.push(cb);
+      winListeners.set(type, list);
+    },
+    removeEventListener: (type: string, cb: () => void) => {
+      winListeners.set(
+        type,
+        (winListeners.get(type) ?? []).filter((fn) => fn !== cb),
+      );
+    },
+  };
+
+  try {
+    let openCount = 0;
+    const rpc = new RpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      onBinaryFrame: () => {},
+      onOpen: () => {
+        openCount += 1;
+      },
+      initialBackoffMs: 25,
+      maxBackoffMs: 60,
+      jitterRatio: 0,
+    });
+
+    // Rapid connect calls never create duplicate WebSockets
+    rpc.connect();
+    rpc.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    MockWebSocket.instances[0].open();
+    expect(openCount).toBe(1);
+    expect(rpc.getReconnectAttempt()).toBe(0);
+
+    // Unexpected drop schedules backoff attempt 1 (~25ms)
+    MockWebSocket.instances[0].drop();
+    expect(rpc.getReconnectAttempt()).toBe(1);
+    await expect.poll(() => MockWebSocket.instances.length, { timeout: 1000 }).toBe(2);
+
+    // Second drop schedules backoff attempt 2 (~50ms)
+    MockWebSocket.instances[1].drop();
+    expect(rpc.getReconnectAttempt()).toBe(2);
+    await expect.poll(() => MockWebSocket.instances.length, { timeout: 1000 }).toBe(3);
+
+    // Opening resets backoff attempt back to 0
+    MockWebSocket.instances[2].open();
+    expect(rpc.getReconnectAttempt()).toBe(0);
+
+    // visibilitychange -> visible and online fire back-to-back: immediate single socket
+    MockWebSocket.instances[2].drop();
+    visibilityState = 'visible';
+    for (const cb of docListeners.get('visibilitychange') ?? []) cb();
+    for (const cb of winListeners.get('online') ?? []) cb();
+    expect(MockWebSocket.instances).toHaveLength(4);
+    expect(rpc.getReconnectAttempt()).toBe(0);
+
+    // Intentional close suppresses reconnect even if drop/visibilitychange/online fire
+    rpc.close();
+    const countAfterClose = MockWebSocket.instances.length;
+    visibilityState = 'visible';
+    for (const cb of docListeners.get('visibilitychange') ?? []) cb();
+    for (const cb of winListeners.get('online') ?? []) cb();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(MockWebSocket.instances).toHaveLength(countAfterClose);
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
+    (globalThis as { document: unknown }).document = origDoc;
+    (globalThis as { window: unknown }).window = origWin;
+  }
+});
+
+test('silently reconnects on WebSocket drop and visibilitychange while preserving edits, undo, and :terminal', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startTcpProxy(daemon.url);
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(proxy.url);
+
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() =>
+      window.__webnvim?.getRowText(0).includes('hello world'),
+    );
+
+    // Create two unsaved edits without :w
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('ounsaved_one', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    await page.keyboard.type('ounsaved_two', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    // Open a running :terminal split
+    await page.keyboard.type(
+      ":split | terminal sh -c 'echo e2e_term_ok; sleep 30'",
+      { delay: 5 },
+    );
+    await page.keyboard.press('Enter');
+
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        if (w.getRowText(r).includes('e2e_term_ok')) return true;
+      }
+      return false;
+    });
+
+    // 1. Simulate network drop: block new connections briefly, sever active proxy sockets
+    proxy.setAccepting(false);
+    proxy.dropAllConnections();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+
+    // Restore network and verify silent automatic backoff reconnect
+    proxy.setAccepting(true);
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
+      timeout: 5000,
+    });
+
+    // Grid should contain both live terminal output and unsaved edit
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      let hasTerm = false;
+      let hasEdit = false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        const text = w.getRowText(r);
+        if (text.includes('e2e_term_ok')) hasTerm = true;
+        if (text.includes('unsaved_two')) hasEdit = true;
+      }
+      return hasTerm && hasEdit;
+    });
+
+    // 2. Simulate backgrounded tab drop + visibilitychange resume
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    proxy.setAccepting(false);
+    proxy.dropAllConnections();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+
+    proxy.setAccepting(true);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true, {
+      timeout: 3000,
+    });
+
+    // 3. Switch back to edited buffer and verify undo history works across reconnects
+    await page.keyboard.type(':wincmd j', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('u');
+
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      let hasOne = false;
+      let hasTwo = false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        const text = w.getRowText(r);
+        if (text.includes('unsaved_one')) hasOne = true;
+        if (text.includes('unsaved_two')) hasTwo = true;
+      }
+      return hasOne && !hasTwo;
+    });
+
+    // Confirm file on disk remained untouched (unsaved)
+    expect(fs.readFileSync(daemon.targetFile, 'utf8')).toBe('hello world\n');
+
+    // 4. Reload the page and confirm session state persists across reload
+    await page.reload();
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === true);
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      let hasTerm = false;
+      let hasOne = false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        const text = w.getRowText(r);
+        if (text.includes('e2e_term_ok')) hasTerm = true;
+        if (text.includes('unsaved_one')) hasOne = true;
+      }
+      return hasTerm && hasOne;
+    });
+  } finally {
+    await proxy.stop();
     await daemon.stop();
   }
 });

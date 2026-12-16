@@ -15,7 +15,7 @@ use webnvim_protocol::{
     HEALTH_ROUTE, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, WS_ROUTE, WS_SESSION_ROUTE,
 };
 
-use crate::rpc_bridge::bridge_websocket;
+use crate::rpc_bridge::{HeartbeatConfig, bridge_websocket_with_heartbeat};
 use crate::session::{NvimSessionConfig, SessionManager};
 
 #[derive(Clone)]
@@ -23,6 +23,7 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub settings: ServerSettings,
     pub static_dir: Option<PathBuf>,
+    pub heartbeat: HeartbeatConfig,
 }
 
 impl AppState {
@@ -36,7 +37,13 @@ impl AppState {
             sessions: Arc::new(sessions),
             settings,
             static_dir,
+            heartbeat: HeartbeatConfig::default(),
         })
+    }
+
+    pub fn with_heartbeat(mut self, heartbeat: HeartbeatConfig) -> Self {
+        self.heartbeat = heartbeat;
+        self
     }
 }
 
@@ -79,7 +86,8 @@ async fn ws_default_handler(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     let session = state.sessions.default_session();
-    ws.on_upgrade(move |socket| bridge_websocket(socket, session))
+    let heartbeat = state.heartbeat;
+    ws.on_upgrade(move |socket| bridge_websocket_with_heartbeat(socket, session, heartbeat))
 }
 
 async fn ws_session_handler(
@@ -90,7 +98,8 @@ async fn ws_session_handler(
     let Some(session) = state.sessions.get_session(&id) else {
         return (StatusCode::NOT_FOUND, format!("unknown session: {id}")).into_response();
     };
-    ws.on_upgrade(move |socket| bridge_websocket(socket, session))
+    let heartbeat = state.heartbeat;
+    ws.on_upgrade(move |socket| bridge_websocket_with_heartbeat(socket, session, heartbeat))
         .into_response()
 }
 

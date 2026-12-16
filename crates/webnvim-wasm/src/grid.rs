@@ -225,6 +225,7 @@ pub struct EditorState {
     pub cursor_col: usize,
     pub cursor_style_enabled: bool,
     pub flush_count: u64,
+    pub pending_resync: bool,
 }
 
 impl Default for EditorState {
@@ -241,11 +242,19 @@ impl Default for EditorState {
             cursor_col: 0,
             cursor_style_enabled: true,
             flush_count: 0,
+            pending_resync: false,
         }
     }
 }
 
 impl EditorState {
+    /// Clears stale grid cells and highlight attributes when the first `redraw` after
+    /// re-attaching arrives.
+    pub fn reset_for_resync(&mut self) {
+        self.grid.clear();
+        self.hl_attrs.clear();
+        self.pending_resync = false;
+    }
     /// Resolves effective `(fg, bg)` 24-bit RGB colors for a highlight id.
     pub fn resolve_colors(&self, hl_id: u64) -> (u32, u32) {
         let attr = self.hl_attrs.get(&hl_id);
