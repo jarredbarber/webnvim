@@ -48,7 +48,7 @@ function getProcessedMacros(config: GlintConfig): Record<string, string> {
 
 export function createProcessor(
   config: GlintConfig,
-  linkValidator: (path: string) => boolean,
+  linkValidator?: (path: string) => boolean,
   customEmbedMode: CustomEmbedMode = 'spa',
 ) {
   const macros = getProcessedMacros(config);
@@ -60,7 +60,7 @@ export function createProcessor(
     .use(remarkGlintWidgets)
     .use(remarkGlintEqrefs)
     .use(remarkGlintCitations)
-    .use(remarkWikiLinkGlint, { validateLink: linkValidator })
+    .use(remarkWikiLinkGlint, linkValidator ? { validateLink: linkValidator } : undefined)
     .use(remarkMermaidGlint)
     .use(remarkCsvGlint)
     .use(remarkRehype, { allowDangerousHtml: true })

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openEditor, startDaemon, type DaemonHandle, type DaemonOptions } from './helpers';
 import { resolvePreviewRelativeAsset } from '../src/net/api';
+import { renderMarkdown } from '../src/preview/glint/browser';
+import { renderMetadata } from '../src/preview/glint/metadata';
 import { matchRoute } from '../src/ui/router';
 
 async function startPreviewDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
@@ -34,6 +36,16 @@ test('matchRoute parses /p/<path> and resolvePreviewRelativeAsset preserves root
     filePath: 'docs/my guide.md',
   });
   expect(matchRoute('/p')).toEqual({ kind: 'preview', filePath: '' });
+  expect(matchRoute('/p/')).toEqual({ kind: 'preview', filePath: '' });
+  expect(matchRoute('/p///')).toEqual({ kind: 'preview', filePath: '' });
+  expect(matchRoute('/p/my%20docs/100%done.md')).toEqual({
+    kind: 'preview',
+    filePath: 'my docs/100%done.md',
+  });
+  expect(matchRoute('/p/docs//my%20guide.md/')).toEqual({
+    kind: 'preview',
+    filePath: 'docs/my guide.md',
+  });
 
   expect(resolvePreviewRelativeAsset('docs/guide.md', 'diagram.png')).toBe(
     '/api/preview/asset?path=docs%2Fdiagram.png',
@@ -382,4 +394,303 @@ test.describe('Live-reloading Markdown (glint) and sandboxed HTML preview (/p/<p
       await daemon.stop();
     }
   });
+
+  test('ignores stale SSE fallback fetchPreviewContent that resolves after a newer SSE preview event', async ({
+    page,
+  }) => {
+    const daemon = await startPreviewDaemon();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const docsDir = path.join(daemon.workdir, 'docs');
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.writeFileSync(path.join(docsDir, 'guide.md'), '# Initial Guide\n', 'utf8');
+
+      await page.addInitScript(() => {
+        const OrigEventSource = window.EventSource;
+        const instances: Array<{
+          url: string;
+          listeners: Map<string, Set<EventListenerOrEventListenerObject>>;
+          dispatch: (type: string, data: unknown) => void;
+        }> = [];
+        (window as unknown as { __testEventSources: typeof instances }).__testEventSources =
+          instances;
+
+        class TestEventSource extends EventTarget {
+          readonly url: string;
+          onopen: ((ev: Event) => void) | null = null;
+          onerror: ((ev: Event) => void) | null = null;
+          readyState = 1;
+          private readonly rawListeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
+          private readonly orig: EventSource;
+
+          constructor(url: string | URL, init?: EventSourceInit) {
+            super();
+            this.url = String(url);
+            this.orig = new OrigEventSource(url, init);
+            this.orig.onopen = (ev) => {
+              this.onopen?.(ev);
+            };
+            this.orig.onerror = (ev) => {
+              this.onerror?.(ev);
+            };
+            instances.push({
+              url: this.url,
+              listeners: this.rawListeners,
+              dispatch: (type: string, data: unknown) => {
+                const evt = new MessageEvent(type, { data: JSON.stringify(data) });
+                this.dispatchEvent(evt);
+              },
+            });
+          }
+
+          override addEventListener(
+            type: string,
+            listener: EventListenerOrEventListenerObject | null,
+            options?: boolean | AddEventListenerOptions,
+          ): void {
+            if (listener) {
+              let set = this.rawListeners.get(type);
+              if (!set) {
+                set = new Set();
+                this.rawListeners.set(type, set);
+              }
+              set.add(listener);
+              super.addEventListener(type, listener, options);
+              this.orig.addEventListener(type, listener, options);
+            }
+          }
+
+          close(): void {
+            this.readyState = 2;
+            this.orig.close();
+          }
+        }
+
+        window.EventSource = TestEventSource as unknown as typeof EventSource;
+      });
+
+      let contentRequestCount = 0;
+      let releaseStaleFetch!: () => void;
+      const staleFetchGate = new Promise<void>((resolve) => {
+        releaseStaleFetch = resolve;
+      });
+      let markStaleFetchStarted!: () => void;
+      const staleFetchStarted = new Promise<void>((resolve) => {
+        markStaleFetchStarted = resolve;
+      });
+
+      await page.route('**/api/preview/content*', async (route) => {
+        contentRequestCount += 1;
+        if (contentRequestCount === 1) {
+          await route.continue();
+          return;
+        }
+        markStaleFetchStarted();
+        await staleFetchGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            path: 'stale-dir/old.md',
+            kind: 'markdown',
+            content: '# Stale Fallback Content\n\n![StalePic](pic.png)\n',
+          }),
+        });
+      });
+
+      await page.goto(`${daemon.url}/p/docs/guide.md`);
+      await expect(page.locator('#preview-markdown-content h1')).toHaveText('Initial Guide');
+      await expect(page.locator('#preview-live-status')).toHaveText('Live');
+
+      // Trigger SSE event #1 without inline content -> starts slow fetchPreviewContent
+      await page.evaluate(() => {
+        const sources = (
+          window as unknown as {
+            __testEventSources: Array<{ dispatch: (t: string, d: unknown) => void }>;
+          }
+        ).__testEventSources;
+        sources[sources.length - 1].dispatch('preview', {
+          event: 'save',
+          path: 'stale-dir/old.md',
+          kind: 'markdown',
+        });
+      });
+      await staleFetchStarted;
+
+      // While stale fallback fetch is still in flight, deliver a newer SSE event with inline content
+      await page.evaluate(() => {
+        const sources = (
+          window as unknown as {
+            __testEventSources: Array<{ dispatch: (t: string, d: unknown) => void }>;
+          }
+        ).__testEventSources;
+        sources[sources.length - 1].dispatch('preview', {
+          event: 'edit',
+          path: 'fresh-dir/new.md',
+          kind: 'markdown',
+          content: '# Fresh Inline Content\n\n![FreshPic](pic.png)\n',
+        });
+      });
+
+      const article = page.locator('#preview-markdown-content');
+      await expect(article.locator('h1')).toHaveText('Fresh Inline Content');
+      await expect(article.locator('img[alt="FreshPic"]')).toHaveAttribute(
+        'src',
+        '/api/preview/asset?path=fresh-dir%2Fpic.png',
+      );
+
+      // Now let the older fallback fetch resolve and verify it does not overwrite DOM or currentDocPath
+      releaseStaleFetch();
+      await page.waitForTimeout(150);
+
+      await expect(article.locator('h1')).toHaveText('Fresh Inline Content');
+      await expect(article).not.toContainText('Stale Fallback Content');
+
+      // Dispatch a subsequent inline event with empty path to verify currentDocPath stayed fresh-dir/new.md
+      await page.evaluate(() => {
+        const sources = (
+          window as unknown as {
+            __testEventSources: Array<{ dispatch: (t: string, d: unknown) => void }>;
+          }
+        ).__testEventSources;
+        sources[sources.length - 1].dispatch('preview', {
+          event: 'edit',
+          path: '',
+          kind: 'markdown',
+          content: '# After Stale Check\n\n![AfterPic](pic.png)\n',
+        });
+      });
+
+      await expect(article.locator('h1')).toHaveText('After Stale Check');
+      await expect(article.locator('img[alt="AfterPic"]')).toHaveAttribute(
+        'src',
+        '/api/preview/asset?path=fresh-dir%2Fpic.png',
+      );
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  test('renders citations with hidden hover cards, styled frontmatter/draft/embeds, and valid wiki-links', async ({
+    page,
+  }) => {
+    const daemon = await startPreviewDaemon();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      const docsDir = path.join(daemon.workdir, 'docs');
+      fs.mkdirSync(docsDir, { recursive: true });
+      fs.writeFileSync(path.join(docsDir, 'cover.png'), TINY_PNG);
+
+      const markdown = [
+        '---',
+        'draft: true',
+        'image: cover.png',
+        '---',
+        '',
+        '# Rich Glint Document',
+        '',
+        'Citation check [[#ref:einstein1905]] and wiki link [[my docs/100%done#sec?a=1|Target Note]].',
+        '',
+        '<div class="widget-host"><custom-widget>Embed body</custom-widget></div>',
+        '',
+        '## References',
+        '',
+        '- [ref:einstein1905] "On the Electrodynamics of Moving Bodies" Albert Einstein (1905) https://example.com/einstein',
+        '',
+      ].join('\n');
+
+      fs.writeFileSync(path.join(docsDir, 'rich.md'), markdown, 'utf8');
+
+      await page.goto(`${daemon.url}/p/docs/rich.md`);
+
+      const article = page.locator('#preview-markdown-content');
+      await expect(article.locator('h1.glint-doc-title')).toHaveText('Rich Glint Document');
+
+      const featuredImg = article.locator('img.featured-image');
+      await expect(featuredImg).toBeVisible();
+      await expect(featuredImg).toHaveAttribute(
+        'src',
+        '/api/preview/asset?path=docs%2Fcover.png',
+      );
+      const featuredLoaded = await featuredImg.evaluate((el) => {
+        const img = el as HTMLImageElement;
+        return img.complete && img.naturalWidth === 4;
+      });
+      expect(featuredLoaded).toBe(true);
+
+      const draftBadge = article.locator('.draft-badge');
+      await expect(draftBadge).toBeVisible();
+      await expect(draftBadge).toHaveText('Draft');
+      const draftUpper = await draftBadge.evaluate(
+        (el) => getComputedStyle(el).textTransform,
+      );
+      expect(draftUpper).toBe('uppercase');
+
+      const citeCards = article.locator('.glint-cite-cards');
+      await expect(citeCards).toHaveCount(1);
+      await expect(citeCards).toBeHidden();
+      const citeCardsDisplay = await citeCards.evaluate((el) => getComputedStyle(el).display);
+      expect(citeCardsDisplay).toBe('none');
+
+      const customEmbed = article.locator('iframe.glint-custom-embed');
+      await expect(customEmbed).toBeVisible();
+      const embedStyle = await customEmbed.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { borderTopStyle: cs.borderTopStyle, height: el.getBoundingClientRect().height };
+      });
+      expect(embedStyle.borderTopStyle).toBe('solid');
+      expect(embedStyle.height).toBeGreaterThanOrEqual(200);
+
+      const wikiLink = article.locator('a.internal-link');
+      await expect(wikiLink).toHaveText('Target Note');
+      await expect(wikiLink).toHaveAttribute(
+        'href',
+        '/p/my%20docs/100%25done%23sec%3Fa%3D1.md',
+      );
+      const wikiClasses = await wikiLink.getAttribute('class');
+      expect(wikiClasses).not.toContain('broken-link');
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+test('sanitizes and resolves frontmatter images and validates wiki-links cleanly', async () => {
+  const resolved = renderMetadata(
+    { image: 'cover.png', draft: true },
+    { resolveAssetSrc: (src) => resolvePreviewRelativeAsset('docs/guide.md', src) },
+  );
+  expect(resolved).toContain('src="/api/preview/asset?path=docs%2Fcover.png"');
+  expect(resolved).toContain('<div class="draft-badge">Draft</div>');
+
+  expect(
+    renderMetadata({ thumbnail: 'https://example.com/thumb.png' }),
+  ).toContain('src="https://example.com/thumb.png"');
+  expect(
+    renderMetadata({ image: 'data:image/png;base64,AAAA' }),
+  ).toContain('src="data:image/png;base64,AAAA"');
+  expect(renderMetadata({ image: 'javascript:alert(1)' })).toBe('');
+  expect(renderMetadata({ thumbnail: 'data:image/svg+xml,<svg></svg>' })).toBe('');
+  expect(renderMetadata({ image: 42 as unknown as string, draft: true })).not.toContain('<img');
+
+  const mdUnsafe = await renderMarkdown('---\nimage: javascript:alert(1)\n---\n\n# Safe Title\n');
+  expect(mdUnsafe).not.toContain('featured-image');
+
+  const mdUncheckedLinks = await renderMarkdown('See [[my docs/100%done#frag?q=1|Note]].');
+  expect(mdUncheckedLinks).toContain('href="/p/my%20docs/100%25done%23frag%3Fq%3D1.md"');
+  expect(mdUncheckedLinks).toContain('class="internal-link"');
+  expect(mdUncheckedLinks).not.toContain('broken-link');
+
+  const mdCheckedLinks = await renderMarkdown('[[exists]] and [[missing]]', {
+    knownPaths: ['exists.md'],
+  });
+  expect(mdCheckedLinks).toContain('href="/p/exists.md" class="internal-link"');
+  expect(mdCheckedLinks).toContain('href="/p/missing.md" class="internal-link broken-link"');
 });

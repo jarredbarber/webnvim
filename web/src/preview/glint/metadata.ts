@@ -1,6 +1,11 @@
 // Adapted from jarredbarber/glint (src/renderer/metadata.ts)
 
 import { escapeHtml } from './html';
+import { allowedUrl } from './rehype-content-policy';
+
+export interface RenderMetadataOptions {
+  resolveAssetSrc?: (src: string) => string;
+}
 
 const DATE_FMT: Intl.DateTimeFormatOptions = {
   year: 'numeric',
@@ -21,7 +26,10 @@ export const formatDate = (rawDate: unknown): string | null => {
   return String(rawDate);
 };
 
-export const renderMetadata = (frontmatter: Record<string, unknown>): string => {
+export const renderMetadata = (
+  frontmatter: Record<string, unknown>,
+  options: RenderMetadataOptions = {},
+): string => {
   const date = formatDate(frontmatter.date);
   const updated = formatDate(frontmatter.updated || frontmatter.modified);
   const author = frontmatter.author as string | undefined;
@@ -29,7 +37,13 @@ export const renderMetadata = (frontmatter: Record<string, unknown>): string => 
   const tags = frontmatter.tags as string[] | string | undefined;
   const description = (frontmatter.description || frontmatter.summary) as string | undefined;
   const readingTime = frontmatter['reading-time'] as string | undefined;
-  const image = (frontmatter.image || frontmatter.thumbnail) as string | undefined;
+  const validatedImage =
+    allowedUrl(frontmatter.image, 'image') ?? allowedUrl(frontmatter.thumbnail, 'image');
+  const image = validatedImage
+    ? options.resolveAssetSrc
+      ? options.resolveAssetSrc(validatedImage)
+      : validatedImage
+    : undefined;
   const isDraft = frontmatter.draft === true;
 
   const hasAnyMeta =

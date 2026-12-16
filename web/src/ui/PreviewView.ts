@@ -26,6 +26,7 @@ export async function mountPreviewView(
   let disposed = false;
   let eventSource: EventSource | null = null;
   let renderSeq = 0;
+  let sseEventSeq = 0;
   let activeKind: PreviewKind | null = null;
   let currentDocPath = filePath;
   const abortController = new AbortController();
@@ -191,6 +192,7 @@ export async function mountPreviewView(
       } catch {
         return;
       }
+      const eventToken = ++sseEventSeq;
       if (parsed.path) {
         currentDocPath = parsed.path;
       }
@@ -199,11 +201,11 @@ export async function mountPreviewView(
       } else {
         void fetchPreviewContent(resolvedPath, abortController.signal)
           .then((fresh) => {
-            if (!disposed) {
-              currentDocPath = fresh.path;
-              return renderContent(fresh.kind, fresh.content);
+            if (disposed || !shell.isConnected || eventToken !== sseEventSeq) {
+              return undefined;
             }
-            return undefined;
+            currentDocPath = fresh.path;
+            return renderContent(fresh.kind, fresh.content);
           })
           .catch(() => {});
       }
@@ -214,6 +216,7 @@ export async function mountPreviewView(
     if (disposed) return;
     disposed = true;
     renderSeq += 1;
+    sseEventSeq += 1;
     abortController.abort();
     if (eventSource) {
       eventSource.close();

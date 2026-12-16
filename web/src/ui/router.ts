@@ -34,6 +34,20 @@ export function buildFilesRoute(relPath = '', sessionId?: string): string {
   return base;
 }
 
+function decodePathSegments(rawPath: string): string {
+  return rawPath
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg);
+      } catch {
+        return seg;
+      }
+    })
+    .join('/');
+}
+
 export function matchRoute(pathname: string, search = ''): AppRoute {
   const normalized = normalizePathname(pathname);
   if (normalized === '/settings') {
@@ -41,31 +55,17 @@ export function matchRoute(pathname: string, search = ''): AppRoute {
   }
   if (normalized === '/f' || normalized.startsWith('/f/')) {
     const rawRel = normalized === '/f' ? '' : normalized.slice('/f/'.length);
-    const decodedPath = rawRel
-      .split('/')
-      .filter((seg) => seg.length > 0)
-      .map((seg) => {
-        try {
-          return decodeURIComponent(seg);
-        } catch {
-          return seg;
-        }
-      })
-      .join('/');
+    const decodedPath = decodePathSegments(rawRel);
     const params = new URLSearchParams(search);
     const sessionId = params.get('session')?.trim() || undefined;
     return { kind: 'files', path: decodedPath, sessionId };
   }
-  if (normalized === PREVIEW_PAGE_PREFIX) {
-    return { kind: 'preview', filePath: '' };
-  }
-  if (normalized.startsWith(`${PREVIEW_PAGE_PREFIX}/`)) {
-    const rawPath = normalized.slice(`${PREVIEW_PAGE_PREFIX}/`.length);
-    try {
-      return { kind: 'preview', filePath: decodeURIComponent(rawPath) };
-    } catch {
-      return { kind: 'preview', filePath: rawPath };
-    }
+  if (normalized === PREVIEW_PAGE_PREFIX || normalized.startsWith(`${PREVIEW_PAGE_PREFIX}/`)) {
+    const rawPath =
+      normalized === PREVIEW_PAGE_PREFIX
+        ? ''
+        : normalized.slice(`${PREVIEW_PAGE_PREFIX}/`.length);
+    return { kind: 'preview', filePath: decodePathSegments(rawPath) };
   }
   if (normalized.startsWith('/s/')) {
     const rawId = normalized.slice('/s/'.length);
