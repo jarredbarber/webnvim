@@ -1,4 +1,4 @@
-import { ApiError } from '../net';
+import { ApiError, type ServerSettings } from '../net';
 import { createAlertBanner, createLabeledInputRow, createToggleRow } from './formControls';
 import { type ViewHandle } from './router';
 import {
@@ -6,10 +6,12 @@ import {
   MIN_FONT_SIZE,
   loadDeviceSettings,
   normalizeDeviceSettings,
+  normalizeServerSettings,
   refreshServerSettings,
   saveDeviceSettings,
   updateServerSettings,
   validateDeviceSettings,
+  validateServerSettings,
   type AccessoryKeyConfig,
   type DeviceSettings,
 } from './settingsStore';
@@ -291,20 +293,15 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
     clearBanners();
 
     const errors: string[] = [];
-    let defaultBaseDir = '';
-    let ttlValue = 0;
+    let nextServer: ServerSettings | null = null;
 
     if (serverLoaded) {
-      defaultBaseDir = baseDirField.input.value.trim();
       const ttlRaw = ttlField.input.value.trim();
-      ttlValue = Number(ttlRaw);
-
-      if (defaultBaseDir.length === 0) {
-        errors.push('Default base directory must not be empty.');
-      }
-      if (ttlRaw.length === 0 || !Number.isInteger(ttlValue) || ttlValue <= 0) {
-        errors.push('Ephemeral session TTL must be a positive whole number of seconds.');
-      }
+      nextServer = normalizeServerSettings({
+        default_base_dir: baseDirField.input.value,
+        ephemeral_ttl_secs: ttlRaw.length === 0 ? Number.NaN : Number(ttlRaw),
+      });
+      errors.push(...validateServerSettings(nextServer));
     }
 
     const fontSizeRaw = fontSizeField.input.value.trim();
@@ -328,11 +325,8 @@ export function mountSettingsView(root: HTMLElement): ViewHandle {
     saveBtn.disabled = true;
     try {
       let savedServer: Awaited<ReturnType<typeof updateServerSettings>> | null = null;
-      if (serverLoaded) {
-        savedServer = await updateServerSettings({
-          default_base_dir: defaultBaseDir,
-          ephemeral_ttl_secs: ttlValue,
-        });
+      if (nextServer) {
+        savedServer = await updateServerSettings(nextServer);
       }
       const savedDevice = saveDeviceSettings(normalizeDeviceSettings(nextDevice));
       if (disposed) return;

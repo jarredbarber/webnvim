@@ -8,7 +8,10 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use webnvim_daemon::rpc_bridge::{HeartbeatConfig, encode_rpc_request, encode_rpc_response};
+use webnvim_daemon::rpc_bridge::{
+    HeartbeatConfig, decode_rpc_notification, decode_rpc_request, decode_rpc_response,
+    encode_rpc_request, encode_rpc_response,
+};
 use webnvim_daemon::session::{NvimSessionConfig, ReaperConfig};
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
@@ -20,9 +23,9 @@ use webnvim_protocol::{
     NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
     NVIM_UI_TRY_RESIZE, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
     PREVIEW_CONTENT_ROUTE, PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE,
-    PREVIEW_PAGE_PREFIX, REQUEST_CLIPBOARD_GET, RPC_NOTIFICATION, RPC_REQUEST, RPC_RESPONSE,
-    SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings, SessionBuffersResponse, SessionInfo,
-    SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR, WS_SESSION_PREFIX,
+    PREVIEW_PAGE_PREFIX, REQUEST_CLIPBOARD_GET, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings,
+    SessionBuffersResponse, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
+    WS_SESSION_PREFIX,
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
@@ -81,17 +84,6 @@ async fn spawn_test_server_with_options(
         let _ = axum::serve(listener, app).await;
     });
     (format!("http://{addr}"), state, handle, config_dir)
-}
-
-fn decode_response(bytes: &[u8]) -> Option<(u64, Value, Value)> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let val = rmpv::decode::read_value(&mut cursor).ok()?;
-    let arr = val.as_array()?;
-    if arr.len() >= 4 && arr[0].as_u64() == Some(RPC_RESPONSE) {
-        Some((arr[1].as_u64()?, arr[2].clone(), arr[3].clone()))
-    } else {
-        None
-    }
 }
 
 async fn spawn_test_server_with_config(
@@ -335,7 +327,7 @@ async fn loads_custom_init_lua_via_isolated_xdg_config_home() {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((1, err, res)) = decode_response(&bytes) {
+                if let Some((1, err, res)) = decode_rpc_response(&bytes) {
                     assert!(err.is_nil(), "unexpected nvim error: {err:?}");
                     return res;
                 }
@@ -472,7 +464,7 @@ async fn eval_nvim(
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((id, err, res)) = decode_response(&bytes) {
+                if let Some((id, err, res)) = decode_rpc_response(&bytes) {
                     if id == msgid {
                         assert!(err.is_nil(), "nvim_eval({expr}) error: {err:?}");
                         return res;
@@ -889,12 +881,6 @@ fn settings_store_fails_fast_on_malformed_or_invalid_existing_config() {
     assert!(SettingsStore::load_or_default(&invalid_path).is_err());
 }
 
-fn decode_rpc_message(bytes: &[u8]) -> Option<Vec<Value>> {
-    let mut cursor = std::io::Cursor::new(bytes);
-    let val = rmpv::decode::read_value(&mut cursor).ok()?;
-    val.as_array().cloned()
-}
-
 fn map_lookup<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     let entries = val.as_map()?;
     entries
@@ -1081,13 +1067,8 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, &mut editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_CLIPBOARD_SET)
-                    {
-                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_CLIPBOARD_SET) {
+                    return payload;
                 }
             }
         }
@@ -1123,13 +1104,8 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, &mut editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_CLIPBOARD_SET)
-                    {
-                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_CLIPBOARD_SET) {
+                    return payload;
                 }
             }
         }
@@ -1165,13 +1141,9 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, &mut editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 4
-                        && arr[0].as_u64() == Some(RPC_REQUEST)
-                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
-                    {
-                        let msgid = arr[1].as_u64().unwrap();
-                        let param = arr[3].as_array().and_then(|p| p.first()).cloned().unwrap();
+                if let Some((msgid, method, params)) = decode_rpc_request(&bytes) {
+                    if method == REQUEST_CLIPBOARD_GET {
+                        let param = params.into_iter().next().unwrap();
                         return (msgid, param);
                     }
                 }
@@ -1224,13 +1196,9 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, &mut editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 4
-                        && arr[0].as_u64() == Some(RPC_REQUEST)
-                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
-                    {
-                        let msgid = arr[1].as_u64().unwrap();
-                        let param = arr[3].as_array().and_then(|p| p.first()).cloned().unwrap();
+                if let Some((msgid, method, params)) = decode_rpc_request(&bytes) {
+                    if method == REQUEST_CLIPBOARD_GET {
+                        let param = params.into_iter().next().unwrap();
                         return (msgid, param);
                     }
                 }
@@ -1264,11 +1232,8 @@ async fn clipboard_yank_and_paste_roundtrip_plus_timeout_safety() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 4
-                        && arr[0].as_u64() == Some(RPC_REQUEST)
-                        && arr[2].as_str() == Some(REQUEST_CLIPBOARD_GET)
-                    {
+                if let Some((_, method, _)) = decode_rpc_request(&bytes) {
+                    if method == REQUEST_CLIPBOARD_GET {
                         return;
                     }
                 }
@@ -2196,13 +2161,8 @@ async fn next_custom_notification(
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(method)
-                    {
-                        return arr[2].as_array().and_then(|p| p.first()).cloned().unwrap();
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, method) {
+                    return payload;
                 }
             }
         }
@@ -3374,7 +3334,7 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(msg)) = ws2.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((11, err, _)) = decode_response(&bytes) {
+                if let Some((11, err, _)) = decode_rpc_response(&bytes) {
                     assert!(err.is_nil(), "mutate command failed: {err:?}");
                     break;
                 }
@@ -3395,18 +3355,11 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
         while let Some(Ok(msg)) = ws2.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, &mut editor2);
-                if let Some((12, _, _)) = decode_response(&bytes) {
+                if let Some((12, _, _)) = decode_rpc_response(&bytes) {
                     got_attach_resp = true;
                 }
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
-                    {
-                        if let Some(payload) = arr[2].as_array().and_then(|p| p.first()) {
-                            reemitted.push(payload.clone());
-                        }
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_IMAGE) {
+                    reemitted.push(payload);
                 }
                 if got_attach_resp
                     && reemitted
@@ -3425,13 +3378,8 @@ async fn lua_image_resync_on_ui_enter_and_prunes_invalid_placements() {
     let extra = tokio::time::timeout(Duration::from_millis(200), async {
         while let Some(Ok(msg)) = ws2.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
-                    {
-                        return arr[2].as_array().and_then(|p| p.first()).cloned();
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_IMAGE) {
+                    return Some(payload);
                 }
             }
         }
@@ -4448,7 +4396,7 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     let setup_res = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((2, _, res)) = decode_response(&bytes) {
+                if let Some((2, _, res)) = decode_rpc_response(&bytes) {
                     return res;
                 }
             }
@@ -4530,7 +4478,7 @@ async fn lua_split_zoom_maximizes_restores_proportions_and_degrades_on_win_close
     let restored_dims = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((6, _, res)) = decode_response(&bytes) {
+                if let Some((6, _, res)) = decode_rpc_response(&bytes) {
                     return res;
                 }
             }
@@ -4665,17 +4613,10 @@ async fn exec_rpc_with_notifications(
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
                 let _ = decode_rpc_frame(&bytes, editor);
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(notify_method)
-                    {
-                        if let Some(payload) = arr[2].as_array().and_then(|p| p.first()).cloned() {
-                            notifications.push(payload);
-                        }
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, notify_method) {
+                    notifications.push(payload);
                 }
-                if let Some((id, err, res)) = decode_response(&bytes) {
+                if let Some((id, err, res)) = decode_rpc_response(&bytes) {
                     if id == msgid {
                         assert!(err.is_nil(), "{rpc_method} error: {err:?}");
                         return res;
@@ -5622,13 +5563,8 @@ async fn lua_image_update_rejects_empty_and_invalid_src_without_mutating() {
     let unexpected = tokio::time::timeout(Duration::from_millis(150), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some(arr) = decode_rpc_message(&bytes) {
-                    if arr.len() >= 3
-                        && arr[0].as_u64() == Some(RPC_NOTIFICATION)
-                        && arr[1].as_str() == Some(NOTIFY_IMAGE)
-                    {
-                        return arr[2].as_array().and_then(|p| p.first()).cloned();
-                    }
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_IMAGE) {
+                    return Some(payload);
                 }
             }
         }
@@ -5737,7 +5673,7 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(msg)) = ws2.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((11, err, _)) = decode_response(&bytes) {
+                if let Some((11, err, _)) = decode_rpc_response(&bytes) {
                     assert!(err.is_nil(), "detached_cmd failed: {err:?}");
                     break;
                 }
@@ -5821,7 +5757,7 @@ async fn session_image_registry_revokes_detached_cleared_and_pruned_placements_o
     tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(msg)) = ws3.next().await {
             if let Message::Binary(bytes) = msg {
-                if let Some((21, err, _)) = decode_response(&bytes) {
+                if let Some((21, err, _)) = decode_rpc_response(&bytes) {
                     assert!(err.is_nil());
                     break;
                 }

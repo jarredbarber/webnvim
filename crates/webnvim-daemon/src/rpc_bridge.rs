@@ -105,15 +105,20 @@ fn extract_notification_payload(arr: &[Value], expected_method: &str) -> Option<
     }
 }
 
+fn decode_rpc_array(frame: &[u8]) -> Option<Vec<Value>> {
+    let mut cursor = Cursor::new(frame);
+    match rmpv::decode::read_value(&mut cursor).ok()? {
+        Value::Array(arr) => Some(arr),
+        _ => None,
+    }
+}
+
 fn inspect_rpc_frame(
     frame: &[u8],
     inspect_images: bool,
     inspect_viewport: bool,
 ) -> Option<RpcFrameHeader> {
-    let mut cursor = Cursor::new(frame);
-    let Value::Array(arr) = rmpv::decode::read_value(&mut cursor).ok()? else {
-        return None;
-    };
+    let arr = decode_rpc_array(frame)?;
     if arr.len() < 3 {
         return None;
     }
@@ -138,13 +143,33 @@ fn inspect_rpc_frame(
     }
 }
 
+/// Decodes a single Msgpack-RPC request frame `[0, msgid, method, params]`.
+pub fn decode_rpc_request(frame: &[u8]) -> Option<(u64, String, Vec<Value>)> {
+    let arr = decode_rpc_array(frame)?;
+    if arr.len() >= 4 && arr[0].as_u64() == Some(RPC_REQUEST) {
+        let msgid = arr[1].as_u64()?;
+        let method = arr[2].as_str()?.to_string();
+        let params = arr[3].as_array()?.clone();
+        Some((msgid, method, params))
+    } else {
+        None
+    }
+}
+
+/// Decodes a single Msgpack-RPC response frame `[1, msgid, error, result]`.
+pub fn decode_rpc_response(frame: &[u8]) -> Option<(u64, Value, Value)> {
+    let arr = decode_rpc_array(frame)?;
+    if arr.len() >= 4 && arr[0].as_u64() == Some(RPC_RESPONSE) {
+        Some((arr[1].as_u64()?, arr[2].clone(), arr[3].clone()))
+    } else {
+        None
+    }
+}
+
 /// Decodes a single Msgpack-RPC notification frame matching `expected_method` and returns its
 /// first parameter payload.
 pub fn decode_rpc_notification(frame: &[u8], expected_method: &str) -> Option<Value> {
-    let mut cursor = Cursor::new(frame);
-    let Value::Array(arr) = rmpv::decode::read_value(&mut cursor).ok()? else {
-        return None;
-    };
+    let arr = decode_rpc_array(frame)?;
     extract_notification_payload(&arr, expected_method)
 }
 
@@ -174,11 +199,6 @@ pub fn encode_rpc_response(msgid: u64, error: Value, result: Value) -> Vec<u8> {
     buf
 }
 
-/// Encodes a Msgpack-RPC `nvim_ui_detach` request frame.
-pub fn encode_ui_detach_request(msgid: u64) -> Vec<u8> {
-    encode_rpc_request(msgid, NVIM_UI_DETACH, Vec::new())
-}
-
 /// Sends a Msgpack-RPC request on `stream` and awaits the matching `RPC_RESPONSE` within `timeout`.
 pub async fn call_rpc_request(
     stream: &mut UnixStream,
@@ -205,18 +225,12 @@ pub async fn call_rpc_request(
                 next_msgpack_frame_len(&buf).map_err(|e| anyhow::anyhow!(e))?
             {
                 let frame = buf.split_to(frame_len);
-                let mut cursor = Cursor::new(&frame[..]);
-                let val = rmpv::decode::read_value(&mut cursor)
-                    .with_context(|| format!("decode {method} msgpack"))?;
-                if let Some(arr) = val.as_array() {
-                    if arr.len() >= 4
-                        && arr[0].as_u64() == Some(RPC_RESPONSE)
-                        && arr[1].as_u64() == Some(msgid)
-                    {
-                        if !arr[2].is_nil() {
-                            bail!("{method} error: {:?}", arr[2]);
+                if let Some((resp_msgid, err, res)) = decode_rpc_response(&frame) {
+                    if resp_msgid == msgid {
+                        if !err.is_nil() {
+                            bail!("{method} error: {err:?}");
                         }
-                        return Ok(arr[3].clone());
+                        return Ok(res);
                     }
                 }
             }
@@ -252,12 +266,6 @@ pub fn next_msgpack_frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
         }
         Err(e) => Err(format!("invalid msgpack frame from nvim: {e}")),
     }
-}
-
-/// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
-/// using the default 25-second heartbeat configuration.
-pub async fn bridge_websocket(ws: WebSocket, session: Arc<NvimSession>) {
-    bridge_websocket_with_heartbeat(ws, session, HeartbeatConfig::default()).await;
 }
 
 /// Bridges binary Msgpack-RPC frames between an Axum WebSocket and Neovim's Unix RPC socket
@@ -595,7 +603,7 @@ async fn detach_ui_before_shutdown(
     unix_read: &mut tokio::net::unix::OwnedReadHalf,
     read_buf: &mut BytesMut,
 ) {
-    let detach_req = encode_ui_detach_request(DETACH_MSGID);
+    let detach_req = encode_rpc_request(DETACH_MSGID, NVIM_UI_DETACH, Vec::new());
     if unix_write.write_all(&detach_req).await.is_err() || unix_write.flush().await.is_err() {
         return;
     }
@@ -700,12 +708,7 @@ mod tests {
     fn try_take_rpc_request(buf: &mut BytesMut) -> Option<(u64, String)> {
         while let Ok(Some(len)) = next_msgpack_frame_len(buf) {
             let frame = buf.split_to(len);
-            let mut cursor = Cursor::new(&frame[..]);
-            let val = rmpv::decode::read_value(&mut cursor).unwrap();
-            let arr = val.as_array().unwrap();
-            if arr[0].as_u64() == Some(RPC_REQUEST) {
-                let msgid = arr[1].as_u64().unwrap();
-                let method = arr[2].as_str().unwrap().to_string();
+            if let Some((msgid, method, _)) = decode_rpc_request(&frame) {
                 return Some((msgid, method));
             }
         }
@@ -931,14 +934,10 @@ mod tests {
                         buf.put_slice(&tmp[..n]);
                         while let Ok(Some(len)) = next_msgpack_frame_len(&buf) {
                             let frame = buf.split_to(len);
-                            let mut cursor = Cursor::new(&frame[..]);
-                            let val = rmpv::decode::read_value(&mut cursor).unwrap();
-                            let arr = val.as_array().unwrap();
-                            if arr[0].as_u64() == Some(RPC_RESPONSE) {
+                            if let Some((msgid, err, _)) = decode_rpc_response(&frame) {
                                 responses_seen += 1;
                                 if first_resp.is_none() {
-                                    first_resp =
-                                        Some((arr[1].as_u64().unwrap(), arr[2].clone()));
+                                    first_resp = Some((msgid, err));
                                 }
                             }
                         }
@@ -1044,25 +1043,15 @@ mod tests {
                         buf.put_slice(&tmp[..n]);
                         while let Ok(Some(len)) = next_msgpack_frame_len(&buf) {
                             let frame = buf.split_to(len);
-                            let mut cursor = Cursor::new(&frame[..]);
-                            let val = rmpv::decode::read_value(&mut cursor).unwrap();
-                            let arr = val.as_array().unwrap();
-                            match arr[0].as_u64() {
-                                Some(RPC_RESPONSE) => {
-                                    let msgid = arr[1].as_u64().unwrap();
-                                    let err = arr[2].as_str().unwrap_or("").to_string();
-                                    observed.push((msgid, err));
-                                }
-                                Some(RPC_REQUEST) => {
-                                    let msgid = arr[1].as_u64().unwrap();
-                                    let method = arr[2].as_str().unwrap_or("").to_string();
-                                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
-                                    let _ = stream.write_all(&out).await;
-                                    observed.push((msgid, method));
-                                    let _ = events_tx.send(observed);
-                                    return;
-                                }
-                                _ => {}
+                            if let Some((msgid, err, _)) = decode_rpc_response(&frame) {
+                                let err_msg = err.as_str().unwrap_or("").to_string();
+                                observed.push((msgid, err_msg));
+                            } else if let Some((msgid, method, _)) = decode_rpc_request(&frame) {
+                                let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
+                                let _ = stream.write_all(&out).await;
+                                observed.push((msgid, method));
+                                let _ = events_tx.send(observed);
+                                return;
                             }
                         }
                     }
@@ -1260,5 +1249,37 @@ mod tests {
 
         drop(client);
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn decode_rpc_request_and_response_parse_valid_and_reject_invalid_frames() {
+        let req = encode_rpc_request(42, "nvim_eval", vec![Value::from("1 + 1")]);
+        assert_eq!(
+            decode_rpc_request(&req),
+            Some((42, "nvim_eval".to_string(), vec![Value::from("1 + 1")]))
+        );
+        assert_eq!(decode_rpc_response(&req), None);
+
+        let resp = encode_rpc_response(42, Value::Nil, Value::from(2_u64));
+        assert_eq!(
+            decode_rpc_response(&resp),
+            Some((42, Value::Nil, Value::from(2_u64)))
+        );
+        assert_eq!(decode_rpc_request(&resp), None);
+
+        let notif = {
+            let v = Value::Array(vec![
+                Value::from(RPC_NOTIFICATION),
+                Value::from("redraw"),
+                Value::Array(vec![]),
+            ]);
+            let mut buf = Vec::new();
+            rmpv::encode::write_value(&mut buf, &v).unwrap();
+            buf
+        };
+        assert_eq!(decode_rpc_request(&notif), None);
+        assert_eq!(decode_rpc_response(&notif), None);
+        assert_eq!(decode_rpc_request(&[0xFF]), None);
+        assert_eq!(decode_rpc_response(&[0xFF]), None);
     }
 }

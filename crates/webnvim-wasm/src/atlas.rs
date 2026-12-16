@@ -161,7 +161,7 @@ impl GlyphAtlas {
         self.resolve_char_glyph(ch).1
     }
 
-    pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
+    pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) -> bool {
         let clamped_dpr = clamp_dpr(dpr);
         let px = (font_size_css.max(6.0) * clamped_dpr).round().max(2.0);
         let lh = line_height.clamp(0.8, 3.0);
@@ -169,7 +169,7 @@ impl GlyphAtlas {
             && (self.line_height - lh).abs() < 0.001
             && !self.entries.is_empty()
         {
-            return;
+            return false;
         }
         self.font_size_px = px;
         self.line_height = lh;
@@ -208,6 +208,7 @@ impl GlyphAtlas {
                 });
             }
         }
+        true
     }
 
     fn reset_atlas(&mut self, size: u32) {
@@ -389,5 +390,16 @@ mod tests {
             atlas.font_ref(FONT_NERD_SYMBOLS).charmap().map('\u{f121}'),
             0
         );
+    }
+
+    #[test]
+    fn set_metrics_reports_whether_metrics_changed() {
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        assert!(!atlas.set_metrics(14.0, 1.25, 1.0));
+        assert!(atlas.set_metrics(16.0, 1.25, 1.0));
+        assert!(!atlas.set_metrics(16.0, 1.25, 1.0));
+        assert!(atlas.set_metrics(16.0, 1.5, 1.0));
+        assert!(atlas.set_metrics(16.0, 1.5, 2.0));
+        assert!(!atlas.set_metrics(16.0, 1.5, 2.0));
     }
 }

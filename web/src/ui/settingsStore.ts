@@ -42,14 +42,62 @@ export function createDefaultDeviceSettings(): DeviceSettings {
   };
 }
 
-export class DeviceSettingsValidationError extends Error {
+export function clampFontSize(size: number): number {
+  if (!Number.isFinite(size)) {
+    return DEFAULT_FONT_SIZE;
+  }
+  return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, size));
+}
+
+function isNonEmptyString(value: string): boolean {
+  return value.trim().length > 0;
+}
+
+function isValidFontSize(size: number): boolean {
+  return Number.isFinite(size) && size >= MIN_FONT_SIZE && size <= MAX_FONT_SIZE;
+}
+
+class SettingsValidationError extends Error {
   readonly errors: string[];
 
-  constructor(errors: string[]) {
+  constructor(name: string, errors: string[]) {
     super(errors.join(' '));
-    this.name = 'DeviceSettingsValidationError';
+    this.name = name;
     this.errors = errors;
   }
+}
+
+export class DeviceSettingsValidationError extends SettingsValidationError {
+  constructor(errors: string[]) {
+    super('DeviceSettingsValidationError', errors);
+  }
+}
+
+export class ServerSettingsValidationError extends SettingsValidationError {
+  constructor(errors: string[]) {
+    super('ServerSettingsValidationError', errors);
+  }
+}
+
+export function normalizeServerSettings(settings: ServerSettings): ServerSettings {
+  return {
+    default_base_dir: settings.default_base_dir.trim(),
+    ephemeral_ttl_secs: Number(settings.ephemeral_ttl_secs),
+  };
+}
+
+export function validateServerSettings(settings: ServerSettings): string[] {
+  const errors: string[] = [];
+
+  if (!isNonEmptyString(settings.default_base_dir)) {
+    errors.push('Default base directory must not be empty.');
+  }
+
+  if (!Number.isInteger(settings.ephemeral_ttl_secs) || settings.ephemeral_ttl_secs <= 0) {
+    errors.push('Ephemeral session TTL must be a positive whole number of seconds.');
+  }
+
+  return errors;
 }
 
 export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSettings {
@@ -69,20 +117,16 @@ export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSetting
 export function validateDeviceSettings(settings: DeviceSettings): string[] {
   const errors: string[] = [];
 
-  if (settings.fontFamily.trim().length === 0) {
+  if (!isNonEmptyString(settings.fontFamily)) {
     errors.push('Font family must not be empty.');
   }
 
-  if (
-    !Number.isFinite(settings.fontSize) ||
-    settings.fontSize < MIN_FONT_SIZE ||
-    settings.fontSize > MAX_FONT_SIZE
-  ) {
+  if (!isValidFontSize(settings.fontSize)) {
     errors.push(`Font size must be between ${MIN_FONT_SIZE} and ${MAX_FONT_SIZE} px.`);
   }
 
   settings.accessoryKeys.forEach((entry, idx) => {
-    if (entry.label.trim().length === 0 || entry.keys.length === 0) {
+    if (!isNonEmptyString(entry.label) || entry.keys.length === 0) {
       errors.push(`Accessory key #${idx + 1} requires both a label and a key sequence.`);
     }
   });
@@ -106,15 +150,12 @@ function coerceStoredDeviceSettings(raw: unknown): DeviceSettings {
 
   const record = raw as Record<string, unknown>;
   const fontFamily =
-    typeof record.fontFamily === 'string' && record.fontFamily.trim().length > 0
+    typeof record.fontFamily === 'string' && isNonEmptyString(record.fontFamily)
       ? record.fontFamily.trim()
       : defaults.fontFamily;
 
   const fontSize =
-    typeof record.fontSize === 'number' &&
-    Number.isFinite(record.fontSize) &&
-    record.fontSize >= MIN_FONT_SIZE &&
-    record.fontSize <= MAX_FONT_SIZE
+    typeof record.fontSize === 'number' && isValidFontSize(record.fontSize)
       ? record.fontSize
       : defaults.fontSize;
 
@@ -214,36 +255,15 @@ export function subscribeDeviceSettings(
   };
 }
 
-let cachedServerSettings: ServerSettings | null = null;
-const serverListeners = new Set<(settings: ServerSettings) => void>();
-
-export function getCachedServerSettings(): ServerSettings | null {
-  return cachedServerSettings;
-}
-
 export async function refreshServerSettings(): Promise<ServerSettings> {
-  const settings = await fetchServerSettings();
-  cachedServerSettings = settings;
-  for (const listener of serverListeners) {
-    listener(settings);
-  }
-  return settings;
+  return fetchServerSettings();
 }
 
 export async function updateServerSettings(next: ServerSettings): Promise<ServerSettings> {
-  const saved = await saveServerSettings(next);
-  cachedServerSettings = saved;
-  for (const listener of serverListeners) {
-    listener(saved);
+  const normalized = normalizeServerSettings(next);
+  const errors = validateServerSettings(normalized);
+  if (errors.length > 0) {
+    throw new ServerSettingsValidationError(errors);
   }
-  return saved;
-}
-
-export function subscribeServerSettings(
-  listener: (settings: ServerSettings) => void,
-): () => void {
-  serverListeners.add(listener);
-  return () => {
-    serverListeners.delete(listener);
-  };
+  return saveServerSettings(normalized);
 }

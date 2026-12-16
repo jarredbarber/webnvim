@@ -29,6 +29,7 @@ import {
   DEFAULT_LINE_HEIGHT,
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
+  clampFontSize,
   getDeviceSettings,
   saveDeviceSettings,
   subscribeDeviceSettings,
@@ -660,7 +661,7 @@ export async function mountEditorView(
   };
 
   const updateFontSize = (nextSize: number, persist: boolean): void => {
-    const clamped = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, Math.round(nextSize)));
+    const clamped = clampFontSize(Math.round(nextSize));
     if (persist) {
       try {
         saveDeviceSettings({ ...activeSettings, fontSize: clamped });

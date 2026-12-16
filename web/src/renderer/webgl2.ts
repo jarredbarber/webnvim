@@ -644,41 +644,73 @@ export class WebGL2Renderer {
     gl.scissor(sx, sy, sw, sh);
   }
 
-  private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
+  private drawInstancedPass(
+    program: WebGLProgram,
+    resolutionLoc: WebGLUniformLocation | null,
+    vao: WebGLVertexArrayObject,
+    instanceVbo: WebGLBuffer,
+    data: Float32Array,
+    w: number,
+    h: number,
+    count: number,
+    configure?: (gl: WebGL2RenderingContext) => void,
+  ): void {
     if (count <= 0) return;
     const gl = this.gl;
-    gl.useProgram(this.quadProgram);
-    gl.uniform2f(this.quadResolutionLoc, w, h);
-    gl.uniform1f(this.quadAlphaScaleLoc, alphaScale);
-    gl.bindVertexArray(this.quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadInstanceVbo);
+    gl.useProgram(program);
+    gl.uniform2f(resolutionLoc, w, h);
+    configure?.(gl);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
     gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
+    this.drawInstancedPass(
+      this.quadProgram,
+      this.quadResolutionLoc,
+      this.quadVao,
+      this.quadInstanceVbo,
+      data,
+      w,
+      h,
+      count,
+      (gl) => {
+        gl.uniform1f(this.quadAlphaScaleLoc, alphaScale);
+      },
+    );
   }
 
   private drawGlyphs(data: Float32Array, w: number, h: number, count: number): void {
-    if (count <= 0) return;
-    const gl = this.gl;
-    gl.useProgram(this.glyphProgram);
-    gl.uniform2f(this.glyphResolutionLoc, w, h);
-    gl.uniform1i(this.glyphAtlasLoc, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-    gl.bindVertexArray(this.glyphVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.glyphInstanceVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    this.drawInstancedPass(
+      this.glyphProgram,
+      this.glyphResolutionLoc,
+      this.glyphVao,
+      this.glyphInstanceVbo,
+      data,
+      w,
+      h,
+      count,
+      (gl) => {
+        gl.uniform1i(this.glyphAtlasLoc, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+      },
+    );
   }
 
   private drawPrimitives(data: Float32Array, w: number, h: number, count: number): void {
-    if (count <= 0) return;
-    const gl = this.gl;
-    gl.useProgram(this.primitiveProgram);
-    gl.uniform2f(this.primitiveResolutionLoc, w, h);
-    gl.bindVertexArray(this.primitiveVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.primitiveInstanceVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+    this.drawInstancedPass(
+      this.primitiveProgram,
+      this.primitiveResolutionLoc,
+      this.primitiveVao,
+      this.primitiveInstanceVbo,
+      data,
+      w,
+      h,
+      count,
+    );
   }
 
   private drawFloatShadow(x: number, y: number, bw: number, bh: number, w: number, h: number): void {

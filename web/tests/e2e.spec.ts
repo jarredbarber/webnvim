@@ -44,7 +44,13 @@ import {
   DEFAULT_ACCESSORY_KEYS,
   DEFAULT_FONT_SIZE,
   DEVICE_SETTINGS_STORAGE_KEY,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  ServerSettingsValidationError,
+  clampFontSize,
   loadDeviceSettings,
+  normalizeServerSettings,
+  validateServerSettings,
 } from '../src/ui/settingsStore';
 
 test('keyEncode unit expectations', () => {
@@ -236,6 +242,59 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
   } finally {
     (globalThis as { window: unknown }).window = origWin;
   }
+});
+
+test('settingsStore normalizeServerSettings, validateServerSettings, and clampFontSize enforce constraints', () => {
+  expect(
+    normalizeServerSettings({
+      default_base_dir: '  /srv/work  ',
+      ephemeral_ttl_secs: '420' as unknown as number,
+    }),
+  ).toEqual({
+    default_base_dir: '/srv/work',
+    ephemeral_ttl_secs: 420,
+  });
+
+  expect(
+    validateServerSettings({
+      default_base_dir: '/srv/work',
+      ephemeral_ttl_secs: 1800,
+    }),
+  ).toEqual([]);
+
+  expect(
+    validateServerSettings({
+      default_base_dir: '   ',
+      ephemeral_ttl_secs: 0,
+    }),
+  ).toEqual([
+    'Default base directory must not be empty.',
+    'Ephemeral session TTL must be a positive whole number of seconds.',
+  ]);
+
+  expect(
+    validateServerSettings({
+      default_base_dir: '/srv/work',
+      ephemeral_ttl_secs: 12.5,
+    }),
+  ).toEqual(['Ephemeral session TTL must be a positive whole number of seconds.']);
+
+  expect(
+    validateServerSettings({
+      default_base_dir: '/srv/work',
+      ephemeral_ttl_secs: Number.NaN,
+    }),
+  ).toEqual(['Ephemeral session TTL must be a positive whole number of seconds.']);
+
+  const err = new ServerSettingsValidationError(['bad ttl']);
+  expect(err).toBeInstanceOf(Error);
+  expect(err.name).toBe('ServerSettingsValidationError');
+  expect(err.errors).toEqual(['bad ttl']);
+
+  expect(clampFontSize(MIN_FONT_SIZE - 5)).toBe(MIN_FONT_SIZE);
+  expect(clampFontSize(MAX_FONT_SIZE + 10)).toBe(MAX_FONT_SIZE);
+  expect(clampFontSize(18)).toBe(18);
+  expect(clampFontSize(Number.NaN)).toBe(DEFAULT_FONT_SIZE);
 });
 
 test('createAlertBanner configures error and status variants, roles, classes, and show/clear transitions', () => {
