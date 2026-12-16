@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use axum::extract::ws::{Message, WebSocket};
 use bytes::{BufMut, Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use rmpv::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -24,6 +24,8 @@ use crate::session::{AttachGuard, NvimSession};
 const DETACH_MSGID: u64 = u32::MAX as u64;
 const DETACH_ACK_TIMEOUT: Duration = Duration::from_millis(250);
 const WS_OUTBOUND_QUEUE_CAP: usize = 256;
+const WS_WRITE_BATCH_MAX: usize = 64;
+const UNIX_READ_BUF_SIZE: usize = 64 * 1024;
 const DEFAULT_CLIENT_RPC_TIMEOUT_SECS: u64 = 2;
 const TIMED_OUT_MSGID_HISTORY_CAP: usize = 256;
 const MAX_MSGPACK_DEPTH: usize = 256;
@@ -532,6 +534,80 @@ pub async fn bridge_websocket_with_guard(
     .await;
 }
 
+async fn run_ws_writer<S, E>(
+    mut ws_tx: S,
+    mut ws_out_rx: mpsc::Receiver<Message>,
+    mut ping_rx: mpsc::Receiver<()>,
+) where
+    S: Sink<Message, Error = E> + Unpin,
+{
+    let mut ping_open = true;
+    loop {
+        let first = tokio::select! {
+            biased;
+            ping = ping_rx.recv(), if ping_open => {
+                match ping {
+                    Some(()) => Message::Ping(Bytes::new()),
+                    None => {
+                        ping_open = false;
+                        continue;
+                    }
+                }
+            }
+            msg = ws_out_rx.recv() => {
+                match msg {
+                    Some(msg) => msg,
+                    None => return,
+                }
+            }
+        };
+
+        let mut close_queued = matches!(first, Message::Close(_));
+        if ws_tx.feed(first).await.is_err() {
+            return;
+        }
+
+        let mut batch_count = 1_usize;
+        let mut out_closed = false;
+        while !close_queued && batch_count < WS_WRITE_BATCH_MAX {
+            if ping_open {
+                match ping_rx.try_recv() {
+                    Ok(()) => {
+                        if ws_tx.feed(Message::Ping(Bytes::new())).await.is_err() {
+                            return;
+                        }
+                        batch_count += 1;
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        ping_open = false;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                }
+            }
+
+            match ws_out_rx.try_recv() {
+                Ok(msg) => {
+                    close_queued = matches!(msg, Message::Close(_));
+                    if ws_tx.feed(msg).await.is_err() {
+                        return;
+                    }
+                    batch_count += 1;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    out_closed = true;
+                    break;
+                }
+            }
+        }
+
+        if ws_tx.flush().await.is_err() || out_closed {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn bridge_streams_with_config(
     ws: WebSocket,
     unix: UnixStream,
@@ -542,47 +618,18 @@ pub(crate) async fn bridge_streams_with_config(
     let timeout_dur = config.heartbeat.timeout.max(Duration::from_millis(1));
     let req_timeout_dur = config.client_request_timeout.max(Duration::from_millis(1));
 
-    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (ws_tx, mut ws_rx) = ws.split();
     let (mut unix_read, mut unix_write) = unix.into_split();
 
-    let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<Message>(WS_OUTBOUND_QUEUE_CAP);
+    let (ws_out_tx, ws_out_rx) = mpsc::channel::<Message>(WS_OUTBOUND_QUEUE_CAP);
     // Dedicated 1-slot control channel for heartbeat pings so Ping frames are never dropped
     // or starved behind a saturated outbound data queue, while coalescing repeated ticks.
-    let (ping_tx, mut ping_rx) = mpsc::channel::<()>(1);
-    let mut ws_writer = tokio::spawn(async move {
-        let mut ping_open = true;
-        loop {
-            tokio::select! {
-                biased;
-                ping = ping_rx.recv(), if ping_open => {
-                    match ping {
-                        Some(()) => {
-                            if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
-                                return;
-                            }
-                        }
-                        None => {
-                            ping_open = false;
-                        }
-                    }
-                }
-                msg = ws_out_rx.recv() => {
-                    match msg {
-                        Some(msg) => {
-                            if ws_tx.send(msg).await.is_err() {
-                                return;
-                            }
-                        }
-                        None => return,
-                    }
-                }
-            }
-        }
-    });
+    let (ping_tx, ping_rx) = mpsc::channel::<()>(1);
+    let mut ws_writer = tokio::spawn(run_ws_writer(ws_tx, ws_out_rx, ping_rx));
 
-    let mut read_buf = BytesMut::with_capacity(16 * 1024);
+    let mut read_buf = BytesMut::with_capacity(UNIX_READ_BUF_SIZE);
     let mut ws_read_buf = BytesMut::with_capacity(8 * 1024);
-    let mut tmp = [0_u8; 8192];
+    let mut tmp = vec![0_u8; UNIX_READ_BUF_SIZE];
     let mut outbound_queue: VecDeque<Message> = VecDeque::new();
     let mut pending_nvim_requests: HashMap<u64, Instant> = HashMap::new();
     let mut timed_out_msgids: VecDeque<u64> = VecDeque::new();
@@ -1648,5 +1695,195 @@ mod tests {
         assert_eq!(decode_rpc_response(&notif), None);
         assert_eq!(decode_rpc_request(&[0xFF]), None);
         assert_eq!(decode_rpc_response(&[0xFF]), None);
+    }
+
+    #[tokio::test]
+    async fn ws_writer_batches_burst_into_single_flush_and_prioritizes_ping() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Default)]
+        struct MockSinkState {
+            sent: Vec<Message>,
+            flush_calls: usize,
+            pending_flushes_remaining: usize,
+            waker: Option<Waker>,
+        }
+
+        struct MockSink {
+            state: Arc<Mutex<MockSinkState>>,
+        }
+
+        impl Sink<Message> for MockSink {
+            type Error = ();
+
+            fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), ()> {
+                self.state.lock().unwrap().sent.push(item);
+                Ok(())
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                let mut guard = self.state.lock().unwrap();
+                if guard.pending_flushes_remaining > 0 {
+                    guard.pending_flushes_remaining -= 1;
+                    guard.waker = Some(cx.waker().clone());
+                    Poll::Pending
+                } else {
+                    guard.flush_calls += 1;
+                    Poll::Ready(Ok(()))
+                }
+            }
+
+            fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), ()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        // 1. Pre-queued burst of 20 frames flushes in a single poll_flush call.
+        let state = Arc::new(Mutex::new(MockSinkState::default()));
+        let (out_tx, out_rx) = mpsc::channel(WS_OUTBOUND_QUEUE_CAP);
+        let (ping_tx, ping_rx) = mpsc::channel(1);
+        for i in 0..20_u8 {
+            out_tx
+                .try_send(Message::Binary(Bytes::from(vec![i])))
+                .unwrap();
+        }
+        drop(out_tx);
+        drop(ping_tx);
+
+        run_ws_writer(
+            MockSink {
+                state: Arc::clone(&state),
+            },
+            out_rx,
+            ping_rx,
+        )
+        .await;
+
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.sent.len(), 20);
+            assert_eq!(guard.flush_calls, 1, "20-frame burst should flush once");
+        }
+
+        // 2. Oversized burst (> WS_WRITE_BATCH_MAX) yields bounded batches and prioritizes Ping under backpressure.
+        let state2 = Arc::new(Mutex::new(MockSinkState {
+            pending_flushes_remaining: 1,
+            ..Default::default()
+        }));
+        let (out_tx2, out_rx2) = mpsc::channel(WS_OUTBOUND_QUEUE_CAP);
+        let (ping_tx2, ping_rx2) = mpsc::channel(1);
+        let total_binary = WS_WRITE_BATCH_MAX * 2 + 5;
+        for i in 0..total_binary {
+            out_tx2
+                .try_send(Message::Binary(Bytes::from(vec![(i & 0xff) as u8])))
+                .unwrap();
+        }
+
+        let writer_task = tokio::spawn(run_ws_writer(
+            MockSink {
+                state: Arc::clone(&state2),
+            },
+            out_rx2,
+            ping_rx2,
+        ));
+
+        // Let the first batch fill and pause on the simulated backpressured flush.
+        tokio::task::yield_now().await;
+        ping_tx2.try_send(()).unwrap();
+        if let Some(waker) = state2.lock().unwrap().waker.take() {
+            waker.wake();
+        }
+
+        out_tx2.send(Message::Close(None)).await.unwrap();
+        drop(out_tx2);
+        drop(ping_tx2);
+        writer_task.await.unwrap();
+
+        let guard2 = state2.lock().unwrap();
+        assert_eq!(
+            guard2.sent.len(),
+            total_binary + 2,
+            "expected all binaries + 1 Ping + 1 Close"
+        );
+        let ping_pos = guard2
+            .sent
+            .iter()
+            .position(|m| matches!(m, Message::Ping(_)))
+            .expect("ping frame present");
+        assert!(
+            ping_pos <= WS_WRITE_BATCH_MAX,
+            "ping frame should be emitted immediately after at most one batch ({WS_WRITE_BATCH_MAX}), got index {ping_pos}"
+        );
+        assert!(matches!(guard2.sent.last(), Some(Message::Close(None))));
+        assert!(
+            guard2.flush_calls >= 3,
+            "expected bounded batch flushes (>= 3), got {}",
+            guard2.flush_calls
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_batches_large_redraw_burst_over_websocket() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-large-burst.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let frame = encode_redraw_frame(2048);
+        let expected_frame_len = frame.len();
+        let frame_count = 40_usize; // > 80 KB total in a single write
+        let server_sock_task = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            let mut burst = Vec::with_capacity(frame.len() * frame_count);
+            for _ in 0..frame_count {
+                burst.extend_from_slice(&frame);
+            }
+            stream.write_all(&burst).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.put_slice(&tmp[..n]);
+                if let Some((msgid, _method)) = try_take_rpc_request(&mut buf) {
+                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
+                    let _ = stream.write_all(&out).await;
+                    break;
+                }
+            }
+        });
+
+        let (addr, http_task) =
+            spawn_ws_bridge_server(sock_path, HeartbeatConfig::default()).await;
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+
+        let mut received = 0_usize;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received < frame_count {
+                match ws.next().await {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bytes))) => {
+                        assert_eq!(bytes.len(), expected_frame_len);
+                        received += 1;
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {}
+                    other => panic!("unexpected ws message: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for batched redraw burst");
+        assert_eq!(received, frame_count);
+
+        let _ = ws.close(None).await;
+        let _ = server_sock_task.await;
+        http_task.abort();
     }
 }
