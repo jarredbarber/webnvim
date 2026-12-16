@@ -117,15 +117,21 @@ impl WebNvimCore {
         }
     }
 
-    /// Processes a single binary Msgpack-RPC frame. Returns `true` if a `redraw` flush occurred.
-    /// Instance buffer rebuilds are deferred until `rebuild_if_dirty()` so multiple `redraw`
-    /// frames within a single animation frame coalesce into one rebuild pass.
+    /// Processes a single binary Msgpack-RPC frame using the last recorded prediction clock.
     pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
+        let fallback_now = self.prediction.last_now_ms();
+        self.process_rpc_frame_at(data, fallback_now)
+    }
+
+    /// Processes a single binary Msgpack-RPC frame at monotonic timestamp `now_ms`.
+    /// Returns `true` if a `redraw` flush occurred. Instance buffer rebuilds are deferred until
+    /// `rebuild_if_dirty()` so multiple `redraw` frames within a single animation frame coalesce
+    /// into one rebuild pass.
+    pub fn process_rpc_frame_at(&mut self, data: &[u8], now_ms: f64) -> bool {
         match decode_rpc_frame(data, &mut self.state) {
             Ok(FrameKind::Redraw { flushed }) => {
                 if flushed {
-                    self.prediction
-                        .on_redraw_flush(&self.state, self.prediction.last_now_ms());
+                    self.prediction.on_redraw_flush(&self.state, now_ms);
                     let cursor = self.effective_cursor();
                     self.anim.on_redraw_flush(
                         &mut self.state,
@@ -134,6 +140,8 @@ impl WebNvimCore {
                         self.atlas.cell_height,
                     );
                     self.buffers_dirty = true;
+                } else {
+                    self.prediction.on_unflushed_redraw();
                 }
                 flushed
             }
@@ -196,6 +204,10 @@ impl WebNvimCore {
 
     pub fn pending_prediction_count(&self) -> u32 {
         self.prediction.pending_count() as u32
+    }
+
+    pub fn next_prediction_expiry_ms(&self, now_ms: f64) -> f64 {
+        self.prediction.next_expiry_delay_ms(now_ms)
     }
 
     pub fn set_animation_prefs(&mut self, smooth_scroll: bool, cursor_animation: bool) {
@@ -3355,5 +3367,155 @@ mod tests {
         assert!(core.rebuild_if_dirty());
         assert!(core.last_shaped_row_count() <= 2);
         assert!((core.cursor_target_y() - ch).abs() < 1e-4);
+    }
+
+    #[test]
+    fn process_rpc_frame_at_unflushed_sequence_and_flush_time_expiry() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let setup = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("insert"), Value::from(1)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("hello")),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(5)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame_at(&setup, 50.0));
+        assert!(core.rebuild_if_dirty());
+
+        // 1. Multi-frame confirmation: flushed=false (grid_line) -> flushed=true (cursor_goto + flush).
+        assert!(core.predict_input("a", 100.0));
+        assert_eq!(core.pending_prediction_count(), 1);
+        assert!((core.next_prediction_expiry_ms(100.0) - 1500.0).abs() < 1e-6);
+        assert!(core.row_text(0).starts_with("helloa"));
+
+        let part1_unflushed = encode_redraw(vec![Value::Array(vec![
+            Value::from("grid_line"),
+            Value::Array(vec![
+                Value::from(1),
+                Value::from(0),
+                Value::from(5),
+                Value::Array(text_cells("a")),
+            ]),
+        ])]);
+        assert!(!core.process_rpc_frame_at(&part1_unflushed, 110.0));
+        // Mid-batch rebuild must not composite stale overlay; cursor remains bounded to EditorState.
+        assert!(core.rebuild_if_dirty());
+        assert_eq!(core.cursor_col(), 5);
+
+        let part2_flushed = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(6)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame_at(&part2_flushed, 120.0));
+        assert_eq!(core.pending_prediction_count(), 0);
+        assert!(core.rebuild_if_dirty());
+        assert!(core.row_text(0).starts_with("helloa"));
+        assert_eq!(core.cursor_col(), 6);
+
+        // 2. Unflushed grid_resize shrinking cols must not let rebuild/predict_input use stale overlay.
+        assert!(core.predict_input("b", 200.0));
+        assert_eq!(core.cursor_col(), 7);
+        let resize_unflushed = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(4), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(2)]),
+            ]),
+        ]);
+        assert!(!core.process_rpc_frame_at(&resize_unflushed, 210.0));
+        assert!(core.rebuild_if_dirty());
+        assert_eq!(core.cols(), 4);
+        assert_eq!(core.cursor_col(), 2);
+        core.predict_input("c", 215.0);
+        assert_eq!(core.pending_prediction_count(), 0);
+        assert_eq!(core.cursor_col(), 2);
+
+        let restore_flushed = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(text_cells("helloa")),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_cursor_goto"),
+                Value::Array(vec![Value::from(1), Value::from(0), Value::from(6)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame_at(&restore_flushed, 220.0));
+
+        // 3. Flush-time expiry with real now_ms on unrelated statusline redraws.
+        assert!(core.predict_input("x", 500.0));
+        assert_eq!(core.pending_prediction_count(), 1);
+        let status_flush = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(5),
+                    Value::from(0),
+                    Value::Array(text_cells("12:00")),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        // At 1900ms (1400ms elapsed), op remains pending.
+        assert!(core.process_rpc_frame_at(&status_flush, 1900.0));
+        assert_eq!(core.pending_prediction_count(), 1);
+        assert!((core.next_prediction_expiry_ms(1900.0) - 100.0).abs() < 1e-6);
+
+        // At 2050ms (1550ms elapsed), unrelated flush expires the aged op using now_ms!
+        assert!(core.process_rpc_frame_at(&status_flush, 2050.0));
+        assert_eq!(core.pending_prediction_count(), 0);
+        assert_eq!(core.next_prediction_expiry_ms(2050.0), 0.0);
+
+        // 4. Coalesced <Esc> + i in one flush transitions mode_version and lifts suppression.
+        assert!(!core.predict_input("<Esc>", 2100.0));
+        assert!(!core.predict_input("y", 2110.0)); // suppressed while in-flight
+        let esc_and_i = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("normal"), Value::from(0)]),
+            ]),
+            Value::Array(vec![
+                Value::from("mode_change"),
+                Value::Array(vec![Value::from("insert"), Value::from(1)]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_frame_at(&esc_and_i, 2150.0));
+        assert!(core.predict_input("z", 2160.0));
+        assert_eq!(core.pending_prediction_count(), 1);
     }
 }

@@ -160,8 +160,80 @@ declare global {
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
 export const PREDICTION_EXPIRY_TIMER_MS = 1550;
+export const PREDICTION_EXPIRY_SLACK_MS = 20;
+export const PREDICTION_EXPIRY_MIN_DELAY_MS = 10;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
+
+/**
+ * Computes the timeout delay for the next prediction expiry check from the
+ * remaining milliseconds until the oldest pending op expires.
+ */
+export function computePredictionExpiryDelayMs(remainingMs: number): number {
+  return Math.max(PREDICTION_EXPIRY_MIN_DELAY_MS, Math.ceil(remainingMs)) + PREDICTION_EXPIRY_SLACK_MS;
+}
+
+/**
+ * Schedules prediction expiry timers against the oldest pending prediction's
+ * deadline without resetting the deadline when newer keystrokes arrive.
+ */
+export class PredictionExpiryScheduler {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private deadlineMs: number | null = null;
+
+  constructor(
+    private readonly hooks: {
+      isDisposed: () => boolean;
+      pendingCount: () => number;
+      nextExpiryMs: (nowMs: number) => number;
+      expire: (nowMs: number) => boolean;
+      onExpired: () => void;
+      now?: () => number;
+      scheduleTimer?: (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+      cancelTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+    },
+  ) {}
+
+  clear(): void {
+    if (this.timer !== null) {
+      (this.hooks.cancelTimer ?? clearTimeout)(this.timer);
+      this.timer = null;
+    }
+    this.deadlineMs = null;
+  }
+
+  activeDeadlineMs(): number | null {
+    return this.deadlineMs;
+  }
+
+  schedule(nowMs = (this.hooks.now ?? (() => performance.now()))()): void {
+    if (this.hooks.isDisposed() || this.hooks.pendingCount() === 0) {
+      this.clear();
+      return;
+    }
+    const remainingMs = this.hooks.nextExpiryMs(nowMs);
+    const delayMs = computePredictionExpiryDelayMs(remainingMs);
+    const nextDeadlineMs = nowMs + delayMs;
+    if (this.timer !== null && this.deadlineMs !== null && this.deadlineMs <= nextDeadlineMs) {
+      return;
+    }
+    this.clear();
+    this.deadlineMs = nextDeadlineMs;
+    const scheduleTimer = this.hooks.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
+    this.timer = scheduleTimer(() => {
+      this.timer = null;
+      this.deadlineMs = null;
+      if (this.hooks.isDisposed()) return;
+      const fireNowMs = (this.hooks.now ?? (() => performance.now()))();
+      if (this.hooks.expire(fireNowMs)) {
+        this.hooks.onExpired();
+      }
+      if (this.hooks.pendingCount() > 0) {
+        this.schedule(fireNowMs);
+      }
+    }, delayMs);
+  }
+}
 
 const WASM_URL = new URL('../wasm-pkg/webnvim_wasm_bg.wasm', import.meta.url);
 let cachedWasmExports: InitOutput | null = null;
@@ -885,7 +957,6 @@ export async function mountEditorView(
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
   let pendingAnimStartMs: number | null = null;
-  let predictionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
   const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
   let connected = false;
@@ -957,28 +1028,22 @@ export async function mountEditorView(
       ? window.matchMedia('(prefers-reduced-motion: reduce)')
       : null;
 
+  const predictionExpiry = new PredictionExpiryScheduler({
+    isDisposed: () => disposed,
+    pendingCount: () => core.pending_prediction_count(),
+    nextExpiryMs: (nowMs) => core.next_prediction_expiry_ms(nowMs),
+    expire: (nowMs) => core.expire_predictions(nowMs),
+    onExpired: () => {
+      scheduleRender();
+    },
+  });
+
   const clearPredictionExpiry = (): void => {
-    if (predictionExpiryTimer !== null) {
-      clearTimeout(predictionExpiryTimer);
-      predictionExpiryTimer = null;
-    }
+    predictionExpiry.clear();
   };
 
-  const schedulePredictionExpiry = (): void => {
-    clearPredictionExpiry();
-    if (disposed || core.pending_prediction_count() === 0) {
-      return;
-    }
-    predictionExpiryTimer = setTimeout(() => {
-      predictionExpiryTimer = null;
-      if (disposed) return;
-      if (core.expire_predictions(performance.now())) {
-        scheduleRender();
-      }
-      if (core.pending_prediction_count() > 0) {
-        schedulePredictionExpiry();
-      }
-    }, PREDICTION_EXPIRY_TIMER_MS);
+  const schedulePredictionExpiry = (nowMs?: number): void => {
+    predictionExpiry.schedule(nowMs);
   };
 
   const syncAnimationPrefs = (): void => {
@@ -1150,7 +1215,7 @@ export async function mountEditorView(
     onBinaryFrame: (bytes) => {
       if (disposed || resync.isResyncInFlight()) return;
       const wasmStartMs = performance.now();
-      const flushed = core.process_rpc_frame(bytes);
+      const flushed = core.process_rpc_frame_at(bytes, wasmStartMs);
       const wasmEndMs = performance.now();
       const nextModeId = core.mode_id();
       if (nextModeId !== lastModeId) {
@@ -1410,9 +1475,10 @@ export async function mountEditorView(
       latencyTracker.recordInput(performance.now());
     }
     rpc.sendInput(keys);
-    if (isOpen && core.predict_input(keys, performance.now())) {
+    const nowMs = performance.now();
+    if (isOpen && core.predict_input(keys, nowMs)) {
       scheduleRender();
-      schedulePredictionExpiry();
+      schedulePredictionExpiry(nowMs);
     }
   };
 
