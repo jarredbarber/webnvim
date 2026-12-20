@@ -75,6 +75,7 @@ enum RpcFrameHeader {
     Request {
         msgid: u64,
         viewport: Option<(u16, u16)>,
+        ui_attach_change: Option<bool>,
     },
     Response {
         msgid: u64,
@@ -82,6 +83,14 @@ enum RpcFrameHeader {
     ImageNotification {
         payload: Value,
     },
+}
+
+fn parse_ui_attach_change(arr: &[Value]) -> Option<bool> {
+    match arr[2].as_str()? {
+        NVIM_UI_ATTACH => Some(true),
+        NVIM_UI_DETACH => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_viewport_from_request(arr: &[Value]) -> Option<(u16, u16)> {
@@ -159,7 +168,12 @@ fn inspect_rpc_frame(
             let viewport = inspect_viewport
                 .then(|| parse_viewport_from_request(&arr))
                 .flatten();
-            Some(RpcFrameHeader::Request { msgid, viewport })
+            let ui_attach_change = parse_ui_attach_change(&arr);
+            Some(RpcFrameHeader::Request {
+                msgid,
+                viewport,
+                ui_attach_change,
+            })
         }
         RPC_RESPONSE if arr.len() >= 4 => {
             let msgid = arr[1].as_u64()?;
@@ -423,6 +437,7 @@ pub(crate) async fn bridge_streams_with_config(
     let mut pong_deadline: Option<Instant> = None;
 
     let mut nvim_exited = false;
+    let mut ui_attached = false;
 
     loop {
         // Flush any queued frames non-blockingly first.
@@ -577,10 +592,16 @@ pub(crate) async fn bridge_streams_with_config(
                                     let frame = ws_read_buf.split_to(frame_len);
                                     match inspect_rpc_frame(&frame, false, session.is_some()) {
                                         Some(RpcFrameHeader::Request {
-                                            viewport: Some((cols, rows)),
+                                            viewport,
+                                            ui_attach_change,
                                             ..
                                         }) => {
-                                            if let Some(sess) = session {
+                                            if let Some(attached) = ui_attach_change {
+                                                ui_attached = attached;
+                                            }
+                                            if let (Some((cols, rows)), Some(sess)) =
+                                                (viewport, session)
+                                            {
                                                 sess.set_viewport(cols, rows);
                                             }
                                         }
@@ -648,7 +669,9 @@ pub(crate) async fn bridge_streams_with_config(
             }
         }
         let _ = unix_write.flush().await;
-        detach_ui_before_shutdown(&mut unix_write, &mut unix_read, &mut read_buf).await;
+        if ui_attached {
+            detach_ui_before_shutdown(&mut unix_write, &mut unix_read, &mut read_buf).await;
+        }
     }
     let _ = unix_write.shutdown().await;
 }
@@ -787,11 +810,13 @@ mod tests {
                     break;
                 }
                 buf.put_slice(&tmp[..n]);
-                if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                while let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
                     let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
                     let _ = stream.write_all(&out).await;
-                    let _ = detach_tx.send(method);
-                    break;
+                    if method == NVIM_UI_DETACH {
+                        let _ = detach_tx.send(method);
+                        return;
+                    }
                 }
             }
         });
@@ -800,6 +825,17 @@ mod tests {
             spawn_ws_bridge_server(sock_path, HeartbeatConfig::default()).await;
 
         let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let attach = encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80_u64), Value::from(24_u64), Value::Map(vec![])],
+        );
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            attach.into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
         let _ = ws.close(None).await;
 
         let method = tokio::time::timeout(Duration::from_secs(2), detach_rx)
@@ -807,6 +843,122 @@ mod tests {
             .expect("timeout waiting for detach frame")
             .expect("detach channel closed");
         assert_eq!(method, NVIM_UI_DETACH);
+
+        let _ = server_sock_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_does_not_send_nvim_ui_detach_for_non_ui_websocket() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-non-ui.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (methods_tx, methods_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server_sock_task = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+            let mut methods = Vec::new();
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.put_slice(&tmp[..n]);
+                while let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                    methods.push(method);
+                    let out = encode_rpc_response(msgid, Value::Nil, Value::from(2_u64));
+                    let _ = stream.write_all(&out).await;
+                }
+            }
+            let _ = methods_tx.send(methods);
+        });
+
+        let (addr, http_task) =
+            spawn_ws_bridge_server(sock_path, HeartbeatConfig::default()).await;
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let eval_req = encode_rpc_request(1, "nvim_eval", vec![Value::from("1 + 1")]);
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            eval_req.into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+        let _ = ws.close(None).await;
+
+        let methods = tokio::time::timeout(Duration::from_secs(2), methods_rx)
+            .await
+            .expect("timeout waiting for unix socket close")
+            .expect("methods channel closed");
+        assert_eq!(methods, vec!["nvim_eval".to_string()]);
+
+        let _ = server_sock_task.await;
+        http_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bridge_does_not_send_nvim_ui_detach_when_already_detached() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("mock-nvim-already-detached.sock");
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (methods_tx, methods_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server_sock_task = tokio::spawn(async move {
+            let (mut stream, _) = unix_listener.accept().await.unwrap();
+            let mut buf = BytesMut::new();
+            let mut tmp = [0_u8; 1024];
+            let mut methods = Vec::new();
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.put_slice(&tmp[..n]);
+                while let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                    methods.push(method);
+                    let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
+                    let _ = stream.write_all(&out).await;
+                }
+            }
+            let _ = methods_tx.send(methods);
+        });
+
+        let (addr, http_task) =
+            spawn_ws_bridge_server(sock_path, HeartbeatConfig::default()).await;
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let attach = encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80_u64), Value::from(24_u64), Value::Map(vec![])],
+        );
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            attach.into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+
+        let detach = encode_rpc_request(2, NVIM_UI_DETACH, vec![]);
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            detach.into(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+
+        let _ = ws.close(None).await;
+
+        let methods = tokio::time::timeout(Duration::from_secs(2), methods_rx)
+            .await
+            .expect("timeout waiting for unix socket close")
+            .expect("methods channel closed");
+        assert_eq!(
+            methods,
+            vec![NVIM_UI_ATTACH.to_string(), NVIM_UI_DETACH.to_string()]
+        );
 
         let _ = server_sock_task.await;
         http_task.abort();
@@ -930,11 +1082,13 @@ mod tests {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 buf.put_slice(&tmp[..n]);
-                                if let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
+                                while let Some((msgid, method)) = try_take_rpc_request(&mut buf) {
                                     let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
                                     let _ = unix_w.write_all(&out).await;
-                                    let _ = detach_tx.send(method);
-                                    break;
+                                    if method == NVIM_UI_DETACH {
+                                        let _ = detach_tx.send(method);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -952,8 +1106,20 @@ mod tests {
         )
         .await;
 
-        // Connect and intentionally stop polling `ws` to simulate a dead peer under heavy outbound traffic.
-        let (_dead_ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        // Connect, attach UI, then intentionally stop polling `ws` to simulate a dead peer under heavy outbound traffic.
+        let (mut dead_ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        let attach = encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80_u64), Value::from(24_u64), Value::Map(vec![])],
+        );
+        dead_ws
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                attach.into(),
+            ))
+            .await
+            .unwrap();
+        let _dead_ws = dead_ws;
 
         let method = tokio::time::timeout(Duration::from_secs(2), detach_rx)
             .await
@@ -1109,9 +1275,11 @@ mod tests {
                             } else if let Some((msgid, method, _)) = decode_rpc_request(&frame) {
                                 let out = encode_rpc_response(msgid, Value::Nil, Value::Nil);
                                 let _ = stream.write_all(&out).await;
-                                observed.push((msgid, method));
-                                let _ = events_tx.send(observed);
-                                return;
+                                if method == NVIM_UI_DETACH {
+                                    observed.push((msgid, method));
+                                    let _ = events_tx.send(observed);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1152,13 +1320,29 @@ mod tests {
         });
 
         let (mut ws, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
-        // Wait for Neovim's RPC_REQUEST, then close the WebSocket before replying
-        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(msg, tokio_tungstenite::tungstenite::Message::Binary(_)));
+        let attach = encode_rpc_request(
+            1,
+            NVIM_UI_ATTACH,
+            vec![Value::from(80_u64), Value::from(24_u64), Value::Map(vec![])],
+        );
+        ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+            attach.into(),
+        ))
+        .await
+        .unwrap();
+        // Wait for Neovim's RPC_REQUEST (skipping the attach response if needed), then close the WebSocket before replying
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Binary(bytes) = msg {
+                if decode_rpc_request(&bytes).is_some() {
+                    break;
+                }
+            }
+        }
         let _ = ws.close(None).await;
 
         let observed = tokio::time::timeout(Duration::from_secs(2), events_rx)
@@ -1189,6 +1373,7 @@ mod tests {
             Some(RpcFrameHeader::Request {
                 msgid: 10,
                 viewport: Some((1, u16::MAX)),
+                ui_attach_change: Some(true),
             })
         );
         assert_eq!(
@@ -1196,6 +1381,17 @@ mod tests {
             Some(RpcFrameHeader::Request {
                 msgid: 10,
                 viewport: None,
+                ui_attach_change: Some(true),
+            })
+        );
+
+        let detach = encode_rpc_request(13, NVIM_UI_DETACH, vec![]);
+        assert_eq!(
+            inspect_rpc_frame(&detach, false, true),
+            Some(RpcFrameHeader::Request {
+                msgid: 13,
+                viewport: None,
+                ui_attach_change: Some(false),
             })
         );
 
@@ -1209,6 +1405,7 @@ mod tests {
             Some(RpcFrameHeader::Request {
                 msgid: 11,
                 viewport: Some((120, 40)),
+                ui_attach_change: None,
             })
         );
 
@@ -1218,6 +1415,7 @@ mod tests {
             Some(RpcFrameHeader::Request {
                 msgid: 12,
                 viewport: None,
+                ui_attach_change: None,
             })
         );
 

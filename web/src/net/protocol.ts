@@ -1,4 +1,8 @@
 export {
+  BUF_SYNC_ACTION_DETACH,
+  BUF_SYNC_ACTION_LINES,
+  BUF_SYNC_ACTION_RESYNC,
+  BUF_SYNC_ACTION_SNAPSHOT,
   FILES_ROUTE,
   FILES_SEARCH_ROUTE,
   IMAGE_ACTION_CLEAR,
@@ -6,6 +10,7 @@ export {
   IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
   IMAGES_ROUTE,
+  NOTIFY_BUF_SYNC,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
   NOTIFY_PREVIEW,
@@ -24,6 +29,11 @@ export {
   RPC_RESPONSE,
   SESSIONS_ROUTE,
   SETTINGS_ROUTE,
+  type BufSyncAction,
+  type BufSyncApplyEditsRequest,
+  type BufSyncApplyEditsResult,
+  type BufSyncNotificationPayload,
+  type BufSyncTextEdit,
   type FileBreadcrumb,
   type FileEntry,
   type FileEntryKind,
@@ -41,10 +51,16 @@ export {
   type SplitZoomNotificationPayload,
 } from './protocol.generated';
 import {
+  BUF_SYNC_ACTION_DETACH,
+  BUF_SYNC_ACTION_LINES,
+  BUF_SYNC_ACTION_RESYNC,
+  BUF_SYNC_ACTION_SNAPSHOT,
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
   IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
+  type BufSyncAction,
+  type BufSyncNotificationPayload,
   type ImageAction,
   type ImageAnchor,
   type ImageFit,
@@ -190,5 +206,62 @@ export function parseSplitZoomPayload(params: unknown[]): SplitZoomNotificationP
     zoomed: record.zoomed,
     tabpage,
     win_id,
+  };
+}
+
+function parseBufSyncAction(val: unknown): BufSyncAction | null {
+  if (
+    val === BUF_SYNC_ACTION_SNAPSHOT ||
+    val === BUF_SYNC_ACTION_LINES ||
+    val === BUF_SYNC_ACTION_DETACH ||
+    val === BUF_SYNC_ACTION_RESYNC
+  ) {
+    return val;
+  }
+  return null;
+}
+
+function asOptionalString(val: unknown): string | undefined {
+  return typeof val === 'string' ? val : undefined;
+}
+
+function asOptionalBoolean(val: unknown): boolean | undefined {
+  return typeof val === 'boolean' ? val : undefined;
+}
+
+export function parseBufSyncNotificationPayload(
+  params: unknown[],
+): BufSyncNotificationPayload | null {
+  const first = params[0];
+  if (!first || typeof first !== 'object') {
+    return null;
+  }
+  const record = first as Record<string, unknown>;
+  const action = parseBufSyncAction(record.action);
+  const bufnr = asFiniteNumber(record.bufnr);
+  if (!action || bufnr === undefined || bufnr < 0) {
+    return null;
+  }
+
+  return {
+    action,
+    bufnr,
+    changedtick: asFiniteNumber(record.changedtick),
+    expected_changedtick: asFiniteNumber(record.expected_changedtick),
+    first_line: asFiniteNumber(record.first_line),
+    last_line: asFiniteNumber(record.last_line),
+    new_last_line: asFiniteNumber(record.new_last_line),
+    lines: Array.isArray(record.lines)
+      ? record.lines.map((line) => (typeof line === 'string' ? line : String(line ?? '')))
+      : undefined,
+    origin_client_id: asNonEmptyString(record.origin_client_id),
+    edit_seq: asFiniteNumber(record.edit_seq),
+    reason: asNonEmptyString(record.reason),
+    name: asOptionalString(record.name),
+    filetype: asOptionalString(record.filetype),
+    modified: asOptionalBoolean(record.modified),
+    readonly: asOptionalBoolean(record.readonly),
+    eol: asOptionalBoolean(record.eol),
+    fileformat: asNonEmptyString(record.fileformat),
   };
 }

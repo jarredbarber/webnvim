@@ -17,7 +17,12 @@ export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
 export const NOTIFY_PREVIEW = 'webnvim_preview';
 export const NOTIFY_SPLIT_ZOOM = 'webnvim_split_zoom';
+export const NOTIFY_BUF_SYNC = 'webnvim_buf_sync';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
+export const BUF_SYNC_ACTION_SNAPSHOT = 'snapshot';
+export const BUF_SYNC_ACTION_LINES = 'lines';
+export const BUF_SYNC_ACTION_DETACH = 'detach';
+export const BUF_SYNC_ACTION_RESYNC = 'resync';
 export const IMAGE_ACTION_PLACE = 'place';
 export const IMAGE_ACTION_UPDATE = 'update';
 export const IMAGE_ACTION_CLEAR = 'clear';
@@ -34,6 +39,57 @@ export type ImageAction =
 export type PreviewEventKind =
   | typeof PREVIEW_EVENT_CHANGE
   | typeof PREVIEW_EVENT_SAVE;
+
+export type BufSyncAction =
+  | typeof BUF_SYNC_ACTION_SNAPSHOT
+  | typeof BUF_SYNC_ACTION_LINES
+  | typeof BUF_SYNC_ACTION_DETACH
+  | typeof BUF_SYNC_ACTION_RESYNC;
+
+export interface BufSyncNotificationPayload {
+  action: BufSyncAction;
+  bufnr: number;
+  changedtick?: number;
+  expected_changedtick?: number;
+  first_line?: number;
+  last_line?: number;
+  new_last_line?: number;
+  lines?: string[];
+  origin_client_id?: string;
+  edit_seq?: number;
+  reason?: string;
+  name?: string;
+  filetype?: string;
+  modified?: boolean;
+  readonly?: boolean;
+  eol?: boolean;
+  fileformat?: string;
+}
+
+export interface BufSyncTextEdit {
+  start_row: number;
+  start_col?: number;
+  end_row: number;
+  end_col?: number;
+  replacement: string[];
+}
+
+export interface BufSyncApplyEditsRequest {
+  bufnr: number;
+  changedtick: number;
+  origin_client_id: string;
+  edit_seq: number;
+  edits: BufSyncTextEdit[];
+}
+
+export interface BufSyncApplyEditsResult {
+  ok: boolean;
+  bufnr: number;
+  changedtick: number;
+  resync?: boolean;
+  reason?: string;
+  snapshot?: BufSyncNotificationPayload;
+}
 
 export type ImageAnchor = 'buffer' | 'grid';
 export type ImageFit = 'contain' | 'fill';
