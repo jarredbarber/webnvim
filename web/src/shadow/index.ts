@@ -1,4 +1,13 @@
 export {
+  DualShadowController,
+  type DualShadowControllerOptions,
+  type DualShadowDebugApi,
+  type DualShadowSample,
+  type DualShadowStats,
+  type LatencyPercentiles,
+  type ShadowInputCategory,
+} from './DualShadowController';
+export {
   MsgpackRpcStream,
   encodeRpcNotification,
   encodeRpcRequest,

@@ -39,7 +39,7 @@ export type RpcReplyFn = (error: unknown, result: unknown) => void;
 export interface RpcClientOptions {
   url: string;
   onBinaryFrame: (bytes: Uint8Array) => void;
-  onNotification?: (method: string, params: unknown[]) => void;
+  onNotification?: (method: string, params: unknown[], rawFrame?: Uint8Array) => void;
   onRequest?: (msgid: number, method: string, params: unknown[], reply: RpcReplyFn) => void;
   onOpen?: () => void;
   onClose?: (event: CloseEvent) => void;
@@ -272,7 +272,7 @@ export class RpcClient {
                 return;
               }
               const params = Array.isArray(decoded[2]) ? decoded[2] : [];
-              this.options.onNotification?.(decoded[1], params);
+              this.options.onNotification?.(decoded[1], params, bytes);
               return;
             }
             if (decoded[0] === RPC_REQUEST && decoded.length >= 4) {
