@@ -8,6 +8,7 @@ M.methods = {
   preview = "webnvim_preview",
   mode = "webnvim_mode",
   split_zoom = "webnvim_split_zoom",
+  buf_sync = "webnvim_buf_sync",
 }
 
 --- Shared image notification actions matching `crates/webnvim-protocol`.
@@ -22,6 +23,14 @@ M.image_actions = {
 M.preview_events = {
   change = "change",
   save = "save",
+}
+
+--- Shared buffer sync actions matching `crates/webnvim-protocol`.
+M.buf_sync_actions = {
+  snapshot = "snapshot",
+  lines = "lines",
+  detach = "detach",
+  resync = "resync",
 }
 
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.

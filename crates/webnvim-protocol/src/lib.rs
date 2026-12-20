@@ -92,9 +92,16 @@ pub const NOTIFY_IMAGE: &str = "webnvim_image";
 pub const NOTIFY_PREVIEW: &str = "webnvim_preview";
 pub const NOTIFY_MODE: &str = "webnvim_mode";
 pub const NOTIFY_SPLIT_ZOOM: &str = "webnvim_split_zoom";
+pub const NOTIFY_BUF_SYNC: &str = "webnvim_buf_sync";
 
 /// Custom webnvim RPC request identifiers (shared contract with Lua companion).
 pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
+
+/// Buffer sync action identifiers for `NOTIFY_BUF_SYNC` (`webnvim_buf_sync`) notifications.
+pub const BUF_SYNC_ACTION_SNAPSHOT: &str = "snapshot";
+pub const BUF_SYNC_ACTION_LINES: &str = "lines";
+pub const BUF_SYNC_ACTION_DETACH: &str = "detach";
+pub const BUF_SYNC_ACTION_RESYNC: &str = "resync";
 
 /// Image placement action identifiers for `NOTIFY_IMAGE` (`webnvim_image`) notifications.
 pub const IMAGE_ACTION_PLACE: &str = "place";
@@ -112,6 +119,89 @@ pub const PREVIEW_EVENT_SAVE: &str = "save";
 pub enum PreviewEventKind {
     Change,
     Save,
+}
+
+/// Action kind for `NOTIFY_BUF_SYNC` (`webnvim_buf_sync`) payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BufSyncAction {
+    Snapshot,
+    Lines,
+    Detach,
+    Resync,
+}
+
+/// Structured RPC payload emitted by `lua/webnvim/buf_sync.lua` over `NOTIFY_BUF_SYNC` (`webnvim_buf_sync`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufSyncNotificationPayload {
+    pub action: BufSyncAction,
+    pub bufnr: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changedtick: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_changedtick: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_last_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readonly: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eol: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fileformat: Option<String>,
+}
+
+/// Single line or text-range edit passed to `webnvim.buf_sync.apply_edits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufSyncTextEdit {
+    pub start_row: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_col: Option<u64>,
+    pub end_row: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_col: Option<u64>,
+    pub replacement: Vec<String>,
+}
+
+/// Request payload passed to `webnvim.buf_sync.apply_edits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufSyncApplyEditsRequest {
+    pub bufnr: u64,
+    pub changedtick: u64,
+    pub origin_client_id: String,
+    pub edit_seq: u64,
+    pub edits: Vec<BufSyncTextEdit>,
+}
+
+/// Result returned by `webnvim.buf_sync.apply_edits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufSyncApplyEditsResult {
+    pub ok: bool,
+    pub bufnr: u64,
+    pub changedtick: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<BufSyncNotificationPayload>,
 }
 
 /// Action kind for `NOTIFY_IMAGE` (`webnvim_image`) payloads.
@@ -209,7 +299,12 @@ export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
 export const NOTIFY_PREVIEW = '{NOTIFY_PREVIEW}';\n\
 export const NOTIFY_SPLIT_ZOOM = '{NOTIFY_SPLIT_ZOOM}';\n\
+export const NOTIFY_BUF_SYNC = '{NOTIFY_BUF_SYNC}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
+export const BUF_SYNC_ACTION_SNAPSHOT = '{BUF_SYNC_ACTION_SNAPSHOT}';\n\
+export const BUF_SYNC_ACTION_LINES = '{BUF_SYNC_ACTION_LINES}';\n\
+export const BUF_SYNC_ACTION_DETACH = '{BUF_SYNC_ACTION_DETACH}';\n\
+export const BUF_SYNC_ACTION_RESYNC = '{BUF_SYNC_ACTION_RESYNC}';\n\
 export const IMAGE_ACTION_PLACE = '{IMAGE_ACTION_PLACE}';\n\
 export const IMAGE_ACTION_UPDATE = '{IMAGE_ACTION_UPDATE}';\n\
 export const IMAGE_ACTION_CLEAR = '{IMAGE_ACTION_CLEAR}';\n\
@@ -224,6 +319,52 @@ export type ImageAction =\n  \
 export type PreviewEventKind =\n  \
   | typeof PREVIEW_EVENT_CHANGE\n  \
   | typeof PREVIEW_EVENT_SAVE;\n\n\
+export type BufSyncAction =\n  \
+  | typeof BUF_SYNC_ACTION_SNAPSHOT\n  \
+  | typeof BUF_SYNC_ACTION_LINES\n  \
+  | typeof BUF_SYNC_ACTION_DETACH\n  \
+  | typeof BUF_SYNC_ACTION_RESYNC;\n\n\
+export interface BufSyncNotificationPayload {{\n  \
+  action: BufSyncAction;\n  \
+  bufnr: number;\n  \
+  changedtick?: number;\n  \
+  expected_changedtick?: number;\n  \
+  first_line?: number;\n  \
+  last_line?: number;\n  \
+  new_last_line?: number;\n  \
+  lines?: string[];\n  \
+  origin_client_id?: string;\n  \
+  edit_seq?: number;\n  \
+  reason?: string;\n  \
+  name?: string;\n  \
+  filetype?: string;\n  \
+  modified?: boolean;\n  \
+  readonly?: boolean;\n  \
+  eol?: boolean;\n  \
+  fileformat?: string;\n\
+}}\n\n\
+export interface BufSyncTextEdit {{\n  \
+  start_row: number;\n  \
+  start_col?: number;\n  \
+  end_row: number;\n  \
+  end_col?: number;\n  \
+  replacement: string[];\n\
+}}\n\n\
+export interface BufSyncApplyEditsRequest {{\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  origin_client_id: string;\n  \
+  edit_seq: number;\n  \
+  edits: BufSyncTextEdit[];\n\
+}}\n\n\
+export interface BufSyncApplyEditsResult {{\n  \
+  ok: boolean;\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  resync?: boolean;\n  \
+  reason?: string;\n  \
+  snapshot?: BufSyncNotificationPayload;\n\
+}}\n\n\
 export type ImageAnchor = 'buffer' | 'grid';\n\
 export type ImageFit = 'contain' | 'fill';\n\n\
 export interface ImageNotificationPayload {{\n  \
@@ -699,6 +840,7 @@ mod tests {
             ("preview", NOTIFY_PREVIEW),
             ("mode", NOTIFY_MODE),
             ("split_zoom", NOTIFY_SPLIT_ZOOM),
+            ("buf_sync", NOTIFY_BUF_SYNC),
         ];
         for (key, value) in expected_entries {
             let needle = format!("{key} = \"{value}\"");
@@ -729,6 +871,21 @@ mod tests {
             ("save", PREVIEW_EVENT_SAVE),
         ];
         for (key, value) in expected_preview_events {
+            let needle = format!("{key} = \"{value}\"");
+            assert!(
+                lua_src.contains(&needle),
+                "expected `{needle}` in {}",
+                lua_path.display()
+            );
+        }
+
+        let expected_buf_sync_actions = [
+            ("snapshot", BUF_SYNC_ACTION_SNAPSHOT),
+            ("lines", BUF_SYNC_ACTION_LINES),
+            ("detach", BUF_SYNC_ACTION_DETACH),
+            ("resync", BUF_SYNC_ACTION_RESYNC),
+        ];
+        for (key, value) in expected_buf_sync_actions {
             let needle = format!("{key} = \"{value}\"");
             assert!(
                 lua_src.contains(&needle),
@@ -891,5 +1048,100 @@ mod tests {
         let parsed: SplitZoomNotificationPayload =
             serde_json::from_str(&json).expect("deserialize split zoom payload");
         assert_eq!(payload, parsed);
+    }
+
+    #[test]
+    fn buf_sync_payloads_roundtrip() {
+        let snapshot = BufSyncNotificationPayload {
+            action: BufSyncAction::Snapshot,
+            bufnr: 3,
+            changedtick: Some(7),
+            expected_changedtick: None,
+            first_line: None,
+            last_line: None,
+            new_last_line: None,
+            lines: Some(vec!["hello".to_string(), "world".to_string()]),
+            origin_client_id: None,
+            edit_seq: None,
+            reason: None,
+            name: Some("/tmp/test.txt".to_string()),
+            filetype: Some("text".to_string()),
+            modified: Some(false),
+            readonly: Some(false),
+            eol: Some(true),
+            fileformat: Some("unix".to_string()),
+        };
+        let snapshot_json = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert_eq!(
+            serde_json::from_str::<BufSyncNotificationPayload>(&snapshot_json).unwrap(),
+            snapshot
+        );
+
+        let lines = BufSyncNotificationPayload {
+            action: BufSyncAction::Lines,
+            bufnr: 3,
+            changedtick: Some(8),
+            expected_changedtick: None,
+            first_line: Some(1),
+            last_line: Some(2),
+            new_last_line: Some(2),
+            lines: Some(vec!["updated".to_string()]),
+            origin_client_id: Some("cm-1".to_string()),
+            edit_seq: Some(42),
+            reason: None,
+            name: None,
+            filetype: None,
+            modified: None,
+            readonly: None,
+            eol: None,
+            fileformat: None,
+        };
+        let lines_json = serde_json::to_string(&lines).expect("serialize lines");
+        assert_eq!(
+            serde_json::from_str::<BufSyncNotificationPayload>(&lines_json).unwrap(),
+            lines
+        );
+
+        let apply_req = BufSyncApplyEditsRequest {
+            bufnr: 3,
+            changedtick: 7,
+            origin_client_id: "cm-1".to_string(),
+            edit_seq: 42,
+            edits: vec![
+                BufSyncTextEdit {
+                    start_row: 1,
+                    start_col: Some(0),
+                    end_row: 1,
+                    end_col: Some(5),
+                    replacement: vec!["updated".to_string()],
+                },
+                BufSyncTextEdit {
+                    start_row: 2,
+                    start_col: None,
+                    end_row: 3,
+                    end_col: None,
+                    replacement: vec!["line3".to_string()],
+                },
+            ],
+        };
+        let apply_req_json = serde_json::to_string(&apply_req).expect("serialize apply req");
+        assert_eq!(
+            serde_json::from_str::<BufSyncApplyEditsRequest>(&apply_req_json).unwrap(),
+            apply_req
+        );
+
+        let apply_res = BufSyncApplyEditsResult {
+            ok: false,
+            bufnr: 3,
+            changedtick: 9,
+            resync: Some(true),
+            reason: Some("stale_changedtick".to_string()),
+            snapshot: Some(snapshot),
+        };
+        let apply_res_json = serde_json::to_string(&apply_res).expect("serialize apply res");
+        assert_eq!(
+            serde_json::from_str::<BufSyncApplyEditsResult>(&apply_res_json).unwrap(),
+            apply_res
+        );
     }
 }

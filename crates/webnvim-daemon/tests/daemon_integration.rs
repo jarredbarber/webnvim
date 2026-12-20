@@ -16,12 +16,13 @@ use webnvim_daemon::session::{NvimSessionConfig, ReaperConfig};
 use webnvim_daemon::settings::SettingsStore;
 use webnvim_daemon::{build_router, AppState};
 use webnvim_protocol::{
-    CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS, DEFAULT_ROWS, FILES_ROUTE,
-    FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse, FileSearchResponse, IMAGE_ACTION_CLEAR,
-    IMAGE_ACTION_PLACE, IMAGE_ACTION_SYNC, IMAGE_ACTION_UPDATE, IMAGES_ROUTE,
-    NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
-    NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
-    NVIM_UI_TRY_RESIZE, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
+    BUF_SYNC_ACTION_DETACH, BUF_SYNC_ACTION_LINES, BUF_SYNC_ACTION_RESYNC,
+    BUF_SYNC_ACTION_SNAPSHOT, CreateSessionRequest, DEFAULT_COLS, DEFAULT_EPHEMERAL_TTL_SECS,
+    DEFAULT_ROWS, FILES_ROUTE, FILES_SEARCH_ROUTE, FileEntryKind, FileListResponse,
+    FileSearchResponse, IMAGE_ACTION_CLEAR, IMAGE_ACTION_PLACE, IMAGE_ACTION_SYNC,
+    IMAGE_ACTION_UPDATE, IMAGES_ROUTE, NOTIFY_BUF_SYNC, NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
+    NOTIFY_SPLIT_ZOOM, NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE,
+    NVIM_UI_ATTACH, NVIM_UI_TRY_RESIZE, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
     PREVIEW_CONTENT_ROUTE, PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE,
     PREVIEW_PAGE_PREFIX, REQUEST_CLIPBOARD_GET, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings,
     SessionBuffersResponse, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
@@ -6362,6 +6363,731 @@ async fn preview_events_validates_paths_and_isolates_concurrent_sse_streams() {
     assert_eq!(target_ev["path"], "target.md");
     assert_eq!(target_ev["content"], "# Target Updated\n");
 
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+async fn exec_lua_non_ui(
+    ws: &mut WsStream,
+    msgid: u64,
+    code: &str,
+    args: Vec<Value>,
+) -> (Value, Vec<Value>) {
+    let req = encode_rpc_request(
+        msgid,
+        NVIM_EXEC_LUA,
+        vec![Value::from(code), Value::Array(args)],
+    );
+    ws.send(Message::Binary(req.into())).await.unwrap();
+    let mut notifications = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_BUF_SYNC) {
+                    notifications.push(payload);
+                }
+                if let Some((id, err, res)) = decode_rpc_response(&bytes) {
+                    if id == msgid {
+                        assert!(err.is_nil(), "nvim_exec_lua error: {err:?}");
+                        return res;
+                    }
+                }
+            }
+        }
+        panic!("non-ui websocket closed before nvim_exec_lua({msgid}) response");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for nvim_exec_lua({msgid})"));
+    (res, notifications)
+}
+
+async fn next_buf_sync_notification(ws: &mut WsStream) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Binary(bytes) = msg {
+                if let Some(payload) = decode_rpc_notification(&bytes, NOTIFY_BUF_SYNC) {
+                    return payload;
+                }
+            }
+        }
+        panic!("ws closed before {NOTIFY_BUF_SYNC}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timeout waiting for {NOTIFY_BUF_SYNC}"))
+}
+
+fn value_string_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|item| item.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn lua_buf_sync_subscribes_streams_deltas_applies_edits_and_resyncs_over_non_ui_ws() {
+    let workdir = TempDir::new().unwrap();
+    let file_path = workdir.path().join("notes.txt");
+    std::fs::write(&file_path, "alpha\nbeta\ngamma\n").unwrap();
+
+    let (base_url, state, handle, _cfg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_path.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    // 1. Attach a UI socket so we can prove a separate non-UI socket disconnecting
+    //    does NOT send `nvim_ui_detach` to Neovim.
+    let (mut ws_ui, mut editor) = connect_and_attach_ui(&base_url, 80, 24).await;
+
+    // 2. Connect a non-UI WebSocket that never calls `nvim_ui_attach`.
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws_sync, _) = connect_async(&ws_url).await.expect("connect non-ui ws");
+
+    let (bufnr_val, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        10,
+        "return vim.api.nvim_get_current_buf()",
+        vec![],
+    )
+    .await;
+    let bufnr = bufnr_val.as_u64().expect("current bufnr");
+
+    // 3. Subscribe and verify snapshot + changedtick.
+    let (sub_res, mut notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        11,
+        "return require('webnvim.buf_sync').subscribe(...)",
+        vec![Value::from(bufnr)],
+    )
+    .await;
+    let snapshot = if notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&snapshot, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_SNAPSHOT)
+    );
+    assert_eq!(
+        map_lookup(&snapshot, "bufnr").and_then(|v| v.as_u64()),
+        Some(bufnr)
+    );
+    let tick0 = map_lookup(&snapshot, "changedtick")
+        .and_then(|v| v.as_u64())
+        .expect("snapshot changedtick");
+    assert_eq!(
+        map_lookup(&sub_res, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick0)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&snapshot, "lines")),
+        vec!["alpha", "beta", "gamma"]
+    );
+
+    // 4. Local Neovim edit emits untagged `lines` delta on the non-UI socket.
+    let local_edit_lua = format!(
+        "vim.api.nvim_buf_set_lines({bufnr}, 1, 2, false, {{'BETA_LOCAL'}}); return vim.api.nvim_buf_get_changedtick({bufnr})"
+    );
+    let (tick1_val, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        21,
+        &local_edit_lua,
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    let tick1 = tick1_val.as_u64().expect("tick1");
+    assert!(tick1 > tick0);
+
+    let delta_local = next_buf_sync_notification(&mut ws_sync).await;
+    assert_eq!(
+        map_lookup(&delta_local, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_LINES)
+    );
+    assert_eq!(
+        map_lookup(&delta_local, "bufnr").and_then(|v| v.as_u64()),
+        Some(bufnr)
+    );
+    assert_eq!(
+        map_lookup(&delta_local, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick1)
+    );
+    assert_eq!(
+        map_lookup(&delta_local, "first_line").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+    assert_eq!(
+        map_lookup(&delta_local, "last_line").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        map_lookup(&delta_local, "new_last_line").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&delta_local, "lines")),
+        vec!["BETA_LOCAL"]
+    );
+    assert!(map_lookup(&delta_local, "origin_client_id").is_none());
+    assert!(map_lookup(&delta_local, "edit_seq").is_none());
+
+    // 5. apply_edits mutates Neovim buffer via nvim_buf_set_text and tags `lines` with origin_client_id + edit_seq.
+    let apply_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick1)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(7_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![Value::Map(vec![
+                (Value::from("start_row"), Value::from(1_u64)),
+                (Value::from("start_col"), Value::from(0_u64)),
+                (Value::from("end_row"), Value::from(1_u64)),
+                (Value::from("end_col"), Value::from(4_u64)),
+                (
+                    Value::from("replacement"),
+                    Value::Array(vec![Value::from("beta")]),
+                ),
+            ])]),
+        ),
+    ]);
+    let (apply_res, mut apply_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        12,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![apply_req],
+    )
+    .await;
+    assert_eq!(map_lookup(&apply_res, "ok").and_then(|v| v.as_bool()), Some(true));
+    let tick2 = map_lookup(&apply_res, "changedtick")
+        .and_then(|v| v.as_u64())
+        .expect("tick2");
+    assert!(tick2 > tick1);
+
+    let echo_delta = if apply_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        apply_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&echo_delta, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_LINES)
+    );
+    assert_eq!(
+        map_lookup(&echo_delta, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick2)
+    );
+    assert_eq!(
+        map_lookup(&echo_delta, "origin_client_id").and_then(|v| v.as_str()),
+        Some("cm-touch-1")
+    );
+    assert_eq!(
+        map_lookup(&echo_delta, "edit_seq").and_then(|v| v.as_u64()),
+        Some(7)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&echo_delta, "lines")),
+        vec!["beta_LOCAL"]
+    );
+
+    // 6. Subsequent local Neovim edit must NOT inherit previous echo tag.
+    let (tick3_val, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        22,
+        &format!(
+            "vim.api.nvim_buf_set_lines({bufnr}, 2, 3, false, {{'GAMMA_LOCAL'}}); return vim.api.nvim_buf_get_changedtick({bufnr})"
+        ),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    let tick3 = tick3_val.as_u64().expect("tick3");
+    let post_echo_delta = next_buf_sync_notification(&mut ws_sync).await;
+    assert_eq!(
+        map_lookup(&post_echo_delta, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick3)
+    );
+    assert!(map_lookup(&post_echo_delta, "origin_client_id").is_none());
+    assert!(map_lookup(&post_echo_delta, "edit_seq").is_none());
+
+    // 7. Stale changedtick aborts mutation and returns/emits resync.
+    let stale_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick1)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(8_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![Value::Map(vec![
+                (Value::from("start_row"), Value::from(0_u64)),
+                (Value::from("end_row"), Value::from(1_u64)),
+                (
+                    Value::from("replacement"),
+                    Value::Array(vec![Value::from("SHOULD_NOT_APPLY")]),
+                ),
+            ])]),
+        ),
+    ]);
+    let (stale_res, mut stale_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        13,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![stale_req],
+    )
+    .await;
+    assert_eq!(map_lookup(&stale_res, "ok").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        map_lookup(&stale_res, "resync").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        map_lookup(&stale_res, "reason").and_then(|v| v.as_str()),
+        Some("stale_changedtick")
+    );
+    assert_eq!(
+        map_lookup(&stale_res, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick3)
+    );
+    let stale_notif = if stale_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        stale_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&stale_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_RESYNC)
+    );
+    assert_eq!(
+        map_lookup(&stale_notif, "changedtick").and_then(|v| v.as_u64()),
+        Some(tick3)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&stale_notif, "lines")),
+        vec!["alpha", "beta_LOCAL", "GAMMA_LOCAL"]
+    );
+
+    // 8. Invalid range aborts mutation and emits resync without partial edits.
+    let invalid_range_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick3)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(9_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(1_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("PARTIAL_SHOULD_ABORT")]),
+                    ),
+                ]),
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(999_u64)),
+                    (Value::from("end_row"), Value::from(1000_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("OOB")]),
+                    ),
+                ]),
+            ]),
+        ),
+    ]);
+    let (bad_range_res, mut bad_range_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        14,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![invalid_range_req],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&bad_range_res, "ok").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        map_lookup(&bad_range_res, "resync").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let bad_range_notif = if bad_range_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        bad_range_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&bad_range_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_RESYNC)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&bad_range_notif, "lines")),
+        vec!["alpha", "beta_LOCAL", "GAMMA_LOCAL"]
+    );
+
+    // 8b. Non-modifiable buffer aborts mutation cleanly and emits resync.
+    let (_, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        220,
+        &format!("vim.bo[{bufnr}].modifiable = false"),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    let non_mod_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick3)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(10_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![Value::Map(vec![
+                (Value::from("start_row"), Value::from(0_u64)),
+                (Value::from("end_row"), Value::from(1_u64)),
+                (
+                    Value::from("replacement"),
+                    Value::Array(vec![Value::from("NO_MOD")]),
+                ),
+            ])]),
+        ),
+    ]);
+    let (non_mod_res, non_mod_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        140,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![non_mod_req],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&non_mod_res, "ok").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        map_lookup(&non_mod_res, "reason").and_then(|v| v.as_str()),
+        Some("not_modifiable")
+    );
+    if non_mod_notifs.is_empty() {
+        let _ = next_buf_sync_notification(&mut ws_sync).await;
+    }
+    let (_, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        221,
+        &format!("vim.bo[{bufnr}].modifiable = true"),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+
+    // 8c. Invalid bufnr returns invalid_buffer without crashing.
+    let bad_buf_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(999_999_u64)),
+        (Value::from("changedtick"), Value::from(1_u64)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(11_u64)),
+        (Value::from("edits"), Value::Array(vec![])),
+    ]);
+    let (bad_buf_res, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        141,
+        "return require('webnvim').buf_sync.apply_edits(...)",
+        vec![bad_buf_req],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&bad_buf_res, "ok").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        map_lookup(&bad_buf_res, "reason").and_then(|v| v.as_str()),
+        Some("invalid_buffer")
+    );
+
+    // 9. External reload (checktime) emits `resync` with disk contents.
+    std::fs::write(&file_path, "alpha_disk\nbeta_disk\ngamma_disk\n").unwrap();
+    let (_, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        23,
+        &format!("vim.bo[{bufnr}].modified = false; vim.cmd('checktime')"),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    let reload_notif = next_buf_sync_notification(&mut ws_sync).await;
+    assert_eq!(
+        map_lookup(&reload_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_RESYNC)
+    );
+    assert_eq!(
+        map_lookup(&reload_notif, "reason").and_then(|v| v.as_str()),
+        Some("on_reload")
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&reload_notif, "lines")),
+        vec!["alpha_disk", "beta_disk", "gamma_disk"]
+    );
+
+    // 10. Unsubscribe emits `detach` and suppresses subsequent deltas.
+    let (unsub_res, mut unsub_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        15,
+        "return require('webnvim.buf_sync').unsubscribe(...)",
+        vec![Value::from(bufnr)],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&unsub_res, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_DETACH)
+    );
+    let unsub_notif = if unsub_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        unsub_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&unsub_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_DETACH)
+    );
+    assert_eq!(
+        map_lookup(&unsub_notif, "bufnr").and_then(|v| v.as_u64()),
+        Some(bufnr)
+    );
+
+    let (_, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        24,
+        &format!("vim.api.nvim_buf_set_lines({bufnr}, 0, 1, false, {{'AFTER_UNSUB'}})"),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), next_buf_sync_notification(&mut ws_sync))
+            .await
+            .is_err(),
+        "must not emit lines notifications after unsubscribe"
+    );
+
+    // 11. Re-subscribe, then wipeout buffer -> emits `detach`.
+    let (_, resub_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        16,
+        "return require('webnvim.buf_sync').subscribe(...)",
+        vec![Value::from(bufnr)],
+    )
+    .await;
+    if resub_notifs.is_empty() {
+        let _ = next_buf_sync_notification(&mut ws_sync).await;
+    }
+
+    let (_, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        25,
+        &format!("vim.api.nvim_buf_delete({bufnr}, {{ force = true }})"),
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    let wipe_notif = next_buf_sync_notification(&mut ws_sync).await;
+    assert_eq!(
+        map_lookup(&wipe_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_DETACH)
+    );
+    assert_eq!(
+        map_lookup(&wipe_notif, "bufnr").and_then(|v| v.as_u64()),
+        Some(bufnr)
+    );
+
+    // 12. Closing the non-UI socket must NOT detach ws_ui from Neovim.
+    let _ = ws_sync.close(None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (ui_check, _) = exec_lua_with_notifications(
+        &mut ws_ui,
+        &mut editor,
+        26,
+        "return #vim.api.nvim_list_uis()",
+        NOTIFY_BUF_SYNC,
+    )
+    .await;
+    assert_eq!(ui_check.as_u64(), Some(1));
+
+    let _ = ws_ui.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_buf_sync_rejects_newlines_atomically_and_tracks_empty_buffer_invariant() {
+    let workdir = TempDir::new().unwrap();
+    let file_path = workdir.path().join("atomic.txt");
+    std::fs::write(&file_path, "one\ntwo\nthree\n").unwrap();
+
+    let (base_url, state, handle, _cfg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_path.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws_sync, _) = connect_async(&ws_url).await.expect("connect non-ui ws");
+
+    let (bufnr_val, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        1,
+        "return vim.api.nvim_get_current_buf()",
+        vec![],
+    )
+    .await;
+    let bufnr = bufnr_val.as_u64().expect("current bufnr");
+
+    let (sub_res, sub_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        2,
+        "return require('webnvim.buf_sync').subscribe(...)",
+        vec![Value::from(bufnr)],
+    )
+    .await;
+    if sub_notifs.is_empty() {
+        let _ = next_buf_sync_notification(&mut ws_sync).await;
+    }
+    let tick0 = map_lookup(&sub_res, "changedtick")
+        .and_then(|v| v.as_u64())
+        .expect("tick0");
+
+    // 1. Multi-edit batch where edit 1 is valid and edit 2 has `\n` in set_lines replacement
+    //    must reject atomically without mutating line 0.
+    let newline_batch_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick0)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(1_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(1_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("SHOULD_NOT_MUTATE")]),
+                    ),
+                ]),
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(1_u64)),
+                    (Value::from("end_row"), Value::from(2_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("x\ny")]),
+                    ),
+                ]),
+            ]),
+        ),
+    ]);
+    let (nl_res, mut nl_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        3,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![newline_batch_req],
+    )
+    .await;
+    assert_eq!(map_lookup(&nl_res, "ok").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        map_lookup(&nl_res, "resync").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        map_lookup(&nl_res, "reason").and_then(|v| v.as_str()),
+        Some("invalid_replacement")
+    );
+    let nl_notif = if nl_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        nl_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&nl_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_RESYNC)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&nl_notif, "lines")),
+        vec!["one", "two", "three"]
+    );
+    // Verify changedtick and buffer lines in Neovim are completely unchanged.
+    let (lines_after_nl, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        4,
+        &format!("return vim.api.nvim_buf_get_lines({bufnr}, 0, -1, false)"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        value_string_vec(Some(&lines_after_nl)),
+        vec!["one", "two", "three"]
+    );
+
+    // 2. Deleting all lines leaves Neovim with one empty line `{ "" }` so a follow-up
+    //    `nvim_buf_set_text` at `(0, 0, 0, 0)` in the same batch must succeed.
+    let delete_all_then_insert_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick0)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(2_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(3_u64)),
+                    (Value::from("replacement"), Value::Array(vec![])),
+                ]),
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("start_col"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(0_u64)),
+                    (Value::from("end_col"), Value::from(0_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("rebuilt")]),
+                    ),
+                ]),
+            ]),
+        ),
+    ]);
+    let (rebuild_res, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        5,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![delete_all_then_insert_req],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&rebuild_res, "ok").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let (lines_after_rebuild, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        6,
+        &format!("return vim.api.nvim_buf_get_lines({bufnr}, 0, -1, false)"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        value_string_vec(Some(&lines_after_rebuild)),
+        vec!["rebuilt"]
+    );
+
+    let _ = ws_sync.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
 }
