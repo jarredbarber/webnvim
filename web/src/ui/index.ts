@@ -19,7 +19,18 @@ export {
 export {
   EditorSheetControls,
   type EditorSheetControlsOptions,
+  type EditorSurfaceMode,
 } from './EditorSheetControls';
+export type {
+  TouchEditor,
+  TouchEditorDebugState,
+  TouchEditorOptions,
+} from './TouchEditor';
+export type {
+  BufSyncSnapshotState,
+  LineDeltaChangeResult,
+  ReconcileEffect,
+} from './bufSyncReconciler';
 export { mountLandingView } from './LandingView';
 export { mountPreviewView } from './PreviewView';
 export { mountSettingsForm, mountSettingsView, type SettingsViewOptions } from './SettingsView';

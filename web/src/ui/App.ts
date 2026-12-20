@@ -8,6 +8,7 @@ import {
 } from '../input';
 import {
   ClipboardBridge,
+  NOTIFY_BUF_SYNC,
   NOTIFY_SPLIT_ZOOM,
   RpcClient,
   createSession,
@@ -18,11 +19,12 @@ import {
 } from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
 import { AccessoryBar } from './AccessoryBar';
-import { EditorSheetControls } from './EditorSheetControls';
+import { EditorSheetControls, type EditorSurfaceMode } from './EditorSheetControls';
 import { mountFileBrowserView } from './FileBrowserView';
 import { createFileNavigator, type FileNavigatorHandle } from './FileNavigator';
 import { mountLandingView } from './LandingView';
 import { TouchContextMenu, type TouchMenuAction } from './TouchContextMenu';
+import type { TouchEditor, TouchEditorDebugState } from './TouchEditor';
 import { DeviceModeController, type DeviceLayoutState, type DeviceMode } from './deviceMode';
 import {
   AppRouter,
@@ -150,6 +152,9 @@ export interface WebNvimDebugApi {
   localEchoEnabled: () => boolean;
   localEchoUnderline: () => boolean;
   pendingPredictionCount: () => number;
+  editorSurfaceMode: () => EditorSurfaceMode;
+  setEditorSurfaceMode: (mode: EditorSurfaceMode) => Promise<void>;
+  touchEditorState: () => TouchEditorDebugState;
 }
 
 declare global {
@@ -548,9 +553,13 @@ export async function mountEditorView(
   let keyboard: KeyboardController | null = null;
   let accessoryBar: AccessoryBar | null = null;
   let touchMenu: TouchContextMenu | null = null;
+  let touchEditor: TouchEditor | null = null;
+  let editorSurfaceMode: EditorSurfaceMode = 'canvas';
+  let surfaceTransitionChain: Promise<void> = Promise.resolve();
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
+  shell.dataset.editorSurface = editorSurfaceMode;
   const deviceModeController = new DeviceModeController();
   const applyDeviceLayoutAttrs = (layout: DeviceLayoutState): void => {
     shell.dataset.deviceMode = layout.mode;
@@ -564,9 +573,23 @@ export async function mountEditorView(
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'Neovim editor canvas');
 
+  const touchHost = document.createElement('div');
+  touchHost.id = 'touch-editor-host';
+  touchHost.className = 'touch-editor-host';
+  touchHost.hidden = true;
+  touchHost.inert = true;
+
   const navBar = document.createElement('nav');
   navBar.className = 'editor-nav';
   navBar.setAttribute('aria-label', 'Editor navigation');
+
+  const editorModeToggleBtn = document.createElement('button');
+  editorModeToggleBtn.type = 'button';
+  editorModeToggleBtn.id = 'editor-mode-toggle-btn';
+  editorModeToggleBtn.className = 'editor-nav-link editor-nav-btn';
+  editorModeToggleBtn.textContent = 'Touch';
+  editorModeToggleBtn.setAttribute('aria-pressed', 'false');
+  editorModeToggleBtn.setAttribute('aria-label', 'Switch to Touch editor mode');
 
   const filesDrawerBtn = document.createElement('button');
   filesDrawerBtn.type = 'button';
@@ -590,7 +613,7 @@ export async function mountEditorView(
   settingsLink.className = 'editor-nav-link';
   settingsLink.textContent = 'Settings';
 
-  navBar.append(filesDrawerBtn, sessionsLink, settingsLink);
+  navBar.append(editorModeToggleBtn, filesDrawerBtn, sessionsLink, settingsLink);
 
   const sheetPill = document.createElement('button');
   sheetPill.type = 'button';
@@ -722,6 +745,7 @@ export async function mountEditorView(
 
   shell.append(
     canvas,
+    touchHost,
     navBar,
     sheetPill,
     drawerBackdrop,
@@ -733,13 +757,61 @@ export async function mountEditorView(
   root.replaceChildren(shell);
 
   const syncBackgroundInert = (): void => {
-    const shouldBeInert = drawerOpen || settingsModalOpen || missingSessionShown;
-    canvas.inert = shouldBeInert;
-    navBar.inert = shouldBeInert;
-    sheetPill.inert = shouldBeInert;
-    if (editorInput) {
-      editorInput.inert = shouldBeInert;
+    const overlayOpen = drawerOpen || settingsModalOpen || missingSessionShown;
+    const isTouch = editorSurfaceMode === 'touch';
+    canvas.inert = overlayOpen || isTouch;
+    if (isTouch) {
+      canvas.setAttribute('aria-hidden', 'true');
+    } else {
+      canvas.removeAttribute('aria-hidden');
     }
+    touchHost.inert = overlayOpen || !isTouch;
+    navBar.inert = overlayOpen;
+    sheetPill.inert = overlayOpen;
+    if (editorInput) {
+      editorInput.inert = overlayOpen || isTouch;
+    }
+  };
+
+  const focusActiveEditor = (): void => {
+    if (disposed || missingSessionShown || drawerOpen || settingsModalOpen) {
+      return;
+    }
+    if (editorSurfaceMode === 'touch') {
+      touchEditor?.focus();
+    } else {
+      keyboard?.focus();
+    }
+  };
+
+  const syncTouchHostViewport = (): void => {
+    if (disposed || editorSurfaceMode !== 'touch') {
+      touchHost.style.position = '';
+      touchHost.style.top = '';
+      touchHost.style.left = '';
+      touchHost.style.width = '';
+      touchHost.style.height = '';
+      return;
+    }
+    const vv = window.visualViewport ?? null;
+    if (
+      vv &&
+      (Math.abs(window.innerHeight - vv.height) > 1 ||
+        Math.abs(vv.offsetTop) > 1 ||
+        Math.abs(vv.offsetLeft) > 1)
+    ) {
+      touchHost.style.position = 'fixed';
+      touchHost.style.top = `${vv.offsetTop}px`;
+      touchHost.style.left = `${vv.offsetLeft}px`;
+      touchHost.style.width = `${vv.width}px`;
+      touchHost.style.height = `${vv.height}px`;
+      return;
+    }
+    touchHost.style.position = '';
+    touchHost.style.top = '';
+    touchHost.style.left = '';
+    touchHost.style.width = '';
+    touchHost.style.height = '';
   };
 
   const syncSheetPillVisibility = (barVisible?: boolean): void => {
@@ -797,7 +869,7 @@ export async function mountEditorView(
     sheetPill.setAttribute('aria-expanded', 'false');
     syncSheetPillVisibility();
     if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard?.focus();
+      focusActiveEditor();
     }
     accessoryBar?.syncViewport();
   };
@@ -824,7 +896,7 @@ export async function mountEditorView(
     syncBackgroundInert();
     syncSheetPillVisibility();
     if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard?.focus();
+      focusActiveEditor();
     }
     accessoryBar?.syncViewport();
   };
@@ -876,6 +948,11 @@ export async function mountEditorView(
 
   const presentMissingSessionOverlay = (): void => {
     missingSessionShown = true;
+    editorSurfaceMode = 'canvas';
+    shell.dataset.editorSurface = 'canvas';
+    touchHost.hidden = true;
+    touchEditor?.dispose();
+    touchEditor = null;
     closeSettingsModal(false);
     drawerOpen = false;
     drawerPanel.hidden = true;
@@ -962,6 +1039,19 @@ export async function mountEditorView(
   let splitZoomed = false;
   let sheetControls: EditorSheetControls | null = null;
   const resync = new MultigridResyncController();
+
+  const syncEditorModeUi = (): void => {
+    const isTouch = editorSurfaceMode === 'touch';
+    shell.dataset.editorSurface = editorSurfaceMode;
+    editorModeToggleBtn.textContent = isTouch ? 'Canvas' : 'Touch';
+    editorModeToggleBtn.setAttribute('aria-pressed', isTouch ? 'true' : 'false');
+    editorModeToggleBtn.setAttribute(
+      'aria-label',
+      isTouch ? 'Switch to Canvas editor mode' : 'Switch to Touch editor mode',
+    );
+    editorModeToggleBtn.classList.toggle('is-active', isTouch);
+    sheetControls?.setEditorSurfaceMode(editorSurfaceMode);
+  };
   const canvasMetrics = new CanvasMetricsCache(canvas);
   const modeListeners = new Set<(mode: string) => void>();
   if (options?.onModeChange) {
@@ -1149,6 +1239,7 @@ export async function mountEditorView(
     if (clamped !== activeFontSize) {
       activeFontSize = clamped;
       sheetControls?.setFontSize(clamped);
+      touchEditor?.setFontSize(clamped);
       applyCanvasMetrics(true);
     }
   };
@@ -1175,6 +1266,9 @@ export async function mountEditorView(
         .then(() => {
           if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
             setConnectedState(true);
+            if (editorSurfaceMode === 'touch') {
+              touchEditor?.handleReconnect();
+            }
             void rpc
               .sendRequest('nvim_exec_lua', [
                 "return type(vim.g.mapleader) == 'string' and vim.g.mapleader ~= '' and vim.g.mapleader or nil",
@@ -1272,6 +1366,10 @@ export async function mountEditorView(
     },
     onNotification: (method, params) => {
       if (disposed) return;
+      if (method === NOTIFY_BUF_SYNC) {
+        touchEditor?.handleNotification(method, params);
+        return;
+      }
       if (method === NOTIFY_SPLIT_ZOOM) {
         const parsed = parseSplitZoomPayload(params);
         if (parsed) {
@@ -1321,11 +1419,17 @@ export async function mountEditorView(
         initialFontSize: activeFontSize,
         initialConnected: connected && rpc.isOpen(),
         initialSplitZoomed: splitZoomed,
+        initialEditorSurfaceMode: editorSurfaceMode,
         onFontSizeChange: (nextSize) => {
           updateFontSize(nextSize, true);
         },
         onReconnect: () => {
           rpc.reconnectNow();
+        },
+        onToggleEditorSurfaceMode: () => {
+          const nextMode: EditorSurfaceMode = editorSurfaceMode === 'touch' ? 'canvas' : 'touch';
+          closeDrawer(false);
+          void setEditorSurfaceMode(nextMode);
         },
         onToggleSplitZoom: () => {
           if (!rpc.isOpen()) return;
@@ -1361,6 +1465,7 @@ export async function mountEditorView(
     } else {
       sheetControls.setConnected(connected && rpc.isOpen());
       sheetControls.setSplitZoomed(splitZoomed);
+      sheetControls.setEditorSurfaceMode(editorSurfaceMode);
       sheetControls.setFontSize(activeFontSize);
     }
     sheetControls.refreshSessions();
@@ -1382,10 +1487,16 @@ export async function mountEditorView(
         },
         onEditInSession: async (relPath) => {
           await openInSession(sessionId, { path: relPath });
+          if (editorSurfaceMode === 'touch') {
+            await touchEditor?.switchToCurrentBuffer();
+          }
           closeDrawer(true);
         },
         onSwitchBuffer: async (bufnr) => {
           await openInSession(sessionId, { bufnr });
+          if (editorSurfaceMode === 'touch') {
+            await touchEditor?.switchToCurrentBuffer();
+          }
           closeDrawer(true);
         },
       });
@@ -1434,6 +1545,9 @@ export async function mountEditorView(
   window.visualViewport?.addEventListener('resize', syncPhoneDrawerViewport);
   window.visualViewport?.addEventListener('scroll', syncPhoneDrawerViewport);
   window.addEventListener('resize', syncPhoneDrawerViewport);
+  window.visualViewport?.addEventListener('resize', syncTouchHostViewport);
+  window.visualViewport?.addEventListener('scroll', syncTouchHostViewport);
+  window.addEventListener('resize', syncTouchHostViewport);
 
   let sheetSwipePointerId: number | null = null;
   let sheetSwipeStartY = 0;
@@ -1484,7 +1598,7 @@ export async function mountEditorView(
   keyboard = new KeyboardController({
     target: window,
     inputElement: editorInput,
-    isPaused: () => drawerOpen || settingsModalOpen,
+    isPaused: () => drawerOpen || settingsModalOpen || editorSurfaceMode === 'touch',
     onInput: (keys) => {
       sendTrackedInput(keys);
     },
@@ -1495,7 +1609,8 @@ export async function mountEditorView(
     keyboard,
     initialMode: core.mode_name(),
     initialSettings: activeSettings,
-    isSuppressed: () => drawerOpen || settingsModalOpen || missingSessionShown,
+    isSuppressed: () =>
+      drawerOpen || settingsModalOpen || missingSessionShown || editorSurfaceMode === 'touch',
     onOpenSheet: () => {
       if (drawerOpen) {
         closeDrawer(true);
@@ -1610,6 +1725,8 @@ export async function mountEditorView(
   const touch = new TouchController({
     canvas,
     metricsCache: canvasMetrics,
+    isPaused: () =>
+      drawerOpen || settingsModalOpen || missingSessionShown || editorSurfaceMode === 'touch',
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
     getFontSize: () => activeFontSize,
@@ -1645,6 +1762,8 @@ export async function mountEditorView(
   const mouse = new MouseController({
     canvas,
     metricsCache: canvasMetrics,
+    isPaused: () =>
+      drawerOpen || settingsModalOpen || missingSessionShown || editorSurfaceMode === 'touch',
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
     shouldIgnoreClick: () => touch.wasRecentlyTouched(),
@@ -1680,10 +1799,73 @@ export async function mountEditorView(
     if (next.fontSize !== prevFontSize) {
       activeFontSize = next.fontSize;
       sheetControls?.setFontSize(activeFontSize);
+      touchEditor?.setFontSize(activeFontSize);
       applyCanvasMetrics(true);
     }
     syncAnimationPrefs();
     syncLocalEchoPrefs();
+  });
+
+  const setEditorSurfaceMode = (nextMode: EditorSurfaceMode): Promise<void> => {
+    const run = async (): Promise<void> => {
+      if (disposed || missingSessionShown || editorSurfaceMode === nextMode) {
+        return;
+      }
+      if (nextMode === 'touch') {
+        touchMenu?.hide();
+        editorSurfaceMode = 'touch';
+        syncEditorModeUi();
+        syncBackgroundInert();
+        editorInput?.blur();
+        canvas.blur();
+        accessoryBar?.syncViewport();
+        touchHost.hidden = false;
+        syncTouchHostViewport();
+
+        if (!touchEditor) {
+          const { TouchEditor: TouchEditorCtor } = await import('./TouchEditor');
+          if (disposed || missingSessionShown || editorSurfaceMode !== 'touch') {
+            return;
+          }
+          touchEditor = new TouchEditorCtor({
+            host: touchHost,
+            rpc,
+            fontSize: activeFontSize,
+          });
+        } else {
+          touchEditor.setFontSize(activeFontSize);
+        }
+
+        await touchEditor.activate(0);
+        if (!disposed && !missingSessionShown && editorSurfaceMode === 'touch') {
+          focusActiveEditor();
+        }
+        return;
+      }
+
+      if (touchEditor) {
+        await touchEditor.deactivate();
+      }
+      if (disposed || missingSessionShown) {
+        return;
+      }
+      editorSurfaceMode = 'canvas';
+      touchHost.hidden = true;
+      syncTouchHostViewport();
+      syncEditorModeUi();
+      syncBackgroundInert();
+      accessoryBar?.syncViewport();
+      applyCanvasMetrics(true);
+      focusActiveEditor();
+    };
+
+    const next = surfaceTransitionChain.then(run, run);
+    surfaceTransitionChain = next.catch(() => {});
+    return next;
+  };
+
+  editorModeToggleBtn.addEventListener('click', () => {
+    void setEditorSurfaceMode(editorSurfaceMode === 'touch' ? 'canvas' : 'touch');
   });
 
   const teardownSessionResources = (): void => {
@@ -1705,6 +1887,9 @@ export async function mountEditorView(
     window.visualViewport?.removeEventListener('resize', syncPhoneDrawerViewport);
     window.visualViewport?.removeEventListener('scroll', syncPhoneDrawerViewport);
     window.removeEventListener('resize', syncPhoneDrawerViewport);
+    window.visualViewport?.removeEventListener('resize', syncTouchHostViewport);
+    window.visualViewport?.removeEventListener('scroll', syncTouchHostViewport);
+    window.removeEventListener('resize', syncTouchHostViewport);
     drawerHandle.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerHeader.removeEventListener('pointerdown', onSheetSwipeDown);
     drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
@@ -1717,6 +1902,8 @@ export async function mountEditorView(
     modeListeners.clear();
     accessoryBar?.dispose();
     touchMenu?.dispose();
+    touchEditor?.dispose();
+    touchEditor = null;
     touch.dispose();
     mouse.dispose();
     canvasMetrics.dispose();
@@ -1865,6 +2052,20 @@ export async function mountEditorView(
     localEchoEnabled: () => core.local_echo_enabled(),
     localEchoUnderline: () => core.local_echo_underline(),
     pendingPredictionCount: () => core.pending_prediction_count(),
+    editorSurfaceMode: () => editorSurfaceMode,
+    setEditorSurfaceMode,
+    touchEditorState: () =>
+      touchEditor?.getState() ?? {
+        active: false,
+        synced: false,
+        bufnr: null,
+        changedtick: 0,
+        clientId: '',
+        editSeq: 0,
+        text: '',
+        pendingEditCount: 0,
+        inFlight: false,
+      },
   };
 
   if (!drawerOpen && !settingsModalOpen) {

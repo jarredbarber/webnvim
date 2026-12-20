@@ -31,6 +31,7 @@ export interface TouchControllerOptions {
   onFocusEditor?: () => void;
   onLongPress?: (info: TouchLongPressInfo) => void;
   onTapDismissOverlays?: () => boolean;
+  isPaused?: () => boolean;
   moveSlopPx?: number;
   longPressMs?: number;
   wheelStepPx?: number;
@@ -89,6 +90,7 @@ export class TouchController {
   private readonly onFocusEditor?: () => void;
   private readonly onLongPress?: (info: TouchLongPressInfo) => void;
   private readonly onTapDismissOverlays?: () => boolean;
+  private readonly isPaused?: () => boolean;
 
   private readonly moveSlopPx: number;
   private readonly longPressMs: number;
@@ -135,6 +137,7 @@ export class TouchController {
     this.onFocusEditor = options.onFocusEditor;
     this.onLongPress = options.onLongPress;
     this.onTapDismissOverlays = options.onTapDismissOverlays;
+    this.isPaused = options.isPaused;
 
     this.moveSlopPx = options.moveSlopPx ?? DEFAULT_MOVE_SLOP_PX;
     this.longPressMs = options.longPressMs ?? DEFAULT_LONG_PRESS_MS;
@@ -159,7 +162,7 @@ export class TouchController {
   }
 
   private preventBrowserTouchGesture = (e: Event): void => {
-    if (!this.disposed) {
+    if (!this.disposed && !this.isPaused?.()) {
       e.preventDefault();
     }
   };
@@ -236,7 +239,7 @@ export class TouchController {
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.disposed || e.pointerType !== 'touch') {
+    if (this.disposed || this.isPaused?.() || e.pointerType !== 'touch') {
       return;
     }
     e.preventDefault();
@@ -271,7 +274,12 @@ export class TouchController {
     this.clearLongPressTimer();
     this.longPressTimer = setTimeout(() => {
       this.longPressTimer = null;
-      if (this.disposed || this.state !== 'pending' || this.primaryPointerId !== e.pointerId) {
+      if (
+        this.disposed ||
+        this.isPaused?.() ||
+        this.state !== 'pending' ||
+        this.primaryPointerId !== e.pointerId
+      ) {
         return;
       }
       const pt = this.pointers.get(e.pointerId);
@@ -290,7 +298,7 @@ export class TouchController {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.disposed || e.pointerType !== 'touch' || !this.pointers.has(e.pointerId)) {
+    if (this.disposed || this.isPaused?.() || e.pointerType !== 'touch' || !this.pointers.has(e.pointerId)) {
       return;
     }
     const now = Date.now();
@@ -397,7 +405,7 @@ export class TouchController {
 
     const step = (frameNow: number): void => {
       this.inertiaHandle = null;
-      if (this.disposed || this.pointers.size > 0) {
+      if (this.disposed || this.isPaused?.() || this.pointers.size > 0) {
         return;
       }
       const ts = frameNow > 0 ? frameNow : Date.now();
@@ -423,6 +431,17 @@ export class TouchController {
 
   private handlePointerUp = (e: PointerEvent): void => {
     if (this.disposed || e.pointerType !== 'touch') {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.pointers.delete(e.pointerId);
+      tryReleasePointerCapture(this.canvas, e.pointerId);
+      this.clearLongPressTimer();
+      this.cancelInertia();
+      if (this.pointers.size === 0) {
+        this.state = 'idle';
+        this.primaryPointerId = null;
+      }
       return;
     }
     const hadPointer = this.pointers.delete(e.pointerId);

@@ -4,14 +4,18 @@ import { MAX_FONT_SIZE, MIN_FONT_SIZE, clampFontSize } from './settingsStore';
 
 const SESSION_LIST_SWR_TTL_MS = 2000;
 
+export type EditorSurfaceMode = 'canvas' | 'touch';
+
 export interface EditorSheetControlsOptions {
   sessionId: string;
   initialFontSize: number;
   initialConnected: boolean;
   initialSplitZoomed: boolean;
+  initialEditorSurfaceMode?: EditorSurfaceMode;
   onFontSizeChange: (nextSize: number) => void;
   onReconnect: () => void;
   onToggleSplitZoom: () => void;
+  onToggleEditorSurfaceMode?: () => void;
   onSelectSession: (nextSessionId: string) => void;
   onOpenSettings?: () => void;
   onNavigate?: () => void;
@@ -31,6 +35,7 @@ export class EditorSheetControls {
   private readonly statusBadge: HTMLSpanElement;
   private readonly reconnectBtn: HTMLButtonElement;
   private readonly splitZoomBtn: HTMLButtonElement;
+  private readonly editorModeBtn: HTMLButtonElement;
   private readonly fontDecBtn: HTMLButtonElement;
   private readonly fontReadout: HTMLSpanElement;
   private readonly fontIncBtn: HTMLButtonElement;
@@ -77,7 +82,15 @@ export class EditorSheetControls {
       options.onToggleSplitZoom();
     });
 
-    statusRow.append(this.statusBadge, this.reconnectBtn, this.splitZoomBtn);
+    this.editorModeBtn = document.createElement('button');
+    this.editorModeBtn.type = 'button';
+    this.editorModeBtn.id = 'sheet-editor-mode-btn';
+    this.editorModeBtn.className = 'btn-secondary editor-sheet-btn';
+    this.editorModeBtn.addEventListener('click', () => {
+      options.onToggleEditorSurfaceMode?.();
+    });
+
+    statusRow.append(this.statusBadge, this.reconnectBtn, this.splitZoomBtn, this.editorModeBtn);
 
     // Row 2: Font size controls
     const fontRow = document.createElement('div');
@@ -188,6 +201,7 @@ export class EditorSheetControls {
 
     this.setConnected(options.initialConnected);
     this.setSplitZoomed(options.initialSplitZoomed);
+    this.setEditorSurfaceMode(options.initialEditorSurfaceMode ?? 'canvas');
     this.setFontSize(options.initialFontSize);
   }
 
@@ -210,6 +224,14 @@ export class EditorSheetControls {
     this.splitZoomBtn.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
     this.splitZoomBtn.textContent = zoomed ? 'Restore Splits' : 'Zoom Split';
     this.splitZoomBtn.classList.toggle('is-active', zoomed);
+  }
+
+  setEditorSurfaceMode(mode: EditorSurfaceMode): void {
+    if (this.disposed) return;
+    const isTouch = mode === 'touch';
+    this.editorModeBtn.setAttribute('aria-pressed', isTouch ? 'true' : 'false');
+    this.editorModeBtn.textContent = isTouch ? 'Canvas Mode' : 'Touch Mode';
+    this.editorModeBtn.classList.toggle('is-active', isTouch);
   }
 
   setFontSize(size: number): void {
