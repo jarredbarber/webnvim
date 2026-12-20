@@ -1609,4 +1609,40 @@ mod tests {
         let _ = server_sock_task.await;
         http_task.abort();
     }
+
+    #[test]
+    fn inspect_rpc_frame_passes_shadow_sync_and_preserves_image_inspection() {
+        let mut shadow_frame = Vec::new();
+        rmpv::encode::write_value(
+            &mut shadow_frame,
+            &Value::Array(vec![
+                Value::from(RPC_NOTIFICATION),
+                Value::from(webnvim_protocol::NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![Value::Map(vec![(
+                    Value::from("kind"),
+                    Value::from("ack"),
+                )])]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(inspect_rpc_frame(&shadow_frame, true, false), None);
+
+        let mut image_frame = Vec::new();
+        rmpv::encode::write_value(
+            &mut image_frame,
+            &Value::Array(vec![
+                Value::from(RPC_NOTIFICATION),
+                Value::from(NOTIFY_IMAGE),
+                Value::Array(vec![Value::Map(vec![(
+                    Value::from("action"),
+                    Value::from("clear"),
+                )])]),
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_rpc_frame(&image_frame, true, false),
+            Some(RpcFrameHeader::ImageNotification { .. })
+        ));
+    }
 }

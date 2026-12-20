@@ -21,7 +21,8 @@ use webnvim_protocol::{
     IMAGE_ACTION_PLACE, IMAGE_ACTION_SYNC, IMAGE_ACTION_UPDATE, IMAGES_ROUTE,
     NOTIFY_CLIPBOARD_SET, NOTIFY_IMAGE,
     NVIM_COMMAND, NVIM_EVAL, NVIM_EXEC_LUA, NVIM_INPUT, NVIM_INPUT_MOUSE, NVIM_UI_ATTACH,
-    NVIM_UI_TRY_RESIZE, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest, PREVIEW_ASSET_ROUTE,
+    NVIM_UI_TRY_RESIZE, NOTIFY_SHADOW_SYNC, NOTIFY_SPLIT_ZOOM, OpenInSessionRequest,
+    PREVIEW_ASSET_ROUTE,
     PREVIEW_CONTENT_ROUTE, PREVIEW_EVENT_CHANGE, PREVIEW_EVENT_SAVE, PREVIEW_EVENTS_ROUTE,
     PREVIEW_PAGE_PREFIX, REQUEST_CLIPBOARD_GET, SESSIONS_ROUTE, SETTINGS_ROUTE, ServerSettings,
     SessionBuffersResponse, SessionInfo, SessionMode, UpdateSessionRequest, WEBNVIM_ENV_VAR,
@@ -29,6 +30,9 @@ use webnvim_protocol::{
 };
 use webnvim_wasm::decoder::{FrameKind, decode_rpc_frame};
 use webnvim_wasm::grid::EditorState;
+use webnvim_wasm::shadow::{
+    InputClassification, ReconcileStatus, ShadowStateMachine, decode_shadow_sync_notification,
+};
 
 type WsStream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -6362,6 +6366,345 @@ async fn preview_events_validates_paths_and_isolates_concurrent_sse_streams() {
     assert_eq!(target_ev["path"], "target.md");
     assert_eq!(target_ev["content"], "# Target Updated\n");
 
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_shadow_sync_is_silent_when_disabled_and_reconciles_snapshot_deltas_and_acks() {
+    let workdir = TempDir::new().unwrap();
+    let file = workdir.path().join("shadow.txt");
+    std::fs::write(&file, "hello\nworld\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let (mut ws, mut editor) = connect_and_attach_ui(&base_url, 80, 24).await;
+
+    // 1. Disabled by default: typing produces zero NOTIFY_SHADOW_SYNC notifications
+    let (enabled_res, _) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        2,
+        "return require('webnvim.shadow_sync').is_enabled()",
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert_eq!(enabled_res.as_bool(), Some(false));
+
+    let (_, disabled_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        3,
+        "vim.api.nvim_buf_set_lines(0, 0, 1, false, {'hello'}); return true",
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert!(
+        disabled_notifs.is_empty(),
+        "shadow_sync must emit nothing when disabled, got {disabled_notifs:?}"
+    );
+
+    // 2. Register custom keymaps and enable opt-in shadow_sync -> emits initial Snapshot
+    let enable_lua = r#"
+      vim.keymap.set('n', '<Space>ff', '<Cmd>echo "files"<CR>', { silent = true })
+      vim.keymap.set('i', 'jk', '<Esc>', { buffer = 0, silent = true })
+      return require('webnvim.shadow_sync').enable()
+    "#;
+    let (enable_res, snap_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        4,
+        enable_lua,
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert_eq!(enable_res.as_bool(), Some(true));
+    assert!(
+        !snap_notifs.is_empty(),
+        "expected initial NOTIFY_SHADOW_SYNC snapshot on enable"
+    );
+
+    let mut sm = ShadowStateMachine::new();
+    for payload in &snap_notifs {
+        let mut frame_bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut frame_bytes,
+            &Value::Array(vec![
+                Value::from(2),
+                Value::from(NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![payload.clone()]),
+            ]),
+        )
+        .unwrap();
+        let outcome = sm
+            .ingest_rpc_frame(&frame_bytes)
+            .expect("decode real nvim shadow frame")
+            .expect("shadow outcome");
+        assert_eq!(outcome.status, ReconcileStatus::FastPathConfirmed);
+    }
+
+    let remote_init = sm.remote_state().expect("remote snapshot seeded");
+    assert_eq!(remote_init.lines, vec!["hello", "world"]);
+    assert_eq!(remote_init.mode, "n");
+    assert!(matches!(
+        sm.classify_input("n", " "),
+        InputClassification::FallbackCustomMapping { .. }
+    ));
+    assert!(matches!(
+        sm.classify_input("i", "j"),
+        InputClassification::FallbackCustomMapping { buffer_local: true, .. }
+    ));
+    assert_eq!(sm.classify_input("i", "a"), InputClassification::Predictable);
+
+    // 3. Fast-path confirmation: predict local edit seq=1, perform matching edit + emit_ack(1)
+    let bufnr = remote_init.bufnr;
+    let next_tick = remote_init.changedtick + 1;
+    let seq1 = sm.begin_local_prediction(
+        bufnr,
+        next_tick,
+        vec!["hello!".to_string(), "world".to_string()],
+        webnvim_protocol::ShadowCursor { row: 0, col: 5 },
+        "n".to_string(),
+    );
+    assert_eq!(seq1, 1);
+
+    let edit_and_ack_lua = r#"
+      local ss = require('webnvim.shadow_sync')
+      vim.api.nvim_buf_set_lines(0, 0, 1, false, {'hello!'})
+      vim.api.nvim_win_set_cursor(0, {1, 5})
+      return ss.emit_ack(1)
+    "#;
+    let (_, edit_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        5,
+        edit_and_ack_lua,
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert!(
+        edit_notifs.len() >= 2,
+        "expected line_delta + ack notifications, got {edit_notifs:?}"
+    );
+
+    let mut saw_line_delta = false;
+    let mut saw_confirmed = false;
+    for payload in &edit_notifs {
+        let mut frame_bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut frame_bytes,
+            &Value::Array(vec![
+                Value::from(2),
+                Value::from(NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![payload.clone()]),
+            ]),
+        )
+        .unwrap();
+        let decoded = decode_shadow_sync_notification(&frame_bytes)
+            .unwrap()
+            .unwrap();
+        if matches!(decoded, webnvim_protocol::ShadowSyncFrame::LineDelta(_)) {
+            saw_line_delta = true;
+        }
+        let outcome = sm.reconcile_frame(decoded);
+        if outcome.status == ReconcileStatus::FastPathConfirmed && outcome.acked_seq == 1 {
+            saw_confirmed = true;
+        }
+    }
+    assert!(saw_line_delta, "expected nvim_buf_attach line_delta frame");
+    assert!(saw_confirmed, "expected fast-path confirmation for seq=1");
+    assert_eq!(sm.divergence_count(), 0);
+    assert_eq!(sm.pending_count(), 0);
+
+    // 4. Divergence & rollback: predict seq=2, remote plugin mutates differently + acks seq=2
+    let cur_tick = sm.remote_state().unwrap().changedtick;
+    let seq2 = sm.begin_local_prediction(
+        bufnr,
+        cur_tick + 1,
+        vec!["hello!(".to_string(), "world".to_string()],
+        webnvim_protocol::ShadowCursor { row: 0, col: 7 },
+        "n".to_string(),
+    );
+    assert_eq!(seq2, 2);
+
+    let diverge_lua = r#"
+      local ss = require('webnvim.shadow_sync')
+      vim.api.nvim_buf_set_lines(0, 0, 1, false, {'hello!()'})
+      vim.api.nvim_win_set_cursor(0, {1, 7})
+      return ss.emit_ack(2)
+    "#;
+    let (_, diverge_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        6,
+        diverge_lua,
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+
+    let mut saw_rollback = false;
+    for payload in &diverge_notifs {
+        let mut frame_bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut frame_bytes,
+            &Value::Array(vec![
+                Value::from(2),
+                Value::from(NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![payload.clone()]),
+            ]),
+        )
+        .unwrap();
+        let outcome = sm.ingest_rpc_frame(&frame_bytes).unwrap().unwrap();
+        if outcome.status == ReconcileStatus::DivergedRollback {
+            saw_rollback = true;
+            assert_eq!(
+                outcome.reseed.unwrap().lines,
+                vec!["hello!()", "world"]
+            );
+        }
+    }
+    assert!(saw_rollback, "expected DivergedRollback on unexpected remote edit");
+    assert_eq!(sm.local_state().unwrap().lines, vec!["hello!()", "world"]);
+
+    // 5. Disable shadow_sync -> silent again
+    let (_, post_disable) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        7,
+        "require('webnvim.shadow_sync').disable(); vim.api.nvim_buf_set_lines(0, 0, 1, false, {'quiet'}); return true",
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert!(
+        post_disable.is_empty(),
+        "shadow_sync must stop emitting after disable(), got {post_disable:?}"
+    );
+
+    let _ = ws.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}
+
+#[tokio::test]
+async fn lua_shadow_sync_tracks_nvim_input_mode_and_cursor_autocmds() {
+    let workdir = TempDir::new().unwrap();
+    let file = workdir.path().join("input.txt");
+    std::fs::write(&file, "line1\nline2\n").unwrap();
+
+    let (base_url, state, handle, _config_dir) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let (mut ws, mut editor) = connect_and_attach_ui(&base_url, 80, 24).await;
+
+    let (enabled, init_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        2,
+        "return require('webnvim.shadow_sync').enable()",
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    assert_eq!(enabled.as_bool(), Some(true));
+
+    let mut sm = ShadowStateMachine::new();
+    for payload in &init_notifs {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut bytes,
+            &Value::Array(vec![
+                Value::from(2),
+                Value::from(NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![payload.clone()]),
+            ]),
+        )
+        .unwrap();
+        sm.ingest_rpc_frame(&bytes).unwrap();
+    }
+    let bufnr = sm.remote_state().unwrap().bufnr;
+    let tick = sm.remote_state().unwrap().changedtick;
+
+    // Predict `jA!<Esc>` -> line2 becomes `line2!`, cursor at (1, 5), mode `n`
+    let seq1 = sm.begin_local_prediction(
+        bufnr,
+        tick + 1,
+        vec!["line1".to_string(), "line2!".to_string()],
+        webnvim_protocol::ShadowCursor { row: 1, col: 5 },
+        "n".to_string(),
+    );
+    assert_eq!(seq1, 1);
+
+    let (_, input_notifs) = exec_rpc_with_notifications(
+        &mut ws,
+        &mut editor,
+        3,
+        NVIM_INPUT,
+        vec![Value::from("jA!<Esc>")],
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+    let (_, ack_notifs) = exec_lua_with_notifications(
+        &mut ws,
+        &mut editor,
+        4,
+        "return require('webnvim.shadow_sync').emit_ack(1)",
+        NOTIFY_SHADOW_SYNC,
+    )
+    .await;
+
+    let mut saw_insert_mode = false;
+    let mut saw_line_delta = false;
+    let mut confirmed = false;
+    for payload in input_notifs.iter().chain(ack_notifs.iter()) {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(
+            &mut bytes,
+            &Value::Array(vec![
+                Value::from(2),
+                Value::from(NOTIFY_SHADOW_SYNC),
+                Value::Array(vec![payload.clone()]),
+            ]),
+        )
+        .unwrap();
+        let frame = decode_shadow_sync_notification(&bytes).unwrap().unwrap();
+        match &frame {
+            webnvim_protocol::ShadowSyncFrame::Cursor(c) if c.mode == "i" => {
+                saw_insert_mode = true;
+            }
+            webnvim_protocol::ShadowSyncFrame::LineDelta(_) => {
+                saw_line_delta = true;
+            }
+            _ => {}
+        }
+        let outcome = sm.reconcile_frame(frame);
+        if outcome.status == ReconcileStatus::FastPathConfirmed && outcome.acked_seq == 1 {
+            confirmed = true;
+        }
+    }
+
+    assert!(saw_insert_mode, "expected ModeChanged/Cursor notification for insert mode");
+    assert!(saw_line_delta, "expected LineDelta from nvim_input edit");
+    assert!(confirmed, "expected FastPathConfirmed after nvim_input + emit_ack(1)");
+    assert_eq!(sm.remote_state().unwrap().lines, vec!["line1", "line2!"]);
+    assert_eq!(sm.divergence_count(), 0);
+
+    let _ = ws.close(None).await;
     state.sessions.shutdown_all().await;
     handle.abort();
 }

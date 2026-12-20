@@ -5,6 +5,7 @@ pub mod grid;
 pub mod prediction;
 pub mod primitives;
 pub mod renderer_data;
+pub mod shadow;
 pub mod shaper;
 
 use wasm_bindgen::prelude::*;
@@ -19,6 +20,8 @@ use crate::renderer_data::{
     rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
     QUAD_STRIDE_FLOATS,
 };
+use crate::shadow::{InputClassification, ShadowStateMachine};
+use webnvim_protocol::ShadowCursor;
 
 #[wasm_bindgen]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +632,158 @@ impl WebNvimCore {
 
     pub fn last_shaped_row_count(&self) -> u32 {
         self.buffers.last_shaped_row_count
+    }
+}
+
+/// Deterministic sequence-acked shadow reconciliation state machine exposed to JS/Workers.
+#[wasm_bindgen]
+#[derive(Default)]
+pub struct ShadowReconciler {
+    inner: ShadowStateMachine,
+}
+
+#[wasm_bindgen]
+impl ShadowReconciler {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: ShadowStateMachine::new(),
+        }
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.inner.last_seq()
+    }
+
+    pub fn acked_seq(&self) -> u64 {
+        self.inner.acked_seq()
+    }
+
+    pub fn remote_seq(&self) -> u64 {
+        self.inner.remote_seq()
+    }
+
+    pub fn pending_count(&self) -> u32 {
+        self.inner.pending_count() as u32
+    }
+
+    pub fn divergence_count(&self) -> u64 {
+        self.inner.divergence_count()
+    }
+
+    pub fn fast_path_confirm_count(&self) -> u64 {
+        self.inner.fast_path_confirm_count()
+    }
+
+    pub fn needs_reseed(&self) -> bool {
+        self.inner.needs_reseed()
+    }
+
+    pub fn last_status(&self) -> u32 {
+        self.inner.last_status() as u32
+    }
+
+    pub fn last_reason(&self) -> String {
+        self.inner.last_reason().as_str().to_string()
+    }
+
+    /// Classifies `keys` in `mode`: `0` = predictable, `1` = custom mapping fallback,
+    /// `2` = unsupported mode fallback.
+    pub fn classify_input(&self, mode: &str, keys: &str) -> u32 {
+        match self.inner.classify_input(mode, keys) {
+            InputClassification::Predictable => 0,
+            InputClassification::FallbackCustomMapping { .. } => 1,
+            InputClassification::FallbackUnsupportedMode { .. } => 2,
+        }
+    }
+
+    pub fn begin_local_prediction(
+        &mut self,
+        bufnr: u32,
+        changedtick: u64,
+        text: &str,
+        cursor_row: u32,
+        cursor_col: u32,
+        mode: &str,
+    ) -> u64 {
+        let lines = text.split('\n').map(str::to_string).collect();
+        self.inner.begin_local_prediction(
+            bufnr as u64,
+            changedtick,
+            lines,
+            ShadowCursor {
+                row: cursor_row,
+                col: cursor_col,
+            },
+            mode.to_string(),
+        )
+    }
+
+    /// Ingests a binary Msgpack-RPC frame. Returns `-1` when the frame is not a
+    /// `NOTIFY_SHADOW_SYNC` notification, or the `ReconcileStatus` code (`0..=3`).
+    pub fn ingest_rpc_frame(&mut self, bytes: &[u8]) -> Result<i32, String> {
+        match self.inner.ingest_rpc_frame(bytes)? {
+            Some(outcome) => Ok(outcome.status as i32),
+            None => Ok(-1),
+        }
+    }
+
+    pub fn remote_bufnr(&self) -> u32 {
+        self.inner.remote_state().map_or(0, |s| s.bufnr as u32)
+    }
+
+    pub fn remote_changedtick(&self) -> u64 {
+        self.inner.remote_state().map_or(0, |s| s.changedtick)
+    }
+
+    pub fn remote_cursor_row(&self) -> u32 {
+        self.inner.remote_state().map_or(0, |s| s.cursor.row)
+    }
+
+    pub fn remote_cursor_col(&self) -> u32 {
+        self.inner.remote_state().map_or(0, |s| s.cursor.col)
+    }
+
+    pub fn remote_mode(&self) -> String {
+        self.inner
+            .remote_state()
+            .map_or_else(String::new, |s| s.mode.clone())
+    }
+
+    pub fn remote_text(&self) -> String {
+        self.inner
+            .remote_state()
+            .map_or_else(String::new, |s| s.lines.join("\n"))
+    }
+
+    pub fn local_cursor_row(&self) -> u32 {
+        self.inner.local_state().map_or(0, |s| s.cursor.row)
+    }
+
+    pub fn local_cursor_col(&self) -> u32 {
+        self.inner.local_state().map_or(0, |s| s.cursor.col)
+    }
+
+    pub fn local_mode(&self) -> String {
+        self.inner
+            .local_state()
+            .map_or_else(String::new, |s| s.mode.clone())
+    }
+
+    pub fn local_text(&self) -> String {
+        self.inner
+            .local_state()
+            .map_or_else(String::new, |s| s.lines.join("\n"))
+    }
+
+    pub fn reseed_text(&self) -> String {
+        self.inner
+            .last_reseed()
+            .map_or_else(String::new, |s| s.lines.join("\n"))
+    }
+
+    pub fn keymap_count(&self) -> u32 {
+        self.inner.keymaps().len() as u32
     }
 }
 
@@ -3684,5 +3839,81 @@ mod tests {
         assert!(core.process_rpc_frame(&unrelated_redraw));
         assert!(core.rebuild_if_dirty());
         assert!(core.layer_has_blend(2));
+    }
+
+    #[test]
+    fn wasm_shadow_reconciler_ingests_msgpack_and_rolls_back_on_divergence() {
+        let mut rec = ShadowReconciler::new();
+        let snap = Value::Array(vec![
+            Value::from(2),
+            Value::from(webnvim_protocol::NOTIFY_SHADOW_SYNC),
+            Value::Array(vec![Value::Map(vec![
+                (Value::from("kind"), Value::from("snapshot")),
+                (Value::from("seq"), Value::from(1)),
+                (Value::from("ack_seq"), Value::from(0)),
+                (Value::from("bufnr"), Value::from(2)),
+                (Value::from("changedtick"), Value::from(1)),
+                (Value::from("name"), Value::from("test.txt")),
+                (Value::from("lines"), Value::Array(vec![Value::from("abc")])),
+                (
+                    Value::from("cursor"),
+                    Value::Map(vec![
+                        (Value::from("row"), Value::from(0)),
+                        (Value::from("col"), Value::from(3)),
+                    ]),
+                ),
+                (Value::from("mode"), Value::from("i")),
+                (
+                    Value::from("keymaps"),
+                    Value::Array(vec![Value::Map(vec![
+                        (Value::from("mode"), Value::from("i")),
+                        (Value::from("lhs"), Value::from("jk")),
+                        (Value::from("rhs"), Value::from("<Esc>")),
+                    ])]),
+                ),
+            ])]),
+        ]);
+        let mut snap_bytes = Vec::new();
+        rmpv::encode::write_value(&mut snap_bytes, &snap).unwrap();
+
+        assert_eq!(rec.ingest_rpc_frame(&snap_bytes).unwrap(), 1);
+        assert_eq!(rec.remote_bufnr(), 2);
+        assert_eq!(rec.remote_text(), "abc");
+        assert_eq!(rec.keymap_count(), 1);
+        assert_eq!(rec.classify_input("i", "j"), 1);
+        assert_eq!(rec.classify_input("i", "d"), 0);
+
+        let seq1 = rec.begin_local_prediction(2, 2, "abcd", 0, 4, "i");
+        assert_eq!(seq1, 1);
+
+        let ack = Value::Array(vec![
+            Value::from(2),
+            Value::from(webnvim_protocol::NOTIFY_SHADOW_SYNC),
+            Value::Array(vec![Value::Map(vec![
+                (Value::from("kind"), Value::from("line_delta")),
+                (Value::from("seq"), Value::from(2)),
+                (Value::from("ack_seq"), Value::from(1)),
+                (Value::from("bufnr"), Value::from(2)),
+                (Value::from("changedtick"), Value::from(2)),
+                (Value::from("firstline"), Value::from(0)),
+                (Value::from("lastline"), Value::from(1)),
+                (Value::from("new_lastline"), Value::from(1)),
+                (Value::from("lines"), Value::Array(vec![Value::from("abcd")])),
+                (
+                    Value::from("cursor"),
+                    Value::Map(vec![
+                        (Value::from("row"), Value::from(0)),
+                        (Value::from("col"), Value::from(4)),
+                    ]),
+                ),
+                (Value::from("mode"), Value::from("i")),
+            ])]),
+        ]);
+        let mut ack_bytes = Vec::new();
+        rmpv::encode::write_value(&mut ack_bytes, &ack).unwrap();
+        assert_eq!(rec.ingest_rpc_frame(&ack_bytes).unwrap(), 1);
+        assert_eq!(rec.acked_seq(), 1);
+        assert_eq!(rec.pending_count(), 0);
+        assert_eq!(rec.fast_path_confirm_count(), 2);
     }
 }
