@@ -8,6 +8,13 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 export const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
 export const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
+export {
+  createDelayedWriter,
+  startWsDelayProxy,
+  type DelayProxyHandle,
+  type StartWsDelayProxyOptions,
+} from './wsDelayProxy';
+
 export interface DaemonOptions {
   extraArgs?: string[];
   configPath?: string;
@@ -222,6 +229,7 @@ export async function waitForCanvasText(
 
 export interface OpenEditorOptions {
   sessionId?: string;
+  query?: string;
   width?: number;
   height?: number;
   expectedText?: string;
@@ -241,7 +249,12 @@ export async function openEditor(
     });
   }
   const sessionId = options.sessionId ?? 'default';
-  await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}`);
+  const querySuffix = options.query
+    ? options.query.startsWith('?')
+      ? options.query
+      : `?${options.query}`
+    : '';
+  await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}${querySuffix}`);
   await waitForEditorConnected(page);
   if (options.expectedText !== undefined) {
     await waitForCanvasText(page, options.expectedText, { row: options.expectedRow });

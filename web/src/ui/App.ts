@@ -17,6 +17,7 @@ import {
   sessionWsUrl,
 } from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
+import type { DualShadowController, DualShadowDebugApi } from '../shadow';
 import { AccessoryBar } from './AccessoryBar';
 import { EditorSheetControls } from './EditorSheetControls';
 import { mountFileBrowserView } from './FileBrowserView';
@@ -150,6 +151,7 @@ export interface WebNvimDebugApi {
   localEchoEnabled: () => boolean;
   localEchoUnderline: () => boolean;
   pendingPredictionCount: () => number;
+  shadow: () => DualShadowDebugApi | null;
 }
 
 declare global {
@@ -999,7 +1001,9 @@ export async function mountEditorView(
 
     if (shouldDraw) {
       const renderStartMs = performance.now();
-      renderer.render(core, imageManager);
+      const renderCore = shadowController?.activeCore() ?? core;
+      renderCore.rebuild_if_dirty();
+      renderer.render(renderCore, imageManager);
       latencyTracker.recordRender(performance.now() - renderStartMs);
       renderCount += 1;
     }
@@ -1078,6 +1082,13 @@ export async function mountEditorView(
     if (next.cols !== lastCols || next.rows !== lastRows) {
       lastCols = next.cols;
       lastRows = next.rows;
+      void shadowController?.resize(
+        next.cols,
+        next.rows,
+        activeFontSize,
+        DEFAULT_LINE_HEIGHT,
+        normalizeDpr(window.devicePixelRatio),
+      );
       if (notifyResize && rpc.isOpen()) {
         void rpc.tryResize(next.cols, next.rows).catch(() => {
           // Socket closed while resize was in flight
@@ -1092,6 +1103,25 @@ export async function mountEditorView(
   lastRows = dims.rows;
   syncAnimationPrefs();
   syncLocalEchoPrefs();
+
+  const shadowModeRequested =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('shadow') === '1';
+  let shadowController: DualShadowController | null = null;
+  if (shadowModeRequested) {
+    const { DualShadowController: ShadowCtrl } = await import('../shadow/DualShadowController');
+    if (!disposed) {
+      shadowController = new ShadowCtrl({
+        fontSize: activeFontSize,
+        lineHeight: DEFAULT_LINE_HEIGHT,
+        dpr: normalizeDpr(window.devicePixelRatio),
+        onShadowCanvasUpdate: () => {
+          scheduleRender();
+        },
+      });
+      void shadowController.start(lastCols, lastRows);
+    }
+  }
 
   let verifyingSession = false;
 
@@ -1175,6 +1205,7 @@ export async function mountEditorView(
         .then(() => {
           if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
             setConnectedState(true);
+            void shadowController?.onRemoteConnected(rpc);
             void rpc
               .sendRequest('nvim_exec_lua', [
                 "return type(vim.g.mapleader) == 'string' and vim.g.mapleader ~= '' and vim.g.mapleader or nil",
@@ -1223,6 +1254,7 @@ export async function mountEditorView(
       }
       if (flushed) {
         latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
+        shadowController?.onRemoteRedraw(wasmEndMs);
         if (core.pending_prediction_count() === 0) {
           clearPredictionExpiry();
         }
@@ -1270,8 +1302,11 @@ export async function mountEditorView(
         scheduleRender(wasmEndMs);
       }
     },
-    onNotification: (method, params) => {
+    onNotification: (method, params, rawFrame) => {
       if (disposed) return;
+      if (shadowController?.onRemoteNotification(method, params, rawFrame)) {
+        return;
+      }
       if (method === NOTIFY_SPLIT_ZOOM) {
         const parsed = parseSplitZoomPayload(params);
         if (parsed) {
@@ -1472,6 +1507,10 @@ export async function mountEditorView(
     const isOpen = rpc.isOpen();
     if (isOpen) {
       latencyTracker.recordInput(performance.now());
+    }
+    if (shadowController) {
+      shadowController.handleInput(keys);
+      return;
     }
     rpc.sendInput(keys);
     const nowMs = performance.now();
@@ -1724,6 +1763,8 @@ export async function mountEditorView(
     rpc.close();
     resync.dispose();
     delete window.__webnvim;
+    void shadowController?.dispose();
+    shadowController = null;
     imageManager.dispose();
     renderer.dispose();
     core.free();
@@ -1865,6 +1906,7 @@ export async function mountEditorView(
     localEchoEnabled: () => core.local_echo_enabled(),
     localEchoUnderline: () => core.local_echo_underline(),
     pendingPredictionCount: () => core.pending_prediction_count(),
+    shadow: () => shadowController?.getDebugApi() ?? null,
   };
 
   if (!drawerOpen && !settingsModalOpen) {
