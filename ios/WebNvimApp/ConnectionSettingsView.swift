@@ -94,9 +94,7 @@ struct ConnectionSettingsView: View {
 
     #if canImport(AuthenticationServices)
     private func launchCloudflareWebAuth() {
-        guard let url = URL(string: serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme == "https" || url.scheme == "http"
-        else {
+        guard let url = ConnectionProfile(serverURLString: serverURLString).parsedBaseURL else {
             authNote = "Enter a valid server URL before starting Cloudflare Access sign-in."
             return
         }

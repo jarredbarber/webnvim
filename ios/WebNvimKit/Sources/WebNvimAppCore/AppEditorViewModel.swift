@@ -68,11 +68,16 @@ public struct RenderedGridSnapshot: Sendable, Equatable {
 @MainActor
 @Observable
 public final class AppEditorViewModel {
-    public typealias ClientFactory = @Sendable (
+    public typealias RESTClientFactory = @Sendable (
+        _ baseURL: URL,
+        _ auth: CloudflareAccessAuth
+    ) -> any WebNvimRESTClientProtocol
+
+    public typealias RPCTransportFactory = @Sendable (
         _ baseURL: URL,
         _ auth: CloudflareAccessAuth,
         _ sessionId: String?
-    ) throws -> (any WebNvimRESTClientProtocol, any WebNvimRPCTransport)
+    ) throws -> any WebNvimRPCTransport
 
     public var profile: ConnectionProfile
     public private(set) var connectionStatus: ConnectionStatus = .disconnected
@@ -89,27 +94,33 @@ public final class AppEditorViewModel {
     public private(set) var errorBanner: String?
     public private(set) var isBusy: Bool = false
 
-    private let clientFactory: ClientFactory
+    private let restClientFactory: RESTClientFactory
+    private let rpcTransportFactory: RPCTransportFactory
     private let userDefaults: UserDefaults?
     private var restClient: (any WebNvimRESTClientProtocol)?
     private var rpcClient: (any WebNvimRPCTransport)?
     private var eventsTask: Task<Void, Never>?
+    private var rpcGeneration: UInt64 = 0
 
     public init(
         profile: ConnectionProfile = ConnectionProfile(),
         userDefaults: UserDefaults? = nil,
-        clientFactory: ClientFactory? = nil
+        restClientFactory: RESTClientFactory? = nil,
+        rpcTransportFactory: RPCTransportFactory? = nil
     ) {
         self.profile = profile
         self.userDefaults = userDefaults
-        self.clientFactory = clientFactory ?? Self.liveClientFactory
+        self.restClientFactory = restClientFactory ?? Self.liveRESTClientFactory
+        self.rpcTransportFactory = rpcTransportFactory ?? Self.liveRPCTransportFactory
     }
 
-    public static let liveClientFactory: ClientFactory = { baseURL, auth, sessionId in
-        let rest = WebNvimRESTClient(baseURL: baseURL, auth: auth)
+    public static let liveRESTClientFactory: RESTClientFactory = { baseURL, auth in
+        WebNvimRESTClient(baseURL: baseURL, auth: auth)
+    }
+
+    public static let liveRPCTransportFactory: RPCTransportFactory = { baseURL, auth, sessionId in
         let wsURL = try WebNvimRPCClient.buildWebSocketURL(baseURL: baseURL, sessionId: sessionId)
-        let rpc = WebNvimRPCClient(url: wsURL, auth: auth, autoReconnect: true)
-        return (rest, rpc)
+        return WebNvimRPCClient(url: wsURL, auth: auth, autoReconnect: true)
     }
 
     public var activeSession: SessionInfo? {
@@ -146,18 +157,18 @@ public final class AppEditorViewModel {
         connectionStatus = .connecting
 
         do {
-            let initialPair = try clientFactory(baseURL, profile.accessAuth, sessionId)
-            restClient = initialPair.0
+            let rest = restClientFactory(baseURL, profile.accessAuth)
+            restClient = rest
 
-            _ = try await initialPair.0.health()
-            var fetched = try await initialPair.0.listSessions()
+            _ = try await rest.health()
+            var fetched = try await rest.listSessions()
             let targetSessionId: String?
             if let sessionId {
                 targetSessionId = sessionId
             } else if let existingActive = fetched.first(where: { $0.active }) ?? fetched.first {
                 targetSessionId = existingActive.id
             } else {
-                let created = try await initialPair.0.createSession(CreateSessionRequest(title: "Main"))
+                let created = try await rest.createSession(CreateSessionRequest(title: "Main"))
                 fetched = [created]
                 targetSessionId = created.id
             }
@@ -171,6 +182,7 @@ public final class AppEditorViewModel {
     }
 
     public func disconnect() {
+        rpcGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
         let currentRPC = rpcClient
@@ -405,33 +417,49 @@ public final class AppEditorViewModel {
     }
 
     private func attachRPCSession(baseURL: URL, sessionId: String?) async throws {
+        rpcGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
         if let previous = rpcClient {
-            await previous.disconnect()
             rpcClient = nil
+            await previous.disconnect()
         }
 
-        let pair = try clientFactory(baseURL, profile.accessAuth, sessionId)
-        restClient = pair.0
-        let rpc = pair.1
+        if restClient == nil {
+            restClient = restClientFactory(baseURL, profile.accessAuth)
+        }
+        let rpc = try rpcTransportFactory(baseURL, profile.accessAuth, sessionId)
         rpcClient = rpc
         activeSessionId = sessionId
         editorState = EditorState()
         bufferSync = BufferSyncState()
         syncRenderedSnapshot()
 
+        let generation = rpcGeneration
         let stream = await rpc.eventsStream()
         eventsTask = Task { [weak self] in
             for await event in stream {
-                guard !Task.isCancelled else { break }
-                self?.applyRPCEvent(event)
+                guard !Task.isCancelled, let self, self.rpcGeneration == generation else { break }
+                self.applyRPCEvent(event)
             }
         }
 
-        try await rpc.connect()
-        connectionStatus = .connected
-        _ = try await rpc.attachUI(cols: gridCols, rows: gridRows, options: nil)
+        do {
+            try await rpc.connect()
+            _ = try await rpc.attachUI(cols: gridCols, rows: gridRows, options: nil)
+            if self.rpcGeneration == generation {
+                connectionStatus = .connected
+            }
+        } catch {
+            if self.rpcGeneration == generation {
+                rpcGeneration &+= 1
+                eventsTask?.cancel()
+                eventsTask = nil
+                rpcClient = nil
+            }
+            await rpc.disconnect()
+            throw error
+        }
     }
 
     private func syncRenderedSnapshot() {

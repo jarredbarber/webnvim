@@ -132,6 +132,7 @@ final class NeovimInputTextView: UITextView {
     var onBackspace: (() -> Void)?
     var onHardwareKey: ((HardwareKeyCommand) -> Void)?
     var accessoryToolbar: AccessoryToolbarView?
+    private var isInsertingMarkedCommit = false
 
     private lazy var hardwareCommandMap: [(uiCommand: UIKeyCommand, command: HardwareKeyCommand)] = {
         HardwareKeyCommand.standardHardwareCommands.compactMap { cmd in
@@ -153,10 +154,25 @@ final class NeovimInputTextView: UITextView {
 
     override func insertText(_ text: String) {
         if markedTextRange != nil {
+            isInsertingMarkedCommit = true
             super.insertText(text)
+            isInsertingMarkedCommit = false
+            if !text.isEmpty {
+                onTextCommit?(text)
+            }
             return
         }
-        onTextCommit?(text)
+        if !text.isEmpty {
+            onTextCommit?(text)
+        }
+    }
+
+    override func unmarkText() {
+        let committed = isInsertingMarkedCommit ? nil : markedTextRange.flatMap { self.text(in: $0) }
+        super.unmarkText()
+        if let committed, !committed.isEmpty {
+            onTextCommit?(committed)
+        }
     }
 
     override func deleteBackward() {

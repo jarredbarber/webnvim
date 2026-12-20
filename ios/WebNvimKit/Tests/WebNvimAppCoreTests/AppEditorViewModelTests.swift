@@ -81,14 +81,26 @@ private actor MockRESTClient: WebNvimRESTClientProtocol {
 private actor MockRPCTransport: WebNvimRPCTransport {
     let sessionId: String?
     private(set) var isConnected = false
+    private(set) var disconnectCount = 0
     private(set) var attachedCols: Int?
     private(set) var attachedRows: Int?
     private(set) var sentInputs: [String] = []
     private(set) var resizedTo: [(Int, Int)] = []
     private var continuation: AsyncStream<RPCEvent>.Continuation?
+    private let connectError: Error?
+    private let attachError: Error?
+    private let emitDisconnectedOnDisconnect: Bool
 
-    init(sessionId: String?) {
+    init(
+        sessionId: String?,
+        connectError: Error? = nil,
+        attachError: Error? = nil,
+        emitDisconnectedOnDisconnect: Bool = true
+    ) {
         self.sessionId = sessionId
+        self.connectError = connectError
+        self.attachError = attachError
+        self.emitDisconnectedOnDisconnect = emitDisconnectedOnDisconnect
     }
 
     func eventsStream() -> AsyncStream<RPCEvent> {
@@ -98,17 +110,26 @@ private actor MockRPCTransport: WebNvimRPCTransport {
     }
 
     func connect() async throws {
+        if let connectError {
+            throw connectError
+        }
         isConnected = true
         continuation?.yield(.connected)
     }
 
     func disconnect() {
         isConnected = false
-        continuation?.yield(.disconnected("closed"))
+        disconnectCount += 1
+        if emitDisconnectedOnDisconnect {
+            continuation?.yield(.disconnected("closed"))
+        }
         continuation?.finish()
     }
 
     func attachUI(cols: Int, rows: Int, options: [String: MsgpackValue]?) async throws -> MsgpackValue {
+        if let attachError {
+            throw attachError
+        }
         attachedCols = cols
         attachedRows = rows
         return .nil
@@ -136,16 +157,19 @@ private actor MockRPCTransport: WebNvimRPCTransport {
 
     func recordedInputs() -> [String] { sentInputs }
     func recordedResizes() -> [(Int, Int)] { resizedTo }
+    func recordedDisconnectCount() -> Int { disconnectCount }
 }
 
 private final class MockRPCRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var transports: [String: MockRPCTransport] = [:]
+    private(set) var factoryCallCount = 0
 
     func transport(for sessionId: String?) -> MockRPCTransport {
         let key = sessionId ?? "default"
         lock.lock()
         defer { lock.unlock() }
+        factoryCallCount += 1
         if let existing = transports[key] {
             return existing
         }
@@ -199,17 +223,21 @@ struct AppEditorViewModelTests {
             lastActiveAt: 10
         )
         let rest = MockRESTClient(sessions: [session1])
-        let rpc = MockRPCTransport(sessionId: "s1")
+        let registry = MockRPCRegistry()
 
         let vm = AppEditorViewModel(
             profile: ConnectionProfile(serverURLString: "http://127.0.0.1:3000"),
-            clientFactory: { _, _, _ in (rest, rpc) }
+            restClientFactory: { _, _ in rest },
+            rpcTransportFactory: { _, _, sid in registry.transport(for: sid) }
         )
 
         await vm.connect()
         #expect(vm.connectionStatus == .connected)
         #expect(vm.activeSessionId == "s1")
         #expect(vm.sessions.count == 1)
+        #expect(registry.factoryCallCount == 1)
+
+        let rpc = registry.transport(for: "s1")
 
         // Drive redraw notification: grid_resize + grid_line + grid_cursor_goto + mode_change + flush
         await rpc.emit(.notification(
@@ -268,7 +296,8 @@ struct AppEditorViewModelTests {
 
         let vm = AppEditorViewModel(
             profile: ConnectionProfile(serverURLString: "http://127.0.0.1:3000"),
-            clientFactory: { _, _, _ in (rest, rpc) }
+            restClientFactory: { _, _ in rest },
+            rpcTransportFactory: { _, _, _ in rpc }
         )
         await vm.connect()
 
@@ -310,9 +339,8 @@ struct AppEditorViewModelTests {
 
         let vm = AppEditorViewModel(
             profile: ConnectionProfile(serverURLString: "http://127.0.0.1:3000"),
-            clientFactory: { _, _, sid in
-                return (rest, registry.transport(for: sid))
-            }
+            restClientFactory: { _, _ in rest },
+            rpcTransportFactory: { _, _, sid in registry.transport(for: sid) }
         )
 
         await vm.connect()
@@ -344,5 +372,49 @@ struct AppEditorViewModelTests {
         #expect(vm.errorBanner != nil)
         vm.dismissError()
         #expect(vm.errorBanner == nil)
+    }
+
+    @Test("Failed attachRPCSession disconnects transport, cancels stream, and keeps failed status")
+    @MainActor
+    func failedAttachCleansUpTransportAndKeepsFailedStatus() async throws {
+        let session = SessionInfo(
+            id: "s1",
+            title: "Main",
+            cwd: "/workspace",
+            mode: .normal,
+            pid: 42,
+            cols: 80,
+            rows: 24,
+            pinned: false,
+            active: true,
+            dirty: false,
+            lastActiveAt: 10
+        )
+        let rest = MockRESTClient(sessions: [session])
+        let failingRPC = MockRPCTransport(
+            sessionId: "s1",
+            attachError: WebNvimRPCError.connectionClosed("attach failed")
+        )
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "http://127.0.0.1:3000"),
+            restClientFactory: { _, _ in rest },
+            rpcTransportFactory: { _, _, _ in failingRPC }
+        )
+
+        await vm.connect()
+
+        // Allow any late async stream task yield to process before asserting status
+        await failingRPC.emit(.disconnected("reconnect backoff"))
+        try await Task.sleep(for: .milliseconds(30))
+
+        let disconnectCount = await failingRPC.recordedDisconnectCount()
+        #expect(disconnectCount == 1)
+        if case .failed = vm.connectionStatus {
+            // Expected
+        } else {
+            Issue.record("Expected failed status, got \(vm.connectionStatus)")
+        }
+        #expect(vm.errorBanner != nil)
     }
 }
