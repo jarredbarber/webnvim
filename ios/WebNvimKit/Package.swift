@@ -12,6 +12,10 @@ let package = Package(
             name: "WebNvimKit",
             targets: ["WebNvimKit"]
         ),
+        .library(
+            name: "WebNvimAppCore",
+            targets: ["WebNvimAppCore"]
+        ),
     ],
     dependencies: [],
     targets: [
@@ -19,9 +23,17 @@ let package = Package(
             name: "WebNvimKit",
             dependencies: []
         ),
+        .target(
+            name: "WebNvimAppCore",
+            dependencies: ["WebNvimKit"]
+        ),
         .testTarget(
             name: "WebNvimKitTests",
             dependencies: ["WebNvimKit"]
+        ),
+        .testTarget(
+            name: "WebNvimAppCoreTests",
+            dependencies: ["WebNvimAppCore", "WebNvimKit"]
         ),
     ]
 )
