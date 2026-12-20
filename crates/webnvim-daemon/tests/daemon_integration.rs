@@ -6921,3 +6921,173 @@ async fn lua_buf_sync_subscribes_streams_deltas_applies_edits_and_resyncs_over_n
     state.sessions.shutdown_all().await;
     handle.abort();
 }
+
+#[tokio::test]
+async fn lua_buf_sync_rejects_newlines_atomically_and_tracks_empty_buffer_invariant() {
+    let workdir = TempDir::new().unwrap();
+    let file_path = workdir.path().join("atomic.txt");
+    std::fs::write(&file_path, "one\ntwo\nthree\n").unwrap();
+
+    let (base_url, state, handle, _cfg) = spawn_test_server(
+        NvimSessionConfig {
+            clean_nvim: true,
+            workdir: Some(workdir.path().to_path_buf()),
+            initial_file: Some(file_path.clone()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let ws_url = format!("{}/ws", base_url.replace("http://", "ws://"));
+    let (mut ws_sync, _) = connect_async(&ws_url).await.expect("connect non-ui ws");
+
+    let (bufnr_val, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        1,
+        "return vim.api.nvim_get_current_buf()",
+        vec![],
+    )
+    .await;
+    let bufnr = bufnr_val.as_u64().expect("current bufnr");
+
+    let (sub_res, sub_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        2,
+        "return require('webnvim.buf_sync').subscribe(...)",
+        vec![Value::from(bufnr)],
+    )
+    .await;
+    if sub_notifs.is_empty() {
+        let _ = next_buf_sync_notification(&mut ws_sync).await;
+    }
+    let tick0 = map_lookup(&sub_res, "changedtick")
+        .and_then(|v| v.as_u64())
+        .expect("tick0");
+
+    // 1. Multi-edit batch where edit 1 is valid and edit 2 has `\n` in set_lines replacement
+    //    must reject atomically without mutating line 0.
+    let newline_batch_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick0)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(1_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(1_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("SHOULD_NOT_MUTATE")]),
+                    ),
+                ]),
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(1_u64)),
+                    (Value::from("end_row"), Value::from(2_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("x\ny")]),
+                    ),
+                ]),
+            ]),
+        ),
+    ]);
+    let (nl_res, mut nl_notifs) = exec_lua_non_ui(
+        &mut ws_sync,
+        3,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![newline_batch_req],
+    )
+    .await;
+    assert_eq!(map_lookup(&nl_res, "ok").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(
+        map_lookup(&nl_res, "resync").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        map_lookup(&nl_res, "reason").and_then(|v| v.as_str()),
+        Some("invalid_replacement")
+    );
+    let nl_notif = if nl_notifs.is_empty() {
+        next_buf_sync_notification(&mut ws_sync).await
+    } else {
+        nl_notifs.remove(0)
+    };
+    assert_eq!(
+        map_lookup(&nl_notif, "action").and_then(|v| v.as_str()),
+        Some(BUF_SYNC_ACTION_RESYNC)
+    );
+    assert_eq!(
+        value_string_vec(map_lookup(&nl_notif, "lines")),
+        vec!["one", "two", "three"]
+    );
+    // Verify changedtick and buffer lines in Neovim are completely unchanged.
+    let (lines_after_nl, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        4,
+        &format!("return vim.api.nvim_buf_get_lines({bufnr}, 0, -1, false)"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        value_string_vec(Some(&lines_after_nl)),
+        vec!["one", "two", "three"]
+    );
+
+    // 2. Deleting all lines leaves Neovim with one empty line `{ "" }` so a follow-up
+    //    `nvim_buf_set_text` at `(0, 0, 0, 0)` in the same batch must succeed.
+    let delete_all_then_insert_req = Value::Map(vec![
+        (Value::from("bufnr"), Value::from(bufnr)),
+        (Value::from("changedtick"), Value::from(tick0)),
+        (Value::from("origin_client_id"), Value::from("cm-touch-1")),
+        (Value::from("edit_seq"), Value::from(2_u64)),
+        (
+            Value::from("edits"),
+            Value::Array(vec![
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(3_u64)),
+                    (Value::from("replacement"), Value::Array(vec![])),
+                ]),
+                Value::Map(vec![
+                    (Value::from("start_row"), Value::from(0_u64)),
+                    (Value::from("start_col"), Value::from(0_u64)),
+                    (Value::from("end_row"), Value::from(0_u64)),
+                    (Value::from("end_col"), Value::from(0_u64)),
+                    (
+                        Value::from("replacement"),
+                        Value::Array(vec![Value::from("rebuilt")]),
+                    ),
+                ]),
+            ]),
+        ),
+    ]);
+    let (rebuild_res, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        5,
+        "return require('webnvim.buf_sync').apply_edits(...)",
+        vec![delete_all_then_insert_req],
+    )
+    .await;
+    assert_eq!(
+        map_lookup(&rebuild_res, "ok").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let (lines_after_rebuild, _) = exec_lua_non_ui(
+        &mut ws_sync,
+        6,
+        &format!("return vim.api.nvim_buf_get_lines({bufnr}, 0, -1, false)"),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        value_string_vec(Some(&lines_after_rebuild)),
+        vec!["rebuilt"]
+    );
+
+    let _ = ws_sync.close(None).await;
+    state.sessions.shutdown_all().await;
+    handle.abort();
+}

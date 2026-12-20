@@ -57,7 +57,7 @@ local function build_snapshot_payload(bufnr, action, extra)
   return payload
 end
 
-local function validate_replacement_lines(replacement, allow_newlines)
+local function validate_replacement_lines(replacement)
   if type(replacement) ~= "table" then
     return false
   end
@@ -66,7 +66,7 @@ local function validate_replacement_lines(replacement, allow_newlines)
     if type(k) ~= "number" or k < 1 or math.floor(k) ~= k or type(line) ~= "string" then
       return false
     end
-    if not allow_newlines and line:find("[\r\n]") ~= nil then
+    if line:find("\n", 1, true) ~= nil then
       return false
     end
     count = count + 1
@@ -101,7 +101,7 @@ local function validate_edit_shape(edit)
     end
   end
 
-  if not validate_replacement_lines(edit.replacement, not is_text_edit) then
+  if not validate_replacement_lines(edit.replacement) then
     return false, "invalid_replacement"
   end
 
@@ -171,6 +171,9 @@ local function validate_edits_atomic(bufnr, edits)
         return false, "invalid_range"
       end
       sim = splice_lines(sim, edit.start_row, edit.end_row, edit.replacement)
+      if #sim == 0 then
+        sim = { "" }
+      end
     else
       if edit.start_row >= #sim or edit.end_row >= #sim then
         return false, "invalid_range"
