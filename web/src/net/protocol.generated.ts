@@ -17,6 +17,12 @@ export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
 export const NOTIFY_PREVIEW = 'webnvim_preview';
 export const NOTIFY_SPLIT_ZOOM = 'webnvim_split_zoom';
+export const NOTIFY_SHADOW_SYNC = 'webnvim_shadow_sync';
+export const SHADOW_FRAME_SNAPSHOT = 'snapshot';
+export const SHADOW_FRAME_LINE_DELTA = 'line_delta';
+export const SHADOW_FRAME_CURSOR = 'cursor';
+export const SHADOW_FRAME_KEYMAP = 'keymap';
+export const SHADOW_FRAME_ACK = 'ack';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
 export const IMAGE_ACTION_PLACE = 'place';
 export const IMAGE_ACTION_UPDATE = 'update';
@@ -126,3 +132,82 @@ export interface SplitZoomNotificationPayload {
   tabpage: number;
   win_id: number;
 }
+
+export interface ShadowCursor {
+  row: number;
+  col: number;
+}
+
+export interface ShadowKeymapEntry {
+  mode: string;
+  lhs: string;
+  rhs: string;
+  expr?: boolean;
+  nowait?: boolean;
+  silent?: boolean;
+  buffer_local?: boolean;
+  desc?: string;
+}
+
+export interface ShadowSnapshot {
+  kind: typeof SHADOW_FRAME_SNAPSHOT;
+  seq: number;
+  ack_seq: number;
+  bufnr: number;
+  changedtick: number;
+  name: string;
+  lines: string[];
+  cursor: ShadowCursor;
+  mode: string;
+  keymaps: ShadowKeymapEntry[];
+}
+
+export interface ShadowLineDelta {
+  kind: typeof SHADOW_FRAME_LINE_DELTA;
+  seq: number;
+  ack_seq: number;
+  bufnr: number;
+  changedtick: number;
+  firstline: number;
+  lastline: number;
+  new_lastline: number;
+  lines: string[];
+  cursor?: ShadowCursor;
+  mode?: string;
+}
+
+export interface ShadowCursorUpdate {
+  kind: typeof SHADOW_FRAME_CURSOR;
+  seq: number;
+  ack_seq: number;
+  bufnr: number;
+  changedtick: number;
+  cursor: ShadowCursor;
+  mode: string;
+}
+
+export interface ShadowKeymapSnapshot {
+  kind: typeof SHADOW_FRAME_KEYMAP;
+  seq: number;
+  ack_seq: number;
+  bufnr: number;
+  keymaps: ShadowKeymapEntry[];
+}
+
+export interface ShadowAck {
+  kind: typeof SHADOW_FRAME_ACK;
+  seq: number;
+  ack_seq: number;
+  bufnr: number;
+  changedtick: number;
+  cursor: ShadowCursor;
+  mode: string;
+  line_count: number;
+}
+
+export type ShadowSyncFrame =
+  | ShadowSnapshot
+  | ShadowLineDelta
+  | ShadowCursorUpdate
+  | ShadowKeymapSnapshot
+  | ShadowAck;

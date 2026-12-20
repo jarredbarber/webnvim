@@ -92,6 +92,14 @@ pub const NOTIFY_IMAGE: &str = "webnvim_image";
 pub const NOTIFY_PREVIEW: &str = "webnvim_preview";
 pub const NOTIFY_MODE: &str = "webnvim_mode";
 pub const NOTIFY_SPLIT_ZOOM: &str = "webnvim_split_zoom";
+pub const NOTIFY_SHADOW_SYNC: &str = "webnvim_shadow_sync";
+
+/// Shadow sync frame kind identifiers for `NOTIFY_SHADOW_SYNC` (`webnvim_shadow_sync`).
+pub const SHADOW_FRAME_SNAPSHOT: &str = "snapshot";
+pub const SHADOW_FRAME_LINE_DELTA: &str = "line_delta";
+pub const SHADOW_FRAME_CURSOR: &str = "cursor";
+pub const SHADOW_FRAME_KEYMAP: &str = "keymap";
+pub const SHADOW_FRAME_ACK: &str = "ack";
 
 /// Custom webnvim RPC request identifiers (shared contract with Lua companion).
 pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
@@ -209,6 +217,12 @@ export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
 export const NOTIFY_PREVIEW = '{NOTIFY_PREVIEW}';\n\
 export const NOTIFY_SPLIT_ZOOM = '{NOTIFY_SPLIT_ZOOM}';\n\
+export const NOTIFY_SHADOW_SYNC = '{NOTIFY_SHADOW_SYNC}';\n\
+export const SHADOW_FRAME_SNAPSHOT = '{SHADOW_FRAME_SNAPSHOT}';\n\
+export const SHADOW_FRAME_LINE_DELTA = '{SHADOW_FRAME_LINE_DELTA}';\n\
+export const SHADOW_FRAME_CURSOR = '{SHADOW_FRAME_CURSOR}';\n\
+export const SHADOW_FRAME_KEYMAP = '{SHADOW_FRAME_KEYMAP}';\n\
+export const SHADOW_FRAME_ACK = '{SHADOW_FRAME_ACK}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n\
 export const IMAGE_ACTION_PLACE = '{IMAGE_ACTION_PLACE}';\n\
 export const IMAGE_ACTION_UPDATE = '{IMAGE_ACTION_UPDATE}';\n\
@@ -303,7 +317,78 @@ export interface SplitZoomNotificationPayload {{\n  \
   zoomed: boolean;\n  \
   tabpage: number;\n  \
   win_id: number;\n\
-}}\n"
+}}\n\n\
+export interface ShadowCursor {{\n  \
+  row: number;\n  \
+  col: number;\n\
+}}\n\n\
+export interface ShadowKeymapEntry {{\n  \
+  mode: string;\n  \
+  lhs: string;\n  \
+  rhs: string;\n  \
+  expr?: boolean;\n  \
+  nowait?: boolean;\n  \
+  silent?: boolean;\n  \
+  buffer_local?: boolean;\n  \
+  desc?: string;\n\
+}}\n\n\
+export interface ShadowSnapshot {{\n  \
+  kind: typeof SHADOW_FRAME_SNAPSHOT;\n  \
+  seq: number;\n  \
+  ack_seq: number;\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  name: string;\n  \
+  lines: string[];\n  \
+  cursor: ShadowCursor;\n  \
+  mode: string;\n  \
+  keymaps: ShadowKeymapEntry[];\n\
+}}\n\n\
+export interface ShadowLineDelta {{\n  \
+  kind: typeof SHADOW_FRAME_LINE_DELTA;\n  \
+  seq: number;\n  \
+  ack_seq: number;\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  firstline: number;\n  \
+  lastline: number;\n  \
+  new_lastline: number;\n  \
+  lines: string[];\n  \
+  cursor?: ShadowCursor;\n  \
+  mode?: string;\n\
+}}\n\n\
+export interface ShadowCursorUpdate {{\n  \
+  kind: typeof SHADOW_FRAME_CURSOR;\n  \
+  seq: number;\n  \
+  ack_seq: number;\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  cursor: ShadowCursor;\n  \
+  mode: string;\n\
+}}\n\n\
+export interface ShadowKeymapSnapshot {{\n  \
+  kind: typeof SHADOW_FRAME_KEYMAP;\n  \
+  seq: number;\n  \
+  ack_seq: number;\n  \
+  bufnr: number;\n  \
+  keymaps: ShadowKeymapEntry[];\n\
+}}\n\n\
+export interface ShadowAck {{\n  \
+  kind: typeof SHADOW_FRAME_ACK;\n  \
+  seq: number;\n  \
+  ack_seq: number;\n  \
+  bufnr: number;\n  \
+  changedtick: number;\n  \
+  cursor: ShadowCursor;\n  \
+  mode: string;\n  \
+  line_count: number;\n\
+}}\n\n\
+export type ShadowSyncFrame =\n  \
+  | ShadowSnapshot\n  \
+  | ShadowLineDelta\n  \
+  | ShadowCursorUpdate\n  \
+  | ShadowKeymapSnapshot\n  \
+  | ShadowAck;\n"
     )
 }
 
@@ -557,6 +642,150 @@ pub struct SplitZoomNotificationPayload {
     pub win_id: u64,
 }
 
+/// 0-indexed buffer cursor position `(row, col)` where `col` is a 0-indexed byte offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShadowCursor {
+    pub row: u32,
+    pub col: u32,
+}
+
+/// Exported Neovim keymap entry so the local shadow knows custom mappings and fallback triggers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowKeymapEntry {
+    pub mode: String,
+    pub lhs: String,
+    #[serde(default)]
+    pub rhs: String,
+    #[serde(default)]
+    pub expr: bool,
+    #[serde(default)]
+    pub nowait: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub buffer_local: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+}
+
+/// Authoritative full buffer, cursor, mode, and keymap snapshot emitted over `NOTIFY_SHADOW_SYNC`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowSnapshot {
+    pub seq: u64,
+    #[serde(default)]
+    pub ack_seq: u64,
+    pub bufnr: u64,
+    pub changedtick: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    pub cursor: ShadowCursor,
+    pub mode: String,
+    #[serde(default)]
+    pub keymaps: Vec<ShadowKeymapEntry>,
+}
+
+/// Incremental `nvim_buf_attach` `on_lines` delta replacing `[firstline, lastline)` with `lines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowLineDelta {
+    pub seq: u64,
+    #[serde(default)]
+    pub ack_seq: u64,
+    pub bufnr: u64,
+    pub changedtick: u64,
+    pub firstline: u32,
+    pub lastline: u32,
+    pub new_lastline: u32,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<ShadowCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Authoritative cursor and mode update emitted on `CursorMoved` / `CursorMovedI` / `ModeChanged`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowCursorUpdate {
+    pub seq: u64,
+    #[serde(default)]
+    pub ack_seq: u64,
+    pub bufnr: u64,
+    pub changedtick: u64,
+    pub cursor: ShadowCursor,
+    pub mode: String,
+}
+
+/// Authoritative keymap snapshot exported for the current buffer and global modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowKeymapSnapshot {
+    pub seq: u64,
+    #[serde(default)]
+    pub ack_seq: u64,
+    pub bufnr: u64,
+    #[serde(default)]
+    pub keymaps: Vec<ShadowKeymapEntry>,
+}
+
+/// Explicit sequence-acked state confirmation emitted by `shadow_sync.lua`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowAck {
+    pub seq: u64,
+    pub ack_seq: u64,
+    pub bufnr: u64,
+    pub changedtick: u64,
+    pub cursor: ShadowCursor,
+    pub mode: String,
+    pub line_count: u32,
+}
+
+/// Sequence-acked shadow-sync RPC notification payload emitted over `NOTIFY_SHADOW_SYNC`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShadowSyncFrame {
+    Snapshot(ShadowSnapshot),
+    LineDelta(ShadowLineDelta),
+    Cursor(ShadowCursorUpdate),
+    Keymap(ShadowKeymapSnapshot),
+    Ack(ShadowAck),
+}
+
+impl ShadowSyncFrame {
+    /// Monotonic remote emission sequence number.
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Snapshot(v) => v.seq,
+            Self::LineDelta(v) => v.seq,
+            Self::Cursor(v) => v.seq,
+            Self::Keymap(v) => v.seq,
+            Self::Ack(v) => v.seq,
+        }
+    }
+
+    /// Highest client input sequence number acknowledged by this frame.
+    pub fn ack_seq(&self) -> u64 {
+        match self {
+            Self::Snapshot(v) => v.ack_seq,
+            Self::LineDelta(v) => v.ack_seq,
+            Self::Cursor(v) => v.ack_seq,
+            Self::Keymap(v) => v.ack_seq,
+            Self::Ack(v) => v.ack_seq,
+        }
+    }
+
+    /// Buffer number associated with this frame.
+    pub fn bufnr(&self) -> u64 {
+        match self {
+            Self::Snapshot(v) => v.bufnr,
+            Self::LineDelta(v) => v.bufnr,
+            Self::Cursor(v) => v.bufnr,
+            Self::Keymap(v) => v.bufnr,
+            Self::Ack(v) => v.bufnr,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +928,7 @@ mod tests {
             ("preview", NOTIFY_PREVIEW),
             ("mode", NOTIFY_MODE),
             ("split_zoom", NOTIFY_SPLIT_ZOOM),
+            ("shadow_sync", NOTIFY_SHADOW_SYNC),
         ];
         for (key, value) in expected_entries {
             let needle = format!("{key} = \"{value}\"");
@@ -729,6 +959,22 @@ mod tests {
             ("save", PREVIEW_EVENT_SAVE),
         ];
         for (key, value) in expected_preview_events {
+            let needle = format!("{key} = \"{value}\"");
+            assert!(
+                lua_src.contains(&needle),
+                "expected `{needle}` in {}",
+                lua_path.display()
+            );
+        }
+
+        let expected_shadow_frames = [
+            ("snapshot", SHADOW_FRAME_SNAPSHOT),
+            ("line_delta", SHADOW_FRAME_LINE_DELTA),
+            ("cursor", SHADOW_FRAME_CURSOR),
+            ("keymap", SHADOW_FRAME_KEYMAP),
+            ("ack", SHADOW_FRAME_ACK),
+        ];
+        for (key, value) in expected_shadow_frames {
             let needle = format!("{key} = \"{value}\"");
             assert!(
                 lua_src.contains(&needle),
@@ -891,5 +1137,81 @@ mod tests {
         let parsed: SplitZoomNotificationPayload =
             serde_json::from_str(&json).expect("deserialize split zoom payload");
         assert_eq!(payload, parsed);
+    }
+
+    #[test]
+    fn shadow_sync_frames_and_ack_roundtrip() {
+        let cursor = ShadowCursor { row: 2, col: 5 };
+        let keymap = ShadowKeymapEntry {
+            mode: "n".to_string(),
+            lhs: " ff".to_string(),
+            rhs: "<Cmd>Telescope find_files<CR>".to_string(),
+            expr: false,
+            nowait: true,
+            silent: true,
+            buffer_local: false,
+            desc: Some("Find files".to_string()),
+        };
+
+        let frames = vec![
+            ShadowSyncFrame::Snapshot(ShadowSnapshot {
+                seq: 1,
+                ack_seq: 0,
+                bufnr: 3,
+                changedtick: 7,
+                name: "src/main.rs".to_string(),
+                lines: vec!["fn main() {}".to_string(), "let x = 1;".to_string()],
+                cursor,
+                mode: "n".to_string(),
+                keymaps: vec![keymap.clone()],
+            }),
+            ShadowSyncFrame::LineDelta(ShadowLineDelta {
+                seq: 2,
+                ack_seq: 1,
+                bufnr: 3,
+                changedtick: 8,
+                firstline: 1,
+                lastline: 2,
+                new_lastline: 3,
+                lines: vec!["let x = 2;".to_string(), "println!(\"{x}\");".to_string()],
+                cursor: Some(ShadowCursor { row: 2, col: 14 }),
+                mode: Some("i".to_string()),
+            }),
+            ShadowSyncFrame::Cursor(ShadowCursorUpdate {
+                seq: 3,
+                ack_seq: 2,
+                bufnr: 3,
+                changedtick: 8,
+                cursor: ShadowCursor { row: 0, col: 0 },
+                mode: "n".to_string(),
+            }),
+            ShadowSyncFrame::Keymap(ShadowKeymapSnapshot {
+                seq: 4,
+                ack_seq: 2,
+                bufnr: 3,
+                keymaps: vec![keymap],
+            }),
+            ShadowSyncFrame::Ack(ShadowAck {
+                seq: 5,
+                ack_seq: 2,
+                bufnr: 3,
+                changedtick: 8,
+                cursor: ShadowCursor { row: 0, col: 0 },
+                mode: "n".to_string(),
+                line_count: 3,
+            }),
+        ];
+
+        for frame in &frames {
+            let json = serde_json::to_string(frame).expect("serialize shadow sync frame");
+            let parsed: ShadowSyncFrame =
+                serde_json::from_str(&json).expect("deserialize shadow sync frame");
+            assert_eq!(frame, &parsed);
+            assert_eq!(parsed.seq(), frame.seq());
+            assert_eq!(parsed.ack_seq(), frame.ack_seq());
+            assert_eq!(parsed.bufnr(), 3);
+        }
+        assert_eq!(NOTIFY_SHADOW_SYNC, "webnvim_shadow_sync");
+        assert_eq!(SessionMode::from_nvim_mode("no"), SessionMode::Normal);
     }
 }
