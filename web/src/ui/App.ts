@@ -5,7 +5,19 @@ import {
   MouseController,
   createEditorInputElement,
 } from '../input';
-import { ClipboardBridge, RpcClient, type RpcTransport } from '../net';
+import {
+  API_HEALTH_ROUTE,
+  ClipboardBridge,
+  RpcClient,
+  SystemBridge,
+  SystemWsClient,
+  parseIdbfsMountSnapshots,
+  persistIdbfsSnapshots,
+  type DaemonHealthInfo,
+  type IdbfsMountSnapshot,
+  type RpcTransport,
+  type SystemWsAuthConfig,
+} from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
   DEFAULT_LINE_HEIGHT,
@@ -89,6 +101,8 @@ export interface WebNvimLatencyStats {
 
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
+  isSystemConnected: () => boolean;
+  workspaceRoot: () => string | null;
   cols: () => number;
   rows: () => number;
   cursorGrid: () => number;
@@ -363,6 +377,11 @@ export interface MountEditorOptions {
   transport?: RpcTransport;
   workerUrl?: string;
   wasmBaseUrl?: string;
+  systemWsUrl?: string | false;
+  systemWsAuth?:
+    | SystemWsAuthConfig
+    | (() => SystemWsAuthConfig | Promise<SystemWsAuthConfig | null | undefined> | null | undefined);
+  systemWsClient?: SystemWsClient;
   onModeChange?: (mode: string) => void;
   onNotification?: (method: string, params: unknown[]) => void;
 }
@@ -395,6 +414,72 @@ export async function mountEditorView(
   const clipboardBridge = new ClipboardBridge({
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
   });
+
+  const systemWsEnabled = options?.systemWsUrl !== false;
+  const authOption = options?.systemWsAuth;
+  const systemWs =
+    options?.systemWsClient ??
+    (systemWsEnabled
+      ? new SystemWsClient({
+          url: typeof options?.systemWsUrl === 'string' ? options.systemWsUrl : undefined,
+          auth: typeof authOption === 'function' ? undefined : authOption,
+          getAuth: typeof authOption === 'function' ? authOption : undefined,
+        })
+      : null);
+
+  let cachedWorkspaceRoot: string | null = null;
+  let workspaceRootPromise: Promise<string | null> | null = null;
+
+  const pushWorkspaceRootToLua = (rootPath: string | null): void => {
+    if (disposed || !rootPath || !connected || !rpc.isOpen()) {
+      return;
+    }
+    void rpc
+      .sendRequest('nvim_exec_lua', ['require("webnvim.vfs")._set_workspace_root(...)', [rootPath]])
+      .catch(() => {});
+  };
+
+  const fetchWorkspaceRoot = async (): Promise<string | null> => {
+    if (cachedWorkspaceRoot) {
+      return cachedWorkspaceRoot;
+    }
+    if (!systemWsEnabled) {
+      return null;
+    }
+    if (workspaceRootPromise) {
+      return workspaceRootPromise;
+    }
+    workspaceRootPromise = (async () => {
+      try {
+        const resp = await fetch(API_HEALTH_ROUTE, { cache: 'no-store' });
+        if (!resp.ok) {
+          return null;
+        }
+        const data = (await resp.json()) as Partial<DaemonHealthInfo>;
+        if (typeof data.workspace_root === 'string' && data.workspace_root.length > 0) {
+          cachedWorkspaceRoot = data.workspace_root;
+          pushWorkspaceRootToLua(cachedWorkspaceRoot);
+          return cachedWorkspaceRoot;
+        }
+      } catch {
+        // Health probe optional when running standalone without daemon
+      } finally {
+        workspaceRootPromise = null;
+      }
+      return cachedWorkspaceRoot;
+    })();
+    return workspaceRootPromise;
+  };
+
+  const ensureSystemWsConnected = async (): Promise<void> => {
+    if (!systemWs || disposed) {
+      throw new Error('System WebSocket is disabled');
+    }
+    await systemWs.waitUntilOpen();
+    if (!cachedWorkspaceRoot) {
+      await fetchWorkspaceRoot();
+    }
+  };
 
   const wasmExports =
     cachedWasmExports ??
@@ -543,6 +628,7 @@ export async function mountEditorView(
         .then(() => {
           if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
             connected = true;
+            pushWorkspaceRootToLua(cachedWorkspaceRoot);
           }
         })
         .catch(() => {
@@ -608,24 +694,38 @@ export async function mountEditorView(
       if (imageManager.handleNotification(method, params)) {
         return;
       }
-      void clipboardBridge.handleNotification(method, params).then((handled) => {
-        if (!handled && !disposed) {
-          options?.onNotification?.(method, params);
-        }
+      void systemBridge.handleNotification(method, params).then((sysHandled) => {
+        if (sysHandled || disposed) return;
+        void clipboardBridge.handleNotification(method, params).then((handled) => {
+          if (!handled && !disposed) {
+            options?.onNotification?.(method, params);
+          }
+        });
       });
     },
-    onRequest: (_msgid, method, _params, reply) => {
+    onRequest: (_msgid, method, params, reply) => {
       if (disposed) {
         reply('editor disposed', null);
         return;
       }
-      void clipboardBridge.handleRequest(method).then((result) => {
+      void systemBridge.handleRequest(method, params).then((sysResult) => {
         if (disposed) return;
-        if (result !== null) {
-          reply(null, result);
-        } else {
-          reply(`unhandled rpc request: ${method}`, null);
+        if (sysResult.handled) {
+          if (sysResult.error !== undefined) {
+            reply(sysResult.error, null);
+          } else {
+            reply(null, sysResult.result ?? null);
+          }
+          return;
         }
+        void clipboardBridge.handleRequest(method).then((result) => {
+          if (disposed) return;
+          if (result !== null) {
+            reply(null, result);
+          } else {
+            reply(`unhandled rpc request: ${method}`, null);
+          }
+        });
       });
     },
     onClose: () => {
@@ -640,6 +740,59 @@ export async function mountEditorView(
       console.error('[webnvim] worker rpc error:', message);
     },
   });
+
+  const syncIdbfs = async (explicitMounts?: IdbfsMountSnapshot[]): Promise<void> => {
+    let mounts = explicitMounts;
+    if (!mounts && !disposed && connected && rpc.isOpen()) {
+      const raw = await rpc
+        .sendRequest('nvim_exec_lua', ['return require("webnvim.vfs")._collect_persist_snapshot()', []])
+        .catch(() => null);
+      mounts = parseIdbfsMountSnapshots(raw);
+    }
+    if (mounts && mounts.length > 0) {
+      await persistIdbfsSnapshots(mounts);
+    }
+  };
+
+  const systemBridge = new SystemBridge({
+    client: systemWs ?? new SystemWsClient({ autoReconnect: false }),
+    ensureConnected: ensureSystemWsConnected,
+    getWorkspaceRoot: fetchWorkspaceRoot,
+    execLua: (code, args) => {
+      if (disposed || !rpc.isOpen()) {
+        return Promise.resolve(null);
+      }
+      return rpc.sendRequest('nvim_exec_lua', [code, args]);
+    },
+    syncFs: syncIdbfs,
+  });
+
+  const periodicSyncTimer = setInterval(() => {
+    if (!disposed && connected && rpc.isOpen()) {
+      void syncIdbfs().catch(() => {});
+    }
+  }, 30_000);
+
+  const unbindSystemWs: Array<() => void> = [];
+  if (systemWs) {
+    unbindSystemWs.push(
+      systemWs.onOpen(() => {
+        void fetchWorkspaceRoot();
+      }),
+    );
+    unbindSystemWs.push(
+      systemWs.onWatchEvent((ev) => {
+        if (!disposed) {
+          systemBridge.handleWatchEvent(ev);
+        }
+      }),
+    );
+    unbindSystemWs.push(
+      systemWs.onError((err) => {
+        console.warn('[webnvim] system ws warning:', err.message);
+      }),
+    );
+  }
 
   const hitTestCoords = (xPx: number, yPx: number) => {
     core.rebuild_if_dirty();
@@ -717,6 +870,7 @@ export async function mountEditorView(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    clearInterval(periodicSyncTimer);
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
@@ -724,10 +878,18 @@ export async function mountEditorView(
     reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
     unsubscribeDevice();
     window.removeEventListener('beforeunload', dispose);
+    for (const unbind of unbindSystemWs) {
+      unbind();
+    }
+    systemWs?.dispose();
     resizeObserver.disconnect();
     mouse.dispose();
     canvasMetrics.dispose();
     keyboard.dispose();
+    const transport = rpc.getTransport();
+    if (transport.persist) {
+      void Promise.resolve(transport.persist()).catch(() => {});
+    }
     rpc.close();
     resync.dispose();
     delete window.__webnvim;
@@ -740,6 +902,8 @@ export async function mountEditorView(
 
   window.__webnvim = {
     isConnected: () => connected && rpc.isOpen(),
+    isSystemConnected: () => Boolean(systemWs?.isOpen()),
+    workspaceRoot: () => cachedWorkspaceRoot,
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorGrid: () => core.cursor_grid(),
@@ -864,6 +1028,25 @@ export async function mountEditorView(
 
   keyboard.focus();
   rpc.connect();
+  if (systemWs) {
+    if (options?.systemWsClient) {
+      if (!systemWs.isOpen()) {
+        systemWs.connect();
+      } else {
+        void fetchWorkspaceRoot();
+      }
+    } else if (typeof options?.systemWsUrl === 'string') {
+      systemWs.connect();
+    } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
+      void fetch(window.location.href, { method: 'HEAD', cache: 'no-store' })
+        .then((res) => {
+          if (!disposed && res.headers.get('x-webnvim-daemon') === '1') {
+            systemWs.connect();
+          }
+        })
+        .catch(() => {});
+    }
+  }
   scheduleRender();
 
   return { dispose };

@@ -1,6 +1,9 @@
+import { getWebnvimLuaFiles } from './luaBundle';
+
 export const DEFAULT_RING_CAPACITY = 1 << 18;
 const SAB_HEADER_BYTES = 12;
 const SHARED_STATE_WORDS = 1 + 256 + 256;
+const PERSIST_TIMEOUT_MS = 5_000;
 
 export interface WorkerLike {
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -19,19 +22,22 @@ export interface RpcTransport {
   onExit(handler: (code: number) => void): () => void;
   onStatus?(handler: (text: string) => void): () => void;
   onError?(handler: (message: string) => void): () => void;
-  persist?(): void;
+  persist?(): Promise<void> | void;
 }
 
 export interface WorkerTransportOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   args?: string[];
+  rtpFiles?: Record<string, string>;
   ringCapacity?: number;
   createWorker?: (url: string) => WorkerLike;
 }
 
 interface WorkerOutboundMessage {
   type?: string;
+  id?: number | null;
+  error?: string | null;
   bytes?: Uint8Array | ArrayBuffer | number[];
   memory?: ArrayBufferLike;
   statePtr?: number;
@@ -80,6 +86,11 @@ export class WorkerTransport implements RpcTransport {
   private worker: WorkerLike | null = null;
   private open = false;
   private intentionalClose = false;
+  private nextPersistId = 1;
+  private readonly pendingPersists = new Map<
+    number,
+    { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
 
   private readonly readyHandlers = new Set<() => void>();
   private readonly bytesHandlers = new Set<(bytes: Uint8Array) => void>();
@@ -135,12 +146,14 @@ export class WorkerTransport implements RpcTransport {
       this.emitError(ev.message || 'nvim-wasm worker error');
     };
 
+    const rtpFiles = this.options.rtpFiles ?? getWebnvimLuaFiles();
     worker.postMessage({
       type: 'init',
       sab,
       cap: this.cap,
       wasmBaseUrl,
       args: this.options.args,
+      rtpFiles,
     });
   }
 
@@ -186,13 +199,35 @@ export class WorkerTransport implements RpcTransport {
     return true;
   }
 
-  persist(): void {
-    this.worker?.postMessage({ type: 'persist' });
+  persist(): Promise<void> {
+    if (!this.worker || !this.open) {
+      return Promise.resolve();
+    }
+    const id = this.nextPersistId++;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPersists.delete(id);
+        resolve();
+      }, PERSIST_TIMEOUT_MS);
+      this.pendingPersists.set(id, { resolve, reject, timer });
+      try {
+        this.worker!.postMessage({ type: 'persist', id });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingPersists.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   close(): void {
     this.intentionalClose = true;
     this.open = false;
+    for (const [, entry] of this.pendingPersists) {
+      clearTimeout(entry.timer);
+      entry.resolve();
+    }
+    this.pendingPersists.clear();
     if (this.state) {
       Atomics.store(this.state, 2, 1);
       Atomics.notify(this.state, 0);
@@ -283,6 +318,23 @@ export class WorkerTransport implements RpcTransport {
 
     if (msg.type === 'status' && typeof msg.text === 'string') {
       this.emitStatus(msg.text);
+      return;
+    }
+
+    if (msg.type === 'persisted') {
+      const id = typeof msg.id === 'number' ? msg.id : null;
+      if (id !== null) {
+        const entry = this.pendingPersists.get(id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pendingPersists.delete(id);
+          if (msg.error) {
+            entry.reject(new Error(msg.error));
+          } else {
+            entry.resolve();
+          }
+        }
+      }
       return;
     }
 

@@ -14,6 +14,9 @@ export default defineConfig({
   server: {
     port: 5173,
     headers: coopCoepHeaders,
+    fs: {
+      allow: ['..'],
+    },
     proxy: {
       '/ws': {
         target: 'ws://127.0.0.1:3000',

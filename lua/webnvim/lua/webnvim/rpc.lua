@@ -8,6 +8,17 @@ M.methods = {
   preview = "webnvim_preview",
   mode = "webnvim_mode",
   split_zoom = "webnvim_split_zoom",
+  sys_workspace = "webnvim_sys_workspace",
+  sys_stat = "webnvim_sys_stat",
+  sys_read = "webnvim_sys_read",
+  sys_write_cas = "webnvim_sys_write_cas",
+  sys_list = "webnvim_sys_list",
+  sys_rename = "webnvim_sys_rename",
+  sys_remove = "webnvim_sys_remove",
+  sys_watch = "webnvim_sys_watch",
+  sys_unwatch = "webnvim_sys_unwatch",
+  sys_search = "webnvim_sys_search",
+  sync_fs = "webnvim_sync_fs",
 }
 
 --- Shared image notification actions matching `crates/webnvim-protocol`.
