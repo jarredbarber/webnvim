@@ -429,14 +429,49 @@ export async function mountEditorView(
 
   let cachedWorkspaceRoot: string | null = null;
   let workspaceRootPromise: Promise<string | null> | null = null;
+  let daemonDetected: boolean | null = null;
+  let daemonProbePromise: Promise<boolean> | null = null;
+  let connected = false;
+  let rpcRef: RpcClient | null = null;
 
   const pushWorkspaceRootToLua = (rootPath: string | null): void => {
-    if (disposed || !rootPath || !connected || !rpc.isOpen()) {
+    if (disposed || !rootPath || !connected || !rpcRef || !rpcRef.isOpen()) {
       return;
     }
-    void rpc
+    void rpcRef
       .sendRequest('nvim_exec_lua', ['require("webnvim.vfs")._set_workspace_root(...)', [rootPath]])
       .catch(() => {});
+  };
+
+  const detectDaemon = async (): Promise<boolean> => {
+    if (!systemWsEnabled) {
+      return false;
+    }
+    if (options?.systemWsClient || typeof options?.systemWsUrl === 'string') {
+      return true;
+    }
+    if (daemonDetected !== null) {
+      return daemonDetected;
+    }
+    if (daemonProbePromise) {
+      return daemonProbePromise;
+    }
+    daemonProbePromise = (async () => {
+      if (typeof window === 'undefined' || typeof fetch !== 'function') {
+        daemonDetected = false;
+        return false;
+      }
+      try {
+        const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
+        daemonDetected = res.headers.get('x-webnvim-daemon') === '1';
+      } catch {
+        daemonDetected = false;
+      } finally {
+        daemonProbePromise = null;
+      }
+      return daemonDetected;
+    })();
+    return daemonProbePromise;
   };
 
   const fetchWorkspaceRoot = async (): Promise<string | null> => {
@@ -451,6 +486,9 @@ export async function mountEditorView(
     }
     workspaceRootPromise = (async () => {
       try {
+        if (!(await detectDaemon())) {
+          return null;
+        }
         const resp = await fetch(API_HEALTH_ROUTE, { cache: 'no-store' });
         if (!resp.ok) {
           return null;
@@ -481,6 +519,8 @@ export async function mountEditorView(
     }
   };
 
+  const initialWorkspaceRootPromise = fetchWorkspaceRoot();
+
   const wasmExports =
     cachedWasmExports ??
     (await (async () => {
@@ -489,6 +529,8 @@ export async function mountEditorView(
       cachedWasmExports = out;
       return out;
     })());
+
+  const initialWorkspaceRoot = await initialWorkspaceRootPromise;
 
   if (disposed || !shell.isConnected) {
     return { dispose: () => {} };
@@ -513,7 +555,6 @@ export async function mountEditorView(
   let pendingAnimStartMs: number | null = null;
   const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
-  let connected = false;
   const resync = new MultigridResyncController();
   const canvasMetrics = new CanvasMetricsCache(canvas);
 
@@ -609,6 +650,7 @@ export async function mountEditorView(
     transport: options?.transport,
     workerUrl: options?.workerUrl,
     wasmBaseUrl: options?.wasmBaseUrl,
+    workspaceRoot: initialWorkspaceRoot,
     onOpen: () => {
       if (disposed) return;
       latencyTracker.clearPending();
@@ -740,6 +782,7 @@ export async function mountEditorView(
       console.error('[webnvim] worker rpc error:', message);
     },
   });
+  rpcRef = rpc;
 
   const syncIdbfs = async (explicitMounts?: IdbfsMountSnapshot[]): Promise<void> => {
     let mounts = explicitMounts;
@@ -1037,14 +1080,12 @@ export async function mountEditorView(
       }
     } else if (typeof options?.systemWsUrl === 'string') {
       systemWs.connect();
-    } else if (typeof window !== 'undefined' && typeof fetch === 'function') {
-      void fetch(window.location.href, { method: 'HEAD', cache: 'no-store' })
-        .then((res) => {
-          if (!disposed && res.headers.get('x-webnvim-daemon') === '1') {
-            systemWs.connect();
-          }
-        })
-        .catch(() => {});
+    } else {
+      void detectDaemon().then((isDaemon) => {
+        if (!disposed && isDaemon) {
+          systemWs.connect();
+        }
+      });
     }
   }
   scheduleRender();

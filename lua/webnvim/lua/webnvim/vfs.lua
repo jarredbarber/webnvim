@@ -27,8 +27,101 @@ local function trim_trailing_slash(path)
   return path
 end
 
+local function normalize_path(path)
+  if type(path) ~= "string" or path == "" then
+    return ""
+  end
+  local is_abs = path:sub(1, 1) == "/"
+  local parts = {}
+  for seg in path:gmatch("[^/]+") do
+    if seg == ".." then
+      if #parts > 0 and parts[#parts] ~= ".." then
+        table.remove(parts)
+      elseif not is_abs then
+        parts[#parts + 1] = ".."
+      end
+    elseif seg ~= "." then
+      parts[#parts + 1] = seg
+    end
+  end
+  local joined = table.concat(parts, "/")
+  if is_abs then
+    return "/" .. joined
+  end
+  return joined == "" and "." or joined
+end
+
+local function is_under_dir(path, dir)
+  local norm_path = normalize_path(path)
+  local norm_dir = normalize_path(dir)
+  if norm_path == "" or norm_dir == "" then
+    return false
+  end
+  if norm_dir == "/" then
+    return norm_path:sub(1, 1) == "/"
+  end
+  return norm_path == norm_dir or norm_path:sub(1, #norm_dir + 1) == norm_dir .. "/"
+end
+
 local function is_remote_uri(name)
   return type(name) == "string" and (name:sub(1, 7) == "file://" or name:sub(1, 10) == "webnvim://")
+end
+
+local function resolve_local_path(raw)
+  if type(raw) ~= "string" or raw == "" then
+    return ""
+  end
+  if raw:sub(1, 1) == "/" then
+    return normalize_path(raw)
+  end
+  local cwd = normalize_path(vim.fn.getcwd())
+  if cwd == "" then
+    return normalize_path(raw)
+  end
+  return normalize_path(cwd .. "/" .. raw)
+end
+
+local function uri_to_local_path(uri)
+  if type(uri) == "string" and uri:sub(1, 7) == "file://" then
+    return normalize_path(uri:sub(8))
+  end
+  return nil
+end
+
+local function local_path_to_uri(local_path)
+  return "file://" .. normalize_path(local_path)
+end
+
+local function is_bypassed_local_path(local_path)
+  local norm = normalize_path(local_path)
+  if norm == "" then
+    return true
+  end
+  if is_under_dir(norm, "/runtime") or is_under_dir(norm, "/webnvim") then
+    return true
+  end
+  if type(M.workspace_root) ~= "string" or M.workspace_root == "" then
+    return true
+  end
+  local root = normalize_path(M.workspace_root)
+  if
+    is_under_dir(norm, root .. "/.config/nvim")
+    or is_under_dir(norm, root .. "/.local/share/nvim")
+    or is_under_dir(norm, root .. "/.local/state/nvim")
+  then
+    return true
+  end
+  local xdg_dirs = {
+    vim.fn.stdpath("config"),
+    vim.fn.stdpath("data"),
+    vim.fn.stdpath("state"),
+  }
+  for _, dir in ipairs(xdg_dirs) do
+    if type(dir) == "string" and dir ~= "" and is_under_dir(norm, dir) then
+      return true
+    end
+  end
+  return not is_under_dir(norm, root)
 end
 
 local function revisions_equal(a, b)
@@ -66,18 +159,38 @@ local function ensure_workspace_root()
   if type(M.workspace_root) == "string" and M.workspace_root ~= "" then
     return M.workspace_root
   end
+  if type(vim.env.WEBNVIM_WORKSPACE_ROOT) == "string" and vim.env.WEBNVIM_WORKSPACE_ROOT ~= "" then
+    M.workspace_root = normalize_path(trim_trailing_slash(vim.env.WEBNVIM_WORKSPACE_ROOT))
+    return M.workspace_root
+  end
   local ok, info = rpc.request(rpc.methods.sys_workspace, {})
   if ok and type(info) == "table" and type(info.workspace_root) == "string" and info.workspace_root ~= "" then
-    M.workspace_root = trim_trailing_slash(info.workspace_root)
+    M.workspace_root = normalize_path(trim_trailing_slash(info.workspace_root))
     return M.workspace_root
   end
   return nil
 end
 
+local function clear_netrw_hooks()
+  pcall(vim.api.nvim_clear_autocmds, { group = "Network", pattern = "file://*" })
+  if type(M.workspace_root) == "string" and M.workspace_root ~= "" then
+    pcall(vim.api.nvim_clear_autocmds, { group = "FileExplorer" })
+    vim.api.nvim_create_user_command("Explore", function(opts)
+      M.files(opts.args)
+    end, { nargs = "?", bang = true, complete = "dir" })
+  end
+end
+
+local register_workspace_autocmds
+
 --- Sets the active daemon workspace root pushed from the browser bridge.
 function M._set_workspace_root(root)
   if type(root) == "string" and root ~= "" then
-    M.workspace_root = trim_trailing_slash(root)
+    M.workspace_root = normalize_path(trim_trailing_slash(root))
+    if M._setup_done and register_workspace_autocmds then
+      register_workspace_autocmds()
+      clear_netrw_hooks()
+    end
   end
 end
 
@@ -97,7 +210,7 @@ function M.resolve_uri(raw)
   if raw:sub(1, 10) == "webnvim://" then
     local rest = raw:sub(11)
     if rest:sub(1, 1) == "/" then
-      return "file://" .. rest
+      return "file://" .. normalize_path(rest)
     end
     local root = ensure_workspace_root()
     if not root then
@@ -107,20 +220,24 @@ function M.resolve_uri(raw)
     if rest == "" then
       return "file://" .. root
     end
-    return "file://" .. root .. "/" .. rest
+    return "file://" .. normalize_path(root .. "/" .. rest)
   end
   if raw:sub(1, 1) == "/" then
-    return "file://" .. raw
+    return "file://" .. normalize_path(raw)
   end
   local root = ensure_workspace_root()
   if not root then
     return nil, "workspace root unavailable"
   end
-  local rel = raw:gsub("^%./", "")
-  if rel == "" then
-    return "file://" .. root
+  local base = root
+  local cwd = normalize_path(vim.fn.getcwd())
+  if cwd ~= "" and is_under_dir(cwd, root) then
+    base = cwd
   end
-  return "file://" .. root .. "/" .. rel
+  if raw == "." or raw == "./" then
+    return "file://" .. base
+  end
+  return "file://" .. normalize_path(base .. "/" .. raw)
 end
 
 local function register_buffer_uri(bufnr, uri, base_revision)
@@ -212,18 +329,176 @@ function M._reload_buffer(bufnr)
   return true
 end
 
+local function read_local_buf(bufnr, local_path)
+  if vim.fn.isdirectory(local_path) == 1 then
+    vim.bo[bufnr].buftype = ""
+    vim.bo[bufnr].modified = false
+    return
+  end
+  local f = io.open(local_path, "rb")
+  if f then
+    local data = f:read("*a") or ""
+    f:close()
+    local lines, has_eol = content_to_buf_lines(data)
+    vim.bo[bufnr].modifiable = true
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+    vim.bo[bufnr].buftype = ""
+    vim.bo[bufnr].eol = has_eol
+    vim.bo[bufnr].fixeol = has_eol
+    vim.bo[bufnr].modified = false
+    local ft = vim.filetype.match({ buf = bufnr, filename = local_path })
+    if ft and ft ~= "" then
+      vim.bo[bufnr].filetype = ft
+    end
+    pcall(vim.api.nvim_exec_autocmds, "BufReadPost", { buffer = bufnr, modeline = false })
+    return
+  end
+  vim.bo[bufnr].modifiable = true
+  vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
+  vim.bo[bufnr].buftype = ""
+  vim.bo[bufnr].modified = false
+  local ft = vim.filetype.match({ buf = bufnr, filename = local_path })
+  if ft and ft ~= "" then
+    vim.bo[bufnr].filetype = ft
+  end
+end
+
+local function write_local_buf(bufnr, local_path)
+  vim.fn.mkdir(vim.fn.fnamemodify(local_path, ":h"), "p")
+  local content = buf_lines_to_content(bufnr)
+  local f, err = io.open(local_path, "wb")
+  if not f then
+    vim.notify("webnvim local write failed (" .. local_path .. "): " .. tostring(err), vim.log.levels.ERROR)
+    return
+  end
+  f:write(content)
+  f:close()
+  vim.bo[bufnr].buftype = ""
+  vim.bo[bufnr].modified = false
+  pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = bufnr, modeline = false })
+  rpc.notify(rpc.methods.sync_fs, {
+    mounts = M._collect_persist_snapshot(),
+  })
+end
+
+local function read_local_file(bufnr, local_path)
+  local f, err = io.open(local_path, "rb")
+  if not f then
+    vim.notify("webnvim FileReadCmd failed (" .. local_path .. "): " .. tostring(err), vim.log.levels.ERROR)
+    return
+  end
+  local data = f:read("*a") or ""
+  f:close()
+  local lines = content_to_buf_lines(data)
+  local line_nr = vim.fn.line("'[")
+  if type(line_nr) ~= "number" or line_nr < 0 then
+    line_nr = vim.api.nvim_win_get_cursor(0)[1]
+  end
+  vim.api.nvim_buf_set_lines(bufnr, line_nr, line_nr, false, lines)
+end
+
+local function write_local_file(bufnr, local_path)
+  vim.fn.mkdir(vim.fn.fnamemodify(local_path, ":h"), "p")
+  local start_line = math.max(1, vim.fn.line("'["))
+  local end_line = math.max(start_line, vim.fn.line("']"))
+  local lines = vim.api.nvim_buf_get_lines(bufnr, start_line - 1, end_line, false)
+  local content = table.concat(lines, "\n") .. "\n"
+  local f, err = io.open(local_path, "wb")
+  if not f then
+    vim.notify("webnvim FileWriteCmd failed (" .. local_path .. "): " .. tostring(err), vim.log.levels.ERROR)
+    return
+  end
+  f:write(content)
+  f:close()
+  rpc.notify(rpc.methods.sync_fs, {
+    mounts = M._collect_persist_snapshot(),
+  })
+end
+
+local function open_directory_picker(bufnr, uri)
+  local alt = vim.fn.bufnr("#")
+  vim.bo[bufnr].buftype = "nofile"
+  vim.bo[bufnr].bufhidden = "wipe"
+  vim.bo[bufnr].swapfile = false
+  vim.bo[bufnr].modified = false
+  vim.schedule(function()
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_get_current_buf() == bufnr then
+      if alt > 0 and alt ~= bufnr and vim.api.nvim_buf_is_valid(alt) then
+        pcall(vim.api.nvim_set_current_buf, alt)
+      end
+    end
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_get_current_buf() ~= bufnr then
+      pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
+    end
+  end)
+  M.files(uri)
+end
+
+local function apply_written_buffer_state(bufnr, target_uri, base_revision)
+  local state = M._buffers[bufnr]
+  local cur_name = vim.api.nvim_buf_get_name(bufnr)
+  local cur_matches = false
+  if cur_name == "" then
+    local local_path = uri_to_local_path(target_uri)
+    if local_path then
+      pcall(vim.api.nvim_buf_set_name, bufnr, local_path)
+    end
+    cur_matches = true
+  elseif is_remote_uri(cur_name) then
+    cur_matches = M.resolve_uri(cur_name) == target_uri
+  else
+    cur_matches = local_path_to_uri(resolve_local_path(cur_name)) == target_uri
+  end
+
+  if not state or state.uri == target_uri or cur_matches then
+    vim.bo[bufnr].buftype = "acwrite"
+    vim.bo[bufnr].swapfile = false
+    if vim.bo[bufnr].filetype == "" then
+      local ft = vim.filetype.match({ buf = bufnr, filename = target_uri })
+      if ft and ft ~= "" then
+        vim.bo[bufnr].filetype = ft
+      end
+    end
+    register_buffer_uri(bufnr, target_uri, base_revision)
+    vim.bo[bufnr].modified = false
+  end
+  pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = bufnr, modeline = false })
+  rpc.notify(rpc.methods.sys_watch, { uri = target_uri, recursive = false })
+end
+
 local function on_buf_read_cmd(ev)
   local bufnr = ev.buf
   local raw_name = (ev.match and ev.match ~= "") and ev.match or vim.api.nvim_buf_get_name(bufnr)
+  if not is_remote_uri(raw_name) then
+    local local_path = resolve_local_path(raw_name)
+    if is_bypassed_local_path(local_path) then
+      read_local_buf(bufnr, local_path)
+      return
+    end
+  end
+
   local uri, err = M.resolve_uri(raw_name)
   if not uri then
     vim.notify("webnvim: " .. tostring(err or "invalid URI"), vim.log.levels.ERROR)
     return
   end
 
+  if
+    (M.workspace_root and uri == "file://" .. M.workspace_root)
+    or raw_name:sub(-1) == "/"
+    or (not is_remote_uri(raw_name) and vim.fn.isdirectory(resolve_local_path(raw_name)) == 1)
+  then
+    open_directory_picker(bufnr, uri)
+    return
+  end
+
   local ok, res = rpc.request(rpc.methods.sys_read, { uri = uri })
   if not ok then
     local msg = tostring(res or "read failed")
+    if msg:match("path is a directory") then
+      open_directory_picker(bufnr, uri)
+      return
+    end
     if msg:match("^not_found:") then
       vim.bo[bufnr].modifiable = true
       vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "" })
@@ -282,10 +557,7 @@ local function handle_write_conflict(bufnr, uri, content, conflict)
       return
     end
     if res.status == "ok" then
-      register_buffer_uri(bufnr, res.uri, res.base_revision)
-      vim.bo[bufnr].modified = false
-      pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = bufnr, modeline = false })
-      rpc.notify(rpc.methods.sys_watch, { uri = res.uri, recursive = false })
+      apply_written_buffer_state(bufnr, res.uri, res.base_revision)
       vim.notify("Force-saved " .. res.uri, vim.log.levels.INFO)
       return
     end
@@ -299,15 +571,24 @@ end
 local function on_buf_write_cmd(ev)
   local bufnr = ev.buf
   local state = M._buffers[bufnr]
-  local raw_name = (state and state.uri)
-    or ((ev.match and ev.match ~= "") and ev.match or vim.api.nvim_buf_get_name(bufnr))
+  local match_name = (ev.match and ev.match ~= "") and ev.match or nil
+  local raw_name = match_name or (state and state.uri) or vim.api.nvim_buf_get_name(bufnr)
+
+  if not is_remote_uri(raw_name) then
+    local local_path = resolve_local_path(raw_name)
+    if is_bypassed_local_path(local_path) then
+      write_local_buf(bufnr, local_path)
+      return
+    end
+  end
+
   local uri, err = M.resolve_uri(raw_name)
   if not uri then
     vim.notify("webnvim: " .. tostring(err or "invalid URI"), vim.log.levels.ERROR)
     return
   end
 
-  local expected_base = (state and state.base_revision) or vim.NIL
+  local expected_base = (state and state.uri == uri and state.base_revision) or vim.NIL
   local content = buf_lines_to_content(bufnr)
 
   local ok, res = rpc.request(rpc.methods.sys_write_cas, {
@@ -321,10 +602,7 @@ local function on_buf_write_cmd(ev)
   end
 
   if res.status == "ok" then
-    register_buffer_uri(bufnr, res.uri, res.base_revision)
-    vim.bo[bufnr].modified = false
-    pcall(vim.api.nvim_exec_autocmds, "BufWritePost", { buffer = bufnr, modeline = false })
-    rpc.notify(rpc.methods.sys_watch, { uri = res.uri, recursive = false })
+    apply_written_buffer_state(bufnr, res.uri, res.base_revision)
     vim.notify("Saved " .. res.uri, vim.log.levels.INFO)
     return
   end
@@ -338,6 +616,14 @@ local function on_buf_write_cmd(ev)
 end
 
 local function on_file_read_cmd(ev)
+  if not is_remote_uri(ev.match) then
+    local local_path = resolve_local_path(ev.match)
+    if is_bypassed_local_path(local_path) then
+      read_local_file(ev.buf, local_path)
+      return
+    end
+  end
+
   local uri, err = M.resolve_uri(ev.match)
   if not uri then
     vim.notify("webnvim: " .. tostring(err or "invalid URI"), vim.log.levels.ERROR)
@@ -357,6 +643,14 @@ local function on_file_read_cmd(ev)
 end
 
 local function on_file_write_cmd(ev)
+  if not is_remote_uri(ev.match) then
+    local local_path = resolve_local_path(ev.match)
+    if is_bypassed_local_path(local_path) then
+      write_local_file(ev.buf, local_path)
+      return
+    end
+  end
+
   local uri, err = M.resolve_uri(ev.match)
   if not uri then
     vim.notify("webnvim: " .. tostring(err or "invalid URI"), vim.log.levels.ERROR)
@@ -755,6 +1049,35 @@ function M.sync_fs()
   end
 end
 
+register_workspace_autocmds = function()
+  local ws_group = vim.api.nvim_create_augroup("WebnvimWorkspaceVfs", { clear = true })
+  if type(M.workspace_root) ~= "string" or M.workspace_root == "" then
+    return
+  end
+  local root = normalize_path(M.workspace_root)
+  local ws_patterns = { root .. "/*", root }
+  vim.api.nvim_create_autocmd("BufReadCmd", {
+    group = ws_group,
+    pattern = ws_patterns,
+    callback = on_buf_read_cmd,
+  })
+  vim.api.nvim_create_autocmd("BufWriteCmd", {
+    group = ws_group,
+    pattern = ws_patterns,
+    callback = on_buf_write_cmd,
+  })
+  vim.api.nvim_create_autocmd("FileReadCmd", {
+    group = ws_group,
+    pattern = ws_patterns,
+    callback = on_file_read_cmd,
+  })
+  vim.api.nvim_create_autocmd("FileWriteCmd", {
+    group = ws_group,
+    pattern = ws_patterns,
+    callback = on_file_write_cmd,
+  })
+end
+
 --- Installs remote VFS autocmds, watch lifecycle cleanup, and user commands.
 function M.setup()
   if M._setup_done then
@@ -762,19 +1085,20 @@ function M.setup()
   end
   M._setup_done = true
 
-  -- Prevent netrw's `file://*` handlers from intercepting remote workspace URIs,
-  -- both immediately and on VimEnter (in case $VIMRUNTIME/plugin/netrwPlugin.vim loads later).
-  local function clear_netrw_file_autocmds()
-    pcall(vim.api.nvim_clear_autocmds, { group = "Network", pattern = "file://*" })
+  if type(vim.env.WEBNVIM_WORKSPACE_ROOT) == "string" and vim.env.WEBNVIM_WORKSPACE_ROOT ~= "" then
+    M.workspace_root = normalize_path(trim_trailing_slash(vim.env.WEBNVIM_WORKSPACE_ROOT))
   end
-  clear_netrw_file_autocmds()
+
+  -- Prevent netrw's `file://*` handlers from intercepting remote workspace URIs,
+  -- and override netrw directory browsing with WebnvimFiles when workspace_root is active.
+  clear_netrw_hooks()
 
   local group = vim.api.nvim_create_augroup("WebnvimVfs", { clear = true })
   local patterns = { "file://*", "webnvim://*" }
 
   vim.api.nvim_create_autocmd("VimEnter", {
     group = group,
-    callback = clear_netrw_file_autocmds,
+    callback = clear_netrw_hooks,
   })
 
   vim.api.nvim_create_autocmd("BufReadCmd", {
@@ -797,6 +1121,7 @@ function M.setup()
     pattern = patterns,
     callback = on_file_write_cmd,
   })
+  register_workspace_autocmds()
   vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete", "BufWipeout" }, {
     group = group,
     callback = function(ev)
