@@ -4,8 +4,8 @@ import path from 'node:path';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import {
   openEditor,
-  runNvimCommand,
   runNvimLua,
+  runNvimRemoteLuaFile,
   startDaemon,
   waitForAnimationsSettled,
 } from './helpers';
@@ -527,7 +527,7 @@ test('NormalFloat renders opaque by default under backdropBlur and honors winble
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
     await page.waitForFunction(() => {
       const api = window.__webnvim;
       if (!api) return false;
@@ -654,7 +654,7 @@ test('ZenMode fullscreen backdrop + centered editor float render opaque with zer
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
     await page.waitForFunction(() => {
       const api = window.__webnvim;
       if (!api) return false;
@@ -798,7 +798,7 @@ test('msg_set_pos (zindex=200) renders and hit-tests above a zindex=50 float and
     await page.setViewportSize({ width: 1024, height: 700 });
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
 
     await page.waitForFunction(() => {
       const layers = window.__webnvim?.getLayers() ?? [];
@@ -916,7 +916,7 @@ test('backdrop blur spreads isotropically horizontally and vertically in Chromiu
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
     await page.waitForFunction(() =>
       (window.__webnvim?.getLayers() ?? []).some((l) => l.isFloating && l.zindex === 50),
     );

@@ -5,9 +5,11 @@ import path from 'node:path';
 import {
   runNvimLua,
   sampleCanvasUniqueColors,
+  startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
   waitForEditorConnected,
+  waitForSystemConnected,
 } from './helpers';
 
 const WEB_DIR = path.resolve(import.meta.dirname, '..');
@@ -140,3 +142,92 @@ for (const mode of ['preview', 'dev'] as const) {
     }
   });
 }
+
+test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and sustains <10ms local nvim_input -> redraw flush latency', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(`console.error: ${msg.text()}`);
+    }
+  });
+
+  try {
+    // 1. Verify HTTP COOP/COEP headers across HTML, worker/WASM static assets, and /api/health
+    for (const route of ['/', '/nvim-worker.js', '/nvim-wasm/nvim.wasm', '/api/health']) {
+      const resp = await fetch(`${daemon.url}${route}`);
+      expect(resp.ok, `GET ${route} should succeed (${resp.status})`).toBe(true);
+      expect(resp.headers.get('cross-origin-opener-policy')).toBe('same-origin');
+      expect(resp.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
+    }
+
+    await page.setViewportSize({ width: 1024, height: 700 });
+    const mainResp = await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    expect(mainResp?.headers()['cross-origin-opener-policy']).toBe('same-origin');
+    expect(mainResp?.headers()['cross-origin-embedder-policy']).toBe('require-corp');
+
+    const isolated = await page.evaluate(() => window.crossOriginIsolated);
+    expect(isolated).toBe(true);
+
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+
+    await page.locator('#editor-canvas').click();
+
+    // 2. Warm up Insert mode & ASCII glyph cache, then measure multiple paced real keystrokes in headless Chromium
+    await page.keyboard.press('i');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+    await page.keyboard.type('warm', { delay: 15 });
+    await waitForCanvasText(page, 'warm', { row: 0 });
+    await waitForAnimationsSettled(page, { mode: 'insert' });
+
+    const baselineCount = await page.evaluate(
+      () => window.__webnvim!.latencyStats().sampleCount,
+    );
+
+    const probeChars = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l'];
+    let expectedPrefix = 'warm';
+    const perKeyInputToRedrawMs: number[] = [];
+
+    for (const ch of probeChars) {
+      expectedPrefix += ch;
+      const prevCount = await page.evaluate(
+        () => window.__webnvim!.latencyStats().sampleCount,
+      );
+      await page.keyboard.press(ch);
+      await page.waitForFunction(
+        ({ prev, text }) => {
+          const w = window.__webnvim;
+          return (
+            w !== undefined &&
+            w.latencyStats().sampleCount > prev &&
+            w.getRowText(0).includes(text)
+          );
+        },
+        { prev: prevCount, text: expectedPrefix },
+      );
+      const lastMs = await page.evaluate(
+        () => window.__webnvim!.latencyStats().lastInputToRedrawMs,
+      );
+      perKeyInputToRedrawMs.push(lastMs);
+    }
+
+    await page.keyboard.press('Escape');
+    await waitForAnimationsSettled(page);
+
+    const stats = await page.evaluate(() => window.__webnvim!.latencyStats());
+    expect(stats.sampleCount - baselineCount).toBeGreaterThanOrEqual(probeChars.length);
+
+    const sortedSamples = [...perKeyInputToRedrawMs].sort((a, b) => a - b);
+    const medianMs = sortedSamples[Math.floor(sortedSamples.length / 2)];
+    expect(medianMs).toBeLessThan(10);
+    expect(stats.p50InputToRedrawMs).toBeLessThan(10);
+
+    expect(errors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});

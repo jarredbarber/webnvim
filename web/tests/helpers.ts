@@ -10,7 +10,6 @@ export const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
 export interface DaemonOptions {
   extraArgs?: string[];
-  configPath?: string;
   keepWorkdirOnStop?: boolean;
   initialContent?: string;
 }
@@ -19,7 +18,6 @@ export interface DaemonHandle {
   url: string;
   workdir: string;
   targetFile: string;
-  configPath: string;
   stop: () => Promise<void>;
 }
 
@@ -31,10 +29,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     throw new Error(`Frontend dist not found at ${STATIC_DIR}; run npm run build`);
   }
 
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-e2e-'));
+  const rawWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-e2e-'));
+  const workdir = fs.realpathSync(rawWorkdir);
   const targetFile = path.join(workdir, 'note.txt');
   fs.writeFileSync(targetFile, options.initialContent ?? 'hello world\n', 'utf8');
-  const configPath = options.configPath ?? path.join(workdir, 'webnvim-settings.json');
 
   const child: ChildProcess = spawn(
     DAEMON_BIN,
@@ -43,15 +41,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       '127.0.0.1',
       '--port',
       '0',
+      '--workspace',
+      workdir,
       '--static-dir',
       STATIC_DIR,
-      '--config',
-      configPath,
-      '--clean-nvim',
-      '--workdir',
-      workdir,
-      '--file',
-      targetFile,
       ...(options.extraArgs ?? []),
     ],
     {
@@ -87,7 +80,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     url,
     workdir,
     targetFile,
-    configPath,
     stop: async () => {
       child.kill('SIGTERM');
       await new Promise<void>((resolve) => {
@@ -119,6 +111,17 @@ export async function waitForEditorConnected(page: Page, timeout?: number): Prom
     () => window.__webnvim?.isConnected() === true,
     undefined,
     timeout !== undefined ? { timeout } : undefined,
+  );
+}
+
+export async function waitForSystemConnected(page: Page, timeout = 15_000): Promise<void> {
+  await page.waitForFunction(
+    () =>
+      window.__webnvim?.isConnected() === true &&
+      window.__webnvim?.isSystemConnected() === true &&
+      typeof window.__webnvim?.workspaceRoot() === 'string',
+    undefined,
+    { timeout },
   );
 }
 
@@ -210,12 +213,12 @@ export async function waitForCanvasText(
 }
 
 export interface OpenEditorOptions {
-  sessionId?: string;
   width?: number;
   height?: number;
   expectedText?: string;
   expectedRow?: number;
   focusCanvas?: boolean;
+  openFile?: string | false;
 }
 
 export async function openEditor(
@@ -229,12 +232,18 @@ export async function openEditor(
       height: options.height ?? 700,
     });
   }
-  const sessionId = options.sessionId ?? 'default';
-  await page.goto(`${baseUrl}/s/${encodeURIComponent(sessionId)}`);
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
   await waitForEditorConnected(page);
+  await waitForSystemConnected(page);
+  await waitForAnimationsSettled(page);
+  if (options.openFile !== false) {
+    const fileToOpen = options.openFile ?? 'note.txt';
+    await runNvimCommand(page, `:WebnvimOpen ${fileToOpen}`);
+  }
   if (options.expectedText !== undefined) {
     await waitForCanvasText(page, options.expectedText, { row: options.expectedRow });
   }
+  await waitForAnimationsSettled(page);
   if (options.focusCanvas !== false) {
     await page.locator('#editor-canvas').click();
   }
@@ -383,19 +392,44 @@ async function readWebglCanvas(
   }, request);
 }
 
-/** Execute an Ex command (e.g. `:lua ...` or `:luafile ...`) and wait for Normal mode. */
-export async function runNvimCommand(page: Page, command: string): Promise<void> {
+/** Execute an Ex command (e.g. `:lua ...`) and wait for Normal mode. */
+export async function runNvimCommand(
+  page: Page,
+  command: string,
+  options: { polling?: 'raf' | number } = {},
+): Promise<void> {
   const text = command.startsWith(':') ? command : `:${command}`;
   await page.keyboard.type(text, { delay: 2 });
-  await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
+  await page.waitForFunction(
+    () => (window.__webnvim?.mode() ?? '').startsWith('cmdline'),
+    undefined,
+    options.polling !== undefined ? { polling: options.polling } : undefined,
+  );
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+  await page.waitForFunction(
+    () => window.__webnvim?.mode() === 'normal',
+    undefined,
+    options.polling !== undefined ? { polling: options.polling } : undefined,
+  );
 }
 
 /** Execute a `:lua ...` command in the focused Neovim session and wait for it to commit. */
-export async function runNvimLua(page: Page, luaCode: string): Promise<void> {
+export async function runNvimLua(
+  page: Page,
+  luaCode: string,
+  options: { polling?: 'raf' | number } = {},
+): Promise<void> {
   const escaped = luaCode.replace(/\n/g, ' ');
-  await runNvimCommand(page, `:lua ${escaped}`);
+  await runNvimCommand(page, `:lua ${escaped}`, options);
+}
+
+/** Read and execute a Lua file from the daemon workspace inside `nvim-wasm` via `webnvim_sys_read`. */
+export async function runNvimRemoteLuaFile(page: Page, luaPath: string): Promise<void> {
+  const uri = JSON.stringify(`file://${luaPath}`);
+  await runNvimLua(
+    page,
+    `local ok,r=require('webnvim.rpc').request('webnvim_sys_read',{uri=${uri}}); assert(ok and r and r.content,'read failed'); assert((loadstring or load)(r.content))()`,
+  );
 }
 
 /** Read a single RGBA pixel from `#editor-canvas` using top-left pixel coordinates. */
