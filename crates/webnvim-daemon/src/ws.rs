@@ -201,15 +201,15 @@ pub fn validate_host(
     }
 }
 
-/// Validates the WebSocket upgrade `Origin` and `Sec-Fetch-Site` headers.
+/// Validates request `Origin` and `Sec-Fetch-Site` headers for `/ws` and `/api/fs/*`.
 ///
 /// `Host` must already have passed `validate_host`; the same-origin match relies on it.
 ///
 /// Rejects `Sec-Fetch-Site: cross-site` (unless explicitly matched by `allowed_origins`),
 /// opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
-/// upgrades with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
+/// requests with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
 /// loopback hosts, same-origin `Host` matches, and explicitly configured `allowed_origins`.
-pub fn validate_ws_origin(
+pub fn validate_request_origin(
     headers: &HeaderMap,
     allowed_origins: &[String],
 ) -> Result<(), StatusCode> {
@@ -263,6 +263,14 @@ pub fn validate_ws_origin(
     }
 
     Err(StatusCode::FORBIDDEN)
+}
+
+/// Validates the WebSocket upgrade `Origin` and `Sec-Fetch-Site` headers.
+pub fn validate_ws_origin(
+    headers: &HeaderMap,
+    allowed_origins: &[String],
+) -> Result<(), StatusCode> {
+    validate_request_origin(headers, allowed_origins)
 }
 
 pub(crate) async fn ws_upgrade_handler(

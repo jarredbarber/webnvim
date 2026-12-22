@@ -175,6 +175,7 @@ export interface RpcClientOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
+  hostFs?: boolean;
   nvimConfigFiles?: Record<string, string>;
   /**
    * Fast-path stream receiver. When provided, raw worker `stdout` byte chunks are handed
@@ -211,6 +212,7 @@ export class RpcClient {
         workerUrl: options.workerUrl,
         wasmBaseUrl: options.wasmBaseUrl,
         workspaceRoot: options.workspaceRoot,
+        hostFs: options.hostFs,
         nvimConfigFiles: options.nvimConfigFiles,
       });
   }

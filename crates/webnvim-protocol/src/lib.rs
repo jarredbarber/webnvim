@@ -36,6 +36,26 @@ pub const HEALTH_ROUTE: &str = "/health";
 /// Legacy health check alias endpoint.
 pub const API_HEALTH_ROUTE: &str = "/api/health";
 
+/// Host filesystem HTTP route prefix and endpoints for mounted `HOSTFS`.
+pub const FS_ROUTE_PREFIX: &str = "/api/fs";
+pub const FS_STAT_ROUTE: &str = "/api/fs/stat";
+pub const FS_READDIR_ROUTE: &str = "/api/fs/readdir";
+pub const FS_READ_ROUTE: &str = "/api/fs/read";
+pub const FS_WRITE_ROUTE: &str = "/api/fs/write";
+pub const FS_TRUNCATE_ROUTE: &str = "/api/fs/truncate";
+pub const FS_MKDIR_ROUTE: &str = "/api/fs/mkdir";
+pub const FS_MKNOD_ROUTE: &str = "/api/fs/mknod";
+pub const FS_CHMOD_ROUTE: &str = "/api/fs/chmod";
+pub const FS_UNLINK_ROUTE: &str = "/api/fs/unlink";
+pub const FS_RMDIR_ROUTE: &str = "/api/fs/rmdir";
+pub const FS_RENAME_ROUTE: &str = "/api/fs/rename";
+pub const FS_READLINK_ROUTE: &str = "/api/fs/readlink";
+pub const FS_SYMLINK_ROUTE: &str = "/api/fs/symlink";
+pub const FS_UTIME_ROUTE: &str = "/api/fs/utime";
+
+/// Environment variable indicating mounted host filesystem mode (`WEBNVIM_HOST_FS=1`).
+pub const WEBNVIM_HOST_FS_ENV_VAR: &str = "WEBNVIM_HOST_FS";
+
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;
 pub const RPC_RESPONSE: u64 = 1;
@@ -72,6 +92,7 @@ export const RPC_RESPONSE = {RPC_RESPONSE};\n\
 export const RPC_NOTIFICATION = {RPC_NOTIFICATION};\n\
 export const NVIM_INPUT_MOUSE = '{NVIM_INPUT_MOUSE}';\n\
 export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
+export const FS_ROUTE_PREFIX = '{FS_ROUTE_PREFIX}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"
     )

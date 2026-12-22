@@ -4,5 +4,6 @@ export const RPC_RESPONSE = 1;
 export const RPC_NOTIFICATION = 2;
 export const NVIM_INPUT_MOUSE = 'nvim_input_mouse';
 export const REDRAW_METHOD = 'redraw';
+export const FS_ROUTE_PREFIX = '/api/fs';
 export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';

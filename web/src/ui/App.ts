@@ -359,6 +359,7 @@ export interface MountEditorOptions {
   transport?: RpcTransport;
   workerUrl?: string;
   wasmBaseUrl?: string;
+  hostFs?: boolean;
   systemWsUrl?: string | false;
   systemWsAuth?:
     | SystemWsAuthConfig
@@ -372,11 +373,23 @@ export interface EditorHandle {
   dispose: () => void;
 }
 
+export function resolveHostFsFlag(options?: MountEditorOptions): boolean {
+  if (options?.hostFs !== undefined) {
+    return Boolean(options.hostFs);
+  }
+  if (typeof window === 'undefined' || !window.location?.search) {
+    return false;
+  }
+  const value = new URLSearchParams(window.location.search).get('host_fs');
+  return value === '1' || value === 'true';
+}
+
 export async function mountEditorView(
   root: HTMLElement,
   options?: MountEditorOptions,
 ): Promise<EditorHandle> {
   let disposed = false;
+  const hostFs = resolveHostFsFlag(options);
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
@@ -637,6 +650,7 @@ export async function mountEditorView(
     workerUrl: options?.workerUrl,
     wasmBaseUrl: options?.wasmBaseUrl,
     workspaceRoot: initialWorkspaceRoot,
+    hostFs,
     nvimConfigFiles: initialNvimConfigFiles,
     onOpen: () => {
       if (disposed) return;
