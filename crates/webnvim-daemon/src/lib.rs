@@ -1,9 +1,15 @@
-pub mod path_guard;
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+pub use webnvim_protocol::{API_HEALTH_ROUTE, DEFAULT_HOST, DEFAULT_PORT, HEALTH_ROUTE, WS_ROUTE};
+pub use webnvim_system::{
+    DEFAULT_MAX_FILE_BYTES, exec_service, file_service, lsp_service, path_guard, search_service,
+    watch_service,
+};
+pub mod ws;
 
 use std::path::PathBuf;
 
-use axum::extract::ws::Message;
-use axum::extract::{Request, State, WebSocketUpgrade};
+use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,25 +17,67 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
-use webnvim_protocol::{HEALTH_ROUTE, WS_ROUTE};
 
-#[derive(Clone, Debug, Default)]
-pub struct AppState {
+use crate::file_service::FileService;
+use crate::watch_service::WatchManager;
+use crate::ws::ws_upgrade_handler;
+
+pub const DEFAULT_RG_BIN: &str = "rg";
+
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub workspace_root: PathBuf,
     pub static_dir: Option<PathBuf>,
+    pub allowed_origins: Vec<String>,
+    pub max_file_bytes: u64,
+    pub rg_bin: String,
+}
+
+impl DaemonConfig {
+    #[must_use]
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            static_dir: None,
+            allowed_origins: Vec::new(),
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            rg_bin: DEFAULT_RG_BIN.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: DaemonConfig,
+    pub file_service: FileService,
+    pub watch_manager: WatchManager,
 }
 
 impl AppState {
-    pub fn new(static_dir: Option<PathBuf>) -> Self {
-        Self { static_dir }
+    pub fn new(config: DaemonConfig) -> anyhow::Result<Self> {
+        let file_service = FileService::new(&config.workspace_root, config.max_file_bytes)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to initialize file service: {}",
+                    err.to_protocol_error().message
+                )
+            })?;
+        let watch_manager = WatchManager::new(file_service.clone())?;
+        Ok(Self {
+            config,
+            file_service,
+            watch_manager,
+        })
     }
 }
 
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
-        .route(WS_ROUTE, get(ws_stub_handler))
-        .route(HEALTH_ROUTE, get(health_handler));
+        .route(WS_ROUTE, get(ws_upgrade_handler))
+        .route(HEALTH_ROUTE, get(health_handler))
+        .route(API_HEALTH_ROUTE, get(health_handler));
 
-    if let Some(dir) = resolve_static_dir(state.static_dir.as_ref()) {
+    if let Some(dir) = resolve_static_dir(state.config.static_dir.as_ref()) {
         let manifest_path = dir.join("manifest.webmanifest");
         let icons_dir = dir.join("icons");
         let index_file = dir.join("index.html");
@@ -79,16 +127,11 @@ pub(crate) fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf
     }
 }
 
-async fn ws_stub_handler(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(|mut socket| async move {
-        let _ = socket.send(Message::Close(None)).await;
-    })
-    .into_response()
-}
-
-async fn health_handler(State(_state): State<AppState>) -> impl IntoResponse {
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
+        "workspace_root": state.file_service.canon_root().to_string_lossy(),
+        "max_file_bytes": state.file_service.max_file_bytes(),
     }))
 }
 
@@ -104,7 +147,7 @@ async fn serve_manifest_file(path: PathBuf) -> Response {
     }
 }
 
-pub(crate) async fn missing_static_handler() -> impl IntoResponse {
+async fn missing_static_handler() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         "webnvim frontend assets not found; pass --static-dir <path> or build web/dist",

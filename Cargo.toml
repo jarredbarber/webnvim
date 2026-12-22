@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/webnvim-protocol",
+    "crates/webnvim-system",
     "crates/webnvim-daemon",
     "crates/webnvim-wasm",
 ]

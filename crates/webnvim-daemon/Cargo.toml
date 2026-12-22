@@ -6,9 +6,11 @@ license.workspace = true
 
 [dependencies]
 webnvim-protocol = { path = "../webnvim-protocol" }
+webnvim-system = { path = "../webnvim-system" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
@@ -18,3 +20,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json"] }
 tempfile = "3"
+tokio-tungstenite = "0.26"
