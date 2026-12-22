@@ -248,7 +248,141 @@ local function install_load_env_shims()
   end
 end
 
---- Installs LuaJIT compatibility shims (`jit`, `ffi`, `bit`, and Lua 5.2-style `env` loaders) on Lua 5.1 WASM builds.
+local unpack_fn = table.unpack or _G.unpack
+
+local UV_FS_ASYNC_FUNCS = {
+  "fs_close",
+  "fs_open",
+  "fs_read",
+  "fs_unlink",
+  "fs_write",
+  "fs_mkdir",
+  "fs_mkdtemp",
+  "fs_mkstemp",
+  "fs_rmdir",
+  "fs_scandir",
+  "fs_stat",
+  "fs_fstat",
+  "fs_lstat",
+  "fs_rename",
+  "fs_fsync",
+  "fs_fdatasync",
+  "fs_ftruncate",
+  "fs_sendfile",
+  "fs_access",
+  "fs_chmod",
+  "fs_fchmod",
+  "fs_utime",
+  "fs_futime",
+  "fs_lutime",
+  "fs_link",
+  "fs_symlink",
+  "fs_readlink",
+  "fs_realpath",
+  "fs_chown",
+  "fs_fchown",
+  "fs_lchown",
+  "fs_copyfile",
+  "fs_opendir",
+  "fs_readdir",
+  "fs_closedir",
+  "fs_statfs",
+}
+
+local wrapped_uv_tables = setmetatable({}, { __mode = "k" })
+
+local function new_sync_fs_req()
+  return {
+    is_closing = function()
+      return true
+    end,
+    cancel = function()
+      return false
+    end,
+  }
+end
+
+local function install_uv_fs_async_shims_on(uv)
+  if type(uv) ~= "table" or wrapped_uv_tables[uv] then
+    return
+  end
+  wrapped_uv_tables[uv] = true
+
+  -- In nvim-wasm, uv.new_fs_event() returns ENOSYS, which causes Neovim's
+  -- built-in vim._watch / autoread OptionSet handler to error on `:set autoread`.
+  local orig_new_fs_event = uv.new_fs_event
+  if type(orig_new_fs_event) == "function" then
+    uv.new_fs_event = function(...)
+      local handle, err, code = orig_new_fs_event(...)
+      if handle ~= nil or code ~= "ENOSYS" then
+        return handle, err, code
+      end
+      local closed = false
+      return {
+        start = function()
+          return 0
+        end,
+        stop = function()
+          return 0
+        end,
+        close = function()
+          closed = true
+        end,
+        is_closing = function()
+          return closed
+        end,
+        getpath = function()
+          return ""
+        end,
+      }
+    end
+  end
+
+  for _, name in ipairs(UV_FS_ASYNC_FUNCS) do
+    local orig = uv[name]
+    if type(orig) == "function" then
+      local is_mkstemp = (name == "fs_mkstemp")
+      uv[name] = function(...)
+        local argc = select("#", ...)
+        local cb = argc > 0 and select(argc, ...) or nil
+        if type(cb) ~= "function" then
+          return orig(...)
+        end
+
+        local args = { ... }
+        local r1, r2 = orig(unpack_fn(args, 1, argc - 1))
+        vim.schedule(function()
+          if r1 == nil then
+            if r2 ~= nil then
+              cb(r2, nil)
+            else
+              cb(nil, nil)
+            end
+          elseif is_mkstemp then
+            cb(nil, r1, r2)
+          else
+            cb(nil, r1)
+          end
+        end)
+        return new_sync_fs_req()
+      end
+    end
+  end
+end
+
+local function install_uv_fs_async_shims()
+  if type(vim) ~= "table" then
+    return
+  end
+  if type(vim.uv) == "table" then
+    install_uv_fs_async_shims_on(vim.uv)
+  end
+  if type(vim.loop) == "table" then
+    install_uv_fs_async_shims_on(vim.loop)
+  end
+end
+
+--- Installs LuaJIT compatibility shims (`jit`, `ffi`, `bit`, Lua 5.2-style `env` loaders, and async `vim.uv.fs_*`) on Lua 5.1 WASM builds.
 function M.setup()
   if _G.jit == nil then
     install_load_env_shims()
@@ -266,6 +400,10 @@ function M.setup()
     if package.preload["ffi"] == nil and package.loaded["ffi"] == nil then
       package.preload["ffi"] = create_ffi_shim
     end
+  end
+
+  if _G.jit and _G.jit.version == "Lua 5.1 (webnvim)" then
+    install_uv_fs_async_shims()
   end
 
   if _G.bit == nil then

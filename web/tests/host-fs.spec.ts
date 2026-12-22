@@ -1,28 +1,40 @@
 import { test, expect } from '@playwright/test';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import {
+  DAEMON_BIN,
   MockWorker,
+  STATIC_DIR,
   openEditor,
   runNvimCommand,
   runNvimLua,
   startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
+  waitForEditorConnected,
+  waitForSystemConnected,
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport defaults hostFs to false and forwards hostFs=true and fsRoots when enabled', () => {
+test('WorkerTransport defaults hostFs to false and forwards hostFs=true, fsRoots, and homeDir when enabled', () => {
   const defaultWorker = new MockWorker();
   const defaultTransport = new WorkerTransport({
     createWorker: () => defaultWorker,
     workspaceRoot: '/tmp/ws',
   });
   defaultTransport.connect();
-  expect((defaultWorker.posted[0] as { hostFs?: boolean }).hostFs).toBe(false);
-  expect((defaultWorker.posted[0] as { fsRoots?: string[] }).fsRoots).toEqual([]);
+  const defaultInitMsg = defaultWorker.posted[0] as {
+    hostFs?: boolean;
+    fsRoots?: string[];
+    hostFsSab?: SharedArrayBuffer | null;
+  };
+  expect(defaultInitMsg.hostFs).toBe(false);
+  expect(defaultInitMsg.fsRoots).toEqual([]);
+  expect(defaultInitMsg.hostFsSab).toBeNull();
   defaultTransport.close();
 
   const enabledWorker = new MockWorker();
@@ -30,14 +42,26 @@ test('WorkerTransport defaults hostFs to false and forwards hostFs=true and fsRo
     createWorker: () => enabledWorker,
     workspaceRoot: '/tmp/ws',
     fsRoots: ['/tmp/ws', '/tmp/ext'],
+    homeDir: '/tmp/home',
     hostFs: true,
   });
   enabledTransport.connect();
-  expect((enabledWorker.posted[0] as { hostFs?: boolean }).hostFs).toBe(true);
-  expect((enabledWorker.posted[0] as { fsRoots?: string[] }).fsRoots).toEqual([
-    '/tmp/ws',
-    '/tmp/ext',
-  ]);
+  const initMsg = enabledWorker.posted[0] as {
+    hostFs?: boolean;
+    fsRoots?: string[];
+    homeDir?: string | null;
+    hostFsSab?: SharedArrayBuffer | null;
+  };
+  expect(initMsg.hostFs).toBe(true);
+  expect(initMsg.fsRoots).toEqual(['/tmp/ws', '/tmp/ext']);
+  expect(initMsg.homeDir).toBe('/tmp/home');
+  expect(initMsg.hostFsSab).toBeInstanceOf(SharedArrayBuffer);
+  const control = new Int32Array(initMsg.hostFsSab!, 0, 1);
+  expect(Atomics.load(control, 0)).toBe(0);
+  enabledTransport.invalidateHostFsCache();
+  expect(Atomics.load(control, 0)).toBe(1);
+  enabledTransport.invalidateHostFsCache();
+  expect(Atomics.load(control, 0)).toBe(2);
   enabledTransport.close();
 });
 
@@ -398,5 +422,696 @@ test('E2E: ?host_fs=1 warns on external host modification and preserves intact f
       fs.chmodSync(roDir, 0o755);
     }
     await daemon.stop();
+  }
+});
+
+interface FsProxyStats {
+  totalRequests: number;
+  byRoute: Record<string, number>;
+  bytesSent: number;
+  bytesReceived: number;
+  reset: () => void;
+}
+
+async function startFsProxy(
+  targetUrl: string,
+  options: { fsDelayMs?: number } = {},
+): Promise<{ url: string; stats: FsProxyStats; close: () => Promise<void> }> {
+  const target = new URL(targetUrl);
+  const proxySockets = new Set<net.Socket>();
+  const stats: FsProxyStats = {
+    totalRequests: 0,
+    byRoute: {},
+    bytesSent: 0,
+    bytesReceived: 0,
+    reset() {
+      this.totalRequests = 0;
+      this.byRoute = {};
+      this.bytesSent = 0;
+      this.bytesReceived = 0;
+    },
+  };
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = req.url ?? '/';
+    const route = reqUrl.split('?')[0];
+    const isFsRoute = route.startsWith('/api/fs/');
+    if (isFsRoute) {
+      stats.totalRequests += 1;
+      stats.byRoute[route] = (stats.byRoute[route] ?? 0) + 1;
+    }
+
+    const reqChunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      reqChunks.push(chunk);
+      if (isFsRoute) {
+        stats.bytesSent += chunk.length;
+      }
+    });
+    req.on('end', () => {
+      const bodyBuf = Buffer.concat(reqChunks);
+      const forward = (): void => {
+        const upstreamReq = http.request(
+          {
+            hostname: target.hostname,
+            port: Number(target.port),
+            path: reqUrl,
+            method: req.method,
+            headers: req.headers,
+          },
+          (upstreamRes) => {
+            const resChunks: Buffer[] = [];
+            upstreamRes.on('data', (chunk: Buffer) => {
+              resChunks.push(chunk);
+              if (isFsRoute) {
+                stats.bytesReceived += chunk.length;
+              }
+            });
+            upstreamRes.on('end', () => {
+              res.writeHead(upstreamRes.statusCode ?? 500, upstreamRes.headers);
+              res.end(Buffer.concat(resChunks));
+            });
+          },
+        );
+        upstreamReq.on('error', () => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
+        upstreamReq.end(bodyBuf);
+      };
+
+      const delayMs = isFsRoute ? (options.fsDelayMs ?? 0) : 0;
+      if (delayMs > 0) {
+        setTimeout(forward, delayMs);
+      } else {
+        forward();
+      }
+    });
+  });
+
+  server.on('upgrade', (req, clientSocket, head) => {
+    const upstream = net.connect(Number(target.port), target.hostname, () => {
+      const headerLines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        headerLines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+      }
+      upstream.write(`${headerLines.join('\r\n')}\r\n\r\n`);
+      if (head.length > 0) upstream.write(head);
+      clientSocket.pipe(upstream);
+      upstream.pipe(clientSocket);
+    });
+    proxySockets.add(clientSocket as net.Socket);
+    proxySockets.add(upstream);
+    const cleanup = (): void => {
+      proxySockets.delete(clientSocket as net.Socket);
+      proxySockets.delete(upstream);
+    };
+    clientSocket.on('close', cleanup);
+    upstream.on('close', cleanup);
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as net.AddressInfo;
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    stats,
+    close: async () => {
+      for (const s of proxySockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('E2E: ?host_fs=1 boots host config, lazy.nvim plugins (>512K & >16M), shada, and undofile without /api/nvim-config or IDBFS', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'undo baseline line\n' });
+  const nvimConfigRequests: string[] = [];
+  page.on('request', (req) => {
+    if (req.url().includes('/api/nvim-config')) {
+      nvimConfigRequests.push(req.url());
+    }
+  });
+
+  try {
+    const dotfilesNvimDir = path.join(daemon.workdir, 'dotfiles', 'nvim', '.config', 'nvim');
+    const colorsDir = path.join(dotfilesNvimDir, 'colors');
+    const packLuaDir = path.join(
+      daemon.workdir,
+      '.local',
+      'share',
+      'nvim',
+      'site',
+      'pack',
+      'webtest',
+      'start',
+      'hello',
+      'lua',
+      'hello',
+    );
+    const lazyCoreDir = path.join(
+      daemon.workdir,
+      '.local',
+      'share',
+      'nvim',
+      'lazy',
+      'lazy.nvim',
+      'lua',
+      'lazy',
+    );
+    const lazyDemoDir = path.join(
+      daemon.workdir,
+      '.local',
+      'share',
+      'nvim',
+      'lazy',
+      'lazydemo',
+      'lua',
+      'lazydemo',
+    );
+    const bigPlugDir = path.join(
+      daemon.workdir,
+      '.local',
+      'share',
+      'nvim',
+      'lazy',
+      'bigplug',
+      'lua',
+      'bigplug',
+    );
+    const bigBlobDir = path.join(daemon.workdir, '.local', 'share', 'nvim', 'lazy', 'bigpack');
+
+    fs.mkdirSync(colorsDir, { recursive: true });
+    fs.mkdirSync(packLuaDir, { recursive: true });
+    fs.mkdirSync(lazyCoreDir, { recursive: true });
+    fs.mkdirSync(lazyDemoDir, { recursive: true });
+    fs.mkdirSync(bigPlugDir, { recursive: true });
+    fs.mkdirSync(bigBlobDir, { recursive: true });
+    fs.mkdirSync(path.join(daemon.workdir, '.config'), { recursive: true });
+    fs.symlinkSync('../dotfiles/nvim/.config/nvim', path.join(daemon.workdir, '.config', 'nvim'));
+
+    fs.writeFileSync(
+      path.join(packLuaDir, 'init.lua'),
+      "local M = {}\nfunction M.setup() vim.g.pack_ok = 'pack-loaded' end\nreturn M\n",
+      'utf8',
+    );
+
+    // Minimal lazy.nvim-style plugin manager exercising async vim.uv.fs_* + jit/ffi/load(..., env)
+    fs.writeFileSync(
+      path.join(lazyCoreDir, 'init.lua'),
+      [
+        'local M = {}',
+        'function M.setup(plugins)',
+        '  local uv = vim.uv or vim.loop',
+        '  local lazy_root = vim.fn.stdpath("data") .. "/lazy"',
+        '  local loaded = {}',
+        '  for _, name in ipairs(plugins) do',
+        '    local pdir = lazy_root .. "/" .. name',
+        '    local st = uv.fs_stat(pdir)',
+        '    if st and st.type == "directory" then',
+        '      vim.opt.rtp:prepend(pdir)',
+        '      loaded[#loaded + 1] = name',
+        '    end',
+        '  end',
+        '  uv.fs_scandir(lazy_root, function(err, req)',
+        '    if not err and req then',
+        '      local names = {}',
+        '      while true do',
+        '        local n = uv.fs_scandir_next(req)',
+        '        if not n then break end',
+        '        names[#names + 1] = n',
+        '      end',
+        '      vim.g.lazy_async_scan_count = #names',
+        '    end',
+        '  end)',
+        '  vim.g.lazy_loaded = table.concat(loaded, ",")',
+        'end',
+        'return M',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.writeFileSync(
+      path.join(lazyDemoDir, 'init.lua'),
+      "return { setup = function() vim.g.lazydemo_ok = 'lazy-loaded' end }\n",
+      'utf8',
+    );
+
+    // Single file > 512 KiB (600 KiB)
+    const bigPad = '-- ' + 'x'.repeat(600 * 1024) + '\n';
+    fs.writeFileSync(
+      path.join(bigPlugDir, 'init.lua'),
+      `${bigPad}return { marker = 'over-512k-ok' }\n`,
+      'utf8',
+    );
+
+    // Total config + plugins > 16 MiB (17 x 1 MiB files in lazy/bigpack)
+    const oneMbChunk = Buffer.alloc(1024 * 1024, 0x61);
+    for (let i = 0; i < 17; i += 1) {
+      fs.writeFileSync(path.join(bigBlobDir, `blob_${i}.dat`), oneMbChunk);
+    }
+
+    fs.writeFileSync(
+      path.join(colorsDir, 'hosttest.lua'),
+      [
+        "vim.cmd('hi clear')",
+        "vim.g.colors_name = 'hosttest'",
+        "vim.api.nvim_set_hl(0, 'Normal', { fg = '#fedcba', bg = '#123456' })",
+        "vim.api.nvim_set_hl(0, 'MsgArea', { fg = '#fedcba', bg = '#123456' })",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const initLuaFile = path.join(dotfilesNvimDir, 'init.lua');
+    fs.writeFileSync(
+      initLuaFile,
+      [
+        'vim.opt.undofile = true',
+        "vim.g.host_boot_ver = 'boot-v1'",
+        "vim.opt.rtp:prepend(vim.fn.stdpath('data') .. '/lazy/lazy.nvim')",
+        "require('hello').setup()",
+        "require('lazy').setup({ 'lazydemo', 'bigplug' })",
+        "require('lazydemo').setup()",
+        "vim.g.bigplug_marker = require('bigplug').marker",
+        "vim.cmd.colorscheme('hosttest')",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await openEditor(page, `${daemon.url}/?host_fs=1`, { openFile: false });
+
+    // 1. 0 requests to /api/nvim-config
+    expect(nvimConfigRequests).toEqual([]);
+
+    // 2. Host config, plugins (>512 KiB & >16 MiB), async lazy scan, colorscheme, and WebnvimStatePersist absent
+    await page.waitForFunction(() => true);
+    await runNvimLua(
+      page,
+      [
+        "local ok_p, ac_p = pcall(vim.api.nvim_get_autocmds, { group = 'WebnvimStatePersist' })",
+        'local np = ok_p and #ac_p or 0',
+        "vim.g._boot_check = string.format('%s|%s|%s|%s|%s|%d|%d', vim.g.host_boot_ver, vim.g.colors_name, vim.g.pack_ok, vim.g.lazydemo_ok, vim.g.bigplug_marker, vim.g.lazy_async_scan_count or 0, np)",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_boot_check');
+    await waitForCanvasText(page, 'boot-v1|hosttest|pack-loaded|lazy-loaded|over-512k-ok|4|0');
+
+    // Verify IDBFS databases are unused
+    const idbCount = await page.evaluate(async () => {
+      if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+        return 0;
+      }
+      const dbs = await indexedDB.databases();
+      return dbs.length;
+    });
+    expect(idbCount).toBe(0);
+
+    // 3. Edit note.txt with undofile + shada, save, and verify state files exist on host
+    await runNvimCommand(page, ':e note.txt');
+    await waitForCanvasText(page, 'undo baseline line');
+    await runNvimCommand(page, ':normal! oundo-step-2');
+    await runNvimLua(page, "vim.fn.setreg('q', 'shada-reg-ok')");
+    await runNvimCommand(page, ":w | wshada! | echo 'STATE_SAVED'");
+    await waitForCanvasText(page, 'STATE_SAVED');
+
+    const stateDir = path.join(daemon.workdir, '.local', 'state', 'nvim');
+    const shadaFile = path.join(stateDir, 'shada', 'main.shada');
+    const undoDir = path.join(stateDir, 'undo');
+    await expect.poll(() => fs.existsSync(shadaFile)).toBe(true);
+    await expect.poll(() => fs.existsSync(undoDir) && fs.readdirSync(undoDir).length > 0).toBe(true);
+
+    // 4. Edit host init.lua and webnvim.lua through Neovim and verify direct host persistence
+    await runNvimCommand(page, `:e ${initLuaFile}`);
+    await waitForCanvasText(page, 'boot-v1');
+    await runNvimLua(
+      page,
+      "local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false); lines[2] = \"vim.g.host_boot_ver = 'boot-v2-edited'\"; vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)",
+    );
+    await runNvimCommand(page, ':w');
+    await expect
+      .poll(() => (fs.existsSync(initLuaFile) ? fs.readFileSync(initLuaFile, 'utf8') : ''))
+      .toContain('boot-v2-edited');
+
+    await runNvimCommand(page, ':WebnvimSettings');
+    await waitForCanvasText(page, 'clipboard_sync');
+    await runNvimLua(
+      page,
+      "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'return {', '  font_size = 19,', '  backdrop_blur = false,', '}' })",
+    );
+    await runNvimCommand(page, ':w');
+    const hostWebnvimLua = path.join(dotfilesNvimDir, 'webnvim.lua');
+    await expect
+      .poll(() => (fs.existsSync(hostWebnvimLua) ? fs.readFileSync(hostWebnvimLua, 'utf8') : ''))
+      .toContain('font_size = 19');
+    await page.waitForFunction(
+      () => window.__webnvim?.fontSize() === 19 && window.__webnvim?.isBackdropBlurEnabled() === false,
+    );
+
+    // Close open buffers cleanly after saving shada so reload reopens note.txt without E325 swap prompt
+    await runNvimCommand(page, ':wshada! | silent! %bwipeout!');
+
+    // 5. Full browser reload: verify init.lua edit, webnvim.lua, shada (register + oldfiles), and undofile survive reload
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForEditorConnected(page);
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+    await page.locator('#editor-canvas').click();
+
+    expect(nvimConfigRequests).toEqual([]);
+    await page.waitForFunction(() => window.__webnvim?.fontSize() === 19);
+
+    await runNvimCommand(page, ':e note.txt');
+    await waitForCanvasText(page, 'undo-step-2');
+    await runNvimCommand(page, ':undo');
+    await runNvimLua(
+      page,
+      [
+        'local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)',
+        "local reg_q = vim.fn.getreg('q')",
+        "vim.g._reload_check = string.format('%s|%d|%s|%s', vim.g.host_boot_ver, #lines, lines[1] or '', reg_q)",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_reload_check');
+    await waitForCanvasText(page, 'boot-v2-edited|1|undo baseline line|shada-reg-ok');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: ?host_fs=1 shims async vim.uv.fs_* callbacks via vim.schedule without deadlocking while preserving sync forms', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const asyncScript = path.join(daemon.workdir, 'async_uv_test.lua');
+    fs.writeFileSync(
+      asyncScript,
+      [
+        'local uv = vim.uv or vim.loop',
+        'local root = vim.env.WEBNVIM_WORKSPACE_ROOT',
+        'local res = {}',
+        'local function update_summary()',
+        '  if res.chain and res.missing and res.mkstemp and res.sync_ok then',
+        "    vim.g._uv_async_summary = 'true|true|true|true'",
+        '  end',
+        'end',
+        "uv.fs_stat(root .. '/missing_async.txt', function(err, st)",
+        "  res.missing = (type(err) == 'string' and err:match('ENOENT') ~= nil and st == nil)",
+        '  update_summary()',
+        'end)',
+        "uv.fs_mkdir(root .. '/async_dir', 493, function(err_mk, ok_mk)",
+        '  assert(not err_mk and ok_mk)',
+        "  uv.fs_open(root .. '/async_dir/hello.txt', 'w', 420, function(err_o, fd)",
+        '    assert(not err_o and fd)',
+        "    uv.fs_write(fd, 'async-payload', 0, function(err_w, bytes)",
+        '      assert(not err_w and bytes == 13)',
+        '      uv.fs_fstat(fd, function(err_fs, fst)',
+        '        assert(not err_fs and fst and fst.size == 13)',
+        '        uv.fs_close(fd, function(err_c, ok_c)',
+        '          assert(not err_c and ok_c)',
+        "          uv.fs_open(root .. '/async_dir/hello.txt', 'r', 420, function(err_o2, rfd)",
+        '            assert(not err_o2 and rfd)',
+        '            uv.fs_read(rfd, 13, 0, function(err_r, data)',
+        "              assert(not err_r and data == 'async-payload')",
+        '              uv.fs_close(rfd, function(err_c2, ok_c2)',
+        '                assert(not err_c2 and ok_c2)',
+        "                uv.fs_rename(root .. '/async_dir/hello.txt', root .. '/async_dir/renamed.txt', function(err_rn, ok_rn)",
+        '                  assert(not err_rn and ok_rn)',
+        "                  uv.fs_opendir(root .. '/async_dir', nil, 10, function(err_od, dir)",
+        '                    assert(not err_od and dir)',
+        '                    uv.fs_readdir(dir, function(err_rd, entries)',
+        "                      assert(not err_rd and entries and #entries == 1 and entries[1].name == 'renamed.txt')",
+        '                      uv.fs_readdir(dir, function(err_eof, entries_eof)',
+        '                        assert(err_eof == nil and entries_eof == nil)',
+        '                        uv.fs_closedir(dir, function(err_cd, ok_cd)',
+        '                          assert(not err_cd and ok_cd)',
+        "                          uv.fs_unlink(root .. '/async_dir/renamed.txt', function(err_ul, ok_ul)",
+        '                            assert(not err_ul and ok_ul)',
+        "                            uv.fs_rmdir(root .. '/async_dir', function(err_rm, ok_rm)",
+        '                              assert(not err_rm and ok_rm)',
+        '                              res.chain = true',
+        '                              update_summary()',
+        '                            end)',
+        '                          end)',
+        '                        end)',
+        '                      end)',
+        '                    end)',
+        '                  end)',
+        '                end)',
+        '              end)',
+        '            end)',
+        '          end)',
+        '        end)',
+        '      end)',
+        '    end)',
+        '  end)',
+        'end)',
+        "uv.fs_mkstemp(root .. '/tmp_XXXXXX', function(err_tmp, tfd, tpath)",
+        '  assert(not err_tmp and tfd and tpath)',
+        '  uv.fs_close(tfd)',
+        '  uv.fs_unlink(tpath)',
+        '  res.mkstemp = true',
+        '  update_summary()',
+        'end)',
+        "local _, sync_err, sync_code = uv.fs_open(root .. '/sync_missing.txt', 'r', 420)",
+        "res.sync_ok = (type(sync_err) == 'string' and sync_code == 'ENOENT')",
+        'update_summary()',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await openEditor(page, `${daemon.url}/?host_fs=1`, { openFile: false });
+    await runNvimCommand(page, `:luafile ${asyncScript}`);
+    await runNvimLua(
+      page,
+      'vim.wait(5000, function() return vim.g._uv_async_summary ~= nil end)',
+    );
+    await runNvimCommand(page, ':echo g:_uv_async_summary');
+    await waitForCanvasText(page, 'true|true|true|true');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: ?host_fs=1 caches stat/ENOENT/readlink/readdir, invalidates on mutations, and detects external changes on :checktime and focus/visibilitychange', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'ext-v1\n' });
+  const proxy = await startFsProxy(daemon.url);
+
+  try {
+    const extFile = path.join(daemon.workdir, 'ext_check.txt');
+    fs.writeFileSync(extFile, 'ext-v1\n', 'utf8');
+
+    const subDir = path.join(daemon.workdir, 'cached_dir');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, 'item.txt'), 'item\n', 'utf8');
+    fs.symlinkSync('cached_dir', path.join(daemon.workdir, 'dir_link'));
+
+    await openEditor(page, `${proxy.url}/?host_fs=1`, { openFile: false });
+
+    // 1. Repeated stat, ENOENT, readlink, and readdir hit worker cache (0 XHRs on repeat)
+    await runNvimLua(
+      page,
+      [
+        'local uv = vim.uv or vim.loop',
+        'local root = vim.env.WEBNVIM_WORKSPACE_ROOT',
+        "assert(uv.fs_stat(root .. '/dir_link/item.txt'))",
+        "assert(uv.fs_readlink(root .. '/dir_link') == 'cached_dir')",
+        "assert(not uv.fs_stat(root .. '/cached_dir/nope.txt'))",
+        "local sc = assert(uv.fs_scandir(root .. '/cached_dir')); while uv.fs_scandir_next(sc) do end",
+        "vim.g._cache_warm = 'WARM_DONE'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_cache_warm');
+    await waitForCanvasText(page, 'WARM_DONE');
+
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      [
+        'local uv = vim.uv or vim.loop',
+        'local root = vim.env.WEBNVIM_WORKSPACE_ROOT',
+        [
+          'for _ = 1, 10 do',
+          "assert(uv.fs_stat(root .. '/dir_link/item.txt'))",
+          "assert(uv.fs_readlink(root .. '/dir_link') == 'cached_dir')",
+          "assert(not uv.fs_stat(root .. '/cached_dir/nope.txt'))",
+          "local sc = assert(uv.fs_scandir(root .. '/cached_dir'))",
+          'while uv.fs_scandir_next(sc) do end',
+          'end',
+        ].join(' '),
+        "vim.g._cache_hit = 'HIT_DONE'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_cache_hit');
+    await waitForCanvasText(page, 'HIT_DONE');
+    expect(proxy.stats.totalRequests).toBe(0);
+
+    // 2. Local mutations invalidate affected entries & parents (including previously ENOENT path & renamed subtree)
+    await runNvimLua(
+      page,
+      [
+        'local uv = vim.uv or vim.loop',
+        'local root = vim.env.WEBNVIM_WORKSPACE_ROOT',
+        "local fd = assert(uv.fs_open(root .. '/cached_dir/nope.txt', 'w', 420))",
+        "assert(uv.fs_write(fd, 'created', 0))",
+        'assert(uv.fs_close(fd))',
+        "local st = assert(uv.fs_stat(root .. '/cached_dir/nope.txt'))",
+        'assert(st.size == 7)',
+        "assert(uv.fs_ftruncate(assert(uv.fs_open(root .. '/cached_dir/nope.txt', 'r+', 420)), 3))",
+        "assert(uv.fs_rename(root .. '/cached_dir', root .. '/renamed_dir'))",
+        "assert(not uv.fs_stat(root .. '/cached_dir/nope.txt'))",
+        "assert(uv.fs_stat(root .. '/renamed_dir/nope.txt'))",
+        "vim.g._mut_ok = 'MUT_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_mut_ok');
+    await waitForCanvasText(page, 'MUT_OK');
+
+    // 3. :checktime detects external host modification despite cached stat (autoread off -> FileChangedShell / W11)
+    await runNvimCommand(page, ':e ext_check.txt');
+    await waitForCanvasText(page, 'ext-v1');
+    // Populate statCache for ext_check.txt
+    await runNvimLua(page, "assert(vim.uv.fs_stat(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/ext_check.txt'))");
+
+    fs.writeFileSync(extFile, 'ext-v2-via-checktime\n', 'utf8');
+    const t2 = new Date(Date.now() + 10_000);
+    fs.utimesSync(extFile, t2, t2);
+
+    await runNvimLua(
+      page,
+      "vim.g._fcs_count = 0; vim.api.nvim_create_autocmd('FileChangedShell', { callback = function() vim.g._fcs_count = vim.g._fcs_count + 1 end })",
+    );
+    await runNvimCommand(page, ':checktime');
+    await runNvimCommand(page, ":echo 'FCS:' . g:_fcs_count");
+    await waitForCanvasText(page, 'FCS:1');
+
+    // 4. Browser focus invalidates SAB cache generation & triggers :checktime (reloading when autoread is set)
+    await runNvimCommand(page, ':set autoread');
+    await runNvimLua(page, "assert(vim.uv.fs_stat(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/ext_check.txt'))");
+
+    fs.writeFileSync(extFile, 'ext-v3-via-focus\n', 'utf8');
+    const t3 = new Date(Date.now() + 20_000);
+    fs.utimesSync(extFile, t3, t3);
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitForCanvasText(page, 'ext-v3-via-focus');
+
+    // 5. Browser visibilitychange (visible) also invalidates SAB cache generation & reloads via :checktime
+    fs.writeFileSync(extFile, 'ext-v4-via-visibility\n', 'utf8');
+    const t4 = new Date(Date.now() + 30_000);
+    fs.utimesSync(extFile, t4, t4);
+
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitForCanvasText(page, 'ext-v4-via-visibility');
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: ?host_fs=1 with separate --home root mounts both workspace and home cleanly', async ({
+  page,
+}) => {
+  const rawWs = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-ws-216-'));
+  const wsDir = fs.realpathSync(rawWs);
+  const rawHome = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-home-216-'));
+  const homeDir = fs.realpathSync(rawHome);
+
+  fs.writeFileSync(path.join(wsDir, 'work.txt'), 'workspace file\n', 'utf8');
+  fs.mkdirSync(path.join(homeDir, '.config', 'nvim'), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, '.config', 'nvim', 'init.lua'),
+    "vim.g.separate_home_loaded = 'home-ok'\n",
+    'utf8',
+  );
+
+  const child: ChildProcess = spawn(
+    DAEMON_BIN,
+    [
+      '--host',
+      '127.0.0.1',
+      '--port',
+      '0',
+      '--workspace',
+      wsDir,
+      '--home',
+      homeDir,
+      '--static-dir',
+      STATIC_DIR,
+    ],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, RUST_LOG: 'info' },
+    },
+  );
+
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      let logs = '';
+      const timer = setTimeout(() => reject(new Error(`Daemon timeout:\n${logs}`)), 10_000);
+      const onData = (chunk: Buffer): void => {
+        logs += chunk.toString('utf8');
+        const m = logs.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      };
+      child.stdout?.on('data', onData);
+      child.stderr?.on('data', onData);
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Daemon exited (${code}):\n${logs}`));
+      });
+    });
+
+    await openEditor(page, `${url}/?host_fs=1`, { openFile: false });
+    await runNvimCommand(
+      page,
+      ":echo g:separate_home_loaded . '|' . (stdpath('config') == '" +
+        path.join(homeDir, '.config', 'nvim') +
+        "') . '|' . (getcwd() == '" +
+        wsDir +
+        "')",
+    );
+    await waitForCanvasText(page, 'home-ok|1|1');
+
+    await runNvimCommand(page, ':e work.txt');
+    await waitForCanvasText(page, 'workspace file');
+    await runNvimLua(
+      page,
+      "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited work' }); vim.cmd('silent write')",
+    );
+    const workFile = path.join(wsDir, 'work.txt');
+    await expect
+      .poll(() => (fs.existsSync(workFile) ? fs.readFileSync(workFile, 'utf8') : ''))
+      .toBe('edited work\n');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 2000);
+    });
+    fs.rmSync(wsDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

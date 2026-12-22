@@ -882,3 +882,123 @@ test('MouseController ignores click, pointerdown, and wheel when isPaused() is t
     controller.dispose();
   }
 });
+
+test('SessionLifecycle with hostFs=true skips /api/nvim-config, IDBFS sync, and persist() while hostFs=false preserves them', async () => {
+  const timers = trackTimers();
+  try {
+    const requestedUrlsOff: string[] = [];
+    const fetchOff = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrlsOff.push(url);
+      if (url === API_HEALTH_ROUTE) {
+        return new Response(
+          JSON.stringify({ status: 'ok', workspace_root: '/tmp/ws-off', home_dir: '/tmp/home-off' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === API_NVIM_CONFIG_ROUTE) {
+        return new Response(JSON.stringify({ files: { '.config/nvim/init.lua': '-- off' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const transportOff = new SpyRpcTransport();
+    const { client: sysWsOff } = createSpySystemWsClient();
+    const sessionOff = new SessionLifecycle({
+      transport: transportOff,
+      systemWsClient: sysWsOff,
+      fetch: fetchOff,
+      hostFs: false,
+      syncIntervalMs: 60_000,
+    });
+
+    await sessionOff.start(createMockRuntime());
+    expect([...requestedUrlsOff].sort()).toEqual([API_HEALTH_ROUTE, API_NVIM_CONFIG_ROUTE]);
+    expect(timers.activeIntervals.size).toBe(1);
+    sessionOff.dispose();
+    expect(transportOff.persistCalls).toBe(1);
+    expect(timers.activeIntervals.size).toBe(0);
+
+    // hostFs: true skips /api/nvim-config, periodic IDBFS sync, and transport.persist()
+    const requestedUrlsOn: string[] = [];
+    const fetchOn = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrlsOn.push(url);
+      if (url === API_HEALTH_ROUTE) {
+        return new Response(
+          JSON.stringify({ status: 'ok', workspace_root: '/tmp/ws-on', home_dir: '/tmp/home-on' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === API_NVIM_CONFIG_ROUTE) {
+        throw new Error('/api/nvim-config must not be called when hostFs=true');
+      }
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    class HostFsSpyTransport extends SpyRpcTransport {
+      invalidateCalls = 0;
+      invalidateHostFsCache(): void {
+        this.invalidateCalls += 1;
+      }
+    }
+
+    const transportOn = new HostFsSpyTransport();
+    const { client: sysWsOn } = createSpySystemWsClient();
+    const sessionOn = new SessionLifecycle({
+      transport: transportOn,
+      systemWsClient: sysWsOn,
+      fetch: fetchOn,
+      hostFs: true,
+      syncIntervalMs: 60_000,
+    });
+
+    const probes = await sessionOn.probeHost();
+    expect(probes.workspaceRoot).toBe('/tmp/ws-on');
+    expect(probes.homeDir).toBe('/tmp/home-on');
+    expect(probes.nvimConfigFiles).toEqual({});
+    expect(requestedUrlsOn).toEqual([API_HEALTH_ROUTE]);
+
+    await sessionOn.start(createMockRuntime());
+    expect(timers.activeIntervals.size).toBe(0);
+
+    transportOn.emitReady();
+    const attachReq = decodeMsgpack(transportOn.sent[0]) as [number, number, string, unknown[]];
+    transportOn.emitBytes(encodeMsgpack([1, attachReq[1], null, null]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Focus/visibilitychange invalidates worker cache and triggers :checktime when connected
+    if (typeof window !== 'undefined') {
+      const sentBefore = transportOn.sent.length;
+      window.dispatchEvent(new Event('focus'));
+      expect(transportOn.invalidateCalls).toBe(1);
+      expect(transportOn.sent.length).toBeGreaterThan(sentBefore);
+      const decoded = transportOn.sent
+        .slice(sentBefore)
+        .map((bytes) => decodeMsgpack(bytes) as [number, number, string, unknown[]]);
+      expect(
+        decoded.some(
+          (msg) =>
+            msg[2] === 'nvim_exec_lua' &&
+            typeof msg[3]?.[0] === 'string' &&
+            msg[3][0].includes('checktime'),
+        ),
+      ).toBe(true);
+    }
+
+    sessionOn.dispose();
+    expect(transportOn.persistCalls).toBe(0);
+    expect(timers.activeIntervals.size).toBe(0);
+
+    if (typeof window !== 'undefined') {
+      const prevInv = transportOn.invalidateCalls;
+      window.dispatchEvent(new Event('focus'));
+      expect(transportOn.invalidateCalls).toBe(prevInv);
+    }
+  } finally {
+    timers.restore();
+  }
+});

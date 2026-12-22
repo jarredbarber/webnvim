@@ -274,6 +274,10 @@ async fn health_endpoint_returns_ok_and_workspace_metadata() {
             body.get("workspace_root").and_then(|v| v.as_str()),
             Some(srv.canon_root.to_string_lossy().as_ref())
         );
+        assert!(
+            body.get("home_dir").is_some_and(serde_json::Value::is_null),
+            "default daemon health must leave home_dir null so tests stay isolated"
+        );
     }
 }
 
@@ -2837,4 +2841,75 @@ async fn single_file_watch_survives_write_cas_atomic_replace_and_filters_sibling
         other => panic!("expected UnwatchAck, got {other:?}"),
     }
     assert_eq!(srv.state.watch_manager.watched_path_count(), 0);
+}
+
+#[tokio::test]
+async fn daemon_optional_home_dir_mounts_extra_root_for_host_fs_while_preserving_isolation() {
+    let home_tmp = TempDir::new().unwrap_or_else(|e| panic!("home tempdir: {e}"));
+    let canon_home = std::fs::canonicalize(home_tmp.path())
+        .unwrap_or_else(|e| panic!("canon home: {e}"));
+    let outside_tmp = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let canon_outside = std::fs::canonicalize(outside_tmp.path())
+        .unwrap_or_else(|e| panic!("canon outside: {e}"));
+
+    std::fs::create_dir_all(canon_home.join(".config/nvim"))
+        .unwrap_or_else(|e| panic!("mkdir home config: {e}"));
+    std::fs::write(
+        canon_home.join(".config/nvim/init.lua"),
+        "vim.g.from_home = true\n",
+    )
+    .unwrap_or_else(|e| panic!("write init.lua: {e}"));
+    std::fs::write(canon_outside.join("secret.txt"), "secret\n")
+        .unwrap_or_else(|e| panic!("write outside: {e}"));
+
+    let srv = spawn_daemon(|cfg| {
+        cfg.home_dir = Some(canon_home.clone());
+    })
+    .await;
+
+    let health: serde_json::Value = reqwest::get(format!("http://{}{API_HEALTH_ROUTE}", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET health: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("health json: {e}"));
+    assert_eq!(
+        health.get("home_dir").and_then(|v| v.as_str()),
+        Some(canon_home.to_string_lossy().as_ref())
+    );
+
+    let home_init = canon_home.join(".config/nvim/init.lua");
+    let stat_resp = reqwest::get(format!(
+        "http://{}/api/fs/stat?path={}&follow=1",
+        srv.addr,
+        urlencoding_encode(&home_init.to_string_lossy())
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("GET /api/fs/stat home: {e}"));
+    assert_eq!(stat_resp.status().as_u16(), 200);
+
+    let outside_file = canon_outside.join("secret.txt");
+    let outside_resp = reqwest::get(format!(
+        "http://{}/api/fs/stat?path={}&follow=1",
+        srv.addr,
+        urlencoding_encode(&outside_file.to_string_lossy())
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("GET /api/fs/stat outside: {e}"));
+    assert_eq!(outside_resp.status().as_u16(), 403);
+}
+
+fn urlencoding_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
 }

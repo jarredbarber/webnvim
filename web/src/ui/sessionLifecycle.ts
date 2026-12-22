@@ -213,6 +213,7 @@ export interface SessionRuntime {
 export interface SessionHostProbes {
   workspaceRoot: string | null;
   fsRoots: string[];
+  homeDir: string | null;
   nvimConfigFiles: Record<string, string>;
 }
 
@@ -260,10 +261,12 @@ export class SessionLifecycle {
   private rpc: RpcClient | null = null;
   private runtime: SessionRuntime | null = null;
   private unbindSystemWs: Array<() => void> = [];
+  private unbindFocusListeners: Array<() => void> = [];
   private periodicSyncTimer: ReturnType<typeof setInterval> | null = null;
 
   private cachedWorkspaceRoot: string | null = null;
   private cachedFsRoots: string[] = [];
+  private cachedHomeDir: string | null = null;
   private workspaceRootPromise: Promise<string | null> | null = null;
   private initialProbesPromise: Promise<SessionHostProbes> | null = null;
   private initialProbesResult: SessionHostProbes | null = null;
@@ -350,6 +353,7 @@ export class SessionLifecycle {
       return Promise.resolve({
         workspaceRoot: this.cachedWorkspaceRoot,
         fsRoots: this.cachedFsRoots,
+        homeDir: this.cachedHomeDir,
         nvimConfigFiles: {},
       });
     }
@@ -357,13 +361,15 @@ export class SessionLifecycle {
       return Promise.resolve(this.initialProbesResult);
     }
     if (!this.initialProbesPromise) {
+      const configPromise = this.hostFs ? Promise.resolve({}) : this.fetchNvimConfig();
       this.initialProbesPromise = Promise.all([
         this.fetchWorkspaceRoot(),
-        this.fetchNvimConfig(),
+        configPromise,
       ]).then(([workspaceRoot, nvimConfigFiles]) => {
         const result: SessionHostProbes = {
           workspaceRoot,
           fsRoots: this.cachedFsRoots,
+          homeDir: this.cachedHomeDir,
           nvimConfigFiles,
         };
         if (!this.disposed) {
@@ -395,6 +401,7 @@ export class SessionLifecycle {
       wasmBaseUrl: this.options.wasmBaseUrl,
       workspaceRoot: probes.workspaceRoot,
       fsRoots: probes.fsRoots,
+      homeDir: probes.homeDir,
       hostFs: this.hostFs,
       nvimConfigFiles: probes.nvimConfigFiles,
       onOpen: () => {
@@ -593,6 +600,7 @@ export class SessionLifecycle {
     });
 
     this.startPeriodicSyncTimer();
+    this.bindHostFsFocusListeners();
 
     if (this.systemWs) {
       const bridge = this.systemBridge;
@@ -606,6 +614,9 @@ export class SessionLifecycle {
       this.unbindSystemWs.push(
         this.systemWs.onWatchEvent((ev) => {
           if (!this.disposed) {
+            if (this.hostFs) {
+              this.rpc?.getTransport().invalidateHostFsCache?.();
+            }
             bridge.handleWatchEvent(ev);
           }
         }),
@@ -697,6 +708,11 @@ export class SessionLifecycle {
     this.abortController.abort();
     this.clearPeriodicSyncTimer();
 
+    for (const unbind of this.unbindFocusListeners) {
+      unbind();
+    }
+    this.unbindFocusListeners = [];
+
     for (const unbind of this.unbindSystemWs) {
       unbind();
     }
@@ -709,7 +725,7 @@ export class SessionLifecycle {
 
     if (this.rpc) {
       const transport = this.rpc.getTransport();
-      if (transport.persist) {
+      if (!this.hostFs && transport.persist) {
         void Promise.resolve(transport.persist()).catch(() => {});
       }
       this.rpc.close();
@@ -742,8 +758,48 @@ export class SessionLifecycle {
     }
   }
 
+  private bindHostFsFocusListeners(): void {
+    if (!this.hostFs || this.disposed || this.unbindFocusListeners.length > 0) {
+      return;
+    }
+    const triggerChecktime = (): void => {
+      if (this.disposed) {
+        return;
+      }
+      this.rpc?.getTransport().invalidateHostFsCache?.();
+      if (this.connected && this.rpc?.isOpen()) {
+        void this.rpc
+          .sendRequest('nvim_exec_lua', [
+            "vim.schedule(function() pcall(vim.cmd, 'checktime') end)",
+            [],
+          ])
+          .catch(() => {});
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onFocus = (): void => {
+        triggerChecktime();
+      };
+      window.addEventListener('focus', onFocus);
+      this.unbindFocusListeners.push(() => {
+        window.removeEventListener('focus', onFocus);
+      });
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onVisibilityChange = (): void => {
+        if (document.visibilityState === 'visible') {
+          triggerChecktime();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      this.unbindFocusListeners.push(() => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      });
+    }
+  }
+
   private startPeriodicSyncTimer(): void {
-    if (this.disposed || this.periodicSyncTimer !== null) {
+    if (this.hostFs || this.disposed || this.periodicSyncTimer !== null) {
       return;
     }
     this.periodicSyncTimer = setInterval(() => {
@@ -837,6 +893,8 @@ export class SessionLifecycle {
           this.cachedFsRoots = Array.isArray(data.fs_roots)
             ? data.fs_roots.filter((r): r is string => typeof r === 'string' && r.length > 0)
             : [data.workspace_root];
+          this.cachedHomeDir =
+            typeof data.home_dir === 'string' && data.home_dir.length > 0 ? data.home_dir : null;
           this.pushWorkspaceRootToLua(this.cachedWorkspaceRoot);
           return this.cachedWorkspaceRoot;
         }
@@ -894,6 +952,9 @@ export class SessionLifecycle {
   }
 
   private async syncIdbfs(explicitMounts?: IdbfsMountSnapshot[]): Promise<void> {
+    if (this.hostFs) {
+      return;
+    }
     let mounts = explicitMounts;
     if (!mounts && !this.disposed && this.connected && this.rpc?.isOpen()) {
       const raw = await this.rpc

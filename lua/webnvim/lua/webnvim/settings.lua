@@ -116,9 +116,16 @@ function M.config_path()
   return cfg_dir .. "/webnvim.lua"
 end
 
---- Returns `<workspace_root>/.config/nvim/webnvim.lua` when attached to a workspace,
+--- Returns `<stdpath("config")>/webnvim.lua` when `host_fs` is active,
+--- `<workspace_root>/.config/nvim/webnvim.lua` when attached to a workspace,
 --- or `<stdpath("config")>/webnvim.lua` in standalone mode.
 function M.editable_path()
+  if vim.env.WEBNVIM_HOST_FS == "1" then
+    local cfg = M.config_path()
+    if cfg ~= "" then
+      return cfg
+    end
+  end
   local root = vfs.workspace_root
   if type(root) ~= "string" or root == "" then
     root = vim.env.WEBNVIM_WORKSPACE_ROOT
@@ -226,6 +233,18 @@ function M.open_settings()
   end
 
   local buf_group = vim.api.nvim_create_augroup("WebnvimSettingsBuffer_" .. tostring(bufnr), { clear = true })
+  if vim.env.WEBNVIM_HOST_FS == "1" then
+    vim.api.nvim_create_autocmd("BufWritePre", {
+      group = buf_group,
+      buffer = bufnr,
+      callback = function()
+        local parent = vim.fn.fnamemodify(target_path, ":h")
+        if type(parent) == "string" and parent ~= "" then
+          pcall(vim.fn.mkdir, parent, "p")
+        end
+      end,
+    })
+  end
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = buf_group,
     buffer = bufnr,

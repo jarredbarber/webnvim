@@ -235,6 +235,19 @@ local function is_host_fs_enabled()
   return vim.env.WEBNVIM_HOST_FS == "1"
 end
 
+local function invalidate_worker_host_fs_cache(mode)
+  if not is_host_fs_enabled() then
+    return
+  end
+  local uv = vim.uv or vim.loop
+  local root = M.workspace_root or vim.env.WEBNVIM_WORKSPACE_ROOT
+  if uv and type(root) == "string" and root ~= "" then
+    local base = root == "/" and "" or trim_trailing_slash(root)
+    local marker = mode == "stat" and "/.__webnvim_invalidate_stat__" or "/.__webnvim_invalidate_all__"
+    pcall(uv.fs_lstat, base .. marker)
+  end
+end
+
 --- Sets the active daemon workspace root pushed from the browser bridge.
 function M._set_workspace_root(root)
   if type(root) == "string" and root ~= "" then
@@ -1096,6 +1109,10 @@ function M._collect_persist_snapshot()
 end
 
 function M.sync_fs()
+  if is_host_fs_enabled() then
+    vim.notify("webnvim: host_fs enabled; state persists directly on host", vim.log.levels.INFO)
+    return
+  end
   local ok, res = rpc.request(rpc.methods.sync_fs, {
     mounts = M._collect_persist_snapshot(),
   })
@@ -1146,17 +1163,17 @@ function M.setup()
     M.workspace_root = normalize_path(trim_trailing_slash(vim.env.WEBNVIM_WORKSPACE_ROOT))
   end
 
-  local persist_group = vim.api.nvim_create_augroup("WebnvimStatePersist", { clear = true })
-  vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = persist_group,
-    callback = function()
-      rpc.notify(rpc.methods.sync_fs, {
-        mounts = M._collect_persist_snapshot(),
-      })
-    end,
-  })
-
   if not is_host_fs_enabled() then
+    local persist_group = vim.api.nvim_create_augroup("WebnvimStatePersist", { clear = true })
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = persist_group,
+      callback = function()
+        rpc.notify(rpc.methods.sync_fs, {
+          mounts = M._collect_persist_snapshot(),
+        })
+      end,
+    })
+
     -- Prevent netrw's `file://*` handlers from intercepting remote workspace URIs,
     -- and override netrw directory browsing with WebnvimFiles when workspace_root is active.
     clear_netrw_hooks()
@@ -1196,6 +1213,31 @@ function M.setup()
         if M._buffers[ev.buf] then
           unregister_buffer(ev.buf)
         end
+      end,
+    })
+  else
+    local cache_group = vim.api.nvim_create_augroup("WebnvimHostFsCache", { clear = true })
+    vim.api.nvim_create_autocmd({ "BufWritePre", "FileWritePre", "BufReadPre" }, {
+      group = cache_group,
+      callback = function()
+        invalidate_worker_host_fs_cache("stat")
+      end,
+    })
+    vim.api.nvim_create_autocmd("CmdlineLeave", {
+      group = cache_group,
+      callback = function()
+        if not (vim.v.event and vim.v.event.abort) then
+          local cmd = vim.fn.getcmdline()
+          if type(cmd) == "string" and cmd:find("checktime", 1, true) then
+            invalidate_worker_host_fs_cache("all")
+          end
+        end
+      end,
+    })
+    vim.api.nvim_create_autocmd("FocusGained", {
+      group = cache_group,
+      callback = function()
+        invalidate_worker_host_fs_cache("all")
       end,
     })
   end
