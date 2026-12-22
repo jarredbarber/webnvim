@@ -292,6 +292,7 @@ export interface DaemonHealthInfo {
   status: string;
   workspace_root: string;
   fs_roots?: string[];
+  home_dir?: string | null;
   max_file_bytes: number;
 }
 

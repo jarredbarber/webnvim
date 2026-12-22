@@ -9,7 +9,7 @@ pub mod fs_routes;
 pub mod nvim_config;
 pub mod ws;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -31,6 +31,7 @@ pub const DEFAULT_RG_BIN: &str = "rg";
 pub struct DaemonConfig {
     pub workspace_root: PathBuf,
     pub extra_roots: Vec<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub static_dir: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub max_file_bytes: u64,
@@ -43,6 +44,7 @@ impl DaemonConfig {
         Self {
             workspace_root,
             extra_roots: Vec::new(),
+            home_dir: None,
             static_dir: None,
             allowed_origins: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
@@ -51,9 +53,21 @@ impl DaemonConfig {
     }
 }
 
+fn canonicalize_dir_root(label: &str, root: &Path) -> anyhow::Result<PathBuf> {
+    let canon = path_guard::canonicalize_root(root)
+        .map_err(|err| anyhow::anyhow!("failed to canonicalize {label} {}: {err}", root.display()))?;
+    let meta = std::fs::metadata(&canon)
+        .map_err(|err| anyhow::anyhow!("failed to stat {label} {}: {err}", root.display()))?;
+    if !meta.is_dir() {
+        anyhow::bail!("{label} {} is not a directory", root.display());
+    }
+    Ok(canon)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: DaemonConfig,
+    pub canon_home_dir: Option<PathBuf>,
     pub file_service: FileService,
     pub host_fs: HostFsService,
     pub watch_manager: WatchManager,
@@ -68,29 +82,26 @@ impl AppState {
                     err.to_protocol_error().message
                 )
             })?;
-        let mut canon_extra_roots = Vec::with_capacity(config.extra_roots.len());
+        let mut canon_extra_roots = Vec::with_capacity(config.extra_roots.len() + 1);
+        let canon_home_dir = match config.home_dir.as_deref() {
+            Some(home) if !home.as_os_str().is_empty() => {
+                let canon = canonicalize_dir_root("home_dir", home)?;
+                canon_extra_roots.push(canon.clone());
+                Some(canon)
+            }
+            _ => None,
+        };
         for root in &config.extra_roots {
             if root.as_os_str().is_empty() {
                 continue;
             }
-            let canon = path_guard::canonicalize_root(root).map_err(|err| {
-                anyhow::anyhow!(
-                    "failed to canonicalize extra fs root {}: {err}",
-                    root.display()
-                )
-            })?;
-            let meta = std::fs::metadata(&canon).map_err(|err| {
-                anyhow::anyhow!("failed to stat extra fs root {}: {err}", root.display())
-            })?;
-            if !meta.is_dir() {
-                anyhow::bail!("extra fs root {} is not a directory", root.display());
-            }
-            canon_extra_roots.push(canon);
+            canon_extra_roots.push(canonicalize_dir_root("extra fs root", root)?);
         }
         let host_fs = HostFsService::from_file_service(&file_service, canon_extra_roots);
         let watch_manager = WatchManager::new(file_service.clone())?;
         Ok(Self {
             config,
+            canon_home_dir,
             file_service,
             host_fs,
             watch_manager,
@@ -192,6 +203,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "workspace_root": state.file_service.canon_root().to_string_lossy(),
         "fs_roots": fs_roots,
+        "home_dir": state.canon_home_dir.as_ref().map(|p| p.to_string_lossy()),
         "max_file_bytes": state.file_service.max_file_bytes(),
     }))
 }
@@ -239,6 +251,11 @@ mod tests {
         let file_path = ws.path().join("not_a_dir.txt");
         std::fs::write(&file_path, b"hi").unwrap_or_else(|e| panic!("write file: {e}"));
 
+        let home = TempDir::new().unwrap_or_else(|e| panic!("home tempdir: {e}"));
+        let mut bad_home = DaemonConfig::new(ws.path().to_path_buf());
+        bad_home.home_dir = Some(file_path.clone());
+        assert!(AppState::new(bad_home).is_err());
+
         let mut bad_missing = DaemonConfig::new(ws.path().to_path_buf());
         bad_missing.extra_roots = vec![ws.path().join("does_not_exist")];
         assert!(AppState::new(bad_missing).is_err());
@@ -248,13 +265,16 @@ mod tests {
         assert!(AppState::new(bad_file).is_err());
 
         let mut dup_cfg = DaemonConfig::new(ws.path().to_path_buf());
+        dup_cfg.home_dir = Some(home.path().to_path_buf());
         dup_cfg.extra_roots = vec![
             PathBuf::new(),
             ws.path().to_path_buf(),
+            home.path().to_path_buf(),
             ext.path().to_path_buf(),
             ext.path().to_path_buf(),
         ];
         let state = AppState::new(dup_cfg).unwrap_or_else(|e| panic!("app state: {e}"));
-        assert_eq!(state.host_fs.canon_roots().len(), 2);
+        assert_eq!(state.host_fs.canon_roots().len(), 3);
+        assert!(state.canon_home_dir.is_some());
     }
 }
