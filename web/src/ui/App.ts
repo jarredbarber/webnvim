@@ -17,6 +17,7 @@ import {
   type DeviceSettings,
 } from './settingsStore';
 import { ExitOverlay, describeSessionEnd } from './exitOverlay';
+import { LoadingOverlay } from './loadingOverlay';
 import {
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
   MultigridResyncController,
@@ -240,6 +241,8 @@ export async function mountEditorView(
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
 
+  const loadingOverlay = new LoadingOverlay();
+
   const overlay = new ExitOverlay({
     onRestart: () => {
       if (outerDisposed || restartPromise) {
@@ -247,11 +250,13 @@ export async function mountEditorView(
       }
       const nextGen = ++sessionGeneration;
       overlay.hide();
+      loadingOverlay.show();
       activeDispose?.();
       activeDispose = null;
       const run = startSessionInstance(nextGen)
         .catch((err) => {
           if (!outerDisposed && nextGen === sessionGeneration) {
+            loadingOverlay.hide();
             const message = err instanceof Error ? err.message : String(err);
             overlay.show({
               kind: 'error',
@@ -269,7 +274,7 @@ export async function mountEditorView(
     },
   });
 
-  shell.replaceChildren(overlay.element);
+  shell.replaceChildren(loadingOverlay.element, overlay.element);
   root.replaceChildren(shell);
 
   let unbindUnloadGuard: (() => void) | null = null;
@@ -282,6 +287,7 @@ export async function mountEditorView(
     activeDispose?.();
     activeDispose = null;
     activeSession = null;
+    loadingOverlay.dispose();
     overlay.dispose();
     delete window.__webnvim;
   };
@@ -297,9 +303,12 @@ export async function mountEditorView(
 
     let instanceDisposed = false;
     let sessionEnded = false;
+    let firstRedrawFlushed = false;
     let cleanupUi: (() => void) | null = null;
     let rafId: number | null = null;
     let keyboard: KeyboardController | null = null;
+
+    loadingOverlay.show();
 
     const canvas = document.createElement('canvas');
     canvas.id = 'editor-canvas';
@@ -307,7 +316,7 @@ export async function mountEditorView(
     canvas.setAttribute('aria-label', 'Neovim editor canvas');
 
     const editorInput = createEditorInputElement();
-    shell.replaceChildren(editorInput, canvas, overlay.element);
+    shell.replaceChildren(editorInput, canvas, loadingOverlay.element, overlay.element);
 
     let activeSettings = getDeviceSettings();
     let activeFontSize = activeSettings.fontSize;
@@ -318,6 +327,7 @@ export async function mountEditorView(
         return;
       }
       sessionEnded = true;
+      loadingOverlay.hide();
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
@@ -370,14 +380,23 @@ export async function mountEditorView(
 
     const probesPromise = session.probeHost();
 
-    const wasmExports =
-      cachedWasmExports ??
-      (await (async () => {
-        const resp = await fetch(WASM_URL).catch(() => null);
-        const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
-        cachedWasmExports = out;
-        return out;
-      })());
+    let wasmExports: InitOutput;
+    try {
+      wasmExports =
+        cachedWasmExports ??
+        (await (async () => {
+          const resp = await fetch(WASM_URL).catch(() => null);
+          const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
+          cachedWasmExports = out;
+          return out;
+        })());
+    } catch (err) {
+      if (!outerDisposed && generation === sessionGeneration) {
+        loadingOverlay.hide();
+      }
+      disposeInstance();
+      throw err;
+    }
 
     await probesPromise;
 
@@ -401,6 +420,9 @@ export async function mountEditorView(
         onDprChange: () => applyCanvasMetrics(true),
       });
     } catch (err) {
+      if (!outerDisposed && generation === sessionGeneration) {
+        loadingOverlay.hide();
+      }
       core.free();
       disposeInstance();
       throw err;
@@ -731,6 +753,10 @@ export async function mountEditorView(
       },
       onRedrawFlush: (wasmStartMs, wasmEndMs) => {
         latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
+        if (!firstRedrawFlushed && !outerDisposed && !instanceDisposed && !sessionEnded) {
+          firstRedrawFlushed = true;
+          loadingOverlay.hide();
+        }
       },
       onInputRecorded: (sentAtMs) => {
         latencyTracker.recordInput(sentAtMs);

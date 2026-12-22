@@ -11,6 +11,7 @@ import {
   type WebSocketLike,
 } from '../src/net';
 import { describeSessionEnd } from '../src/ui/exitOverlay';
+import { LoadingOverlay } from '../src/ui/loadingOverlay';
 import {
   SessionLifecycle,
   type SessionCoreTarget,
@@ -916,6 +917,154 @@ test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS time
       window.dispatchEvent(new Event('focus'));
       expect(transport.invalidateCalls).toBe(prevInv);
     }
+  } finally {
+    timers.restore();
+  }
+});
+
+test('LoadingOverlay shows initially, toggles visibility cleanly, and cleans up on dispose()', () => {
+  interface MockEl {
+    tagName: string;
+    className: string;
+    hidden: boolean;
+    textContent: string;
+    children: MockEl[];
+    attrs: Record<string, string>;
+    removed: boolean;
+    setAttribute(name: string, value: string): void;
+    getAttribute(name: string): string | null;
+    append(...nodes: MockEl[]): void;
+    remove(): void;
+  }
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const created: MockEl[] = [];
+  (globalThis as { document: unknown }).document = {
+    createElement(tag: string): MockEl {
+      const el: MockEl = {
+        tagName: tag.toUpperCase(),
+        className: '',
+        hidden: false,
+        textContent: '',
+        children: [],
+        attrs: {},
+        removed: false,
+        setAttribute(name: string, value: string) {
+          this.attrs[name] = value;
+        },
+        getAttribute(name: string) {
+          return this.attrs[name] ?? null;
+        },
+        append(...nodes: MockEl[]) {
+          this.children.push(...nodes);
+        },
+        remove() {
+          this.removed = true;
+        },
+      };
+      created.push(el);
+      return el;
+    },
+  };
+
+  try {
+    const overlay = new LoadingOverlay();
+    const root = overlay.element as unknown as MockEl;
+    expect(overlay.isVisible()).toBe(true);
+    expect(root.className).toBe('editor-loading-overlay');
+    expect(root.hidden).toBe(false);
+    expect(root.getAttribute('role')).toBe('status');
+    expect(root.getAttribute('aria-busy')).toBe('true');
+
+    const textEl = created.find((el) => el.className === 'editor-loading-text');
+    expect(textEl?.textContent).toBe('Loading Neovim...');
+
+    overlay.hide();
+    expect(overlay.isVisible()).toBe(false);
+    expect(root.hidden).toBe(true);
+    expect(root.getAttribute('aria-busy')).toBe('false');
+
+    overlay.show('Restarting Neovim...');
+    expect(overlay.isVisible()).toBe(true);
+    expect(root.hidden).toBe(false);
+    expect(root.getAttribute('aria-busy')).toBe('true');
+    expect(textEl?.textContent).toBe('Restarting Neovim...');
+
+    overlay.dispose();
+    expect(overlay.isVisible()).toBe(false);
+    expect(root.removed).toBe(true);
+
+    overlay.show();
+    expect(overlay.isVisible()).toBe(false);
+    expect(root.hidden).toBe(false);
+  } finally {
+    (globalThis as { document?: unknown }).document = origDoc;
+  }
+});
+
+test('SessionLifecycle notifies onRedrawFlush on first flush and handles early error/exit before redraw flush', async () => {
+  const timers = trackTimers();
+  try {
+    // 1. First redraw flush invokes onRedrawFlush
+    const transport1 = new SpyRpcTransport();
+    const core1 = createMockCore();
+    core1.process_rpc_stream = () => true;
+    let flushCount = 0;
+    const session1 = new SessionLifecycle({
+      transport: transport1,
+      systemWsUrl: false,
+      fetch: createQuickProbeFetch('/tmp/ws-flush'),
+    });
+    const runtime1 = createMockRuntime(core1);
+    runtime1.onRedrawFlush = () => {
+      flushCount += 1;
+    };
+    await session1.start(runtime1);
+    transport1.emitReady();
+    transport1.emitBytes(new Uint8Array([1, 2, 3]));
+    expect(flushCount).toBe(1);
+    session1.dispose();
+
+    // 2. Early error before ready fires onError without invoking onRedrawFlush
+    const transport2 = new SpyRpcTransport();
+    let earlyFlushes = 0;
+    const errors: string[] = [];
+    const session2 = new SessionLifecycle({
+      transport: transport2,
+      systemWsUrl: false,
+      fetch: createQuickProbeFetch('/tmp/ws-early-err'),
+      onError: (msg) => errors.push(msg),
+    });
+    const runtime2 = createMockRuntime();
+    runtime2.onRedrawFlush = () => {
+      earlyFlushes += 1;
+    };
+    await session2.start(runtime2);
+    transport2.emitError('early init error');
+    expect(earlyFlushes).toBe(0);
+    expect(errors).toEqual(['early init error']);
+    expect(session2.getStatus()).toBe('error');
+    session2.dispose();
+
+    // 3. Early exit before ready fires onExit without invoking onRedrawFlush
+    const transport3 = new SpyRpcTransport();
+    const exits: number[] = [];
+    const session3 = new SessionLifecycle({
+      transport: transport3,
+      systemWsUrl: false,
+      fetch: createQuickProbeFetch('/tmp/ws-early-exit'),
+      onExit: (code) => exits.push(code),
+    });
+    const runtime3 = createMockRuntime();
+    runtime3.onRedrawFlush = () => {
+      earlyFlushes += 1;
+    };
+    await session3.start(runtime3);
+    transport3.emitExit(3);
+    expect(earlyFlushes).toBe(0);
+    expect(exits).toEqual([3]);
+    expect(session3.getStatus()).toBe('exited');
+    session3.dispose();
   } finally {
     timers.restore();
   }

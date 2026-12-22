@@ -400,8 +400,12 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
         window as unknown as { __leakMetrics: () => Record<string, number> }
       ).__leakMetrics(),
       hasDebugApi: window.__webnvim !== undefined,
+      loadingOverlayCount: document.querySelectorAll('.editor-loading-overlay').length,
+      exitOverlayCount: document.querySelectorAll('.editor-exit-overlay').length,
     }));
     expect(disposedMetrics.hasDebugApi).toBe(false);
+    expect(disposedMetrics.loadingOverlayCount).toBe(0);
+    expect(disposedMetrics.exitOverlayCount).toBe(0);
     expect(disposedMetrics.metrics.activeWorkers).toBe(0);
     expect(disposedMetrics.metrics.terminatedWorkers).toBe(3);
     expect(disposedMetrics.metrics.activeIntervals).toBe(0);
@@ -410,6 +414,188 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
     expect(disposedMetrics.metrics.pagehideListeners).toBe(0);
     expect(disposedMetrics.metrics.keydownListeners).toBe(0);
     expect(disposedMetrics.metrics.resizeListeners).toBe(0);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('loading overlay is visible at startup, hides on first redraw flush without blocking focus, and reappears on restart', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'loading test\n' });
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  let holdWorkerBoot = true;
+  const pendingReleases: Array<() => void> = [];
+  const releasePendingBoot = (): void => {
+    while (pendingReleases.length > 0) {
+      pendingReleases.shift()?.();
+    }
+  };
+  await page.route('**/nvim-wasm/nvim.js', async (route) => {
+    if (holdWorkerBoot) {
+      await new Promise<void>((resolve) => {
+        pendingReleases.push(resolve);
+      });
+    }
+    await route.continue();
+  });
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+
+    const loadingOverlay = page.locator('.editor-loading-overlay');
+    const exitOverlay = page.locator('.editor-exit-overlay');
+    await expect(loadingOverlay).toBeVisible({ timeout: 5_000 });
+    await expect(loadingOverlay).toContainText('Loading Neovim...');
+    await expect(exitOverlay).toBeHidden();
+
+    // Release boot gate and wait for Neovim's first redraw flush + connection
+    holdWorkerBoot = false;
+    releasePendingBoot();
+
+    await waitForEditorConnected(page, 15_000);
+    await waitForSystemConnected(page, 15_000);
+    await expect(loadingOverlay).toBeHidden({ timeout: 10_000 });
+    await waitForAnimationsSettled(page);
+
+    // Hidden loading overlay must not block canvas click/focus or typing
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('iafter_loading', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await waitForCanvasText(page, 'after_loading', { row: 0 });
+
+    // Exit cleanly, then gate the restarted worker boot to verify loading overlay reappears
+    await page.keyboard.type(':qa!', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await expect(exitOverlay).toBeVisible({ timeout: 10_000 });
+    await expect(loadingOverlay).toBeHidden();
+
+    holdWorkerBoot = true;
+    await page.locator('.editor-restart-btn').click();
+    await expect(exitOverlay).toBeHidden({ timeout: 10_000 });
+    await expect(loadingOverlay).toBeVisible({ timeout: 5_000 });
+    await expect(loadingOverlay).toContainText('Loading Neovim...');
+
+    holdWorkerBoot = false;
+    releasePendingBoot();
+
+    await waitForEditorConnected(page, 15_000);
+    await waitForSystemConnected(page, 15_000);
+    await expect(loadingOverlay).toBeHidden({ timeout: 10_000 });
+    await waitForAnimationsSettled(page);
+
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('iafter_restart', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await waitForCanvasText(page, 'after_restart', { row: 0 });
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    holdWorkerBoot = false;
+    releasePendingBoot();
+    await daemon.stop();
+  }
+});
+
+test('loading overlay hides cleanly when early error or exit occurs before first redraw flush', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const OrigWorker = window.Worker;
+    let workerCount = 0;
+
+    class EarlyFailWorker extends OrigWorker {
+      private readonly workerIndex: number;
+
+      constructor(scriptURL: string | URL, options?: WorkerOptions) {
+        super(scriptURL, options);
+        workerCount += 1;
+        this.workerIndex = workerCount;
+      }
+
+      override postMessage(
+        message: unknown,
+        optionsOrTransfer?: StructuredSerializeOptions | Transferable[],
+      ): void {
+        if (
+          (this.workerIndex === 1 || this.workerIndex === 2) &&
+          message &&
+          typeof message === 'object' &&
+          (message as { type?: string }).type === 'init'
+        ) {
+          const idx = this.workerIndex;
+          queueMicrotask(() => {
+            if (idx === 1) {
+              this.dispatchEvent(
+                new MessageEvent('message', {
+                  data: { type: 'error', message: 'Simulated early boot error' },
+                }),
+              );
+            } else {
+              this.dispatchEvent(
+                new MessageEvent('message', {
+                  data: { type: 'exited', code: 2 },
+                }),
+              );
+            }
+          });
+          return;
+        }
+        if (Array.isArray(optionsOrTransfer)) {
+          super.postMessage(message, optionsOrTransfer);
+        } else {
+          super.postMessage(message, optionsOrTransfer);
+        }
+      }
+    }
+
+    window.Worker = EarlyFailWorker as unknown as typeof Worker;
+  });
+
+  const daemon = await startDaemon({ initialContent: 'early fail recovery\n' });
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+
+    const loadingOverlay = page.locator('.editor-loading-overlay');
+    const exitOverlay = page.locator('.editor-exit-overlay');
+
+    // 1. Early worker error before any redraw flush hides loading overlay and shows ExitOverlay
+    await expect(exitOverlay).toBeVisible({ timeout: 10_000 });
+    await expect(loadingOverlay).toBeHidden();
+    await expect(exitOverlay).toHaveAttribute('data-exit-kind', 'error');
+    await expect(page.locator('.editor-exit-message')).toContainText('Simulated early boot error');
+
+    // 2. Restart triggers early non-zero exit (code 2) before redraw flush; loading hides and ExitOverlay takes over
+    await page.locator('.editor-restart-btn').click();
+    await expect(exitOverlay).toBeVisible({ timeout: 10_000 });
+    await expect(loadingOverlay).toBeHidden();
+    await expect(exitOverlay).toHaveAttribute('data-exit-kind', 'error');
+    await expect(page.locator('.editor-exit-message')).toContainText('2');
+
+    // 3. Third worker boots normally and hides loading overlay on first redraw flush
+    await page.locator('.editor-restart-btn').click();
+    await expect(exitOverlay).toBeHidden({ timeout: 10_000 });
+    await waitForEditorConnected(page, 15_000);
+    await waitForSystemConnected(page, 15_000);
+    await expect(loadingOverlay).toBeHidden({ timeout: 10_000 });
+    await waitForAnimationsSettled(page);
+
+    await page.locator('#editor-canvas').click();
+    await page.keyboard.type('irecovered_early', { delay: 10 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await waitForCanvasText(page, 'recovered_early', { row: 0 });
+
     expect(pageErrors).toEqual([]);
   } finally {
     await daemon.stop();

@@ -33,6 +33,7 @@ export {
   type ExitOverlayState,
   type SessionEndInfo,
 } from './exitOverlay';
+export { LoadingOverlay } from './loadingOverlay';
 export {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,

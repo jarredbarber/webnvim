@@ -11,6 +11,7 @@ let exitHandled = false;
 
 const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 const DEFAULT_HOME_DIR = '/home/user';
+const MEMFS_CACHE_HOME = '/tmp/nvim-cache';
 
 const HOSTFS_ERRNO = {
   EPERM: 63,
@@ -943,15 +944,19 @@ function patchFsStat(m) {
 }
 
 function ensureRuntimeDirsAndParserStubs(m, extraDirs) {
-  [...extraDirs, '/runtime/parser', WEBNVIM_RTP_DIR].forEach(
-    (dir) => {
-      try {
-        m.FS.mkdirTree(dir);
-      } catch {
-        // Ignore if directory already exists
-      }
-    },
-  );
+  [
+    ...extraDirs,
+    MEMFS_CACHE_HOME,
+    `${MEMFS_CACHE_HOME}/nvim`,
+    '/runtime/parser',
+    WEBNVIM_RTP_DIR,
+  ].forEach((dir) => {
+    try {
+      m.FS.mkdirTree(dir);
+    } catch {
+      // Ignore if directory already exists
+    }
+  });
   ['lua', 'c', 'vim', 'vimdoc', 'query', 'markdown', 'markdown_inline'].forEach((lang) => {
     const path = `/runtime/parser/${lang}.so`;
     try {
@@ -1117,6 +1122,7 @@ self.onmessage = async (ev) => {
             mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
             mod.ENV.XDG_STATE_HOME = `${homeDir}/.local/state`;
+            mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
             mod.ENV.VIMRUNTIME = '/runtime';
             mod.ENV.WEBNVIM = '1';
             if (hasWorkspace) {

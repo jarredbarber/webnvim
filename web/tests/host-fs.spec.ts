@@ -396,11 +396,18 @@ test('E2E: default host_fs warns on external host modification and preserves int
   }
 });
 
+export interface FsProxyRequestLog {
+  method: string;
+  url: string;
+  body: string;
+}
+
 interface FsProxyStats {
   totalRequests: number;
   byRoute: Record<string, number>;
   bytesSent: number;
   bytesReceived: number;
+  requests: FsProxyRequestLog[];
   reset: () => void;
 }
 
@@ -415,11 +422,13 @@ async function startFsProxy(
     byRoute: {},
     bytesSent: 0,
     bytesReceived: 0,
+    requests: [],
     reset() {
       this.totalRequests = 0;
       this.byRoute = {};
       this.bytesSent = 0;
       this.bytesReceived = 0;
+      this.requests = [];
     },
   };
 
@@ -441,6 +450,13 @@ async function startFsProxy(
     });
     req.on('end', () => {
       const bodyBuf = Buffer.concat(reqChunks);
+      if (isFsRoute) {
+        stats.requests.push({
+          method: req.method ?? 'GET',
+          url: reqUrl,
+          body: bodyBuf.toString('utf8'),
+        });
+      }
       const forward = (): void => {
         const upstreamReq = http.request(
           {
@@ -1307,5 +1323,52 @@ test('E2E: default path reports clear PATH error when rg is missing for :Webnvim
     });
     fs.rmSync(workdir, { recursive: true, force: true });
     fs.rmSync(emptyBinDir, { recursive: true, force: true });
+  }
+});
+
+test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /api/fs/* requests for .cache/nvim', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'cache test\n' });
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    await openEditor(page, proxy.url, { openFile: false });
+
+    await runNvimLua(
+      page,
+      [
+        "local cache = vim.fn.stdpath('cache')",
+        "local env_cache = vim.env.XDG_CACHE_HOME or ''",
+        "assert(env_cache == '/tmp/nvim-cache', 'unexpected XDG_CACHE_HOME: ' .. env_cache)",
+        "assert(cache == '/tmp/nvim-cache/nvim', 'unexpected stdpath(cache): ' .. cache)",
+        "assert(vim.fn.isdirectory(cache) == 1, 'cache dir missing: ' .. cache)",
+        "assert(vim.fn.mkdir(cache .. '/sub', 'p') == 1)",
+        "local f = assert(io.open(cache .. '/sub/bytecode.luac', 'wb'))",
+        "f:write('cached-payload')",
+        'f:close()',
+        "local rf = assert(io.open(cache .. '/sub/bytecode.luac', 'rb'))",
+        "local data = rf:read('*a')",
+        'rf:close()',
+        "assert(data == 'cached-payload', 'unexpected cache read: ' .. tostring(data))",
+        "vim.g._cache_check = env_cache .. '|' .. cache .. '|' .. data",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_cache_check');
+    await waitForCanvasText(page, '/tmp/nvim-cache|/tmp/nvim-cache/nvim|cached-payload');
+
+    const cacheRequests = proxy.stats.requests.filter((entry) => {
+      const decodedUrl = decodeURIComponent(entry.url);
+      return (
+        decodedUrl.includes('.cache/nvim') ||
+        entry.body.includes('.cache/nvim') ||
+        decodedUrl.includes('/tmp/nvim-cache') ||
+        entry.body.includes('/tmp/nvim-cache')
+      );
+    });
+    expect(cacheRequests).toEqual([]);
+    expect(fs.existsSync(path.join(daemon.workdir, '.cache'))).toBe(false);
+  } finally {
+    await proxy.close();
+    await daemon.stop();
   }
 });
