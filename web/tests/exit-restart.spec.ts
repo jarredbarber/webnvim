@@ -278,6 +278,7 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
           activeIntervals: number;
           activeRafs: number;
           beforeunloadListeners: number;
+          pagehideListeners: number;
           keydownListeners: number;
           resizeListeners: number;
         };
@@ -289,6 +290,7 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
       activeIntervals: activeIntervals.size,
       activeRafs: activeRafs.size,
       beforeunloadListeners: windowListenerCounts.get('beforeunload')?.size ?? 0,
+      pagehideListeners: windowListenerCounts.get('pagehide')?.size ?? 0,
       keydownListeners: windowListenerCounts.get('keydown')?.size ?? 0,
       resizeListeners: windowListenerCounts.get('resize')?.size ?? 0,
     });
@@ -383,9 +385,14 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
       { prevCols: beforeDims.cols, prevRows: beforeDims.rows },
     );
 
-    // Trigger beforeunload and confirm restarted session cleans up completely
+    // Non-destructive beforeunload leaves restarted session alive; pagehide cleans up completely
     await page.evaluate(() => {
-      window.dispatchEvent(new Event('beforeunload'));
+      window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    });
+    expect(await page.evaluate(() => window.__webnvim?.isConnected())).toBe(true);
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
     });
 
     const disposedMetrics = await page.evaluate(() => ({
@@ -400,6 +407,7 @@ test('restart leaks zero workers, timers, rAF loops, or listeners, and beforeunl
     expect(disposedMetrics.metrics.activeIntervals).toBe(0);
     expect(disposedMetrics.metrics.activeRafs).toBe(0);
     expect(disposedMetrics.metrics.beforeunloadListeners).toBe(0);
+    expect(disposedMetrics.metrics.pagehideListeners).toBe(0);
     expect(disposedMetrics.metrics.keydownListeners).toBe(0);
     expect(disposedMetrics.metrics.resizeListeners).toBe(0);
     expect(pageErrors).toEqual([]);

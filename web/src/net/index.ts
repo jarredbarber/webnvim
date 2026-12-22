@@ -124,6 +124,7 @@ export {
   FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_SETTINGS,
+  NOTIFY_UNSAVED_STATE,
   NVIM_INPUT_MOUSE,
   NVIM_PASTE,
   REDRAW_METHOD,
@@ -134,7 +135,9 @@ export {
   clipboardLinesToText,
   normalizeClipboardText,
   parseClipboardSetPayload,
+  parseUnsavedStatePayload,
   textToClipboardPasteResult,
   type ClipboardGetResult,
   type ClipboardSetPayload,
+  type UnsavedStatePayload,
 } from './protocol';

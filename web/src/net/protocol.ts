@@ -20,6 +20,27 @@ export type ClipboardGetResult = [string[], string];
 
 export const EMPTY_CLIPBOARD_RESULT: ClipboardGetResult = [[], 'v'];
 export const NOTIFY_SETTINGS = 'webnvim_settings';
+export const NOTIFY_UNSAVED_STATE = 'webnvim_unsaved_state';
+
+export interface UnsavedStatePayload {
+  hasUnsaved: boolean;
+}
+
+export function parseUnsavedStatePayload(params: unknown[]): UnsavedStatePayload | null {
+  const first = params[0];
+  if (typeof first === 'boolean') {
+    return { hasUnsaved: first };
+  }
+  if (!first || typeof first !== 'object') {
+    return null;
+  }
+  const record = first as Record<string, unknown>;
+  const raw = record.has_unsaved ?? record.hasUnsaved;
+  if (typeof raw !== 'boolean') {
+    return null;
+  }
+  return { hasUnsaved: raw };
+}
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {
   const first = params[0];

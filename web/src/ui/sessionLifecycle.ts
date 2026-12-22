@@ -3,10 +3,12 @@ import {
   API_NVIM_CONFIG_ROUTE,
   ClipboardBridge,
   NOTIFY_SETTINGS,
+  NOTIFY_UNSAVED_STATE,
   RpcClient,
   SystemBridge,
   SystemWsClient,
   parseIdbfsMountSnapshots,
+  parseUnsavedStatePayload,
   persistIdbfsSnapshots,
   type DaemonHealthInfo,
   type IdbfsMountSnapshot,
@@ -276,6 +278,7 @@ export class SessionLifecycle {
   private status: SessionStatus = 'idle';
   private exitCode: number | null = null;
   private lastError: string | null = null;
+  private unsavedWork = false;
 
   constructor(options: SessionLifecycleOptions = {}) {
     this.options = options;
@@ -316,6 +319,10 @@ export class SessionLifecycle {
 
   isConnected(): boolean {
     return !this.disposed && this.connected && Boolean(this.rpc?.isOpen());
+  }
+
+  hasUnsavedWork(): boolean {
+    return this.isConnected() && this.status === 'connected' && this.unsavedWork;
   }
 
   isSystemConnected(): boolean {
@@ -401,6 +408,7 @@ export class SessionLifecycle {
         if (this.disposed || !this.rpc) return;
         this.exitCode = null;
         this.lastError = null;
+        this.unsavedWork = false;
         this.status = 'attaching';
         runtime.onBeforeOpen?.();
         const gen = this.resync.onOpen();
@@ -503,6 +511,15 @@ export class SessionLifecycle {
           }
           return;
         }
+        if (method === NOTIFY_UNSAVED_STATE) {
+          if (this.status !== 'exited' && this.status !== 'closed') {
+            const parsed = parseUnsavedStatePayload(params);
+            if (parsed) {
+              this.unsavedWork = parsed.hasUnsaved;
+            }
+          }
+          return;
+        }
         void this.systemBridge?.handleNotification(method, params).then((sysHandled) => {
           if (sysHandled || this.disposed) return;
           void this.clipboardBridge.handleNotification(method, params).then((handled) => {
@@ -547,6 +564,7 @@ export class SessionLifecycle {
         if (this.disposed) return;
         this.connected = false;
         this.exitCode = code;
+        this.unsavedWork = false;
         this.status = 'exited';
         if (code !== 0 && !this.lastError) {
           this.lastError = `Neovim exited with code ${code}`;
@@ -568,6 +586,7 @@ export class SessionLifecycle {
         console.error('[webnvim] worker rpc error:', message);
         this.lastError = message;
         this.connected = false;
+        this.unsavedWork = false;
         this.status = 'error';
         this.rpc?.close();
         if (!this.disposed) {
@@ -624,6 +643,7 @@ export class SessionLifecycle {
       if (!this.disposed) {
         const alreadyErrored = this.getStatus() === 'error' && this.lastError !== null;
         this.connected = false;
+        this.unsavedWork = false;
         this.status = 'error';
         this.lastError = this.lastError ?? msg;
         this.rpc?.close();
@@ -693,6 +713,7 @@ export class SessionLifecycle {
     if (this.disposed) return;
     this.disposed = true;
     this.connected = false;
+    this.unsavedWork = false;
     this.status = 'disposed';
     this.abortController.abort();
     this.clearPeriodicSyncTimer();
@@ -737,6 +758,7 @@ export class SessionLifecycle {
     this.clearPeriodicSyncTimer();
     runtime.onClose?.();
     this.connected = false;
+    this.unsavedWork = false;
     if (!this.disposed) {
       this.options.onClose?.();
     }
