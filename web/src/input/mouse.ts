@@ -30,6 +30,7 @@ export interface MouseControllerOptions {
   wheelStepPx?: number;
   onFocusEditor?: () => void;
   shouldIgnoreClick?: () => boolean;
+  isPaused?: () => boolean;
 }
 
 interface PendingDragSample {
@@ -51,6 +52,7 @@ export class MouseController {
   private readonly onMouseInput: MouseControllerOptions['onMouseInput'];
   private readonly onFocusEditor?: () => void;
   private readonly shouldIgnoreClick?: () => boolean;
+  private readonly isPaused?: () => boolean;
   private readonly wheel: WheelAccumulator;
 
   private disposed = false;
@@ -70,6 +72,7 @@ export class MouseController {
     this.onMouseInput = options.onMouseInput;
     this.onFocusEditor = options.onFocusEditor;
     this.shouldIgnoreClick = options.shouldIgnoreClick;
+    this.isPaused = options.isPaused;
     this.wheel = new WheelAccumulator(options.wheelStepPx ?? 48);
 
     this.canvas.addEventListener('pointerdown', this.handlePointerDown);
@@ -98,7 +101,7 @@ export class MouseController {
     this.cancelDragFrame();
     const pending = this.pendingDrag;
     this.pendingDrag = null;
-    if (this.disposed || this.activeButton === null || !pending) {
+    if (this.disposed || this.isPaused?.() || this.activeButton === null || !pending) {
       return;
     }
     const { xPx, yPx } = this.eventToCanvasPx(pending);
@@ -131,7 +134,7 @@ export class MouseController {
   }
 
   private handleClick = (e: MouseEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.isPaused?.()) return;
     if ((e as PointerEvent).pointerType === 'touch' || this.shouldIgnoreClick?.()) {
       return;
     }
@@ -139,7 +142,7 @@ export class MouseController {
   };
 
   private handlePointerDown = (e: PointerEvent): void => {
-    if (this.disposed || e.pointerType === 'touch') return;
+    if (this.disposed || this.isPaused?.() || e.pointerType === 'touch') return;
     this.focusEditor();
     const button = mapPointerButton(e.button);
     if (!button) return;
@@ -167,7 +170,7 @@ export class MouseController {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (this.disposed || e.pointerType === 'touch') return;
+    if (this.disposed || this.isPaused?.() || e.pointerType === 'touch') return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
@@ -189,7 +192,7 @@ export class MouseController {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
-    if (this.disposed || e.pointerType === 'touch') return;
+    if (this.disposed || this.isPaused?.() || e.pointerType === 'touch') return;
     if (this.activeButton === null || e.pointerId !== this.activePointerId) {
       return;
     }
@@ -216,7 +219,7 @@ export class MouseController {
   };
 
   private handleWheel = (e: WheelEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.isPaused?.()) return;
     e.preventDefault();
     const actions = this.wheel.consume(e.deltaY, e.deltaX, e.deltaMode);
     if (actions.length === 0) return;
@@ -230,7 +233,7 @@ export class MouseController {
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.isPaused?.()) return;
     e.preventDefault();
   };
 

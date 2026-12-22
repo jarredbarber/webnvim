@@ -191,7 +191,9 @@ export class WorkerTransport implements RpcTransport {
     };
     worker.onerror = (ev: ErrorEvent) => {
       if (this.worker !== worker) return;
-      this.emitError(ev.message || 'nvim-wasm worker error');
+      const message = ev.message || 'nvim-wasm worker error';
+      this.teardownTransport(new Error(message), false);
+      this.emitError(message);
     };
 
     const rtpFiles = this.options.rtpFiles ?? getWebnvimLuaFiles();
@@ -461,7 +463,7 @@ export class WorkerTransport implements RpcTransport {
     this.teardownTransport();
   }
 
-  private teardownTransport(failureError?: Error): void {
+  private teardownTransport(failureError?: Error, sendShutdown = true): void {
     this.open = false;
     const dropped = this.resetOutboundQueue();
     const persists = Array.from(this.pendingPersists.values());
@@ -469,7 +471,7 @@ export class WorkerTransport implements RpcTransport {
     for (const entry of persists) {
       clearTimeout(entry.timer);
     }
-    if (this.state) {
+    if (sendShutdown && this.state) {
       Atomics.store(this.state, 2, 1);
       Atomics.notify(this.state, 1);
       Atomics.notify(this.state, 0);
@@ -480,10 +482,12 @@ export class WorkerTransport implements RpcTransport {
     this.state = null;
     this.ringData = null;
     if (prev) {
-      try {
-        prev.postMessage({ type: 'shutdown' });
-      } catch {
-        // Ignore postMessage failure during teardown
+      if (sendShutdown) {
+        try {
+          prev.postMessage({ type: 'shutdown' });
+        } catch {
+          // Ignore postMessage failure during teardown
+        }
       }
       prev.terminate();
     }
@@ -556,8 +560,7 @@ export class WorkerTransport implements RpcTransport {
     }
 
     if (msg.type === 'exited') {
-      this.open = false;
-      this.cancelOutboundQueue();
+      this.teardownTransport(undefined, false);
       const code = typeof msg.code === 'number' ? msg.code : 0;
       for (const handler of this.exitHandlers) {
         handler(code);
@@ -594,6 +597,7 @@ export class WorkerTransport implements RpcTransport {
     }
 
     if (msg.type === 'error' && typeof msg.message === 'string') {
+      this.teardownTransport(new Error(msg.message), false);
       this.emitError(msg.message);
     }
   }

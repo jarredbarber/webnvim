@@ -641,6 +641,13 @@ export class MockRpcTransport implements RpcTransport {
     for (const h of this.exitHandlers) h(code);
   }
 
+  emitError(message: string, fatal = true): void {
+    if (fatal) {
+      this.open = false;
+    }
+    for (const h of this.errorHandlers) h(message);
+  }
+
   onReady(handler: () => void): () => void {
     this.readyHandlers.add(handler);
     return () => this.readyHandlers.delete(handler);
@@ -679,6 +686,10 @@ export class MockWorker implements WorkerLike {
 
   emitMessage(data: unknown): void {
     this.onmessage?.({ data } as MessageEvent);
+  }
+
+  emitError(message: string): void {
+    this.onerror?.({ message } as ErrorEvent);
   }
 
   terminate(): void {

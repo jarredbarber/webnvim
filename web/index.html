@@ -75,6 +75,69 @@
         pointer-events: none;
         z-index: -1;
       }
+      .editor-exit-overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: rgba(24, 24, 37, 0.84);
+        backdrop-filter: blur(8px);
+        -webkit-backdrop-filter: blur(8px);
+      }
+      .editor-exit-overlay[hidden] {
+        display: none;
+      }
+      .editor-exit-card {
+        max-width: 440px;
+        width: 100%;
+        padding: 24px;
+        border-radius: 12px;
+        border: 1px solid #45475a;
+        background: #181825;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+        text-align: center;
+      }
+      .editor-exit-overlay--error .editor-exit-card {
+        border-color: rgba(243, 139, 168, 0.55);
+      }
+      .editor-exit-title {
+        margin: 0 0 8px;
+        font-size: 1.2rem;
+        font-weight: 600;
+        color: #cdd6f4;
+      }
+      .editor-exit-overlay--error .editor-exit-title {
+        color: #f38ba8;
+      }
+      .editor-exit-message {
+        margin: 0 0 20px;
+        font-size: 0.95rem;
+        line-height: 1.45;
+        color: #bac2de;
+        word-break: break-word;
+      }
+      .editor-restart-btn {
+        appearance: none;
+        border: 0;
+        border-radius: 8px;
+        padding: 10px 20px;
+        font: inherit;
+        font-weight: 600;
+        color: #11111b;
+        background: #89b4fa;
+        cursor: pointer;
+        transition: background-color 120ms ease;
+      }
+      .editor-restart-btn:hover {
+        background: #b4befe;
+      }
+      .editor-restart-btn:focus-visible {
+        outline: 2px solid #f5e0dc;
+        outline-offset: 2px;
+      }
     </style>
   </head>
   <body>

@@ -552,6 +552,11 @@ export class RpcClient {
     if (this.transport.onError) {
       this.unbindFns.push(
         this.transport.onError((message) => {
+          if (!this.transport.isOpen()) {
+            this.sessionGeneration += 1;
+            this.streamBuffer = new Uint8Array(0);
+            this.rejectAllPending(message);
+          }
           this.options.onError?.(message);
         }),
       );
