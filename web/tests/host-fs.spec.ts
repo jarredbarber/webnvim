@@ -1372,3 +1372,174 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /a
     await daemon.stop();
   }
 });
+
+test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero startup XHRs and invalidates readCache/completeDirs on local writes and focus/:checktime', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'prefetch test\n' });
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    // 1. Build symlinked .config/nvim -> ../dotfiles/nvim/.config/nvim and plugin tree in .local/share/nvim
+    const dotfilesNvim = path.join(daemon.workdir, 'dotfiles', 'nvim', '.config', 'nvim');
+    const pluginLuaDir = path.join(
+      daemon.workdir,
+      '.local',
+      'share',
+      'nvim',
+      'lazy',
+      'demo_plug',
+      'lua',
+      'demo_plug',
+    );
+    fs.mkdirSync(dotfilesNvim, { recursive: true });
+    fs.mkdirSync(path.join(dotfilesNvim, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(dotfilesNvim, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(daemon.workdir, '.config'), { recursive: true });
+    fs.mkdirSync(pluginLuaDir, { recursive: true });
+
+    fs.writeFileSync(path.join(dotfilesNvim, '.git', 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+    fs.writeFileSync(
+      path.join(dotfilesNvim, 'node_modules', 'pkg', 'index.js'),
+      'module.exports = 1;\n',
+      'utf8',
+    );
+    fs.symlinkSync('../dotfiles/nvim/.config/nvim', path.join(daemon.workdir, '.config', 'nvim'));
+
+    const pluginInit = path.join(pluginLuaDir, 'init.lua');
+    const pluginSub = path.join(pluginLuaDir, 'sub.lua');
+    fs.writeFileSync(pluginSub, "return { ver = 'v1' }\n", 'utf8');
+    fs.writeFileSync(
+      pluginInit,
+      [
+        'local M = {}',
+        'function M.setup()',
+        "  local sub = require('demo_plug.sub')",
+        "  vim.g.demo_plug_ok = 'plug-' .. sub.ver",
+        'end',
+        'return M',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const initLua = path.join(dotfilesNvim, 'init.lua');
+    fs.writeFileSync(
+      initLua,
+      [
+        "vim.opt.rtp:prepend(vim.fn.stdpath('data') .. '/lazy/demo_plug')",
+        "require('demo_plug').setup()",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await openEditor(page, proxy.url, { openFile: false });
+
+    // Verify 1 prefetch request occurred and near-zero individual stat/readdir/readlink/read XHRs hit config/plugin paths
+    expect(proxy.stats.byRoute['/api/fs/prefetch']).toBe(1);
+    const configOrPluginXhrs = proxy.stats.requests.filter((entry) => {
+      const route = entry.url.split('?')[0];
+      if (
+        route !== '/api/fs/stat' &&
+        route !== '/api/fs/readdir' &&
+        route !== '/api/fs/readlink' &&
+        route !== '/api/fs/read'
+      ) {
+        return false;
+      }
+      const decodedUrl = decodeURIComponent(entry.url);
+      return (
+        decodedUrl.includes('.config/nvim') ||
+        decodedUrl.includes('dotfiles/nvim') ||
+        decodedUrl.includes('.local/share/nvim')
+      );
+    });
+    expect(configOrPluginXhrs.length).toBe(0);
+
+    // Missing lookup inside prefetched complete dir uses completeDirs (0 RTT)
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      [
+        "local root = vim.env.WEBNVIM_WORKSPACE_ROOT",
+        "local uv = vim.uv or vim.loop",
+        "assert(vim.g.demo_plug_ok == 'plug-v1')",
+        "assert(uv.fs_stat(root .. '/.config/nvim/does_not_exist.lua') == nil)",
+        "vim.g._prefetch_boot = 'BOOT_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_prefetch_boot');
+    await waitForCanvasText(page, 'BOOT_OK');
+    expect(proxy.stats.totalRequests).toBe(0);
+
+    // 2. Local write invalidates readCache & completeDirs cleanly
+    await runNvimLua(
+      page,
+      [
+        "local sub_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/sub.lua'",
+        'local uv = vim.uv or vim.loop',
+        "local fd = assert(uv.fs_open(sub_path, 'w', 420))",
+        "assert(uv.fs_write(fd, \"return { ver = 'local-v2' }\\n\", 0))",
+        'assert(uv.fs_close(fd))',
+        "local rf = assert(io.open(sub_path, 'rb'))",
+        "local content = rf:read('*a')",
+        'rf:close()',
+        "assert(content:find('local-v2', 1, true), 'read after local write: ' .. content)",
+        "local created_local = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/created_local.lua'",
+        "local fd2 = assert(uv.fs_open(created_local, 'w', 420))",
+        "assert(uv.fs_write(fd2, 'return 2\\n', 0))",
+        'assert(uv.fs_close(fd2))',
+        'assert(uv.fs_stat(created_local) ~= nil)',
+        "vim.g._local_inv_ok = 'LOCAL_INV_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_local_inv_ok');
+    await waitForCanvasText(page, 'LOCAL_INV_OK');
+
+    // 3. External host edit + focus/:checktime invalidates readCache and completeDirs
+    fs.writeFileSync(pluginSub, "return { ver = 'ext-v3' }\n", 'utf8');
+    const extCreated = path.join(pluginLuaDir, 'created_ext.lua');
+    fs.writeFileSync(extCreated, 'return 3\n', 'utf8');
+
+    // Clear Lua module cache, trigger focus (invalidates SAB cache gen -> invalidateAllCaches), and verify fresh reads
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await runNvimLua(
+      page,
+      [
+        "local sub_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/sub.lua'",
+        'local uv = vim.uv or vim.loop',
+        'local rf = assert(io.open(sub_path, "rb"))',
+        'local content = rf:read("*a")',
+        'rf:close()',
+        "assert(content:find('ext-v3', 1, true), 'read after focus: ' .. content)",
+        "local ext_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/created_ext.lua'",
+        'assert(uv.fs_stat(ext_path) ~= nil)',
+        "vim.g._ext_focus_ok = 'EXT_FOCUS_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_ext_focus_ok');
+    await waitForCanvasText(page, 'EXT_FOCUS_OK');
+
+    // Also verify :checktime invalidates readCache without needing window focus event
+    fs.writeFileSync(pluginSub, "return { ver = 'ext-v4' }\n", 'utf8');
+    await runNvimCommand(page, ':checktime');
+    await runNvimLua(
+      page,
+      [
+        "local sub_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/sub.lua'",
+        'local rf = assert(io.open(sub_path, "rb"))',
+        'local content = rf:read("*a")',
+        'rf:close()',
+        "assert(content:find('ext-v4', 1, true), 'read after checktime: ' .. content)",
+        "vim.g._ext_checktime_ok = 'EXT_CHECKTIME_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_ext_checktime_ok');
+    await waitForCanvasText(page, 'EXT_CHECKTIME_OK');
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});

@@ -3,16 +3,18 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use webnvim_daemon::{AppState, DaemonConfig, build_router};
 use webnvim_protocol::{
-    FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_READ_ROUTE, FS_READDIR_ROUTE,
-    FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE, FS_SYMLINK_ROUTE,
-    FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
+    FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_PREFETCH_ROUTE, FS_READ_ROUTE,
+    FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE,
+    FS_SYMLINK_ROUTE, FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
 };
+use webnvim_system::{HostFsPrefetchResult, PREFETCH_MAX_FILE_BYTES};
 
 struct TestServer {
     addr: SocketAddr,
@@ -838,5 +840,175 @@ async fn api_fs_multi_root_allows_extra_roots_exposes_health_and_rejects_unmount
         .send()
         .await
         .unwrap_or_else(|e| panic!("cross-site extra: {e}"));
+    assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn api_fs_prefetch_walks_symlink_trees_skips_ignored_dirs_caps_sizes_and_guards_origin() {
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let outside_secret = outside.path().join("secret.lua");
+    std::fs::write(&outside_secret, "-- secret\n")
+        .unwrap_or_else(|e| panic!("write outside: {e}"));
+
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let root = srv.canon_root.clone();
+
+    // Build symlinked config tree:
+    // <root>/.config/nvim -> ../dotfiles/nvim/.config/nvim
+    let target_nvim = root.join("dotfiles/nvim/.config/nvim");
+    let lua_dir = target_nvim.join("lua");
+    let git_dir = target_nvim.join(".git/objects");
+    let nm_dir = target_nvim.join("node_modules/pkg");
+    std::fs::create_dir_all(&lua_dir).unwrap_or_else(|e| panic!("mkdir lua: {e}"));
+    std::fs::create_dir_all(&git_dir).unwrap_or_else(|e| panic!("mkdir git: {e}"));
+    std::fs::create_dir_all(&nm_dir).unwrap_or_else(|e| panic!("mkdir nm: {e}"));
+    std::fs::create_dir_all(root.join(".config")).unwrap_or_else(|e| panic!("mkdir .config: {e}"));
+
+    let init_lua = target_nvim.join("init.lua");
+    let mod_lua = lua_dir.join("mod.lua");
+    let big_blob = target_nvim.join("big.bin");
+    let git_file = git_dir.join("pack.idx");
+    let nm_file = nm_dir.join("index.js");
+
+    std::fs::write(&init_lua, b"vim.g.prefetched = true\n")
+        .unwrap_or_else(|e| panic!("write init.lua: {e}"));
+    std::fs::write(&mod_lua, b"return { ok = true }\n")
+        .unwrap_or_else(|e| panic!("write mod.lua: {e}"));
+    let oversized_len = usize::try_from(PREFETCH_MAX_FILE_BYTES)
+        .unwrap_or_else(|e| panic!("size fit: {e}"))
+        + 1;
+    std::fs::write(&big_blob, vec![0xAB; oversized_len])
+        .unwrap_or_else(|e| panic!("write big.bin: {e}"));
+    std::fs::write(&git_file, b"git-ignored").unwrap_or_else(|e| panic!("write git: {e}"));
+    std::fs::write(&nm_file, b"nm-ignored").unwrap_or_else(|e| panic!("write nm: {e}"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../dotfiles/nvim/.config/nvim", root.join(".config/nvim"))
+            .unwrap_or_else(|e| panic!("symlink config: {e}"));
+        // Self-referential symlink loop inside walked tree must not hang
+        std::os::unix::fs::symlink(&target_nvim, lua_dir.join("loop_self"))
+            .unwrap_or_else(|e| panic!("symlink loop: {e}"));
+    }
+
+    let missing_path = root.join(".local/share/nvim");
+    let outside_escape = root.join("outside_escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_secret, &outside_escape)
+        .unwrap_or_else(|e| panic!("symlink escape: {e}"));
+
+    let req_paths = vec![
+        root.join(".config/nvim").to_string_lossy().into_owned(),
+        missing_path.to_string_lossy().into_owned(),
+        outside_secret.to_string_lossy().into_owned(),
+        outside_escape.to_string_lossy().into_owned(),
+    ];
+
+    let resp = client
+        .post(format!("{}{FS_PREFETCH_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "paths": req_paths }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("prefetch: {e}"));
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let parsed: HostFsPrefetchResult = resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("prefetch json: {e}"));
+
+    // 1. Ancestors & symlinked config root populated
+    let config_nvim_key = root.join(".config/nvim").to_string_lossy().into_owned();
+    let target_nvim_key = target_nvim.to_string_lossy().into_owned();
+    assert!(parsed.stats.contains_key(&root.to_string_lossy().into_owned()));
+    assert!(parsed.stats.contains_key(&root.join(".config").to_string_lossy().into_owned()));
+    assert!(parsed.stats.contains_key(&root.join("dotfiles/nvim/.config").to_string_lossy().into_owned()));
+    assert!(parsed.stats.contains_key(&target_nvim_key));
+    #[cfg(unix)]
+    {
+        assert!(parsed.lstats.contains_key(&config_nvim_key));
+        assert_eq!(
+            parsed.symlinks.get(&config_nvim_key).map(String::as_str),
+            Some("../dotfiles/nvim/.config/nvim")
+        );
+        assert!(parsed.stats.contains_key(&config_nvim_key));
+    }
+
+    // 2. Dirs and small regular files populated; oversized file has stat/dir entry but no content
+    assert!(parsed.dirs.contains_key(&target_nvim_key));
+    assert!(parsed.dirs.contains_key(&lua_dir.to_string_lossy().into_owned()));
+    let init_b64 = parsed
+        .files
+        .get(&init_lua.to_string_lossy().into_owned())
+        .unwrap_or_else(|| panic!("init.lua missing from prefetch files"));
+    let decoded_init = base64::engine::general_purpose::STANDARD
+        .decode(init_b64)
+        .unwrap_or_else(|e| panic!("decode init.lua: {e}"));
+    assert_eq!(decoded_init, b"vim.g.prefetched = true\n");
+
+    let mod_b64 = parsed
+        .files
+        .get(&mod_lua.to_string_lossy().into_owned())
+        .unwrap_or_else(|| panic!("mod.lua missing from prefetch files"));
+    let decoded_mod = base64::engine::general_purpose::STANDARD
+        .decode(mod_b64)
+        .unwrap_or_else(|e| panic!("decode mod.lua: {e}"));
+    assert_eq!(decoded_mod, b"return { ok = true }\n");
+
+    let big_key = big_blob.to_string_lossy().into_owned();
+    assert!(parsed.stats.contains_key(&big_key));
+    assert!(!parsed.files.contains_key(&big_key));
+
+    // 3. .git and node_modules subtrees are skipped
+    assert!(!parsed.dirs.contains_key(&target_nvim.join(".git").to_string_lossy().into_owned()));
+    assert!(!parsed.dirs.contains_key(&target_nvim.join("node_modules").to_string_lossy().into_owned()));
+    assert!(!parsed.files.contains_key(&git_file.to_string_lossy().into_owned()));
+    assert!(!parsed.files.contains_key(&nm_file.to_string_lossy().into_owned()));
+    assert!(!parsed.stats.contains_key(&git_file.to_string_lossy().into_owned()));
+    assert!(!parsed.stats.contains_key(&nm_file.to_string_lossy().into_owned()));
+
+    // 4. Missing paths inside root reported; outside paths never leaked into missing or stats
+    let missing_key = missing_path.to_string_lossy().into_owned();
+    assert_eq!(parsed.missing, vec![missing_key]);
+    assert!(!parsed.stats.contains_key(&outside_secret.to_string_lossy().into_owned()));
+    assert!(!parsed.files.contains_key(&outside_secret.to_string_lossy().into_owned()));
+
+    // 5. Gzip compression negotiated when Accept-Encoding: gzip is sent
+    let gz_resp = client
+        .post(format!("{}{FS_PREFETCH_ROUTE}", base_url(srv.addr)))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .json(&json!({ "paths": req_paths }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("prefetch gzip: {e}"));
+    assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+
+    // 6. Cross-origin / Sec-Fetch-Site: cross-site rejected with 403
+    let evil_origin = client
+        .post(format!("{}{FS_PREFETCH_ROUTE}", base_url(srv.addr)))
+        .header("Origin", "https://evil.example")
+        .json(&json!({ "paths": req_paths }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("evil origin prefetch: {e}"));
+    assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let cross_site = client
+        .post(format!("{}{FS_PREFETCH_ROUTE}", base_url(srv.addr)))
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&json!({ "paths": req_paths }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("cross-site prefetch: {e}"));
     assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
 }

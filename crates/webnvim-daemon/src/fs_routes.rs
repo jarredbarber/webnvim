@@ -9,10 +9,11 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tower_http::compression::CompressionLayer;
 use webnvim_protocol::{
-    FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_READ_ROUTE, FS_READDIR_ROUTE,
-    FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE, FS_SYMLINK_ROUTE,
-    FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
+    FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_PREFETCH_ROUTE, FS_READ_ROUTE,
+    FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE,
+    FS_SYMLINK_ROUTE, FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
 };
 use webnvim_system::HostFsError;
 
@@ -84,6 +85,11 @@ struct SymlinkBody {
     link_path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct PrefetchBody {
+    paths: Vec<String>,
+}
+
 fn errno_status(errno: &str) -> StatusCode {
     match errno {
         "ENOENT" => StatusCode::NOT_FOUND,
@@ -148,6 +154,10 @@ pub(crate) fn fs_router(state: AppState) -> Router<AppState> {
         .route(FS_RENAME_ROUTE, post(rename_handler))
         .route(FS_READLINK_ROUTE, get(readlink_handler))
         .route(FS_SYMLINK_ROUTE, post(symlink_handler))
+        .route(
+            FS_PREFETCH_ROUTE,
+            post(prefetch_handler).layer(CompressionLayer::new()),
+        )
         .layer(middleware::from_fn_with_state(state, require_allowed_origin))
 }
 
@@ -327,6 +337,17 @@ async fn symlink_handler(State(state): State<AppState>, Json(body): Json<Symlink
     let link_path = PathBuf::from(body.link_path);
     match run_fs_blocking(move || fs.symlink(&target, &link_path)).await {
         Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn prefetch_handler(
+    State(state): State<AppState>,
+    Json(body): Json<PrefetchBody>,
+) -> Response {
+    let fs = state.host_fs.clone();
+    match run_fs_blocking(move || Ok(fs.prefetch(&body.paths))).await {
+        Ok(result) => Json(result).into_response(),
         Err(err) => fs_err_response(err),
     }
 }

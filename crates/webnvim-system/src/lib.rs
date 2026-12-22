@@ -23,7 +23,10 @@ pub fn ws_payload_limit(max_file_bytes: u64) -> usize {
         .max(MIN_WS_PAYLOAD_LIMIT)
 }
 
-pub use host_fs::{HostFsDirEntry, HostFsError, HostFsService, HostFsStat, HostFsWriteResult};
+pub use host_fs::{
+    HostFsDirEntry, HostFsError, HostFsPrefetchResult, HostFsService, HostFsStat,
+    HostFsWriteResult, PREFETCH_MAX_ENTRIES, PREFETCH_MAX_FILE_BYTES, PREFETCH_MAX_TOTAL_BYTES,
+};
 pub use path_guard::{
     PathGuardError, canonicalize_root, resolve_candidate_within_canon_root,
     resolve_nofollow_target_within_canon_roots, resolve_nofollow_within_canon_roots,

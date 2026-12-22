@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{FileTimes, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -16,6 +17,9 @@ use crate::path_guard::{
 
 const MAX_READ_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READDIR_ENTRIES: usize = 50_000;
+pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
+pub const PREFETCH_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsStat {
@@ -47,6 +51,16 @@ pub struct HostFsWriteResult {
     pub written: usize,
     pub size: u64,
     pub mtime_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsPrefetchResult {
+    pub stats: HashMap<String, HostFsStat>,
+    pub lstats: HashMap<String, HostFsStat>,
+    pub symlinks: HashMap<String, String>,
+    pub dirs: HashMap<String, Vec<HostFsDirEntry>>,
+    pub files: HashMap<String, String>,
+    pub missing: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -797,6 +811,335 @@ impl HostFsService {
 
         let lmeta = std::fs::symlink_metadata(&link_resolved)?;
         Ok(metadata_to_stat(&lmeta))
+    }
+
+    #[must_use]
+    pub fn prefetch(&self, paths: &[String]) -> HostFsPrefetchResult {
+        let mut walker = PrefetchWalker::new(&self.canon_roots);
+        for raw_path in paths {
+            if raw_path.is_empty() {
+                continue;
+            }
+            walker.prefetch_path(Path::new(raw_path));
+        }
+        walker.result
+    }
+}
+
+fn outermost_matching_root<'a>(canon_roots: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
+    canon_roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .min_by_key(|root| root.as_os_str().len())
+}
+
+fn should_skip_prefetch_dir(name: &str) -> bool {
+    name == ".git" || name == "node_modules"
+}
+
+struct PrefetchWalker<'a> {
+    canon_roots: &'a [PathBuf],
+    result: HostFsPrefetchResult,
+    visited_dirs: HashSet<PathBuf>,
+    missing_set: HashSet<String>,
+    entry_count: usize,
+    total_file_bytes: usize,
+}
+
+impl<'a> PrefetchWalker<'a> {
+    fn new(canon_roots: &'a [PathBuf]) -> Self {
+        Self {
+            canon_roots,
+            result: HostFsPrefetchResult::default(),
+            visited_dirs: HashSet::new(),
+            missing_set: HashSet::new(),
+            entry_count: 0,
+            total_file_bytes: 0,
+        }
+    }
+
+    fn path_key(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn record_missing(&mut self, path: &Path) {
+        let key = Self::path_key(path);
+        if self.missing_set.insert(key.clone()) {
+            self.result.missing.push(key);
+        }
+    }
+
+    fn record_non_symlink_stat(&mut self, path: &Path, meta: &std::fs::Metadata) {
+        let key = Self::path_key(path);
+        self.result
+            .stats
+            .entry(key)
+            .or_insert_with(|| metadata_to_stat(meta));
+    }
+
+    fn record_symlink_and_maybe_target(
+        &mut self,
+        logical_path: &Path,
+        actual_path: &Path,
+        lmeta: &std::fs::Metadata,
+    ) -> Option<PathBuf> {
+        let logical_key = Self::path_key(logical_path);
+        let lstat = metadata_to_stat(lmeta);
+        self.result
+            .lstats
+            .entry(logical_key.clone())
+            .or_insert_with(|| lstat.clone());
+        if actual_path != logical_path {
+            self.result
+                .lstats
+                .entry(Self::path_key(actual_path))
+                .or_insert(lstat);
+        }
+
+        if let Ok(target) = std::fs::read_link(actual_path) {
+            let target_str = target.to_string_lossy().into_owned();
+            self.result
+                .symlinks
+                .entry(logical_key.clone())
+                .or_insert_with(|| target_str.clone());
+            if actual_path != logical_path {
+                self.result
+                    .symlinks
+                    .entry(Self::path_key(actual_path))
+                    .or_insert(target_str);
+            }
+        }
+
+        let Ok(canon_target) = resolve_within_canon_roots(self.canon_roots, actual_path) else {
+            return None;
+        };
+        if let Ok(target_meta) = std::fs::metadata(&canon_target) {
+            let target_stat = metadata_to_stat(&target_meta);
+            self.result
+                .stats
+                .entry(logical_key)
+                .or_insert_with(|| target_stat.clone());
+            self.result
+                .stats
+                .entry(Self::path_key(&canon_target))
+                .or_insert(target_stat);
+        }
+        self.record_canon_ancestors(&canon_target);
+        Some(canon_target)
+    }
+
+    fn record_root_stat(&mut self, root: &Path) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.result.stats.entry(Self::path_key(root))
+        {
+            if let Ok(meta) = std::fs::metadata(root) {
+                entry.insert(metadata_to_stat(&meta));
+            }
+        }
+    }
+
+    fn record_canon_ancestors(&mut self, canon_path: &Path) {
+        let Some(root) = outermost_matching_root(self.canon_roots, canon_path).cloned() else {
+            return;
+        };
+        self.record_root_stat(&root);
+        let mut cur = root.clone();
+        let Ok(rel) = canon_path.strip_prefix(&root) else {
+            return;
+        };
+        for comp in rel.components() {
+            cur.push(comp);
+            let key = Self::path_key(&cur);
+            if self.result.stats.contains_key(&key) {
+                continue;
+            }
+            let Ok(lmeta) = std::fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if lmeta.file_type().is_symlink() {
+                let _ = self.record_symlink_and_maybe_target(&cur, &cur, &lmeta);
+            } else {
+                self.record_non_symlink_stat(&cur, &lmeta);
+            }
+        }
+    }
+
+    fn prefetch_path(&mut self, raw_path: &Path) {
+        let Ok(normalized) = lexically_normalize(raw_path) else {
+            return;
+        };
+        let abs_req = if normalized.is_relative() {
+            let Some(first_root) = self.canon_roots.first() else {
+                return;
+            };
+            first_root.join(normalized)
+        } else {
+            normalized
+        };
+
+        if let Some(root) = outermost_matching_root(self.canon_roots, &abs_req).cloned() {
+            self.record_root_stat(&root);
+            if let Ok(rel) = abs_req.strip_prefix(&root) {
+                let mut cur_logical = root;
+                for comp in rel.components() {
+                    cur_logical.push(comp);
+                    match resolve_nofollow_within_canon_roots(self.canon_roots, &cur_logical) {
+                        Ok(actual_path) => {
+                            let Ok(lmeta) = std::fs::symlink_metadata(&actual_path) else {
+                                break;
+                            };
+                            if lmeta.file_type().is_symlink() {
+                                let _ = self.record_symlink_and_maybe_target(
+                                    &cur_logical,
+                                    &actual_path,
+                                    &lmeta,
+                                );
+                            } else {
+                                self.record_non_symlink_stat(&cur_logical, &lmeta);
+                                if actual_path != cur_logical {
+                                    self.record_non_symlink_stat(&actual_path, &lmeta);
+                                }
+                            }
+                        }
+                        Err(PathGuardError::NotFound) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+
+        match resolve_within_canon_roots(self.canon_roots, &abs_req) {
+            Ok(canon_target) => {
+                self.record_canon_ancestors(&canon_target);
+                let Ok(meta) = std::fs::metadata(&canon_target) else {
+                    return;
+                };
+                if meta.is_dir() {
+                    self.walk_dir(&canon_target);
+                } else if meta.is_file() {
+                    self.try_read_regular_file(&canon_target, &meta);
+                }
+            }
+            Err(PathGuardError::NotFound) => {
+                self.record_missing(&abs_req);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn try_read_regular_file(&mut self, canon_file: &Path, meta: &std::fs::Metadata) {
+        if !meta.is_file() || meta.len() > PREFETCH_MAX_FILE_BYTES {
+            return;
+        }
+        let Ok(expected_len) = usize::try_from(meta.len()) else {
+            return;
+        };
+        if self.total_file_bytes.saturating_add(expected_len) > PREFETCH_MAX_TOTAL_BYTES {
+            return;
+        }
+        let key = Self::path_key(canon_file);
+        if self.result.files.contains_key(&key) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(canon_file) else {
+            return;
+        };
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > PREFETCH_MAX_FILE_BYTES {
+            return;
+        }
+        if self.total_file_bytes.saturating_add(bytes.len()) > PREFETCH_MAX_TOTAL_BYTES {
+            return;
+        }
+        self.total_file_bytes = self.total_file_bytes.saturating_add(bytes.len());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        self.result.files.insert(key, encoded);
+    }
+
+    fn walk_dir(&mut self, canon_dir: &Path) {
+        if self.entry_count >= PREFETCH_MAX_ENTRIES {
+            return;
+        }
+        if canon_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(should_skip_prefetch_dir)
+        {
+            return;
+        }
+        if !self.visited_dirs.insert(canon_dir.to_path_buf()) {
+            return;
+        }
+        let Ok(read_dir) = std::fs::read_dir(canon_dir) else {
+            return;
+        };
+
+        let mut entries = Vec::new();
+        let mut child_dirs = Vec::new();
+        let mut child_files = Vec::new();
+        let mut truncated = false;
+
+        for item in read_dir {
+            if self.entry_count >= PREFETCH_MAX_ENTRIES {
+                truncated = true;
+                break;
+            }
+            let Ok(dir_entry) = item else {
+                continue;
+            };
+            let Ok(name) = dir_entry.file_name().into_string() else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let entry_path = dir_entry.path();
+            let Ok(lmeta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            self.entry_count = self.entry_count.saturating_add(1);
+            let stat = metadata_to_stat(&lmeta);
+            entries.push(HostFsDirEntry {
+                name: name.clone(),
+                mode: stat.mode,
+                rdev: stat.rdev,
+                ino: stat.ino,
+                size: stat.size,
+            });
+
+            if lmeta.file_type().is_symlink() {
+                if let Some(canon_target) =
+                    self.record_symlink_and_maybe_target(&entry_path, &entry_path, &lmeta)
+                {
+                    if let Ok(target_meta) = std::fs::metadata(&canon_target) {
+                        if target_meta.is_dir() && !should_skip_prefetch_dir(&name) {
+                            child_dirs.push(canon_target);
+                        } else if target_meta.is_file() {
+                            child_files.push((canon_target, target_meta));
+                        }
+                    }
+                }
+            } else if lmeta.is_dir() {
+                self.record_non_symlink_stat(&entry_path, &lmeta);
+                if !should_skip_prefetch_dir(&name) {
+                    child_dirs.push(entry_path);
+                }
+            } else if lmeta.is_file() {
+                self.record_non_symlink_stat(&entry_path, &lmeta);
+                child_files.push((entry_path, lmeta));
+            }
+        }
+
+        if !truncated {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            self.result.dirs.insert(Self::path_key(canon_dir), entries);
+        }
+
+        for (file_path, file_meta) in child_files {
+            self.try_read_regular_file(&file_path, &file_meta);
+        }
+        for sub_dir in child_dirs {
+            self.walk_dir(&sub_dir);
+        }
     }
 }
 
