@@ -237,13 +237,16 @@ export class WorkerTransport implements RpcTransport {
       return false;
     }
 
+    const wasQueueEmpty = this.outboundQueue.length === 0;
     this.outboundQueue.push({
       bytes: bytes.slice(),
       offset: 0,
       onFailure,
     });
     this.queuedBytes += bytes.length;
-    this.lastDrainProgressAtMs = Date.now();
+    if (wasQueueEmpty) {
+      this.lastDrainProgressAtMs = Date.now();
+    }
     this.flushQueueToRing();
     if (this.outboundQueue.length > 0) {
       this.scheduleDrain();
@@ -312,6 +315,7 @@ export class WorkerTransport implements RpcTransport {
     }
 
     if (totalWritten > 0) {
+      this.lastDrainProgressAtMs = Date.now();
       this.commitRingHead(head);
     }
     return totalWritten;
@@ -324,16 +328,21 @@ export class WorkerTransport implements RpcTransport {
     }
   }
 
-  private cancelOutboundQueue(failureError?: Error): void {
+  private resetOutboundQueue(): OutboundQueueEntry[] {
     this.drainGeneration += 1;
     this.clearDrainTimer();
     this.waitAsyncTail = null;
     const dropped = this.outboundQueue;
     this.outboundQueue = [];
     this.queuedBytes = 0;
+    return dropped;
+  }
+
+  private cancelOutboundQueue(failureError?: Error): void {
+    const dropped = this.resetOutboundQueue();
     if (failureError) {
       for (const entry of dropped) {
-        if (entry.offset === 0) {
+        if (!this.open || entry.offset === 0) {
           entry.onFailure?.(failureError);
         }
       }
@@ -392,7 +401,6 @@ export class WorkerTransport implements RpcTransport {
     }
     const written = this.flushQueueToRing();
     if (written > 0) {
-      this.lastDrainProgressAtMs = Date.now();
       this.waitAsyncTail = null;
       if (this.outboundQueue.length > 0) {
         const head = Atomics.load(this.state, 0);
@@ -408,9 +416,17 @@ export class WorkerTransport implements RpcTransport {
       this.drainTimeoutMs > 0 &&
       Date.now() - this.lastDrainProgressAtMs >= this.drainTimeoutMs
     ) {
-      const msg = `stdin ring buffer drain timed out after ${this.drainTimeoutMs}ms`;
+      const hasPartialFrame = this.outboundQueue.some((entry) => entry.offset > 0);
+      const msg = hasPartialFrame
+        ? `stdin ring buffer drain timed out after ${this.drainTimeoutMs}ms with partial frame in ring; closing transport`
+        : `stdin ring buffer drain timed out after ${this.drainTimeoutMs}ms`;
+      const err = new Error(msg);
+      if (hasPartialFrame) {
+        this.teardownTransport(err);
+      } else {
+        this.cancelOutboundQueue(err);
+      }
       this.emitError(msg);
-      this.cancelOutboundQueue(new Error(msg));
       return;
     }
 
@@ -440,13 +456,17 @@ export class WorkerTransport implements RpcTransport {
 
   close(): void {
     this.intentionalClose = true;
+    this.teardownTransport();
+  }
+
+  private teardownTransport(failureError?: Error): void {
     this.open = false;
-    this.cancelOutboundQueue();
-    for (const [, entry] of this.pendingPersists) {
-      clearTimeout(entry.timer);
-      entry.resolve();
-    }
+    const dropped = this.resetOutboundQueue();
+    const persists = Array.from(this.pendingPersists.values());
     this.pendingPersists.clear();
+    for (const entry of persists) {
+      clearTimeout(entry.timer);
+    }
     if (this.state) {
       Atomics.store(this.state, 2, 1);
       Atomics.notify(this.state, 1);
@@ -464,6 +484,18 @@ export class WorkerTransport implements RpcTransport {
         // Ignore postMessage failure during teardown
       }
       prev.terminate();
+    }
+    for (const entry of persists) {
+      if (failureError) {
+        entry.reject(failureError);
+      } else {
+        entry.resolve();
+      }
+    }
+    if (failureError) {
+      for (const entry of dropped) {
+        entry.onFailure?.(failureError);
+      }
     }
   }
 
