@@ -251,7 +251,9 @@ fn shape_run_rustybuzz(
     scratch_buf: &mut Option<UnicodeBuffer>,
     out: &mut Vec<ShapedPlacement>,
 ) {
-    let face = atlas.face(font_id);
+    let Some(face) = atlas.face(font_id) else {
+        return;
+    };
     let mut buf = scratch_buf.take().unwrap_or_default();
     buf.push_str(run_text);
     buf.guess_segment_properties();

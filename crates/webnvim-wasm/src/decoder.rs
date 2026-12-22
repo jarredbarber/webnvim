@@ -197,11 +197,9 @@ fn apply_redraw_event(
             let Some(cells_len) = c.read_array_len()? else {
                 return c.skip_values(args_len - consumed);
             };
-            state.ensure_grid(grid_id);
-            if let Some(entry) = state.grids.get_mut(&grid_id) {
-                entry.has_received_lines = true;
-            }
-            let grid = &mut state.grids.get_mut(&grid_id).expect("grid ensured").grid;
+            let entry = state.ensure_grid_entry(grid_id);
+            entry.has_received_lines = true;
+            let grid = &mut entry.grid;
             let mut current_hl = 0_u64;
             for _ in 0..cells_len {
                 let Some(cell_len) = c.read_array_len()? else {
@@ -1126,5 +1124,40 @@ mod tests {
         );
         assert_eq!(state.grid(1).unwrap().row_text(0), "  ZZZZZZ");
         assert_eq!(state.grid(1).unwrap().row_text(1), "        ");
+    }
+
+    #[test]
+    fn grid_line_creates_unseen_subgrid_and_marks_lines_received() {
+        let mut state = EditorState::default();
+        let frame = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("grid_line"),
+                    Value::Array(vec![
+                        Value::from(9),
+                        Value::from(0),
+                        Value::from(1),
+                        Value::Array(vec![
+                            Value::Array(vec![Value::from("H"), Value::from(2)]),
+                            Value::Array(vec![Value::from("i")]),
+                        ]),
+                    ]),
+                ]),
+                Value::Array(vec![Value::from("flush")]),
+            ]),
+        ]));
+
+        assert_eq!(
+            decode_rpc_frame(&frame, &mut state).unwrap(),
+            FrameKind::Redraw { flushed: true }
+        );
+        let entry = state.grids.get(&9).unwrap();
+        assert!(entry.has_received_lines);
+        assert_eq!(entry.grid.cell(0, 1).unwrap().as_str(), "H");
+        assert_eq!(entry.grid.cell(0, 1).unwrap().hl_id, 2);
+        assert_eq!(entry.grid.cell(0, 2).unwrap().as_str(), "i");
+        assert_eq!(entry.grid.cell(0, 2).unwrap().hl_id, 2);
     }
 }
