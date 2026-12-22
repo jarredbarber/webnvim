@@ -1,28 +1,26 @@
 # webnvim
 
-A self-hosted, GPU-accelerated web GUI for full Neovim running on a Linux host.
+Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon (`webnvim-daemon`) and a native iOS client.
 
-## Screenshots
+## Screenshot
 
-| Desktop | Mobile |
-| --- | --- |
-| ![webnvim desktop view](docs/screenshots/desktop.png) | <img src="docs/screenshots/mobile.png" alt="webnvim mobile view" width="240" /> |
+![webnvim desktop view](docs/screenshots/desktop.png)
 
 ## Features
 
-- **Full Neovim backend (`ext_multigrid`):** Runs your Neovim config, plugins, splits, floating windows (`winblend`), terminals, and colorschemes.
-- **WebGL2 + Rust/WASM renderer:** Shapes text with ligatures and Nerd Font fallback on a GPU-accelerated canvas, with optional Mosh-style local echo for responsive typing over high-latency connections.
-- **Multi-session daemon:** Manage active sessions from the landing page or open directly via URL (`/s/<id>`, `/f/<path>`, `/p/<path>`), with ephemeral session TTL and pinning.
-- **Mobile and PWA ready:** Touch scrolling, mode-aware accessory keybar, touch context menu, and a keyboard-driven file browser.
-- **Media, previews, and clipboard:** Inline image rendering, live Markdown/HTML preview, and configurable OS clipboard sync.
+- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, with IDBFS persistence and companion Lua configuration (`:WebnvimSettings`).
+- **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
+- **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers and exposes `/ws` JSON-RPC capabilities for host filesystem access (with CAS revision checks), `rg` search, and command execution.
+- **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/ws`.
 
 ## Getting Started
 
 ### Prerequisites
 
-- Neovim 0.9+ (`nvim` in `PATH`, or set `WEBNVIM_NVIM_BIN`)
 - Rust toolchain (`rustup` + `wasm32-unknown-unknown` target) and `wasm-pack`
 - Node.js 20+ and `npm`
+- `curl` and `unzip` (used by `./scripts/fetch-nvim-wasm.sh`)
+- `ripgrep` (`rg` in `PATH`, optional, for daemon workspace search)
 
 ### Build and Run
 
@@ -30,7 +28,8 @@ A self-hosted, GPU-accelerated web GUI for full Neovim running on a Linux host.
 git clone https://github.com/jarredbarber/webnvim.git
 cd webnvim
 
-# 1. Build the WASM core
+# 1. Fetch nvim-wasm assets and build the WASM core
+./scripts/fetch-nvim-wasm.sh
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
 
 # 2. Build the web frontend
@@ -41,15 +40,14 @@ cargo build --release -p webnvim-daemon
 WEBNVIM_STATIC_DIR=web/dist ./target/release/webnvim-daemon
 ```
 
-By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it with flags or environment variables:
+By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it with CLI flags or environment variables:
 
 - `WEBNVIM_HOST` (default `127.0.0.1`)
 - `WEBNVIM_PORT` (default `3000`)
-- `WEBNVIM_WORKDIR` (default starting directory for Neovim sessions)
-- `WEBNVIM_ORIGINS` (comma-separated origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
+- `WEBNVIM_WORKSPACE` (default `.`, host workspace root exposed to the client)
 - `WEBNVIM_STATIC_DIR` (path to `web/dist`)
-- `WEBNVIM_NVIM_BIN` (default `nvim`)
-- `WEBNVIM_CONFIG` (path to settings JSON file)
+- `WEBNVIM_ORIGINS` (comma-separated allowed origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
+- `WEBNVIM_MAX_FILE_BYTES` (default `16777216`, maximum file size in bytes)
 
 To run all Rust, WASM, and Playwright E2E checks:
 

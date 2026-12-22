@@ -4,10 +4,6 @@ local M = {}
 M.methods = {
   clipboard_set = "webnvim_clipboard_set",
   clipboard_get = "webnvim_clipboard_get",
-  image = "webnvim_image",
-  preview = "webnvim_preview",
-  mode = "webnvim_mode",
-  split_zoom = "webnvim_split_zoom",
   settings = "webnvim_settings",
   sys_workspace = "webnvim_sys_workspace",
   sys_stat = "webnvim_sys_stat",
@@ -26,20 +22,6 @@ M.methods = {
   sys_spawn_stdin = "webnvim_sys_spawn_stdin",
   sys_spawn_kill = "webnvim_sys_spawn_kill",
   sync_fs = "webnvim_sync_fs",
-}
-
---- Shared image notification actions matching `crates/webnvim-protocol`.
-M.image_actions = {
-  place = "place",
-  update = "update",
-  clear = "clear",
-  sync = "sync",
-}
-
---- Shared preview event kinds matching `crates/webnvim-protocol`.
-M.preview_events = {
-  change = "change",
-  save = "save",
 }
 
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.

@@ -1,9 +1,4 @@
-import {
-  encodeAccessoryKey,
-  encodeKeyboardEvent,
-  encodeTextForNvim,
-  type StickyModifiers,
-} from './keyEncode';
+import { encodeKeyboardEvent, encodeTextForNvim } from './keyEncode';
 
 export interface KeyboardLockApi {
   lock?: (keyCodes?: string[]) => Promise<void>;
@@ -244,9 +239,6 @@ export class KeyboardController {
   private disposed = false;
 
   private isComposing = false;
-  private stickyCtrl = false;
-  private stickyAlt = false;
-  private readonly stickyListeners = new Set<(state: StickyModifiers) => void>();
 
   private keydownSuppression: string | null = null;
   private keydownSuppressionExpiresAt = 0;
@@ -292,49 +284,6 @@ export class KeyboardController {
     }
     if (typeof HTMLElement !== 'undefined' && this.target instanceof HTMLElement) {
       this.target.focus({ preventScroll: true });
-    }
-  }
-
-  getStickyModifiers(): StickyModifiers {
-    return { ctrl: this.stickyCtrl, alt: this.stickyAlt };
-  }
-
-  toggleStickyModifier(mod: 'ctrl' | 'alt'): StickyModifiers {
-    if (mod === 'ctrl') {
-      this.stickyCtrl = !this.stickyCtrl;
-    } else {
-      this.stickyAlt = !this.stickyAlt;
-    }
-    this.emitStickyModifiers();
-    return this.getStickyModifiers();
-  }
-
-  clearStickyModifiers(): void {
-    if (!this.stickyCtrl && !this.stickyAlt) return;
-    this.stickyCtrl = false;
-    this.stickyAlt = false;
-    this.emitStickyModifiers();
-  }
-
-  subscribeStickyModifiers(listener: (state: StickyModifiers) => void): () => void {
-    this.stickyListeners.add(listener);
-    return () => {
-      this.stickyListeners.delete(listener);
-    };
-  }
-
-  dispatchAccessoryKey(keys: string): void {
-    const { encoded, consumedSticky } = encodeAccessoryKey(keys, this.getStickyModifiers());
-    if (consumedSticky) {
-      this.clearStickyModifiers();
-    }
-    this.onInput(encoded);
-  }
-
-  private emitStickyModifiers(): void {
-    const snapshot = this.getStickyModifiers();
-    for (const listener of this.stickyListeners) {
-      listener(snapshot);
     }
   }
 
@@ -429,33 +378,23 @@ export class KeyboardController {
   }
 
   private dispatchText(text: string): void {
-    const { encoded, consumedSticky } = encodeTextForNvim(text, this.getStickyModifiers());
+    const encoded = encodeTextForNvim(text);
     if (encoded.length === 0) {
       return;
-    }
-    if (consumedSticky) {
-      this.clearStickyModifiers();
     }
     this.onInput(encoded);
   }
 
   private dispatchSpecialKey(key: 'Enter' | 'Backspace' | 'Delete'): void {
-    const sticky = this.getStickyModifiers();
-    const encoded = encodeKeyboardEvent(
-      {
-        key,
-        ctrlKey: sticky.ctrl,
-        altKey: sticky.alt,
-        shiftKey: false,
-        metaKey: false,
-      },
-      sticky,
-    );
+    const encoded = encodeKeyboardEvent({
+      key,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+    });
     if (encoded === null) {
       return;
-    }
-    if (sticky.ctrl || sticky.alt) {
-      this.clearStickyModifiers();
     }
     this.onInput(encoded);
   }
@@ -471,8 +410,7 @@ export class KeyboardController {
       return;
     }
 
-    const sticky = this.getStickyModifiers();
-    const encoded = encodeKeyboardEvent(event, sticky);
+    const encoded = encodeKeyboardEvent(event);
     if (encoded === null) {
       return;
     }
@@ -480,9 +418,6 @@ export class KeyboardController {
     event.preventDefault();
     event.stopPropagation();
 
-    if (sticky.ctrl || sticky.alt) {
-      this.clearStickyModifiers();
-    }
     this.setKeydownSuppression(event.key);
     this.markHandledInCurrentTurn();
     this.clearInputValue();
@@ -643,7 +578,6 @@ export class KeyboardController {
       this.inputElement.removeEventListener('input', this.handleInput as EventListener);
     }
     this.resetTransientInputState();
-    this.stickyListeners.clear();
     this.keyboardLock?.dispose();
   }
 }

@@ -13,7 +13,6 @@ export {
   type WebNvimAnimationState,
   type WebNvimCursorRect,
   type WebNvimDebugApi,
-  type WebNvimImageInfo,
   type WebNvimLatencyStats,
   type WebNvimLayerInfo,
 } from './App';

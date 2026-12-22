@@ -745,13 +745,13 @@ mod tests {
 
         let notif = encode_val(&Value::Array(vec![
             Value::from(RPC_NOTIFICATION),
-            Value::from("webnvim_mode"),
-            Value::Array(vec![Value::from("insert")]),
+            Value::from("webnvim_clipboard_set"),
+            Value::Array(vec![Value::from("ok")]),
         ]));
         assert_eq!(
             decode_rpc_frame(&notif, &mut state).unwrap(),
             FrameKind::Notification {
-                method: "webnvim_mode".to_string(),
+                method: "webnvim_clipboard_set".to_string(),
             }
         );
 

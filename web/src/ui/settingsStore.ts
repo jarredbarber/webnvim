@@ -7,7 +7,6 @@ export const DEFAULT_LINE_HEIGHT = 1.25;
 
 export interface DeviceSettings {
   clipboardSync: boolean;
-  fontFamily: string;
   fontSize: number;
   lineHeight: number;
   smoothScroll: boolean;
@@ -18,7 +17,6 @@ export interface DeviceSettings {
 export function createDefaultDeviceSettings(): DeviceSettings {
   return {
     clipboardSync: true,
-    fontFamily: 'JetBrains Mono',
     fontSize: DEFAULT_FONT_SIZE,
     lineHeight: DEFAULT_LINE_HEIGHT,
     smoothScroll: true,
@@ -39,10 +37,6 @@ export function clampLineHeight(lineHeight: number): number {
     return DEFAULT_LINE_HEIGHT;
   }
   return Math.max(MIN_LINE_HEIGHT, Math.min(MAX_LINE_HEIGHT, lineHeight));
-}
-
-function isNonEmptyString(value: string): boolean {
-  return value.trim().length > 0;
 }
 
 function isValidFontSize(size: number): boolean {
@@ -66,7 +60,6 @@ export class DeviceSettingsValidationError extends Error {
 export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSettings {
   return {
     clipboardSync: Boolean(settings.clipboardSync),
-    fontFamily: settings.fontFamily.trim(),
     fontSize: Number(settings.fontSize),
     lineHeight: Number(settings.lineHeight),
     smoothScroll: Boolean(settings.smoothScroll),
@@ -77,10 +70,6 @@ export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSetting
 
 export function validateDeviceSettings(settings: DeviceSettings): string[] {
   const errors: string[] = [];
-
-  if (!isNonEmptyString(settings.fontFamily)) {
-    errors.push('Font family must not be empty.');
-  }
 
   if (!isValidFontSize(settings.fontSize)) {
     errors.push(`Font size must be between ${MIN_FONT_SIZE} and ${MAX_FONT_SIZE} px.`);
@@ -101,12 +90,6 @@ export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings 
 
   const record = raw as Record<string, unknown>;
   const defaults = createDefaultDeviceSettings();
-
-  const rawFontFamily = record.font_family ?? record.fontFamily;
-  const fontFamily =
-    typeof rawFontFamily === 'string' && isNonEmptyString(rawFontFamily)
-      ? rawFontFamily.trim()
-      : defaults.fontFamily;
 
   const rawFontSize = record.font_size ?? record.fontSize;
   const fontSize =
@@ -138,7 +121,6 @@ export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings 
 
   return {
     clipboardSync,
-    fontFamily,
     fontSize,
     lineHeight,
     smoothScroll,

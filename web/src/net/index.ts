@@ -118,13 +118,7 @@ export {
 } from './systemWsClient';
 export {
   EMPTY_CLIPBOARD_RESULT,
-  IMAGE_ACTION_CLEAR,
-  IMAGE_ACTION_PLACE,
-  IMAGE_ACTION_SYNC,
-  IMAGE_ACTION_UPDATE,
-  IMAGES_ROUTE,
   NOTIFY_CLIPBOARD_SET,
-  NOTIFY_IMAGE,
   NOTIFY_SETTINGS,
   NVIM_INPUT_MOUSE,
   REDRAW_METHOD,
@@ -134,12 +128,7 @@ export {
   RPC_RESPONSE,
   clipboardLinesToText,
   parseClipboardSetPayload,
-  parseImageNotificationPayload,
   textToClipboardPasteResult,
   type ClipboardGetResult,
   type ClipboardSetPayload,
-  type ImageAction,
-  type ImageAnchor,
-  type ImageFit,
-  type ImageNotificationPayload,
 } from './protocol';

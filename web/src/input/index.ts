@@ -1,9 +1,7 @@
 export {
-  encodeAccessoryKey,
   encodeKeyboardEvent,
   encodeTextForNvim,
   type KeyEventLike,
-  type StickyModifiers,
 } from './keyEncode';
 export {
   KeyboardController,

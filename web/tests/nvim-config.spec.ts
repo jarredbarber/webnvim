@@ -411,17 +411,28 @@ test('E2E: ~/.config/nvim/webnvim.lua, :WebnvimSettings, vim.g.webnvim, and conf
     expect(defaults.cursorAnim).toBe(false);
     expect(defaults.settings).toEqual({
       fontSize: 14,
-      fontFamily: 'JetBrains Mono',
       lineHeight: 1.25,
       smoothScroll: true,
       cursorAnimation: false,
       clipboardSync: true,
       backdropBlur: true,
     });
+    expect(defaults.settings).not.toHaveProperty('fontFamily');
 
-    // 2. :WebnvimSettings populates starter template with all 7 options and :w persists + live-reloads
+    // 2. :WebnvimSettings populates starter template without font_family, and :w with deprecated font_family persists + live-reloads cleanly
     await runNvimCommand(page, `:WebnvimSettings`);
     await waitForCanvasText(page, 'clipboard_sync');
+    const starterText = await page.evaluate(() => {
+      const w = window.__webnvim;
+      if (!w) return '';
+      const lines: string[] = [];
+      for (let r = 0; r < w.rows(); r += 1) {
+        lines.push(w.getRowText(r));
+      }
+      return lines.join('\n');
+    });
+    expect(starterText).not.toContain('font_family');
+
     await runNvimLua(
       page,
       `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'return {', '  font_size = 18,', '  font_family = "Fira Code",', '  line_height = 1.5,', '  smooth_scroll = false,', '  cursor_animation = true,', '  clipboard_sync = false,', '  backdrop_blur = false,', '}'})`,
@@ -437,15 +448,16 @@ test('E2E: ~/.config/nvim/webnvim.lua, :WebnvimSettings, vim.g.webnvim, and conf
         window.__webnvim?.isBackdropBlurEnabled() === false &&
         window.__webnvim?.animationState().cursorAnimationEnabled === true,
     );
-    expect(await page.evaluate(() => window.__webnvim?.settings())).toEqual({
+    const updatedSettings = await page.evaluate(() => window.__webnvim?.settings());
+    expect(updatedSettings).toEqual({
       fontSize: 18,
-      fontFamily: 'Fira Code',
       lineHeight: 1.5,
       smoothScroll: false,
       cursorAnimation: true,
       clipboardSync: false,
       backdropBlur: false,
     });
+    expect(updatedSettings).not.toHaveProperty('fontFamily');
 
     // 3. Reload browser -> hydrated ~/.config/nvim/webnvim.lua applies settings on boot
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -461,17 +473,18 @@ test('E2E: ~/.config/nvim/webnvim.lua, :WebnvimSettings, vim.g.webnvim, and conf
         window.__webnvim?.animationState().cursorAnimationEnabled === true,
     );
 
-    // 4. vim.g.webnvim overrides webnvim.lua, and require("webnvim").configure({...}) overrides both live
+    // 4. vim.g.webnvim overrides webnvim.lua, and require("webnvim").configure({...}) overrides both live (ignoring deprecated font_family)
     await runNvimLua(
       page,
-      `vim.g.webnvim = { font_size = 20 }; require('webnvim.settings').apply()`,
+      `vim.g.webnvim = { font_size = 20, font_family = "Fira Code" }; require('webnvim.settings').apply()`,
     );
     await page.waitForFunction(() => window.__webnvim?.fontSize() === 20);
     expect(await page.evaluate(() => window.__webnvim?.lineHeight())).toBe(1.5);
+    expect(await page.evaluate(() => window.__webnvim?.settings())).not.toHaveProperty('fontFamily');
 
     await runNvimLua(
       page,
-      `require('webnvim').configure({ font_size = 22, line_height = 1.75, backdrop_blur = true, cursor_animation = false })`,
+      `require('webnvim').configure({ font_size = 22, font_family = "Fira Code", line_height = 1.75, backdrop_blur = true, cursor_animation = false })`,
     );
     await page.waitForFunction(
       () =>
@@ -480,6 +493,7 @@ test('E2E: ~/.config/nvim/webnvim.lua, :WebnvimSettings, vim.g.webnvim, and conf
         window.__webnvim?.isBackdropBlurEnabled() === true &&
         window.__webnvim?.animationState().cursorAnimationEnabled === false,
     );
+    expect(await page.evaluate(() => window.__webnvim?.settings())).not.toHaveProperty('fontFamily');
 
     expect(errors).toEqual([]);
   } finally {
