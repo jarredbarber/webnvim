@@ -427,6 +427,12 @@ self.onmessage = async (ev) => {
         Array.isArray(msg.args) && msg.args.length > 0
           ? [...msg.args]
           : ['nvim', '--embed', '--cmd', 'set noautoread'];
+      if (
+        workspaceRoot.length > 0 &&
+        !baseArgs.some((a) => typeof a === 'string' && a.includes('WEBNVIM_WORKSPACE_ROOT'))
+      ) {
+        baseArgs.push('--cmd', 'lua pcall(vim.cmd.cd, vim.env.WEBNVIM_WORKSPACE_ROOT)');
+      }
       if (hasWebnvimRtp) {
         if (!baseArgs.some((a) => typeof a === 'string' && a.includes(WEBNVIM_RTP_DIR))) {
           baseArgs.push('--cmd', `set rtp^=${WEBNVIM_RTP_DIR}`);

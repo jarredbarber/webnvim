@@ -1,3 +1,6 @@
+local luajit_compat = require("webnvim.luajit_compat")
+luajit_compat.setup()
+
 local clipboard = require("webnvim.clipboard")
 local exec = require("webnvim.exec")
 local rpc = require("webnvim.rpc")
@@ -5,6 +8,7 @@ local vfs = require("webnvim.vfs")
 
 local M = {}
 
+M.luajit_compat = luajit_compat
 M.rpc = rpc
 M.clipboard = clipboard
 M.exec = exec
@@ -49,6 +53,7 @@ function M.setup()
   if vim.env.WEBNVIM ~= "1" then
     vim.env.WEBNVIM = "1"
   end
+  luajit_compat.setup()
   clipboard.setup()
   vfs.setup()
   exec.setup()

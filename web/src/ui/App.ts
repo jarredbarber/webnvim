@@ -431,8 +431,6 @@ export async function mountEditorView(
 
   let cachedWorkspaceRoot: string | null = null;
   let workspaceRootPromise: Promise<string | null> | null = null;
-  let daemonDetected: boolean | null = null;
-  let daemonProbePromise: Promise<boolean> | null = null;
   let connected = false;
   let rpcRef: RpcClient | null = null;
 
@@ -445,42 +443,11 @@ export async function mountEditorView(
       .catch(() => {});
   };
 
-  const detectDaemon = async (): Promise<boolean> => {
-    if (!systemWsEnabled) {
-      return false;
-    }
-    if (options?.systemWsClient || typeof options?.systemWsUrl === 'string') {
-      return true;
-    }
-    if (daemonDetected !== null) {
-      return daemonDetected;
-    }
-    if (daemonProbePromise) {
-      return daemonProbePromise;
-    }
-    daemonProbePromise = (async () => {
-      if (typeof window === 'undefined' || typeof fetch !== 'function') {
-        daemonDetected = false;
-        return false;
-      }
-      try {
-        const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
-        daemonDetected = res.headers.get('x-webnvim-daemon') === '1';
-      } catch {
-        daemonDetected = false;
-      } finally {
-        daemonProbePromise = null;
-      }
-      return daemonDetected;
-    })();
-    return daemonProbePromise;
-  };
-
   const fetchWorkspaceRoot = async (): Promise<string | null> => {
     if (cachedWorkspaceRoot) {
       return cachedWorkspaceRoot;
     }
-    if (!systemWsEnabled) {
+    if (!systemWsEnabled || typeof window === 'undefined' || typeof fetch !== 'function') {
       return null;
     }
     if (workspaceRootPromise) {
@@ -488,15 +455,22 @@ export async function mountEditorView(
     }
     workspaceRootPromise = (async () => {
       try {
-        if (!(await detectDaemon())) {
-          return null;
-        }
         const resp = await fetch(API_HEALTH_ROUTE, { cache: 'no-store' });
         if (!resp.ok) {
           return null;
         }
-        const data = (await resp.json()) as Partial<DaemonHealthInfo>;
-        if (typeof data.workspace_root === 'string' && data.workspace_root.length > 0) {
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (!contentType.toLowerCase().includes('application/json')) {
+          return null;
+        }
+        const data = (await resp.json()) as Partial<DaemonHealthInfo> | null;
+        if (
+          data &&
+          typeof data === 'object' &&
+          data.status === 'ok' &&
+          typeof data.workspace_root === 'string' &&
+          data.workspace_root.length > 0
+        ) {
           cachedWorkspaceRoot = data.workspace_root;
           pushWorkspaceRootToLua(cachedWorkspaceRoot);
           return cachedWorkspaceRoot;
@@ -512,19 +486,16 @@ export async function mountEditorView(
   };
 
   const fetchNvimConfig = async (): Promise<Record<string, string>> => {
-    if (!systemWsEnabled || typeof fetch !== 'function') {
+    if (!systemWsEnabled || typeof window === 'undefined' || typeof fetch !== 'function') {
       return {};
     }
     try {
-      if (!(await detectDaemon())) {
-        return {};
-      }
       const resp = await fetch(API_NVIM_CONFIG_ROUTE, { cache: 'no-store' });
       if (!resp.ok) {
         return {};
       }
       const contentType = resp.headers.get('content-type') ?? '';
-      if (contentType && !contentType.toLowerCase().includes('application/json')) {
+      if (!contentType.toLowerCase().includes('application/json')) {
         return {};
       }
       const data = (await resp.json()) as Partial<NvimConfigResponse> | null;
@@ -1118,14 +1089,8 @@ export async function mountEditorView(
       } else {
         void fetchWorkspaceRoot();
       }
-    } else if (typeof options?.systemWsUrl === 'string') {
+    } else if (typeof options?.systemWsUrl === 'string' || initialWorkspaceRoot) {
       systemWs.connect();
-    } else {
-      void detectDaemon().then((isDaemon) => {
-        if (!disposed && isDaemon) {
-          systemWs.connect();
-        }
-      });
     }
   }
   scheduleRender();

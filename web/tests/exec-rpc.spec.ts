@@ -430,6 +430,14 @@ test('E2E: vim.fn.system, vim.system():wait(), jobstart/jobstop, and :Run agains
     // 4. :Run echo hi works and stays in Normal mode
     await runNvimCommand(page, `:Run echo hi-from-run`);
     await waitForCanvasText(page, ['hi-from-run', '[exit 0]']);
+
+    // 5. Bare :!<cmd> rewrites to :Run <cmd> over daemon Exec RPC without clobbering :lua !=
+    await runNvimCommand(page, `:!echo bang-exec-ok`);
+    await waitForCanvasText(page, ['bang-exec-ok', '[exit 0]']);
+
+    await runNvimLua(page, `vim.g._lua_neq = (1 ~= 2) and 'neq-ok' or 'neq-bad'`);
+    await runNvimCommand(page, `:echo g:_lua_neq`);
+    await waitForCanvasText(page, 'neq-ok');
   } finally {
     await daemon.stop();
   }

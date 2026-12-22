@@ -101,7 +101,12 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn should_disable_cache(path: &str) -> bool {
+    matches!(path, "/" | "/index.html" | "/nvim-worker.js") || path.starts_with("/api/")
+}
+
 async fn coop_coep_headers(req: Request, next: Next) -> Response {
+    let disable_cache = should_disable_cache(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -116,6 +121,9 @@ async fn coop_coep_headers(req: Request, next: Next) -> Response {
         header::HeaderName::from_static("x-webnvim-daemon"),
         HeaderValue::from_static("1"),
     );
+    if disable_cache {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
     resp
 }
 

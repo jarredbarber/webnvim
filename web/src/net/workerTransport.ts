@@ -61,7 +61,9 @@ function defaultBaseUrl(): string {
 }
 
 function defaultWorkerUrl(): string {
-  return `${defaultBaseUrl()}nvim-worker.js`;
+  const base = `${defaultBaseUrl()}nvim-worker.js`;
+  const buildId = typeof __WEBNVIM_BUILD_ID__ === 'string' ? __WEBNVIM_BUILD_ID__ : '';
+  return buildId.length > 0 ? `${base}?v=${encodeURIComponent(buildId)}` : base;
 }
 
 function defaultWasmBaseUrl(): string {
