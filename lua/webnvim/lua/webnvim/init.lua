@@ -46,6 +46,9 @@ function M.setup()
     return
   end
   M._setup_done = true
+  if vim.env.WEBNVIM ~= "1" then
+    vim.env.WEBNVIM = "1"
+  end
   clipboard.setup()
   vfs.setup()
   exec.setup()

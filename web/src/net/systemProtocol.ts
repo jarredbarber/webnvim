@@ -2,6 +2,7 @@ export const JSONRPC_VERSION = '2.0' as const;
 export const SYSTEM_WS_ROUTE = '/ws' as const;
 export const HEALTH_ROUTE = '/health' as const;
 export const API_HEALTH_ROUTE = '/api/health' as const;
+export const API_NVIM_CONFIG_ROUTE = '/api/nvim-config' as const;
 
 export type RequestId = number | string;
 
@@ -233,6 +234,14 @@ export interface DaemonHealthInfo {
   status: string;
   workspace_root: string;
   max_file_bytes: number;
+}
+
+export interface NvimConfigResponse {
+  workspace_root: string;
+  files: Record<string, string>;
+  skipped_binary: number;
+  skipped_large: number;
+  truncated: boolean;
 }
 
 export function resolveDefaultSystemWsUrl(route = SYSTEM_WS_ROUTE): string {

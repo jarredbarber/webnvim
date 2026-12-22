@@ -31,6 +31,7 @@ export interface WorkerTransportOptions {
   workspaceRoot?: string | null;
   args?: string[];
   rtpFiles?: Record<string, string>;
+  nvimConfigFiles?: Record<string, string>;
   ringCapacity?: number;
   createWorker?: (url: string) => WorkerLike;
 }
@@ -156,6 +157,7 @@ export class WorkerTransport implements RpcTransport {
       workspaceRoot: this.options.workspaceRoot ?? null,
       args: this.options.args,
       rtpFiles,
+      nvimConfigFiles: this.options.nvimConfigFiles ?? {},
     });
   }
 

@@ -13,12 +13,25 @@ let activeSyncPromise = null;
 const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 const DEFAULT_HOME_DIR = '/home/user';
 const IDBFS_SYNC_INTERVAL_MS = 30_000;
+const ALLOWED_CONFIG_PREFIXES = ['.config/nvim/', '.local/share/nvim/'];
 
-function getPersistDirs(homeDir) {
+function joinPath(base, rel) {
+  const cleanRel = String(rel).replace(/^\/+/, '');
+  if (!base || base === '/') {
+    return `/${cleanRel}`;
+  }
+  return `${base.replace(/\/+$/, '')}/${cleanRel}`;
+}
+
+function getStateDir(homeDir) {
+  return joinPath(homeDir, '.local/state/nvim');
+}
+
+function getRuntimeXdgDirs(homeDir) {
   return [
-    `${homeDir}/.config/nvim`,
-    `${homeDir}/.local/share/nvim`,
-    `${homeDir}/.local/state/nvim`,
+    joinPath(homeDir, '.config/nvim'),
+    joinPath(homeDir, '.local/share/nvim'),
+    getStateDir(homeDir),
   ];
 }
 
@@ -273,6 +286,40 @@ function installWebnvimRtp(m, rtpFiles) {
   return wroteAny;
 }
 
+function isSafeConfigRelPath(rel) {
+  if (!rel || rel.includes('\0')) {
+    return false;
+  }
+  const parts = rel.split('/');
+  if (parts.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    return false;
+  }
+  return ALLOWED_CONFIG_PREFIXES.some((prefix) => rel.startsWith(prefix));
+}
+
+function installNvimConfig(m, homeDir, configFiles) {
+  if (!configFiles || typeof configFiles !== 'object') {
+    return 0;
+  }
+  let wroteCount = 0;
+  for (const [rawRel, content] of Object.entries(configFiles)) {
+    if (typeof content !== 'string') continue;
+    const rel = String(rawRel).replace(/^\/+/, '');
+    if (!isSafeConfigRelPath(rel)) continue;
+    const target = joinPath(homeDir, rel);
+    const slash = target.lastIndexOf('/');
+    const parent = slash > 0 ? target.slice(0, slash) : '/';
+    try {
+      m.FS.mkdirTree(parent);
+      m.FS.writeFile(target, content);
+      wroteCount += 1;
+    } catch {
+      // Ignore individual config file write failure
+    }
+  }
+  return wroteCount;
+}
+
 function startPeriodicPersist(m) {
   if (persistTimer !== null || !idbfsMounted) {
     return;
@@ -324,7 +371,8 @@ self.onmessage = async (ev) => {
         ? rawWorkspaceRoot.replace(/\/+$/, '') || '/'
         : rawWorkspaceRoot;
     const homeDir = workspaceRoot.length > 0 ? workspaceRoot : DEFAULT_HOME_DIR;
-    const persistDirs = getPersistDirs(homeDir);
+    const stateDir = getStateDir(homeDir);
+    const runtimeXdgDirs = getRuntimeXdgDirs(homeDir);
 
     try {
       importScripts(wasmBaseUrl + 'nvim.js');
@@ -361,9 +409,10 @@ self.onmessage = async (ev) => {
       installStdinGetChar(stdinStream);
       installStdoutWrite(stdoutStream);
 
-      await setupIdbfsPersistence(m, homeDir, persistDirs);
-      ensureRuntimeDirsAndParserStubs(m, persistDirs);
+      await setupIdbfsPersistence(m, stateDir, runtimeXdgDirs);
+      ensureRuntimeDirsAndParserStubs(m, runtimeXdgDirs);
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
+      installNvimConfig(m, homeDir, msg.nvimConfigFiles);
       patchFsStat(m);
       if (workspaceRoot.length > 0) {
         try {

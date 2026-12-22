@@ -7,6 +7,7 @@ import {
 } from '../input';
 import {
   API_HEALTH_ROUTE,
+  API_NVIM_CONFIG_ROUTE,
   ClipboardBridge,
   RpcClient,
   SystemBridge,
@@ -15,6 +16,7 @@ import {
   persistIdbfsSnapshots,
   type DaemonHealthInfo,
   type IdbfsMountSnapshot,
+  type NvimConfigResponse,
   type RpcTransport,
   type SystemWsAuthConfig,
 } from '../net';
@@ -509,6 +511,39 @@ export async function mountEditorView(
     return workspaceRootPromise;
   };
 
+  const fetchNvimConfig = async (): Promise<Record<string, string>> => {
+    if (!systemWsEnabled || typeof fetch !== 'function') {
+      return {};
+    }
+    try {
+      if (!(await detectDaemon())) {
+        return {};
+      }
+      const resp = await fetch(API_NVIM_CONFIG_ROUTE, { cache: 'no-store' });
+      if (!resp.ok) {
+        return {};
+      }
+      const contentType = resp.headers.get('content-type') ?? '';
+      if (contentType && !contentType.toLowerCase().includes('application/json')) {
+        return {};
+      }
+      const data = (await resp.json()) as Partial<NvimConfigResponse> | null;
+      if (!data || typeof data !== 'object' || !data.files || typeof data.files !== 'object') {
+        return {};
+      }
+      const files: Record<string, string> = {};
+      for (const [relPath, content] of Object.entries(data.files)) {
+        if (typeof content === 'string') {
+          files[relPath] = content;
+        }
+      }
+      return files;
+    } catch {
+      // Config hydration optional when running standalone without daemon
+      return {};
+    }
+  };
+
   const ensureSystemWsConnected = async (): Promise<void> => {
     if (!systemWs || disposed) {
       throw new Error('System WebSocket is disabled');
@@ -520,6 +555,7 @@ export async function mountEditorView(
   };
 
   const initialWorkspaceRootPromise = fetchWorkspaceRoot();
+  const initialNvimConfigPromise = fetchNvimConfig();
 
   const wasmExports =
     cachedWasmExports ??
@@ -530,7 +566,10 @@ export async function mountEditorView(
       return out;
     })());
 
-  const initialWorkspaceRoot = await initialWorkspaceRootPromise;
+  const [initialWorkspaceRoot, initialNvimConfigFiles] = await Promise.all([
+    initialWorkspaceRootPromise,
+    initialNvimConfigPromise,
+  ]);
 
   if (disposed || !shell.isConnected) {
     return { dispose: () => {} };
@@ -651,6 +690,7 @@ export async function mountEditorView(
     workerUrl: options?.workerUrl,
     wasmBaseUrl: options?.wasmBaseUrl,
     workspaceRoot: initialWorkspaceRoot,
+    nvimConfigFiles: initialNvimConfigFiles,
     onOpen: () => {
       if (disposed) return;
       latencyTracker.clearPending();

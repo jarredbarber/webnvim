@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::{self, Message};
 use webnvim_daemon::{
     API_HEALTH_ROUTE, AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, HEALTH_ROUTE, WS_ROUTE,
     build_router,
+    nvim_config::{API_NVIM_CONFIG_ROUTE, NvimConfigResponse},
 };
 use webnvim_protocol::{
     BaseRevision, ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart,
@@ -2164,4 +2165,80 @@ while True:
         .await
         .unwrap_or_else(|e| panic!("lsp_stream_cancel: {e}"));
     assert_eq!(canceled, 707);
+}
+
+#[tokio::test]
+async fn nvim_config_endpoint_returns_json_with_coop_coep_and_filters_unsafe_files() {
+    let srv = spawn_daemon(|_| {}).await;
+    let url = format!("http://{}{API_NVIM_CONFIG_ROUTE}", srv.addr);
+
+    // 1. Empty workspace returns empty files cleanly.
+    let empty_resp = reqwest::get(&url)
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    assert_eq!(empty_resp.status(), 200);
+    assert_coop_coep_headers(empty_resp.headers());
+    let empty_body: NvimConfigResponse = empty_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("json empty nvim-config: {e}"));
+    assert_eq!(empty_body.workspace_root, srv.canon_root.to_string_lossy());
+    assert!(empty_body.files.is_empty());
+    assert_eq!(empty_body.skipped_binary, 0);
+    assert_eq!(empty_body.skipped_large, 0);
+    assert!(!empty_body.truncated);
+
+    // 2. Populate valid config, lazy, site/pack, plus skipped binary/large/.git.
+    let init_path = srv.canon_root.join(".config/nvim/init.lua");
+    let lazy_path = srv
+        .canon_root
+        .join(".local/share/nvim/lazy/theme/lua/theme.lua");
+    let pack_path = srv
+        .canon_root
+        .join(".local/share/nvim/site/pack/p/start/mod/plugin/mod.lua");
+    let git_path = srv.canon_root.join(".config/nvim/.git/HEAD");
+    let so_path = srv
+        .canon_root
+        .join(".local/share/nvim/lazy/theme/native.so");
+    for p in [&init_path, &lazy_path, &pack_path, &git_path, &so_path] {
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("mkdir {parent:?}: {e}"));
+        }
+    }
+    std::fs::write(&init_path, "vim.g.hydrated = true\n").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(&lazy_path, "return { name = 'theme' }\n")
+        .unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(&pack_path, "vim.g.pack_loaded = 1\n").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(&git_path, "ref: refs/heads/main\n").unwrap_or_else(|e| panic!("write: {e}"));
+    std::fs::write(&so_path, b"\x7fELF").unwrap_or_else(|e| panic!("write: {e}"));
+
+    let populated_resp = reqwest::get(&url)
+        .await
+        .unwrap_or_else(|e| panic!("GET {url}: {e}"));
+    assert_eq!(populated_resp.status(), 200);
+    assert_coop_coep_headers(populated_resp.headers());
+    let body: NvimConfigResponse = populated_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("json populated nvim-config: {e}"));
+    assert_eq!(body.files.len(), 3);
+    assert_eq!(
+        body.files.get(".config/nvim/init.lua").map(String::as_str),
+        Some("vim.g.hydrated = true\n")
+    );
+    assert_eq!(
+        body.files
+            .get(".local/share/nvim/lazy/theme/lua/theme.lua")
+            .map(String::as_str),
+        Some("return { name = 'theme' }\n")
+    );
+    assert_eq!(
+        body.files
+            .get(".local/share/nvim/site/pack/p/start/mod/plugin/mod.lua")
+            .map(String::as_str),
+        Some("vim.g.pack_loaded = 1\n")
+    );
+    assert_eq!(body.skipped_binary, 1);
+    assert_eq!(body.skipped_large, 0);
+    assert!(!body.truncated);
 }
