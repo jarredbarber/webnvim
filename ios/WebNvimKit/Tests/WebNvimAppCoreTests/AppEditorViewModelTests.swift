@@ -6,14 +6,19 @@ import Testing
 private actor MockSystemClient: SystemClientProtocol {
     var healthResponse = DaemonHealthResponse(status: "ok", workspaceRoot: "/repo", maxFileBytes: 1_048_576)
     var listedDirectories: [String: [FileMetadata]] = [:]
-    var files: [String: (content: String, revision: BaseRevision)] = [:]
+    var files: [String: (content: String, revision: BaseRevision, mtimeMs: UInt64?)] = [:]
     var searchResultsToReturn: [SearchMatch] = []
     var nextWriteConflict: ConflictInfo?
     var nextWriteError: Error?
-    private(set) var watchedURIs: [String] = []
+    private(set) var readCalls: [String] = []
+    private(set) var statCalls: [String] = []
     private var eventContinuation: AsyncStream<SystemClientEvent>.Continuation?
 
     func setFiles(_ entries: [String: (content: String, revision: BaseRevision)]) {
+        self.files = entries.mapValues { ($0.content, $0.revision, 1_700_000_000_000) }
+    }
+
+    func setFilesWithMtime(_ entries: [String: (content: String, revision: BaseRevision, mtimeMs: UInt64?)]) {
         self.files = entries
     }
 
@@ -35,6 +40,11 @@ private actor MockSystemClient: SystemClientProtocol {
 
     func setSearchResults(_ matches: [SearchMatch]) {
         searchResultsToReturn = matches
+    }
+
+    func resetCallCounts() {
+        readCalls.removeAll()
+        statCalls.removeAll()
     }
 
     func emitEvent(_ event: SystemClientEvent) {
@@ -59,11 +69,28 @@ private actor MockSystemClient: SystemClientProtocol {
         healthResponse
     }
 
-    func listDir(uri: String, recursive: Bool) async throws -> ListDirResult {
+    func listDir(uri: String) async throws -> ListDirResult {
         ListDirResult(uri: uri, entries: listedDirectories[uri] ?? [])
     }
 
+    func stat(uri: String) async throws -> FileMetadata {
+        statCalls.append(uri)
+        guard let item = files[uri] else {
+            throw SystemClientError.protocolError(
+                ProtocolError(code: .notFound, message: "not found", retryable: false)
+            )
+        }
+        return FileMetadata(
+            uri: uri,
+            byteLen: UInt64(item.content.utf8.count),
+            modifiedUnixMs: item.mtimeMs,
+            baseRevision: nil,
+            isDir: false
+        )
+    }
+
     func read(uri: String) async throws -> ReadResult {
+        readCalls.append(uri)
         guard let item = files[uri] else {
             throw SystemClientError.protocolError(
                 ProtocolError(code: .notFound, message: "not found", retryable: false)
@@ -72,13 +99,19 @@ private actor MockSystemClient: SystemClientProtocol {
         let meta = FileMetadata(
             uri: uri,
             byteLen: UInt64(item.content.utf8.count),
+            modifiedUnixMs: item.mtimeMs,
             baseRevision: item.revision,
             isDir: false
         )
         return ReadResult(uri: uri, content: item.content, baseRevision: item.revision, metadata: meta)
     }
 
-    func writeCas(uri: String, expectedBase: BaseRevision?, content: String) async throws -> WriteCasResult {
+    func writeCas(
+        uri: String,
+        expectedBase: BaseRevision?,
+        expectedMtimeMs: UInt64?,
+        content: String
+    ) async throws -> WriteCasResult {
         if let error = nextWriteError {
             nextWriteError = nil
             throw error
@@ -103,23 +136,16 @@ private actor MockSystemClient: SystemClientProtocol {
             byteLen: UInt64(content.utf8.count),
             sha256: "sha-\(content.hashValue)"
         )
-        files[uri] = (content, nextRev)
+        let nextMtime = (existing?.mtimeMs ?? 1_700_000_000_000) + 1000
+        files[uri] = (content, nextRev, nextMtime)
         let meta = FileMetadata(
             uri: uri,
             byteLen: nextRev.byteLen,
+            modifiedUnixMs: nextMtime,
             baseRevision: nextRev,
             isDir: false
         )
         return .ok(uri: uri, baseRevision: nextRev, metadata: meta)
-    }
-
-    func watch(uri: String, recursive: Bool) async throws -> String {
-        watchedURIs.append(uri)
-        return uri
-    }
-
-    func unwatch(uri: String) async throws -> String {
-        uri
     }
 
     func search(
@@ -139,7 +165,7 @@ private actor MockSystemClient: SystemClientProtocol {
 @Suite("AppEditorViewModel State Machine")
 @MainActor
 struct AppEditorViewModelTests {
-    @Test("Connects, discovers root via /health, lists directory, and watches workspace")
+    @Test("Connects, discovers root via /health, and lists directory")
     func connectAndBrowse() async {
         let mock = MockSystemClient()
         await mock.setDirectory("file:///repo", entries: [
@@ -162,7 +188,6 @@ struct AppEditorViewModelTests {
         #expect(vm.currentDirectoryURI == "file:///repo")
         #expect(vm.directoryEntries.count == 2)
         #expect(vm.canNavigateUp == false)
-        #expect(await mock.watchedURIs == ["file:///repo"])
 
         await vm.navigateTo(uri: "file:///repo/src")
         #expect(vm.currentDirectoryURI == "file:///repo/src")
@@ -249,13 +274,13 @@ struct AppEditorViewModelTests {
         #expect(vm.isDirty == false)
     }
 
-    @Test("Watch events ignore current saved revision and show banner on external changes")
-    func watchEventHandling() async {
+    @Test("Foreground check skips unchanged files and detects external modifications and removals")
+    func foregroundExternalChangeDetection() async {
         let mock = MockSystemClient()
         let rev1 = BaseRevision(byteLen: 5, sha256: "rev-1")
         let revExternal = BaseRevision(byteLen: 9, sha256: "rev-ext")
-        await mock.setFiles([
-            "file:///repo/app.swift": ("hello", rev1),
+        await mock.setFilesWithMtime([
+            "file:///repo/app.swift": ("hello", rev1, 1_700_000_001_000),
         ])
 
         let vm = AppEditorViewModel(
@@ -264,35 +289,44 @@ struct AppEditorViewModelTests {
         )
         await vm.connect()
         await vm.openFile(uri: "file:///repo/app.swift")
+        await mock.resetCallCounts()
 
-        // Same revision watch event (e.g., from our own save) must not trigger external-change banner
-        vm.handleClientEvent(
-            .watchEvent(
-                .modified(
-                    uri: "file:///repo/app.swift",
-                    metadata: FileMetadata(uri: "file:///repo/app.swift", byteLen: 5, baseRevision: rev1, isDir: false)
-                )
-            )
-        )
+        // 1. Unchanged mtime_ms and size -> stat only, no read, no banner
+        await vm.checkOpenFileForExternalChanges()
         #expect(vm.externalChangeNotice == nil)
+        #expect(await mock.statCalls == ["file:///repo/app.swift"])
+        #expect(await mock.readCalls.isEmpty)
 
-        // Different revision triggers banner
-        vm.handleClientEvent(
-            .watchEvent(
-                .modified(
-                    uri: "file:///repo/app.swift",
-                    metadata: FileMetadata(uri: "file:///repo/app.swift", byteLen: 9, baseRevision: revExternal, isDir: false)
-                )
-            )
-        )
+        // 2. Touched mtime_ms with identical SHA-256 -> reads to confirm, no banner
+        await mock.setFilesWithMtime([
+            "file:///repo/app.swift": ("hello", rev1, 1_700_000_002_000),
+        ])
+        await vm.checkOpenFileForExternalChanges()
+        #expect(vm.externalChangeNotice == nil)
+        #expect(await mock.readCalls == ["file:///repo/app.swift"])
+
+        // 3. Different revision triggers banner
+        await mock.setFilesWithMtime([
+            "file:///repo/app.swift": ("hello ext", revExternal, 1_700_000_003_000),
+        ])
+        await vm.checkOpenFileForExternalChanges()
         #expect(vm.externalChangeNotice == .modified(uri: "file:///repo/app.swift", remoteRevision: revExternal))
 
+        // 4. Dismissing and re-checking when remote is still revExternal does not re-notify
         vm.dismissExternalChangeNotice()
         #expect(vm.externalChangeNotice == nil)
+        await vm.checkOpenFileForExternalChanges()
+        #expect(vm.externalChangeNotice == nil)
 
-        // Removal triggers removed banner
-        vm.handleClientEvent(.watchEvent(.removed(uri: "file:///repo/app.swift")))
+        // 5. Removal triggers removed banner
+        await mock.setFilesWithMtime([:])
+        await vm.checkOpenFileForExternalChanges()
         #expect(vm.externalChangeNotice == .removed(uri: "file:///repo/app.swift"))
+
+        // 6. Dismissing removal and re-checking while still absent does not duplicate
+        vm.dismissExternalChangeNotice()
+        await vm.checkOpenFileForExternalChanges()
+        #expect(vm.externalChangeNotice == nil)
     }
 
     @Test("Search populates results and opening match sets pendingLineJump")
@@ -332,11 +366,16 @@ struct AppEditorViewModelTests {
         #expect(vm.pendingLineJump == 2)
     }
 
-    @Test("Reconnecting re-watches workspace root and refreshes directory")
-    func reconnectRewatchesWorkspace() async {
+    @Test("Reconnecting refreshes directory and checks open file for external changes")
+    func reconnectRefreshesDirectoryAndChecksOpenFile() async {
         let mock = MockSystemClient()
+        let rev1 = BaseRevision(byteLen: 5, sha256: "rev-1")
+        let rev2 = BaseRevision(byteLen: 7, sha256: "rev-2")
         await mock.setDirectory("file:///repo", entries: [
-            FileMetadata(uri: "file:///repo/a.txt", byteLen: 4, isDir: false),
+            FileMetadata(uri: "file:///repo/a.txt", byteLen: 5, isDir: false),
+        ])
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("hello", rev1, 1_700_000_001_000),
         ])
 
         let vm = AppEditorViewModel(
@@ -344,7 +383,15 @@ struct AppEditorViewModelTests {
             clientFactory: { _, _ in mock }
         )
         await vm.connect()
-        #expect(await mock.watchedURIs == ["file:///repo"])
+        await vm.openFile(uri: "file:///repo/a.txt")
+
+        await mock.setDirectory("file:///repo", entries: [
+            FileMetadata(uri: "file:///repo/a.txt", byteLen: 7, isDir: false),
+            FileMetadata(uri: "file:///repo/b.txt", byteLen: 3, isDir: false),
+        ])
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("changed", rev2, 1_700_000_002_000),
+        ])
 
         vm.handleClientEvent(.disconnected("network drop"))
         #expect(vm.connectionStatus == .reconnecting(reason: "network drop"))
@@ -353,7 +400,8 @@ struct AppEditorViewModelTests {
         #expect(vm.connectionStatus == .connected)
 
         try? await Task.sleep(for: .milliseconds(50))
-        #expect(await mock.watchedURIs == ["file:///repo", "file:///repo"])
+        #expect(vm.directoryEntries.count == 2)
+        #expect(vm.externalChangeNotice == .modified(uri: "file:///repo/a.txt", remoteRevision: rev2))
     }
 
     @Test("Opening another file while dirty prompts and cancel keeps edits intact")

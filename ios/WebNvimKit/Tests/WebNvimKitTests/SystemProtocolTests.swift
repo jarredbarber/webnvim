@@ -11,141 +11,226 @@ struct SystemProtocolTests {
     }()
     private let decoder = JSONDecoder()
 
-    @Test("SystemRequestEnvelope encodes exact Rust serde format with explicit nulls")
-    func requestEncodingMatchesRustSerde() throws {
-        let base = BaseRevision(byteLen: 42, sha256: "abc123")
-        let req = SystemRequestEnvelope(
-            id: .number(7),
-            request: .writeCas(uri: "file:///repo/main.rs", expectedBase: nil, content: "fn main() {}\n")
+    @Test("Protocol constants include /api/fs/* routes matching webnvim-protocol")
+    func protocolConstantsIncludeFsRoutes() {
+        #expect(SystemProtocolConstants.fsRoutePrefix == "/api/fs")
+        #expect(SystemProtocolConstants.fsStatRoute == "/api/fs/stat")
+        #expect(SystemProtocolConstants.fsReaddirRoute == "/api/fs/readdir")
+        #expect(SystemProtocolConstants.fsReadRoute == "/api/fs/read")
+        #expect(SystemProtocolConstants.fsWriteRoute == "/api/fs/write")
+    }
+
+    @Test("Decodes /api/fs/* JSON payloads matching Rust HostFs structs")
+    func decodesHostFsPayloads() throws {
+        let statJSON = """
+        {
+          "mode": 33188,
+          "size": 1024,
+          "ino": 42,
+          "rdev": 0,
+          "nlink": 1,
+          "uid": 501,
+          "gid": 20,
+          "atime_ms": 1700000001000,
+          "mtime_ms": 1700000002000,
+          "ctime_ms": 1700000003000,
+          "blksize": 4096,
+          "blocks": 8
+        }
+        """
+        let stat = try decoder.decode(HostFsStat.self, from: Data(statJSON.utf8))
+        #expect(stat.mode == 0o100_644)
+        #expect(stat.size == 1024)
+        #expect(stat.mtimeMs == 1_700_000_002_000)
+        #expect(stat.isDirectory == false)
+        #expect(stat.isSymlink == false)
+        #expect(stat.isReadonly == false)
+
+        let dirStat = HostFsStat(
+            mode: 0o040_755,
+            size: 4096,
+            ino: 2,
+            rdev: 0,
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            atimeMs: 0,
+            mtimeMs: 0,
+            ctimeMs: 0,
+            blksize: 4096,
+            blocks: 0
         )
+        #expect(dirStat.isDirectory == true)
+        #expect(dirStat.isReadonly == false)
+
+        let readonlyStat = HostFsStat(
+            mode: 0o100_444,
+            size: 10,
+            ino: 3,
+            rdev: 0,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            atimeMs: 0,
+            mtimeMs: 0,
+            ctimeMs: 0,
+            blksize: 4096,
+            blocks: 1
+        )
+        #expect(readonlyStat.isReadonly == true)
+
+        let readdirJSON = """
+        {
+          "entries": [
+            { "name": "src", "mode": 16877, "rdev": 0, "ino": 10, "size": 4096 },
+            { "name": "readonly.txt", "mode": 33060, "rdev": 0, "ino": 11, "size": 12 },
+            { "name": "link", "mode": 41471, "rdev": 0, "ino": 12, "size": 4 }
+          ]
+        }
+        """
+        let readdir = try decoder.decode(HostFsReaddirResponse.self, from: Data(readdirJSON.utf8))
+        #expect(readdir.entries.count == 3)
+        #expect(readdir.entries[0].isDirectory == true)
+        #expect(readdir.entries[1].isDirectory == false)
+        #expect(readdir.entries[1].isReadonly == true)
+        #expect(readdir.entries[2].isSymlink == true)
+
+        let writeJSON = """
+        { "written": 14, "size": 14, "mtime_ms": 1700000005000 }
+        """
+        let writeRes = try decoder.decode(HostFsWriteResult.self, from: Data(writeJSON.utf8))
+        #expect(writeRes.written == 14)
+        #expect(writeRes.size == 14)
+        #expect(writeRes.mtimeMs == 1_700_000_005_000)
+
+        let errJSON = """
+        { "errno": "ENOENT", "error": "no such file or directory" }
+        """
+        let errRes = try decoder.decode(HostFsErrorResponse.self, from: Data(errJSON.utf8))
+        #expect(errRes.errno == "ENOENT")
+        #expect(errRes.error == "no such file or directory")
+    }
+
+    @Test("SystemRequestEnvelope encodes spawn_* requests matching Rust serde format")
+    func requestEncodingMatchesRustSpawnSerde() throws {
+        let start = SpawnStart(
+            streamId: 7,
+            command: "rg",
+            args: ["--json", "needle", "."],
+            cwd: "file:///repo",
+            env: ["FOO": "bar"],
+            clearEnv: false,
+            timeoutMs: 20_000,
+            closeStdin: true,
+            stdinB64: nil
+        )
+        let req = SystemRequestEnvelope(id: .number(7), request: .spawnStart(start))
         let data = try encoder.encode(req)
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         #expect(obj?["jsonrpc"] as? String == "2.0")
         #expect(obj?["id"] as? Int == 7)
-        #expect(obj?["method"] as? String == "write_cas")
+        #expect(obj?["method"] as? String == "spawn_start")
 
         let params = obj?["params"] as? [String: Any]
-        #expect(params?["uri"] as? String == "file:///repo/main.rs")
-        #expect(params?["content"] as? String == "fn main() {}\n")
-        #expect(params?.keys.contains("expected_base") == true)
-        #expect(params?["expected_base"] is NSNull)
+        #expect(params?["stream_id"] as? Int == 7)
+        #expect(params?["command"] as? String == "rg")
+        #expect(params?["args"] as? [String] == ["--json", "needle", "."])
+        #expect(params?["cwd"] as? String == "file:///repo")
+        #expect(params?["close_stdin"] as? Bool == true)
+        #expect(params?["timeout_ms"] as? Int == 20_000)
+        #expect(params?.keys.contains("stdin_b64") == true)
+        #expect(params?["stdin_b64"] is NSNull)
 
-        let reqWithBase = SystemRequestEnvelope(
-            id: .text("save-1"),
-            request: .writeCas(uri: "file:///repo/main.rs", expectedBase: base, content: "updated")
-        )
-        let roundtripped = try decoder.decode(SystemRequestEnvelope.self, from: try encoder.encode(reqWithBase))
-        #expect(roundtripped == reqWithBase)
+        let roundtripped = try decoder.decode(SystemRequestEnvelope.self, from: data)
+        #expect(roundtripped == req)
     }
 
-    @Test("All core SystemRequest variants roundtrip cleanly")
+    @Test("All supported SystemRequest variants roundtrip cleanly and exclude legacy methods")
     func requestVariantsRoundtrip() throws {
         let requests: [SystemRequest] = [
-            .stat(uri: "file:///repo/a.txt"),
-            .read(uri: "file:///repo/a.txt"),
-            .writeCas(uri: "file:///repo/a.txt", expectedBase: BaseRevision(byteLen: 10, sha256: "deadbeef"), content: "hi"),
-            .list(uri: "file:///repo", recursive: false),
-            .rename(from: "file:///repo/a.txt", to: "file:///repo/b.txt"),
-            .remove(uri: "file:///repo/b.txt"),
-            .watch(uri: "file:///repo", recursive: true),
-            .unwatch(uri: "file:///repo"),
-            .search(query: "needle", root: nil, caseSensitive: true, maxResults: 50),
+            .spawnStart(SpawnStart(streamId: 1, command: "rg", args: ["--json", "hi", "."], cwd: "file:///repo", closeStdin: true)),
+            .spawnStdin(SpawnStdin(streamId: 1, dataB64: "aGVsbG8=", eof: true)),
+            .spawnKill(SpawnKill(streamId: 1, signal: .name("SIGTERM"))),
+            .spawnKill(SpawnKill(streamId: 2, signal: .number(9))),
             .cancel(targetId: .number(99)),
+        ]
+
+        let legacyMethods: Set<String> = [
+            "stat", "read", "write_cas", "list", "rename", "remove",
+            "watch", "unwatch", "search", "exec",
+            "lsp_stream_start", "lsp_stream_chunk", "lsp_stream_cancel",
         ]
 
         for (index, req) in requests.enumerated() {
             let env = SystemRequestEnvelope(id: .number(UInt64(index + 1)), request: req)
             let data = try encoder.encode(env)
+            let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let method = obj?["method"] as? String ?? ""
+            #expect(!legacyMethods.contains(method))
             let decoded = try decoder.decode(SystemRequestEnvelope.self, from: data)
             #expect(decoded == env)
         }
     }
 
-    @Test("Decodes exact Rust serde SystemResponseEnvelope payloads")
-    func decodesRustWireResponses() throws {
-        let readJSON = """
+    @Test("Decodes exact Rust serde spawn SystemResponseEnvelope payloads")
+    func decodesRustSpawnResponses() throws {
+        let startedJSON = """
         {
           "jsonrpc": "2.0",
           "id": 1,
-          "kind": "read",
-          "result": {
-            "uri": "file:///repo/doc.txt",
-            "content": "hello world",
-            "base_revision": { "byte_len": 11, "sha256": "hash1" },
-            "metadata": {
-              "uri": "file:///repo/doc.txt",
-              "byte_len": 11,
-              "modified_unix_ms": 1700000000000,
-              "base_revision": { "byte_len": 11, "sha256": "hash1" },
-              "is_dir": false,
-              "readonly": false
-            }
-          }
+          "kind": "spawn_started",
+          "result": { "stream_id": 42 }
         }
         """
-        let readEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(readJSON.utf8))
-        #expect(readEnv.id == .number(1))
-        if case .read(let uri, let content, let rev, let meta) = readEnv.response {
-            #expect(uri == "file:///repo/doc.txt")
-            #expect(content == "hello world")
-            #expect(rev == BaseRevision(byteLen: 11, sha256: "hash1"))
-            #expect(meta.modifiedUnixMs == 1_700_000_000_000)
-        } else {
-            Issue.record("Expected .read response")
-        }
+        let startedEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(startedJSON.utf8))
+        #expect(startedEnv.id == .number(1))
+        #expect(startedEnv.response == .spawnStarted(streamId: 42))
 
-        let conflictJSON = """
-        {
-          "jsonrpc": "2.0",
-          "id": "req-2",
-          "kind": "write_cas_conflict",
-          "result": {
-            "uri": "file:///repo/doc.txt",
-            "expected_base": { "byte_len": 11, "sha256": "hash1" },
-            "current_base": { "byte_len": 14, "sha256": "hash2" },
-            "exists": true,
-            "message": "file revision mismatch on disk"
-          }
-        }
-        """
-        let conflictEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(conflictJSON.utf8))
-        #expect(conflictEnv.id == .text("req-2"))
-        if case .writeCasConflict(let info) = conflictEnv.response {
-            #expect(info.exists == true)
-            #expect(info.expectedBase == BaseRevision(byteLen: 11, sha256: "hash1"))
-            #expect(info.currentBase == BaseRevision(byteLen: 14, sha256: "hash2"))
-            #expect(info.message == "file revision mismatch on disk")
-        } else {
-            Issue.record("Expected .writeCasConflict response")
-        }
-
-        let watchJSON = """
+        let outputB64 = Data("hello\n".utf8).base64EncodedString()
+        let outputJSON = """
         {
           "jsonrpc": "2.0",
           "id": null,
-          "kind": "watch_event",
+          "kind": "spawn_output",
           "result": {
-            "kind": "modified",
-            "uri": "file:///repo/doc.txt",
-            "metadata": {
-              "uri": "file:///repo/doc.txt",
-              "byte_len": 14,
-              "modified_unix_ms": null,
-              "base_revision": { "byte_len": 14, "sha256": "hash2" },
-              "is_dir": false,
-              "readonly": false
-            }
+            "stream_id": 42,
+            "is_stderr": false,
+            "data_b64": "\(outputB64)"
           }
         }
         """
-        let watchEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(watchJSON.utf8))
-        #expect(watchEnv.id == nil)
-        if case .watchEvent(.modified(let uri, let meta)) = watchEnv.response {
-            #expect(uri == "file:///repo/doc.txt")
-            #expect(meta?.baseRevision?.sha256 == "hash2")
-        } else {
-            Issue.record("Expected .watchEvent(.modified)")
+        let outputEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(outputJSON.utf8))
+        #expect(outputEnv.id == nil)
+        #expect(outputEnv.response == .spawnOutput(SpawnOutput(streamId: 42, isStderr: false, dataB64: outputB64)))
+
+        let killAckJSON = """
+        {
+          "jsonrpc": "2.0",
+          "id": "kill-1",
+          "kind": "spawn_kill_ack",
+          "result": { "stream_id": 42 }
         }
+        """
+        let killAckEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(killAckJSON.utf8))
+        #expect(killAckEnv.id == .text("kill-1"))
+        #expect(killAckEnv.response == .spawnKillAck(streamId: 42))
+
+        let exitJSON = """
+        {
+          "jsonrpc": "2.0",
+          "id": null,
+          "kind": "spawn_exit",
+          "result": {
+            "stream_id": 42,
+            "exit_code": 0,
+            "signal": null,
+            "timed_out": false
+          }
+        }
+        """
+        let exitEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(exitJSON.utf8))
+        #expect(exitEnv.id == nil)
+        #expect(exitEnv.response == .spawnExit(SpawnExit(streamId: 42, exitCode: 0, signal: nil, timedOut: false)))
 
         let errorJSON = """
         {
@@ -168,7 +253,24 @@ struct SystemProtocolTests {
         }
     }
 
-    @Test("SystemURI helpers normalize paths, relative paths, and parent boundaries")
+    @Test("RipgrepJSONParser parses rg --json match lines and skips non-match events")
+    func parsesRipgrepJsonLines() {
+        let beginLine = #"{"type":"begin","data":{"path":{"text":"./src/main.rs"}}}"#
+        #expect(RipgrepJSONParser.parseMatchLine(beginLine, searchRootURI: "file:///repo") == nil)
+
+        let matchLine = #"{"type":"match","data":{"path":{"text":"./src/main.rs"},"lines":{"text":"fn needle() {}\r\n"},"line_number":12,"absolute_offset":140,"submatches":[{"match":{"text":"needle"},"start":3,"end":9}]}}"#
+        let parsed = RipgrepJSONParser.parseMatchLine(matchLine, searchRootURI: "file:///repo")
+        #expect(parsed == SearchMatch(
+            uri: "file:///repo/src/main.rs",
+            lineNumber: 12,
+            column: 3,
+            byteOffset: 140,
+            lineText: "fn needle() {}",
+            submatches: [SearchSubmatch(start: 3, end: 9)]
+        ))
+    }
+
+    @Test("SystemURI helpers normalize paths, relative paths, child URIs, and parent boundaries")
     func uriHelpers() {
         #expect(SystemURI.file("/repo/src") == "file:///repo/src")
         #expect(SystemURI.file("file:///repo/src") == "file:///repo/src")
@@ -177,5 +279,8 @@ struct SystemProtocolTests {
         #expect(SystemURI.relativePath(of: "file:///repo/src/main.rs", fromRoot: "file:///repo") == "src/main.rs")
         #expect(SystemURI.parentDirectoryURI(of: "file:///repo", rootURI: "file:///repo") == nil)
         #expect(SystemURI.parentDirectoryURI(of: "file:///repo/src", rootURI: "file:///repo") == "file:///repo")
+        #expect(SystemURI.childURI(of: "file:///repo", name: "src/main.rs") == "file:///repo/src/main.rs")
+        #expect(SystemURI.childURI(of: "file:///repo/", name: "./README.md") == "file:///repo/README.md")
+        #expect(SystemURI.childURI(of: "file:///", name: "top.txt") == "file:///top.txt")
     }
 }

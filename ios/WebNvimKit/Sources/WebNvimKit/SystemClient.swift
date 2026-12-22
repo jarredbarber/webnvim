@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Errors raised by `SystemClient` transport or `webnvim-daemon` protocol responses.
@@ -74,7 +75,6 @@ public struct SearchResponse: Sendable, Equatable {
 public enum SystemClientEvent: Sendable, Equatable {
     case connected
     case disconnected(String?)
-    case watchEvent(WatchEvent)
     case protocolError(ProtocolError)
 }
 
@@ -87,7 +87,7 @@ public protocol SystemWebSocketTransport: Sendable {
     func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) async
 }
 
-/// JSON-RPC 2.0 WebSocket client talking directly to `webnvim-daemon` `/ws`.
+/// Client talking directly to `webnvim-daemon` HTTP `/api/fs/*` endpoints and `/ws` `spawn_*` streams.
 public actor SystemClient {
     public typealias TransportFactory = @Sendable (_ url: URL, _ auth: AuthConfig) -> any SystemWebSocketTransport
 
@@ -108,8 +108,11 @@ public actor SystemClient {
     private var transport: (any SystemWebSocketTransport)?
     private var connectionGeneration: UInt64 = 0
     private var nextRequestId: UInt64 = 1
+    private var nextStreamId: UInt64 = 1
     private var pendingRequests: [RequestId: PendingRequest] = [:]
+    private var activeSpawnSearches: [UInt64: SpawnSearchState] = [:]
     private var timeoutTasks: [RequestId: Task<Void, Never>] = [:]
+    private var spawnTimeoutTasks: [UInt64: Task<Void, Never>] = [:]
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -117,19 +120,31 @@ public actor SystemClient {
     private var intentionalClose = false
     private var isOpen = false
     private var eventContinuations: [UUID: AsyncStream<SystemClientEvent>.Continuation] = [:]
+    private var lastWorkspaceRootURI: String?
+    private var lastMaxFileBytes: UInt64?
 
     private enum PendingRequest {
         case single(CheckedContinuation<SystemResponse, Error>)
-        case search(matches: [SearchMatch], continuation: CheckedContinuation<SearchResponse, Error>)
+        case spawnStart(streamId: UInt64)
 
         func fail(with error: Error) {
-            switch self {
-            case .single(let cont):
-                cont.resume(throwing: error)
-            case .search(_, let cont):
+            if case .single(let cont) = self {
                 cont.resume(throwing: error)
             }
         }
+    }
+
+    private struct SpawnSearchState {
+        let streamId: UInt64
+        let startRequestId: RequestId
+        let searchRootURI: String
+        let maxResults: UInt64
+        let continuation: CheckedContinuation<SearchResponse, Error>
+        var stdoutBuffer = Data()
+        var stderrBuffer = Data()
+        var matches: [SearchMatch] = []
+        var truncated = false
+        var killRequested = false
     }
 
     public init(
@@ -191,6 +206,26 @@ public actor SystemClient {
     }
 
     public static func buildHealthURL(from inputURL: URL) throws -> URL {
+        try buildHTTPURL(from: inputURL, route: SystemProtocolConstants.healthRoute, queryItems: nil)
+    }
+
+    public static func buildFsURL(
+        from inputURL: URL,
+        route: String,
+        queryItems: [URLQueryItem] = []
+    ) throws -> URL {
+        try buildHTTPURL(
+            from: inputURL,
+            route: route,
+            queryItems: queryItems.isEmpty ? nil : queryItems
+        )
+    }
+
+    private static func buildHTTPURL(
+        from inputURL: URL,
+        route: String,
+        queryItems: [URLQueryItem]?
+    ) throws -> URL {
         guard var components = URLComponents(url: inputURL, resolvingAgainstBaseURL: false) else {
             throw SystemClientError.invalidURL(inputURL.absoluteString)
         }
@@ -216,10 +251,11 @@ public actor SystemClient {
         if path == "/" {
             path = ""
         }
-        if !path.hasSuffix(SystemProtocolConstants.healthRoute) {
-            path += SystemProtocolConstants.healthRoute
+        if !path.hasSuffix(route) {
+            path += route
         }
         components.percentEncodedPath = path
+        components.queryItems = queryItems
 
         guard let built = components.url else {
             throw SystemClientError.invalidURL(inputURL.absoluteString)
@@ -252,20 +288,11 @@ public actor SystemClient {
     }
 
     public func fetchHealth() async throws -> DaemonHealthResponse {
-        var request = URLRequest(url: healthURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 10
-        auth.apply(to: &request)
-
-        let (data, response) = try await urlSession.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw SystemClientError.unexpectedResponse("Non-HTTP response from /health")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let body = String(data: data, encoding: .utf8) ?? ""
-            throw SystemClientError.httpError(statusCode: http.statusCode, message: body)
-        }
-        return try decoder.decode(DaemonHealthResponse.self, from: data)
+        let data = try await performHTTPRequest(url: healthURL, method: "GET", timeout: 10)
+        let health = try decoder.decode(DaemonHealthResponse.self, from: data)
+        lastWorkspaceRootURI = SystemURI.file(health.workspaceRoot)
+        lastMaxFileBytes = health.maxFileBytes
+        return health
     }
 
     public func connect() async throws {
@@ -292,90 +319,311 @@ public actor SystemClient {
         eventContinuations.removeAll()
     }
 
-    // MARK: - Typed System Operations
+    // MARK: - HTTP `/api/fs/*` Filesystem Operations
 
     public func stat(uri: String) async throws -> FileMetadata {
-        let response = try await sendSingleRequest(.stat(uri: uri), methodName: "stat")
-        guard case .stat(let meta) = response else {
-            throw SystemClientError.unexpectedResponse("Expected stat response, got \(response)")
+        let fsPath = SystemURI.filePath(from: uri)
+        let normalizedURI = SystemURI.file(fsPath)
+        let url = try Self.buildFsURL(
+            from: baseURL,
+            route: SystemProtocolConstants.fsStatRoute,
+            queryItems: [
+                URLQueryItem(name: "path", value: fsPath),
+                URLQueryItem(name: "follow", value: "1"),
+            ]
+        )
+        let data = try await performHTTPRequest(url: url, method: "GET")
+        let fsStat = try decoder.decode(HostFsStat.self, from: data)
+        return Self.metadata(from: fsStat, uri: normalizedURI)
+    }
+
+    public func listDir(uri: String) async throws -> ListDirResult {
+        let fsPath = SystemURI.filePath(from: uri)
+        let normalizedDirURI = SystemURI.file(fsPath)
+        let url = try Self.buildFsURL(
+            from: baseURL,
+            route: SystemProtocolConstants.fsReaddirRoute,
+            queryItems: [URLQueryItem(name: "path", value: fsPath)]
+        )
+        let data = try await performHTTPRequest(url: url, method: "GET")
+        let readdir = try decoder.decode(HostFsReaddirResponse.self, from: data)
+
+        var entries: [FileMetadata] = []
+        entries.reserveCapacity(readdir.entries.count)
+
+        for entry in readdir.entries {
+            let entryURI = SystemURI.childURI(of: normalizedDirURI, name: entry.name)
+            if entry.isSymlink {
+                if let resolved = try? await stat(uri: entryURI) {
+                    entries.append(resolved)
+                } else {
+                    entries.append(
+                        FileMetadata(
+                            uri: entryURI,
+                            byteLen: entry.size,
+                            isDir: false,
+                            readonly: entry.isReadonly
+                        )
+                    )
+                }
+            } else {
+                let isDir = entry.isDirectory
+                entries.append(
+                    FileMetadata(
+                        uri: entryURI,
+                        byteLen: isDir ? 0 : entry.size,
+                        isDir: isDir,
+                        readonly: entry.isReadonly
+                    )
+                )
+            }
         }
-        return meta
+
+        entries.sort { lhs, rhs in
+            if lhs.isDir != rhs.isDir {
+                return lhs.isDir && !rhs.isDir
+            }
+            return lhs.uri < rhs.uri
+        }
+
+        return ListDirResult(uri: normalizedDirURI, entries: entries)
     }
 
     public func read(uri: String) async throws -> ReadResult {
-        let response = try await sendSingleRequest(.read(uri: uri), methodName: "read")
-        guard case .read(let respUri, let content, let baseRevision, let metadata) = response else {
-            throw SystemClientError.unexpectedResponse("Expected read response, got \(response)")
+        let fsPath = SystemURI.filePath(from: uri)
+        let normalizedURI = SystemURI.file(fsPath)
+
+        let meta = try await stat(uri: normalizedURI)
+        if meta.isDir {
+            throw SystemClientError.protocolError(
+                ProtocolError(code: .invalidRequest, message: "Path is a directory", retryable: false)
+            )
         }
-        return ReadResult(uri: respUri, content: content, baseRevision: baseRevision, metadata: metadata)
+
+        let readURL = try Self.buildFsURL(
+            from: baseURL,
+            route: SystemProtocolConstants.fsReadRoute,
+            queryItems: [
+                URLQueryItem(name: "path", value: fsPath),
+                URLQueryItem(name: "offset", value: "0"),
+            ]
+        )
+        let bytes = try await performHTTPRequest(url: readURL, method: "GET")
+        guard let content = String(data: bytes, encoding: .utf8) else {
+            throw SystemClientError.protocolError(
+                ProtocolError(
+                    code: .binaryFile,
+                    message: "File is not valid UTF-8 text",
+                    retryable: false
+                )
+            )
+        }
+
+        let revision = Self.computeBaseRevision(for: bytes)
+        let fullMeta = FileMetadata(
+            uri: normalizedURI,
+            byteLen: revision.byteLen,
+            modifiedUnixMs: meta.modifiedUnixMs,
+            baseRevision: revision,
+            isDir: false,
+            readonly: meta.readonly
+        )
+        return ReadResult(uri: normalizedURI, content: content, baseRevision: revision, metadata: fullMeta)
     }
 
     public func writeCas(
         uri: String,
         expectedBase: BaseRevision?,
+        expectedMtimeMs: UInt64? = nil,
         content: String
     ) async throws -> WriteCasResult {
-        let response = try await sendSingleRequest(
-            .writeCas(uri: uri, expectedBase: expectedBase, content: content),
-            methodName: "write_cas"
+        let fsPath = SystemURI.filePath(from: uri)
+        let normalizedURI = SystemURI.file(fsPath)
+
+        let remoteStat: FileMetadata?
+        do {
+            remoteStat = try await stat(uri: normalizedURI)
+        } catch let error as SystemClientError {
+            if case .protocolError(let proto) = error, proto.code == .notFound {
+                remoteStat = nil
+            } else {
+                throw error
+            }
+        }
+
+        if let remoteStat {
+            if remoteStat.isDir {
+                throw SystemClientError.protocolError(
+                    ProtocolError(code: .invalidRequest, message: "Target is a directory", retryable: false)
+                )
+            }
+
+            let remoteRead: ReadResult
+            do {
+                remoteRead = try await read(uri: normalizedURI)
+            } catch let error as SystemClientError {
+                if case .protocolError(let proto) = error, proto.code == .binaryFile {
+                    return .conflict(
+                        ConflictInfo(
+                            uri: normalizedURI,
+                            expectedBase: expectedBase,
+                            currentBase: nil,
+                            exists: true,
+                            message: "file on disk is binary and differs from opened revision"
+                        )
+                    )
+                }
+                if case .protocolError(let proto) = error, proto.code == .notFound {
+                    if expectedBase != nil {
+                        return .conflict(
+                            ConflictInfo(
+                                uri: normalizedURI,
+                                expectedBase: expectedBase,
+                                currentBase: nil,
+                                exists: false,
+                                message: "file was deleted on disk"
+                            )
+                        )
+                    }
+                    return try await performPutWrite(uri: normalizedURI, fsPath: fsPath, content: content)
+                }
+                throw error
+            }
+
+            if let expectedBase {
+                if remoteRead.baseRevision != expectedBase {
+                    return .conflict(
+                        ConflictInfo(
+                            uri: normalizedURI,
+                            expectedBase: expectedBase,
+                            currentBase: remoteRead.baseRevision,
+                            exists: true,
+                            message: "file revision mismatch on disk"
+                        )
+                    )
+                }
+            } else {
+                return .conflict(
+                    ConflictInfo(
+                        uri: normalizedURI,
+                        expectedBase: nil,
+                        currentBase: remoteRead.baseRevision,
+                        exists: true,
+                        message: "file already exists on disk"
+                    )
+                )
+            }
+        } else if expectedBase != nil {
+            return .conflict(
+                ConflictInfo(
+                    uri: normalizedURI,
+                    expectedBase: expectedBase,
+                    currentBase: nil,
+                    exists: false,
+                    message: "file was deleted on disk"
+                )
+            )
+        }
+
+        return try await performPutWrite(uri: normalizedURI, fsPath: fsPath, content: content)
+    }
+
+    private func performPutWrite(uri: String, fsPath: String, content: String) async throws -> WriteCasResult {
+        let payload = Data(content.utf8)
+        let writeURL = try Self.buildFsURL(
+            from: baseURL,
+            route: SystemProtocolConstants.fsWriteRoute,
+            queryItems: [
+                URLQueryItem(name: "path", value: fsPath),
+                URLQueryItem(name: "offset", value: "0"),
+            ]
         )
-        switch response {
-        case .writeCasOk(let respUri, let baseRevision, let metadata):
-            return .ok(uri: respUri, baseRevision: baseRevision, metadata: metadata)
-        case .writeCasConflict(let info):
-            return .conflict(info)
+        let respData = try await performHTTPRequest(url: writeURL, method: "PUT", body: payload, timeout: 30)
+        let writeResult = try decoder.decode(HostFsWriteResult.self, from: respData)
+
+        let revision = Self.computeBaseRevision(for: payload)
+        let mtimeMs = writeResult.mtimeMs >= 0 ? UInt64(writeResult.mtimeMs) : nil
+        let metadata = FileMetadata(
+            uri: uri,
+            byteLen: writeResult.size,
+            modifiedUnixMs: mtimeMs,
+            baseRevision: revision,
+            isDir: false,
+            readonly: false
+        )
+        return .ok(uri: uri, baseRevision: revision, metadata: metadata)
+    }
+
+    private func performHTTPRequest(
+        url: URL,
+        method: String,
+        body: Data? = nil,
+        timeout: TimeInterval = 15
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        if let body {
+            request.httpBody = body
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        }
+        auth.apply(to: &request)
+
+        let (data, response) = try await urlSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SystemClientError.unexpectedResponse("Non-HTTP response from \(url.path)")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let fsErr = try? decoder.decode(HostFsErrorResponse.self, from: data) {
+                throw SystemClientError.protocolError(Self.mapHostFsError(fsErr))
+            }
+            let bodyText = String(data: data, encoding: .utf8) ?? ""
+            throw SystemClientError.httpError(statusCode: http.statusCode, message: bodyText)
+        }
+        return data
+    }
+
+    private static func mapHostFsError(_ err: HostFsErrorResponse) -> ProtocolError {
+        let code: ErrorCode
+        switch err.errno {
+        case "ENOENT":
+            code = .notFound
+        case "EACCES", "EPERM", "EROFS":
+            code = .permissionDenied
+        case "EEXIST", "ENOTEMPTY", "EBUSY":
+            code = .conflict
+        case "EFBIG":
+            code = .fileTooLarge
+        case "EINVAL", "EISDIR", "ENOTDIR", "ENAMETOOLONG", "ELOOP":
+            code = .invalidRequest
+        case "EIO":
+            code = .ioError
         default:
-            throw SystemClientError.unexpectedResponse("Expected write_cas response, got \(response)")
+            code = .internal
         }
+        return ProtocolError(code: code, message: err.error, retryable: false)
     }
 
-    public func listDir(uri: String, recursive: Bool = false) async throws -> ListDirResult {
-        let response = try await sendSingleRequest(
-            .list(uri: uri, recursive: recursive),
-            methodName: "list"
+    private static func metadata(from stat: HostFsStat, uri: String) -> FileMetadata {
+        let isDir = stat.isDirectory
+        let mtimeMs = stat.mtimeMs >= 0 ? UInt64(stat.mtimeMs) : nil
+        return FileMetadata(
+            uri: uri,
+            byteLen: isDir ? 0 : stat.size,
+            modifiedUnixMs: mtimeMs,
+            baseRevision: nil,
+            isDir: isDir,
+            readonly: stat.isReadonly
         )
-        guard case .list(let respUri, let entries) = response else {
-            throw SystemClientError.unexpectedResponse("Expected list response, got \(response)")
-        }
-        return ListDirResult(uri: respUri, entries: entries)
     }
 
-    public func rename(from: String, to: String) async throws -> (from: String, to: String) {
-        let response = try await sendSingleRequest(.rename(from: from, to: to), methodName: "rename")
-        guard case .renameOk(let respFrom, let respTo) = response else {
-            throw SystemClientError.unexpectedResponse("Expected rename_ok response, got \(response)")
-        }
-        return (respFrom, respTo)
+    private static func computeBaseRevision(for data: Data) -> BaseRevision {
+        let digest = SHA256.hash(data: data)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return BaseRevision(byteLen: UInt64(data.count), sha256: hex)
     }
 
-    public func remove(uri: String) async throws -> String {
-        let response = try await sendSingleRequest(.remove(uri: uri), methodName: "remove")
-        guard case .removeOk(let respUri) = response else {
-            throw SystemClientError.unexpectedResponse("Expected remove_ok response, got \(response)")
-        }
-        return respUri
-    }
-
-    @discardableResult
-    public func watch(uri: String, recursive: Bool = true) async throws -> String {
-        let response = try await sendSingleRequest(
-            .watch(uri: uri, recursive: recursive),
-            methodName: "watch"
-        )
-        guard case .watchAck(let respUri) = response else {
-            throw SystemClientError.unexpectedResponse("Expected watch_ack response, got \(response)")
-        }
-        return respUri
-    }
-
-    @discardableResult
-    public func unwatch(uri: String) async throws -> String {
-        let response = try await sendSingleRequest(.unwatch(uri: uri), methodName: "unwatch")
-        guard case .unwatchAck(let respUri) = response else {
-            throw SystemClientError.unexpectedResponse("Expected unwatch_ack response, got \(response)")
-        }
-        return respUri
-    }
+    // MARK: - WebSocket `spawn_*` Search (`rg --json`)
 
     public func search(
         query: String,
@@ -384,43 +632,81 @@ public actor SystemClient {
         maxResults: UInt32? = 250,
         timeout: Duration = .seconds(20)
     ) async throws -> SearchResponse {
+        guard !query.isEmpty, !query.contains("\0") else {
+            throw SystemClientError.protocolError(
+                ProtocolError(
+                    code: .invalidRequest,
+                    message: "search query must not be empty or contain NUL",
+                    retryable: false
+                )
+            )
+        }
         guard isOpen, let transport else {
             throw SystemClientError.notConnected
         }
 
-        let reqId = allocateRequestId()
-        let envelope = SystemRequestEnvelope(
-            id: reqId,
-            request: .search(
-                query: query,
-                root: root,
-                caseSensitive: caseSensitive,
-                maxResults: maxResults
-            )
+        let streamId = allocateStreamId()
+        let startReqId = allocateRequestId()
+        let resolvedRoot = root ?? lastWorkspaceRootURI ?? "file:///"
+        let maxMatchCount = UInt64(maxResults ?? 10_000)
+
+        var args: [String] = [
+            "--json",
+            "--color=never",
+            "--glob", "!.git",
+            "--glob", "!node_modules",
+            "--glob", "!target",
+            "--glob", "!.hg",
+            "--glob", "!.svn",
+            caseSensitive ? "--case-sensitive" : "--ignore-case",
+        ]
+        if let maxBytes = lastMaxFileBytes {
+            args.append(contentsOf: ["--max-filesize", String(maxBytes)])
+        }
+        args.append(contentsOf: ["--", query, "."])
+
+        let start = SpawnStart(
+            streamId: streamId,
+            command: "rg",
+            args: args,
+            cwd: root,
+            env: [:],
+            clearEnv: false,
+            timeoutMs: durationMilliseconds(timeout),
+            closeStdin: true,
+            stdinB64: nil
         )
+        let envelope = SystemRequestEnvelope(id: startReqId, request: .spawnStart(start))
         let jsonText = try encodeEnvelope(envelope)
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pendingRequests[reqId] = .search(matches: [], continuation: continuation)
+                activeSpawnSearches[streamId] = SpawnSearchState(
+                    streamId: streamId,
+                    startRequestId: startReqId,
+                    searchRootURI: resolvedRoot,
+                    maxResults: maxMatchCount,
+                    continuation: continuation
+                )
+                pendingRequests[startReqId] = .spawnStart(streamId: streamId)
 
                 Task {
                     do {
                         try await transport.send(text: jsonText)
                     } catch {
-                        self.failPendingRequest(id: reqId, error: error)
+                        self.failSpawnSearch(streamId: streamId, error: error)
                     }
                 }
 
-                timeoutTasks[reqId] = Task {
+                spawnTimeoutTasks[streamId] = Task {
                     try? await Task.sleep(for: timeout)
                     guard !Task.isCancelled else { return }
-                    self.failPendingRequest(id: reqId, error: SystemClientError.timeout(method: "search"))
+                    await self.timeoutSpawnSearch(streamId: streamId)
                 }
             }
         } onCancel: {
             Task {
-                await self.cancelPendingRequest(id: reqId)
+                await self.cancelSpawnSearch(streamId: streamId)
             }
         }
     }
@@ -433,6 +719,12 @@ public actor SystemClient {
         return .number(id)
     }
 
+    private func allocateStreamId() -> UInt64 {
+        let id = nextStreamId
+        nextStreamId &+= 1
+        return id
+    }
+
     private func encodeEnvelope(_ envelope: SystemRequestEnvelope) throws -> String {
         let data = try encoder.encode(envelope)
         guard let text = String(data: data, encoding: .utf8) else {
@@ -441,60 +733,39 @@ public actor SystemClient {
         return text
     }
 
-    private func sendSingleRequest(
-        _ request: SystemRequest,
-        methodName: String,
-        timeout: Duration = .seconds(15)
-    ) async throws -> SystemResponse {
-        guard isOpen, let transport else {
-            throw SystemClientError.notConnected
-        }
-
-        let reqId = allocateRequestId()
-        let envelope = SystemRequestEnvelope(id: reqId, request: request)
-        let jsonText = try encodeEnvelope(envelope)
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                pendingRequests[reqId] = .single(continuation)
-
-                Task {
-                    do {
-                        try await transport.send(text: jsonText)
-                    } catch {
-                        self.failPendingRequest(id: reqId, error: error)
-                    }
-                }
-
-                timeoutTasks[reqId] = Task {
-                    try? await Task.sleep(for: timeout)
-                    guard !Task.isCancelled else { return }
-                    self.failPendingRequest(id: reqId, error: SystemClientError.timeout(method: methodName))
-                }
-            }
-        } onCancel: {
-            Task {
-                await self.cancelPendingRequest(id: reqId)
-            }
-        }
-    }
-
-    private func cancelPendingRequest(id: RequestId) async {
-        failPendingRequest(id: id, error: CancellationError())
+    private func sendSpawnKill(streamId: UInt64) async {
         guard isOpen, let transport else { return }
-        let cancelEnvelope = SystemRequestEnvelope(
+        let env = SystemRequestEnvelope(
             id: allocateRequestId(),
-            request: .cancel(targetId: id)
+            request: .spawnKill(SpawnKill(streamId: streamId, signal: nil))
         )
-        if let text = try? encodeEnvelope(cancelEnvelope) {
+        if let text = try? encodeEnvelope(env) {
             try? await transport.send(text: text)
         }
     }
 
-    private func failPendingRequest(id: RequestId, error: Error) {
-        timeoutTasks.removeValue(forKey: id)?.cancel()
-        if let pending = pendingRequests.removeValue(forKey: id) {
-            pending.fail(with: error)
+    private func cancelSpawnSearch(streamId: UInt64) async {
+        let existed = activeSpawnSearches[streamId] != nil
+        failSpawnSearch(streamId: streamId, error: CancellationError())
+        if existed {
+            await sendSpawnKill(streamId: streamId)
+        }
+    }
+
+    private func timeoutSpawnSearch(streamId: UInt64) async {
+        let existed = activeSpawnSearches[streamId] != nil
+        failSpawnSearch(streamId: streamId, error: SystemClientError.timeout(method: "spawn_start"))
+        if existed {
+            await sendSpawnKill(streamId: streamId)
+        }
+    }
+
+    private func failSpawnSearch(streamId: UInt64, error: Error) {
+        spawnTimeoutTasks.removeValue(forKey: streamId)?.cancel()
+        if let state = activeSpawnSearches.removeValue(forKey: streamId) {
+            timeoutTasks.removeValue(forKey: state.startRequestId)?.cancel()
+            pendingRequests.removeValue(forKey: state.startRequestId)
+            state.continuation.resume(throwing: error)
         }
     }
 
@@ -504,10 +775,23 @@ public actor SystemClient {
         for (_, task) in timeouts {
             task.cancel()
         }
+
+        let spawnTimeouts = spawnTimeoutTasks
+        spawnTimeoutTasks.removeAll()
+        for (_, task) in spawnTimeouts {
+            task.cancel()
+        }
+
         let pending = pendingRequests
         pendingRequests.removeAll()
         for (_, item) in pending {
             item.fail(with: error)
+        }
+
+        let searches = activeSpawnSearches
+        activeSpawnSearches.removeAll()
+        for (_, state) in searches {
+            state.continuation.resume(throwing: error)
         }
     }
 
@@ -581,7 +865,7 @@ public actor SystemClient {
         }
     }
 
-    private func handleIncomingText(_ text: String, generation: UInt64) {
+    private func handleIncomingText(_ text: String, generation: UInt64) async {
         guard generation == connectionGeneration else { return }
         guard let data = text.data(using: .utf8) else { return }
 
@@ -607,8 +891,10 @@ public actor SystemClient {
         }
 
         switch envelope.response {
-        case .watchEvent(let event):
-            emit(.watchEvent(event))
+        case .spawnOutput(let output):
+            await handleSpawnOutput(output)
+        case .spawnExit(let exit):
+            handleSpawnExit(exit)
         case .error(let err):
             emit(.protocolError(err))
         default:
@@ -629,35 +915,118 @@ public actor SystemClient {
             } else {
                 cont.resume(returning: response)
             }
-        case .search(var matches, let cont):
+        case .spawnStart(let streamId):
             switch response {
-            case .searchMatch(let match):
-                matches.append(match)
-                pendingRequests[id] = .search(matches: matches, continuation: cont)
-            case .searchDone(let totalMatches, let truncated):
-                timeoutTasks.removeValue(forKey: id)?.cancel()
-                cont.resume(
-                    returning: SearchResponse(
-                        matches: matches,
-                        totalMatches: totalMatches,
-                        truncated: truncated
-                    )
-                )
-            case .canceled:
-                timeoutTasks.removeValue(forKey: id)?.cancel()
-                cont.resume(throwing: CancellationError())
+            case .spawnStarted:
+                break
             case .error(let err):
-                timeoutTasks.removeValue(forKey: id)?.cancel()
-                cont.resume(throwing: SystemClientError.protocolError(err))
+                failSpawnSearch(streamId: streamId, error: SystemClientError.protocolError(err))
+            case .canceled:
+                failSpawnSearch(streamId: streamId, error: CancellationError())
             default:
-                timeoutTasks.removeValue(forKey: id)?.cancel()
-                cont.resume(
-                    throwing: SystemClientError.unexpectedResponse(
-                        "Unexpected search response: \(response)"
-                    )
+                failSpawnSearch(
+                    streamId: streamId,
+                    error: SystemClientError.unexpectedResponse("Unexpected spawn_start response: \(response)")
                 )
             }
         }
+    }
+
+    private func handleSpawnOutput(_ output: SpawnOutput) async {
+        guard var state = activeSpawnSearches[output.streamId] else {
+            return
+        }
+        guard let decodedBytes = Data(base64Encoded: output.dataB64) else {
+            return
+        }
+
+        if output.isStderr {
+            if state.stderrBuffer.count < 16 * 1024 {
+                state.stderrBuffer.append(decodedBytes)
+            }
+            activeSpawnSearches[output.streamId] = state
+            return
+        }
+
+        state.stdoutBuffer.append(decodedBytes)
+        drainStdoutLines(state: &state)
+        let shouldKill = state.truncated && !state.killRequested
+        if shouldKill {
+            state.killRequested = true
+        }
+        activeSpawnSearches[output.streamId] = state
+
+        if shouldKill {
+            await sendSpawnKill(streamId: output.streamId)
+        }
+    }
+
+    private func handleSpawnExit(_ exit: SpawnExit) {
+        spawnTimeoutTasks.removeValue(forKey: exit.streamId)?.cancel()
+        guard var state = activeSpawnSearches.removeValue(forKey: exit.streamId) else {
+            return
+        }
+        pendingRequests.removeValue(forKey: state.startRequestId)
+
+        if !state.stdoutBuffer.isEmpty,
+           let tailLine = String(data: state.stdoutBuffer, encoding: .utf8)
+        {
+            state.stdoutBuffer.removeAll()
+            processRipgrepLine(tailLine, state: &state)
+        }
+
+        if exit.timedOut {
+            state.continuation.resume(throwing: SystemClientError.timeout(method: "spawn_start"))
+            return
+        }
+
+        let stderrText = (String(data: state.stderrBuffer, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !state.truncated,
+           state.matches.isEmpty,
+           let code = exit.exitCode,
+           code != 0 && code != 1
+        {
+            let message = stderrText.isEmpty ? "rg exited with status \(code)" : stderrText
+            state.continuation.resume(
+                throwing: SystemClientError.protocolError(
+                    ProtocolError(code: .invalidRequest, message: message, retryable: false)
+                )
+            )
+            return
+        }
+
+        state.continuation.resume(
+            returning: SearchResponse(
+                matches: state.matches,
+                totalMatches: UInt64(state.matches.count),
+                truncated: state.truncated
+            )
+        )
+    }
+
+    private func drainStdoutLines(state: inout SpawnSearchState) {
+        let newline = UInt8(ascii: "\n")
+        while let newlineIdx = state.stdoutBuffer.firstIndex(of: newline) {
+            let lineData = state.stdoutBuffer[..<newlineIdx]
+            state.stdoutBuffer.removeSubrange(...newlineIdx)
+            if let line = String(data: lineData, encoding: .utf8) {
+                processRipgrepLine(line, state: &state)
+            }
+        }
+    }
+
+    private func processRipgrepLine(_ line: String, state: inout SpawnSearchState) {
+        guard !state.truncated else { return }
+        guard let match = RipgrepJSONParser.parseMatchLine(line, searchRootURI: state.searchRootURI) else {
+            return
+        }
+        if UInt64(state.matches.count) >= state.maxResults {
+            state.truncated = true
+            return
+        }
+        state.matches.append(match)
     }
 
     private func handleDisconnect(generation: UInt64, reason: String?) async {
@@ -741,6 +1110,10 @@ public actor SystemClient {
         let secsNs = UInt64(max(0, comps.seconds)) * 1_000_000_000
         let attoNs = UInt64(max(0, comps.attoseconds)) / 1_000_000_000
         return secsNs + attoNs
+    }
+
+    private func durationMilliseconds(_ duration: Duration) -> UInt64 {
+        max(1, durationNanoseconds(duration) / 1_000_000)
     }
 }
 

@@ -7,13 +7,15 @@ public protocol SystemClientProtocol: Sendable {
     func connect() async throws
     func disconnect() async
     func fetchHealth() async throws -> DaemonHealthResponse
-    func listDir(uri: String, recursive: Bool) async throws -> ListDirResult
+    func listDir(uri: String) async throws -> ListDirResult
+    func stat(uri: String) async throws -> FileMetadata
     func read(uri: String) async throws -> ReadResult
-    func writeCas(uri: String, expectedBase: BaseRevision?, content: String) async throws -> WriteCasResult
-    @discardableResult
-    func watch(uri: String, recursive: Bool) async throws -> String
-    @discardableResult
-    func unwatch(uri: String) async throws -> String
+    func writeCas(
+        uri: String,
+        expectedBase: BaseRevision?,
+        expectedMtimeMs: UInt64?,
+        content: String
+    ) async throws -> WriteCasResult
     func search(
         query: String,
         root: String?,
@@ -101,8 +103,8 @@ public enum PendingUnsavedAction: Sendable, Equatable {
     case reloadCurrentFile
 }
 
-/// Cross-platform view model managing `webnvim-daemon` `/ws` connection, file browsing,
-/// native buffer editing, CAS saves, ripgrep search, and filesystem watch notifications.
+/// Cross-platform view model managing `webnvim-daemon` `/api/fs/*` operations, `/ws` `spawn` search,
+/// native buffer editing, pre-write CAS saves, and foreground external-change checks.
 @MainActor
 @Observable
 public final class AppEditorViewModel {
@@ -147,8 +149,9 @@ public final class AppEditorViewModel {
     private var client: (any SystemClientProtocol)?
     private var eventsTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
-    private var directoryRefreshTask: Task<Void, Never>?
     private var clientGeneration: UInt64 = 0
+    private var lastNotifiedExternalRevision: BaseRevision?
+    private var notifiedExternalRemoval = false
 
     public init(
         profile: ConnectionProfile = ConnectionProfile(),
@@ -267,11 +270,9 @@ public final class AppEditorViewModel {
             currentDirectoryURI = resolvedRootURI
             connectionStatus = .connected
 
-            let listed = try await newClient.listDir(uri: resolvedRootURI, recursive: false)
+            let listed = try await newClient.listDir(uri: resolvedRootURI)
             currentDirectoryURI = listed.uri
             directoryEntries = listed.entries
-
-            _ = try? await newClient.watch(uri: resolvedRootURI, recursive: true)
         } catch {
             await teardownClient()
             connectionStatus = .failed(error.localizedDescription)
@@ -293,8 +294,6 @@ public final class AppEditorViewModel {
         eventsTask = nil
         searchTask?.cancel()
         searchTask = nil
-        directoryRefreshTask?.cancel()
-        directoryRefreshTask = nil
         let existing = client
         client = nil
         await existing?.disconnect()
@@ -312,7 +311,7 @@ public final class AppEditorViewModel {
         errorBanner = nil
 
         do {
-            let listed = try await client.listDir(uri: uri, recursive: false)
+            let listed = try await client.listDir(uri: uri)
             currentDirectoryURI = listed.uri
             directoryEntries = listed.entries
         } catch {
@@ -420,6 +419,8 @@ public final class AppEditorViewModel {
             documentText = result.content
             activeConflict = nil
             externalChangeNotice = nil
+            lastNotifiedExternalRevision = nil
+            notifiedExternalRemoval = false
             if let line {
                 pendingLineJump = max(1, line)
                 pendingJumpToken &+= 1
@@ -443,7 +444,11 @@ public final class AppEditorViewModel {
 
     public func save() async {
         guard let uri = openFileURI, canSave else { return }
-        await performWriteCas(uri: uri, expectedBase: baseRevision)
+        await performWriteCas(
+            uri: uri,
+            expectedBase: baseRevision,
+            expectedMtimeMs: openFileMetadata?.modifiedUnixMs
+        )
     }
 
     public func reloadCurrentFile() async {
@@ -463,10 +468,14 @@ public final class AppEditorViewModel {
     public func forceOverwriteSave() async {
         guard let uri = openFileURI, let conflict = activeConflict else { return }
         let expected = conflict.exists ? conflict.currentBase : nil
-        await performWriteCas(uri: uri, expectedBase: expected)
+        await performWriteCas(uri: uri, expectedBase: expected, expectedMtimeMs: nil)
     }
 
-    private func performWriteCas(uri: String, expectedBase: BaseRevision?) async {
+    private func performWriteCas(
+        uri: String,
+        expectedBase: BaseRevision?,
+        expectedMtimeMs: UInt64?
+    ) async {
         guard let client else {
             errorBanner = "Not connected to daemon"
             return
@@ -480,6 +489,7 @@ public final class AppEditorViewModel {
             let result = try await client.writeCas(
                 uri: uri,
                 expectedBase: expectedBase,
+                expectedMtimeMs: expectedMtimeMs,
                 content: contentSnapshot
             )
             switch result {
@@ -490,6 +500,8 @@ public final class AppEditorViewModel {
                 savedText = contentSnapshot
                 activeConflict = nil
                 externalChangeNotice = nil
+                lastNotifiedExternalRevision = nil
+                notifiedExternalRemoval = false
                 statusMessage = "Saved"
             case .conflict(let info):
                 activeConflict = info
@@ -552,7 +564,75 @@ public final class AppEditorViewModel {
         isSearching = false
     }
 
-    // MARK: - Watch & Connection Events
+    // MARK: - Foreground External-Change & Connection Events
+
+    public func handleAppDidBecomeActive() async {
+        guard connectionStatus.isConnected else { return }
+        await checkOpenFileForExternalChanges()
+        if !isBusy {
+            await refreshDirectory()
+        }
+    }
+
+    public func checkOpenFileForExternalChanges() async {
+        guard let openURI = openFileURI,
+              let client,
+              connectionStatus.isConnected,
+              !isBusy
+        else {
+            return
+        }
+
+        do {
+            let remoteStat = try await client.stat(uri: openURI)
+            guard !remoteStat.isDir else {
+                recordExternalRemoval(uri: openURI)
+                return
+            }
+
+            if let localMtime = openFileMetadata?.modifiedUnixMs,
+               let remoteMtime = remoteStat.modifiedUnixMs,
+               localMtime == remoteMtime,
+               remoteStat.byteLen == (baseRevision?.byteLen ?? openFileMetadata?.byteLen)
+            {
+                return
+            }
+
+            let remoteRead = try await client.read(uri: openURI)
+            if remoteRead.baseRevision == baseRevision {
+                openFileMetadata = remoteRead.metadata
+                return
+            }
+
+            if lastNotifiedExternalRevision != remoteRead.baseRevision {
+                lastNotifiedExternalRevision = remoteRead.baseRevision
+                notifiedExternalRemoval = false
+                externalChangeNotice = .modified(uri: openURI, remoteRevision: remoteRead.baseRevision)
+            }
+        } catch let error as SystemClientError {
+            if case .protocolError(let proto) = error {
+                switch proto.code {
+                case .notFound:
+                    recordExternalRemoval(uri: openURI)
+                case .binaryFile:
+                    if externalChangeNotice == nil && lastNotifiedExternalRevision == nil {
+                        externalChangeNotice = .modified(uri: openURI, remoteRevision: nil)
+                    }
+                default:
+                    break
+                }
+            }
+        } catch {
+            // Ignore transient network errors when waking from background.
+        }
+    }
+
+    private func recordExternalRemoval(uri: String) {
+        guard !notifiedExternalRemoval else { return }
+        notifiedExternalRemoval = true
+        lastNotifiedExternalRevision = nil
+        externalChangeNotice = .removed(uri: uri)
+    }
 
     public func handleClientEvent(_ event: SystemClientEvent) {
         switch event {
@@ -564,10 +644,10 @@ public final class AppEditorViewModel {
                 wasReconnecting = false
             }
             connectionStatus = .connected
-            if wasReconnecting, let root = workspaceRootURI, let client {
+            if wasReconnecting {
                 Task { [weak self] in
-                    _ = try? await client.watch(uri: root, recursive: true)
                     await self?.refreshDirectory()
+                    await self?.checkOpenFileForExternalChanges()
                 }
             }
         case .disconnected(let reason):
@@ -578,41 +658,6 @@ public final class AppEditorViewModel {
             }
         case .protocolError(let err):
             errorBanner = err.message
-        case .watchEvent(let watchEvent):
-            handleWatchEvent(watchEvent)
-        }
-    }
-
-    private func handleWatchEvent(_ watchEvent: WatchEvent) {
-        if let openFileURI, watchEvent.uri == openFileURI {
-            switch watchEvent {
-            case .created(_, let metadata), .modified(_, let metadata):
-                if let remoteRev = metadata?.baseRevision, remoteRev == baseRevision {
-                    break
-                }
-                externalChangeNotice = .modified(
-                    uri: watchEvent.uri,
-                    remoteRevision: metadata?.baseRevision
-                )
-            case .removed(let uri):
-                externalChangeNotice = .removed(uri: uri)
-            }
-        }
-
-        if let currentDir = currentDirectoryURI {
-            let parentURI = SystemURI.parentDirectoryURI(of: watchEvent.uri)
-            if parentURI == currentDir || watchEvent.uri == currentDir {
-                scheduleDirectoryRefresh()
-            }
-        }
-    }
-
-    private func scheduleDirectoryRefresh() {
-        directoryRefreshTask?.cancel()
-        directoryRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled, let self else { return }
-            await self.refreshDirectory()
         }
     }
 }

@@ -6,6 +6,11 @@ public enum SystemProtocolConstants {
     public static let wsRoute = "/ws"
     public static let healthRoute = "/health"
     public static let apiHealthRoute = "/api/health"
+    public static let fsRoutePrefix = "/api/fs"
+    public static let fsStatRoute = "/api/fs/stat"
+    public static let fsReaddirRoute = "/api/fs/readdir"
+    public static let fsReadRoute = "/api/fs/read"
+    public static let fsWriteRoute = "/api/fs/write"
     public static let defaultHost = "127.0.0.1"
     public static let defaultPort: UInt16 = 3000
     public static let defaultWsHeartbeatSecs: UInt64 = 25
@@ -38,6 +43,24 @@ public enum SystemURI {
         let path = filePath(from: uri)
         let name = (path as NSString).lastPathComponent
         return name.isEmpty ? path : name
+    }
+
+    public static func childURI(of directoryURI: String, name: String) -> String {
+        let basePath = normalizedDirectoryPath(filePath(from: directoryURI))
+        var cleanName = name
+        while cleanName.hasPrefix("./") {
+            cleanName.removeFirst(2)
+        }
+        while cleanName.hasPrefix("/") {
+            cleanName.removeFirst()
+        }
+        if cleanName.isEmpty || cleanName == "." {
+            return file(basePath)
+        }
+        if basePath == "/" {
+            return file("/\(cleanName)")
+        }
+        return file("\(basePath)/\(cleanName)")
     }
 
     public static func parentDirectoryURI(of uri: String, rootURI: String? = nil) -> String? {
@@ -104,6 +127,149 @@ public struct DaemonHealthResponse: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - HTTP `/api/fs/*` Wire DTOs
+
+private enum PosixMode {
+    static let fileTypeMask: UInt32 = 0o170_000
+    static let directoryType: UInt32 = 0o040_000
+    static let symlinkType: UInt32 = 0o120_000
+    static let writeBitsMask: UInt32 = 0o222
+}
+
+/// Response from `GET /api/fs/stat`.
+public struct HostFsStat: Codable, Sendable, Equatable {
+    public var mode: UInt32
+    public var size: UInt64
+    public var ino: UInt64
+    public var rdev: UInt64
+    public var nlink: UInt64
+    public var uid: UInt32
+    public var gid: UInt32
+    public var atimeMs: Int64
+    public var mtimeMs: Int64
+    public var ctimeMs: Int64
+    public var blksize: UInt64
+    public var blocks: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case mode, size, ino, rdev, nlink, uid, gid
+        case atimeMs = "atime_ms"
+        case mtimeMs = "mtime_ms"
+        case ctimeMs = "ctime_ms"
+        case blksize, blocks
+    }
+
+    public init(
+        mode: UInt32,
+        size: UInt64,
+        ino: UInt64,
+        rdev: UInt64,
+        nlink: UInt64,
+        uid: UInt32,
+        gid: UInt32,
+        atimeMs: Int64,
+        mtimeMs: Int64,
+        ctimeMs: Int64,
+        blksize: UInt64,
+        blocks: UInt64
+    ) {
+        self.mode = mode
+        self.size = size
+        self.ino = ino
+        self.rdev = rdev
+        self.nlink = nlink
+        self.uid = uid
+        self.gid = gid
+        self.atimeMs = atimeMs
+        self.mtimeMs = mtimeMs
+        self.ctimeMs = ctimeMs
+        self.blksize = blksize
+        self.blocks = blocks
+    }
+
+    public var isDirectory: Bool {
+        (mode & PosixMode.fileTypeMask) == PosixMode.directoryType
+    }
+
+    public var isSymlink: Bool {
+        (mode & PosixMode.fileTypeMask) == PosixMode.symlinkType
+    }
+
+    public var isReadonly: Bool {
+        (mode & PosixMode.writeBitsMask) == 0
+    }
+}
+
+/// Entry item returned inside `GET /api/fs/readdir`.
+public struct HostFsDirEntry: Codable, Sendable, Equatable {
+    public var name: String
+    public var mode: UInt32
+    public var rdev: UInt64
+    public var ino: UInt64
+    public var size: UInt64
+
+    public init(name: String, mode: UInt32, rdev: UInt64, ino: UInt64, size: UInt64) {
+        self.name = name
+        self.mode = mode
+        self.rdev = rdev
+        self.ino = ino
+        self.size = size
+    }
+
+    public var isDirectory: Bool {
+        (mode & PosixMode.fileTypeMask) == PosixMode.directoryType
+    }
+
+    public var isSymlink: Bool {
+        (mode & PosixMode.fileTypeMask) == PosixMode.symlinkType
+    }
+
+    public var isReadonly: Bool {
+        (mode & PosixMode.writeBitsMask) == 0
+    }
+}
+
+/// Response from `GET /api/fs/readdir`.
+public struct HostFsReaddirResponse: Codable, Sendable, Equatable {
+    public var entries: [HostFsDirEntry]
+
+    public init(entries: [HostFsDirEntry]) {
+        self.entries = entries
+    }
+}
+
+/// Response from `PUT /api/fs/write`.
+public struct HostFsWriteResult: Codable, Sendable, Equatable {
+    public var written: Int
+    public var size: UInt64
+    public var mtimeMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case written
+        case size
+        case mtimeMs = "mtime_ms"
+    }
+
+    public init(written: Int, size: UInt64, mtimeMs: Int64) {
+        self.written = written
+        self.size = size
+        self.mtimeMs = mtimeMs
+    }
+}
+
+/// Structured error payload returned by `/api/fs/*`.
+public struct HostFsErrorResponse: Codable, Sendable, Equatable {
+    public var errno: String
+    public var error: String
+
+    public init(errno: String, error: String) {
+        self.errno = errno
+        self.error = error
+    }
+}
+
+// MARK: - Client Editor Domain Models
+
 /// Compare-and-swap content identity for a file on disk (`BaseRevision`).
 public struct BaseRevision: Codable, Sendable, Equatable, Hashable {
     public var byteLen: UInt64
@@ -120,7 +286,7 @@ public struct BaseRevision: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Metadata returned for `stat`, `read`, `write_cas`, `list`, and `watch` events.
+/// Normalized file/directory metadata derived from `/api/fs/*` responses.
 public struct FileMetadata: Codable, Sendable, Equatable, Identifiable {
     public var id: String { uri }
     public var uri: String
@@ -170,66 +336,7 @@ public struct FileMetadata: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// Filesystem watcher events emitted by `webnvim-daemon`.
-public enum WatchEvent: Codable, Sendable, Equatable {
-    case created(uri: String, metadata: FileMetadata?)
-    case modified(uri: String, metadata: FileMetadata?)
-    case removed(uri: String)
-
-    public var uri: String {
-        switch self {
-        case .created(let uri, _), .modified(let uri, _), .removed(let uri):
-            return uri
-        }
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case kind
-        case uri
-        case metadata
-    }
-
-    private enum Kind: String, Codable {
-        case created
-        case modified
-        case removed
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let kind = try container.decode(Kind.self, forKey: .kind)
-        let uri = try container.decode(String.self, forKey: .uri)
-        switch kind {
-        case .created:
-            let metadata = try container.decodeIfPresent(FileMetadata.self, forKey: .metadata)
-            self = .created(uri: uri, metadata: metadata)
-        case .modified:
-            let metadata = try container.decodeIfPresent(FileMetadata.self, forKey: .metadata)
-            self = .modified(uri: uri, metadata: metadata)
-        case .removed:
-            self = .removed(uri: uri)
-        }
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        switch self {
-        case .created(let uri, let metadata):
-            try container.encode(Kind.created, forKey: .kind)
-            try container.encode(uri, forKey: .uri)
-            try container.encodeNullable(metadata, forKey: .metadata)
-        case .modified(let uri, let metadata):
-            try container.encode(Kind.modified, forKey: .kind)
-            try container.encode(uri, forKey: .uri)
-            try container.encodeNullable(metadata, forKey: .metadata)
-        case .removed(let uri):
-            try container.encode(Kind.removed, forKey: .kind)
-            try container.encode(uri, forKey: .uri)
-        }
-    }
-}
-
-/// Metadata returned when `write_cas` detects a base revision mismatch.
+/// Metadata surfaced when pre-write CAS check detects a revision mismatch or deletion.
 public struct ConflictInfo: Codable, Sendable, Equatable {
     public var uri: String
     public var expectedBase: BaseRevision?
@@ -280,7 +387,7 @@ public struct SearchSubmatch: Codable, Sendable, Equatable {
     }
 }
 
-/// Streaming search match returned by `webnvim-daemon`.
+/// Search match parsed from host `rg --json` stream output.
 public struct SearchMatch: Codable, Sendable, Equatable, Identifiable {
     public var id: String { "\(uri):\(lineNumber):\(column):\(byteOffset)" }
     public var uri: String
@@ -316,97 +423,289 @@ public struct SearchMatch: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-public struct LspStreamStart: Codable, Sendable, Equatable {
+/// Parses `rg --json` NDJSON match records into `SearchMatch`.
+public enum RipgrepJSONParser {
+    private struct Envelope: Decodable {
+        var type: String
+        var data: MatchData?
+
+        enum CodingKeys: String, CodingKey {
+            case type
+            case data
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let kind = try container.decode(String.self, forKey: .type)
+            self.type = kind
+            if kind == "match" {
+                self.data = try? container.decode(MatchData.self, forKey: .data)
+            } else {
+                self.data = nil
+            }
+        }
+    }
+
+    private struct TextOrBytes: Decodable {
+        var text: String?
+    }
+
+    private struct RawSubmatch: Decodable {
+        var start: Int
+        var end: Int
+    }
+
+    private struct MatchData: Decodable {
+        var path: TextOrBytes
+        var lines: TextOrBytes
+        var lineNumber: UInt64?
+        var absoluteOffset: UInt64?
+        var submatches: [RawSubmatch]
+
+        enum CodingKeys: String, CodingKey {
+            case path
+            case lines
+            case lineNumber = "line_number"
+            case absoluteOffset = "absolute_offset"
+            case submatches
+        }
+    }
+
+    public static func parseMatchLine(_ line: String, searchRootURI: String) -> SearchMatch? {
+        let trimmed = stripLineEnding(line)
+        guard !trimmed.isEmpty,
+              let jsonData = trimmed.data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: jsonData),
+              envelope.type == "match",
+              let data = envelope.data,
+              let rawPath = data.path.text,
+              let rawLine = data.lines.text
+        else {
+            return nil
+        }
+
+        let uri = rawPath.hasPrefix("/")
+            ? SystemURI.file(rawPath)
+            : SystemURI.childURI(of: searchRootURI, name: rawPath)
+
+        let lineText = stripLineEnding(rawLine)
+        let maxLen = lineText.utf8.count
+        let submatches: [SearchSubmatch] = data.submatches.compactMap { sub in
+            let start = max(0, min(sub.start, maxLen))
+            let end = max(start, min(sub.end, maxLen))
+            guard let s32 = UInt32(exactly: start), let e32 = UInt32(exactly: end) else {
+                return nil
+            }
+            return SearchSubmatch(start: s32, end: e32)
+        }
+        let column = submatches.first?.start ?? 0
+
+        return SearchMatch(
+            uri: uri,
+            lineNumber: data.lineNumber ?? 1,
+            column: column,
+            byteOffset: data.absoluteOffset ?? 0,
+            lineText: lineText,
+            submatches: submatches
+        )
+    }
+
+    private static func stripLineEnding(_ value: String) -> String {
+        var scalars = value.unicodeScalars
+        if scalars.last == "\n" {
+            scalars.removeLast()
+        }
+        if scalars.last == "\r" {
+            scalars.removeLast()
+        }
+        return String(scalars)
+    }
+}
+
+// MARK: - WebSocket `spawn_*` Protocol
+
+/// Signal identifier for `SpawnKill` (either POSIX signal number or signal name).
+public enum SpawnSignal: Codable, Sendable, Equatable {
+    case number(Int32)
+    case name(String)
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let num = try? container.decode(Int32.self) {
+            self = .number(num)
+            return
+        }
+        if let str = try? container.decode(String.self) {
+            self = .name(str)
+            return
+        }
+        throw DecodingError.typeMismatch(
+            SpawnSignal.self,
+            DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "Expected Int32 or String for SpawnSignal"
+            )
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .number(let num):
+            try container.encode(num)
+        case .name(let name):
+            try container.encode(name)
+        }
+    }
+}
+
+/// Request to spawn a host process with streaming stdin/stdout/stderr.
+public struct SpawnStart: Codable, Sendable, Equatable {
     public var streamId: UInt64
-    public var languageId: String
     public var command: String
     public var args: [String]
-    public var rootUri: String?
+    public var cwd: String?
+    public var env: [String: String]
+    public var clearEnv: Bool
+    public var timeoutMs: UInt64?
+    public var closeStdin: Bool
+    public var stdinB64: String?
 
     enum CodingKeys: String, CodingKey {
         case streamId = "stream_id"
-        case languageId = "language_id"
         case command
         case args
-        case rootUri = "root_uri"
+        case cwd
+        case env
+        case clearEnv = "clear_env"
+        case timeoutMs = "timeout_ms"
+        case closeStdin = "close_stdin"
+        case stdinB64 = "stdin_b64"
     }
 
     public init(
         streamId: UInt64,
-        languageId: String,
         command: String,
         args: [String] = [],
-        rootUri: String? = nil
+        cwd: String? = nil,
+        env: [String: String] = [:],
+        clearEnv: Bool = false,
+        timeoutMs: UInt64? = nil,
+        closeStdin: Bool = false,
+        stdinB64: String? = nil
     ) {
         self.streamId = streamId
-        self.languageId = languageId
         self.command = command
         self.args = args
-        self.rootUri = rootUri
+        self.cwd = cwd
+        self.env = env
+        self.clearEnv = clearEnv
+        self.timeoutMs = timeoutMs
+        self.closeStdin = closeStdin
+        self.stdinB64 = stdinB64
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(streamId, forKey: .streamId)
-        try container.encode(languageId, forKey: .languageId)
         try container.encode(command, forKey: .command)
         try container.encode(args, forKey: .args)
-        try container.encodeNullable(rootUri, forKey: .rootUri)
+        try container.encodeNullable(cwd, forKey: .cwd)
+        try container.encode(env, forKey: .env)
+        try container.encode(clearEnv, forKey: .clearEnv)
+        try container.encodeNullable(timeoutMs, forKey: .timeoutMs)
+        try container.encode(closeStdin, forKey: .closeStdin)
+        try container.encodeNullable(stdinB64, forKey: .stdinB64)
     }
 }
 
-public struct LspStreamChunk: Codable, Sendable, Equatable {
+/// Stdin write and/or EOF payload for an active spawned process.
+public struct SpawnStdin: Codable, Sendable, Equatable {
     public var streamId: UInt64
-    public var payload: String
+    public var dataB64: String
+    public var eof: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case streamId = "stream_id"
+        case dataB64 = "data_b64"
+        case eof
+    }
+
+    public init(streamId: UInt64, dataB64: String = "", eof: Bool = false) {
+        self.streamId = streamId
+        self.dataB64 = dataB64
+        self.eof = eof
+    }
+}
+
+/// Request to deliver a signal to an active spawned process.
+public struct SpawnKill: Codable, Sendable, Equatable {
+    public var streamId: UInt64
+    public var signal: SpawnSignal?
+
+    enum CodingKeys: String, CodingKey {
+        case streamId = "stream_id"
+        case signal
+    }
+
+    public init(streamId: UInt64, signal: SpawnSignal? = nil) {
+        self.streamId = streamId
+        self.signal = signal
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(streamId, forKey: .streamId)
+        try container.encodeNullable(signal, forKey: .signal)
+    }
+}
+
+/// Byte-exact base64-encoded stdout or stderr chunk from a spawned process.
+public struct SpawnOutput: Codable, Sendable, Equatable {
+    public var streamId: UInt64
     public var isStderr: Bool
+    public var dataB64: String
 
     enum CodingKeys: String, CodingKey {
         case streamId = "stream_id"
-        case payload
         case isStderr = "is_stderr"
+        case dataB64 = "data_b64"
     }
 
-    public init(streamId: UInt64, payload: String, isStderr: Bool = false) {
+    public init(streamId: UInt64, isStderr: Bool, dataB64: String) {
         self.streamId = streamId
-        self.payload = payload
         self.isStderr = isStderr
+        self.dataB64 = dataB64
     }
 }
 
-public struct LspStreamCancel: Codable, Sendable, Equatable {
-    public var streamId: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case streamId = "stream_id"
-    }
-
-    public init(streamId: UInt64) {
-        self.streamId = streamId
-    }
-}
-
-public struct LspStreamExit: Codable, Sendable, Equatable {
+/// Notification emitted when a spawned process terminates.
+public struct SpawnExit: Codable, Sendable, Equatable {
     public var streamId: UInt64
     public var exitCode: Int32?
-    public var reason: String?
+    public var signal: Int32?
+    public var timedOut: Bool
 
     enum CodingKeys: String, CodingKey {
         case streamId = "stream_id"
         case exitCode = "exit_code"
-        case reason
+        case signal
+        case timedOut = "timed_out"
     }
 
-    public init(streamId: UInt64, exitCode: Int32? = nil, reason: String? = nil) {
+    public init(streamId: UInt64, exitCode: Int32? = nil, signal: Int32? = nil, timedOut: Bool = false) {
         self.streamId = streamId
         self.exitCode = exitCode
-        self.reason = reason
+        self.signal = signal
+        self.timedOut = timedOut
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(streamId, forKey: .streamId)
         try container.encodeNullable(exitCode, forKey: .exitCode)
-        try container.encodeNullable(reason, forKey: .reason)
+        try container.encodeNullable(signal, forKey: .signal)
+        try container.encode(timedOut, forKey: .timedOut)
     }
 }
 
@@ -478,36 +777,16 @@ public struct ProtocolError: Codable, Error, LocalizedError, Sendable, Equatable
 
 /// Requests sent from client to `webnvim-daemon` over `/ws`.
 public enum SystemRequest: Sendable, Equatable {
-    case stat(uri: String)
-    case read(uri: String)
-    case writeCas(uri: String, expectedBase: BaseRevision?, content: String)
-    case list(uri: String, recursive: Bool)
-    case rename(from: String, to: String)
-    case remove(uri: String)
-    case watch(uri: String, recursive: Bool)
-    case unwatch(uri: String)
-    case search(query: String, root: String?, caseSensitive: Bool, maxResults: UInt32?)
-    case exec(command: String, args: [String], cwd: String?)
-    case lspStreamStart(LspStreamStart)
-    case lspStreamChunk(LspStreamChunk)
-    case lspStreamCancel(LspStreamCancel)
+    case spawnStart(SpawnStart)
+    case spawnStdin(SpawnStdin)
+    case spawnKill(SpawnKill)
     case cancel(targetId: RequestId)
 
     fileprivate var methodName: String {
         switch self {
-        case .stat: return "stat"
-        case .read: return "read"
-        case .writeCas: return "write_cas"
-        case .list: return "list"
-        case .rename: return "rename"
-        case .remove: return "remove"
-        case .watch: return "watch"
-        case .unwatch: return "unwatch"
-        case .search: return "search"
-        case .exec: return "exec"
-        case .lspStreamStart: return "lsp_stream_start"
-        case .lspStreamChunk: return "lsp_stream_chunk"
-        case .lspStreamCancel: return "lsp_stream_cancel"
+        case .spawnStart: return "spawn_start"
+        case .spawnStdin: return "spawn_stdin"
+        case .spawnKill: return "spawn_kill"
         case .cancel: return "cancel"
         }
     }
@@ -537,19 +816,6 @@ public struct SystemRequestEnvelope: Codable, Sendable, Equatable {
     }
 
     private enum ParamKeys: String, CodingKey {
-        case uri
-        case expectedBase = "expected_base"
-        case content
-        case recursive
-        case from
-        case to
-        case query
-        case root
-        case caseSensitive = "case_sensitive"
-        case maxResults = "max_results"
-        case command
-        case args
-        case cwd
         case targetId = "target_id"
     }
 
@@ -560,64 +826,12 @@ public struct SystemRequestEnvelope: Codable, Sendable, Equatable {
         let method = try container.decode(String.self, forKey: .method)
 
         switch method {
-        case "stat":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .stat(uri: try params.decode(String.self, forKey: .uri))
-        case "read":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .read(uri: try params.decode(String.self, forKey: .uri))
-        case "write_cas":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .writeCas(
-                uri: try params.decode(String.self, forKey: .uri),
-                expectedBase: try params.decodeIfPresent(BaseRevision.self, forKey: .expectedBase),
-                content: try params.decode(String.self, forKey: .content)
-            )
-        case "list":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .list(
-                uri: try params.decode(String.self, forKey: .uri),
-                recursive: try params.decode(Bool.self, forKey: .recursive)
-            )
-        case "rename":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .rename(
-                from: try params.decode(String.self, forKey: .from),
-                to: try params.decode(String.self, forKey: .to)
-            )
-        case "remove":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .remove(uri: try params.decode(String.self, forKey: .uri))
-        case "watch":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .watch(
-                uri: try params.decode(String.self, forKey: .uri),
-                recursive: try params.decode(Bool.self, forKey: .recursive)
-            )
-        case "unwatch":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .unwatch(uri: try params.decode(String.self, forKey: .uri))
-        case "search":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .search(
-                query: try params.decode(String.self, forKey: .query),
-                root: try params.decodeIfPresent(String.self, forKey: .root),
-                caseSensitive: try params.decode(Bool.self, forKey: .caseSensitive),
-                maxResults: try params.decodeIfPresent(UInt32.self, forKey: .maxResults)
-            )
-        case "exec":
-            let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            request = .exec(
-                command: try params.decode(String.self, forKey: .command),
-                args: try params.decode([String].self, forKey: .args),
-                cwd: try params.decodeIfPresent(String.self, forKey: .cwd)
-            )
-        case "lsp_stream_start":
-            request = .lspStreamStart(try container.decode(LspStreamStart.self, forKey: .params))
-        case "lsp_stream_chunk":
-            request = .lspStreamChunk(try container.decode(LspStreamChunk.self, forKey: .params))
-        case "lsp_stream_cancel":
-            request = .lspStreamCancel(try container.decode(LspStreamCancel.self, forKey: .params))
+        case "spawn_start":
+            request = .spawnStart(try container.decode(SpawnStart.self, forKey: .params))
+        case "spawn_stdin":
+            request = .spawnStdin(try container.decode(SpawnStdin.self, forKey: .params))
+        case "spawn_kill":
+            request = .spawnKill(try container.decode(SpawnKill.self, forKey: .params))
         case "cancel":
             let params = try container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
             request = .cancel(targetId: try params.decode(RequestId.self, forKey: .targetId))
@@ -637,52 +851,12 @@ public struct SystemRequestEnvelope: Codable, Sendable, Equatable {
         try container.encode(request.methodName, forKey: .method)
 
         switch request {
-        case .stat(let uri):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-        case .read(let uri):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-        case .writeCas(let uri, let expectedBase, let content):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-            try params.encodeNullable(expectedBase, forKey: .expectedBase)
-            try params.encode(content, forKey: .content)
-        case .list(let uri, let recursive):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-            try params.encode(recursive, forKey: .recursive)
-        case .rename(let from, let to):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(from, forKey: .from)
-            try params.encode(to, forKey: .to)
-        case .remove(let uri):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-        case .watch(let uri, let recursive):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-            try params.encode(recursive, forKey: .recursive)
-        case .unwatch(let uri):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(uri, forKey: .uri)
-        case .search(let query, let root, let caseSensitive, let maxResults):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(query, forKey: .query)
-            try params.encodeNullable(root, forKey: .root)
-            try params.encode(caseSensitive, forKey: .caseSensitive)
-            try params.encodeNullable(maxResults, forKey: .maxResults)
-        case .exec(let command, let args, let cwd):
-            var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
-            try params.encode(command, forKey: .command)
-            try params.encode(args, forKey: .args)
-            try params.encodeNullable(cwd, forKey: .cwd)
-        case .lspStreamStart(let start):
+        case .spawnStart(let start):
             try container.encode(start, forKey: .params)
-        case .lspStreamChunk(let chunk):
-            try container.encode(chunk, forKey: .params)
-        case .lspStreamCancel(let cancel):
-            try container.encode(cancel, forKey: .params)
+        case .spawnStdin(let stdin):
+            try container.encode(stdin, forKey: .params)
+        case .spawnKill(let kill):
+            try container.encode(kill, forKey: .params)
         case .cancel(let targetId):
             var params = container.nestedContainer(keyedBy: ParamKeys.self, forKey: .params)
             try params.encode(targetId, forKey: .targetId)
@@ -690,49 +864,23 @@ public struct SystemRequestEnvelope: Codable, Sendable, Equatable {
     }
 }
 
-/// Responses and streamed events sent from `webnvim-daemon` to client.
+/// Responses and streamed events sent from `webnvim-daemon` to client over `/ws`.
 public enum SystemResponse: Sendable, Equatable {
-    case stat(FileMetadata)
-    case read(uri: String, content: String, baseRevision: BaseRevision, metadata: FileMetadata)
-    case writeCasOk(uri: String, baseRevision: BaseRevision, metadata: FileMetadata)
-    case writeCasConflict(ConflictInfo)
-    case list(uri: String, entries: [FileMetadata])
-    case renameOk(from: String, to: String)
-    case removeOk(uri: String)
-    case watchAck(uri: String)
-    case unwatchAck(uri: String)
-    case watchEvent(WatchEvent)
-    case searchMatch(SearchMatch)
-    case searchDone(totalMatches: UInt64, truncated: Bool)
-    case execOutput(stdout: String, stderr: String)
-    case execDone(exitCode: Int32?)
-    case lspStreamStarted(streamId: UInt64)
-    case lspStreamChunk(LspStreamChunk)
-    case lspStreamCanceled(streamId: UInt64)
-    case lspStreamExit(LspStreamExit)
+    case spawnStarted(streamId: UInt64)
+    case spawnStdinAck(streamId: UInt64)
+    case spawnOutput(SpawnOutput)
+    case spawnKillAck(streamId: UInt64)
+    case spawnExit(SpawnExit)
     case canceled(targetId: RequestId)
     case error(ProtocolError)
 
     fileprivate var kindName: String {
         switch self {
-        case .stat: return "stat"
-        case .read: return "read"
-        case .writeCasOk: return "write_cas_ok"
-        case .writeCasConflict: return "write_cas_conflict"
-        case .list: return "list"
-        case .renameOk: return "rename_ok"
-        case .removeOk: return "remove_ok"
-        case .watchAck: return "watch_ack"
-        case .unwatchAck: return "unwatch_ack"
-        case .watchEvent: return "watch_event"
-        case .searchMatch: return "search_match"
-        case .searchDone: return "search_done"
-        case .execOutput: return "exec_output"
-        case .execDone: return "exec_done"
-        case .lspStreamStarted: return "lsp_stream_started"
-        case .lspStreamChunk: return "lsp_stream_chunk"
-        case .lspStreamCanceled: return "lsp_stream_canceled"
-        case .lspStreamExit: return "lsp_stream_exit"
+        case .spawnStarted: return "spawn_started"
+        case .spawnStdinAck: return "spawn_stdin_ack"
+        case .spawnOutput: return "spawn_output"
+        case .spawnKillAck: return "spawn_kill_ack"
+        case .spawnExit: return "spawn_exit"
         case .canceled: return "canceled"
         case .error: return "error"
         }
@@ -763,18 +911,6 @@ public struct SystemResponseEnvelope: Codable, Sendable, Equatable {
     }
 
     private enum ResultKeys: String, CodingKey {
-        case uri
-        case content
-        case baseRevision = "base_revision"
-        case metadata
-        case entries
-        case from
-        case to
-        case totalMatches = "total_matches"
-        case truncated
-        case stdout
-        case stderr
-        case exitCode = "exit_code"
         case streamId = "stream_id"
         case targetId = "target_id"
     }
@@ -786,75 +922,19 @@ public struct SystemResponseEnvelope: Codable, Sendable, Equatable {
         let kind = try container.decode(String.self, forKey: .kind)
 
         switch kind {
-        case "stat":
-            response = .stat(try container.decode(FileMetadata.self, forKey: .result))
-        case "read":
+        case "spawn_started":
             let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .read(
-                uri: try result.decode(String.self, forKey: .uri),
-                content: try result.decode(String.self, forKey: .content),
-                baseRevision: try result.decode(BaseRevision.self, forKey: .baseRevision),
-                metadata: try result.decode(FileMetadata.self, forKey: .metadata)
-            )
-        case "write_cas_ok":
+            response = .spawnStarted(streamId: try result.decode(UInt64.self, forKey: .streamId))
+        case "spawn_stdin_ack":
             let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .writeCasOk(
-                uri: try result.decode(String.self, forKey: .uri),
-                baseRevision: try result.decode(BaseRevision.self, forKey: .baseRevision),
-                metadata: try result.decode(FileMetadata.self, forKey: .metadata)
-            )
-        case "write_cas_conflict":
-            response = .writeCasConflict(try container.decode(ConflictInfo.self, forKey: .result))
-        case "list":
+            response = .spawnStdinAck(streamId: try result.decode(UInt64.self, forKey: .streamId))
+        case "spawn_output":
+            response = .spawnOutput(try container.decode(SpawnOutput.self, forKey: .result))
+        case "spawn_kill_ack":
             let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .list(
-                uri: try result.decode(String.self, forKey: .uri),
-                entries: try result.decode([FileMetadata].self, forKey: .entries)
-            )
-        case "rename_ok":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .renameOk(
-                from: try result.decode(String.self, forKey: .from),
-                to: try result.decode(String.self, forKey: .to)
-            )
-        case "remove_ok":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .removeOk(uri: try result.decode(String.self, forKey: .uri))
-        case "watch_ack":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .watchAck(uri: try result.decode(String.self, forKey: .uri))
-        case "unwatch_ack":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .unwatchAck(uri: try result.decode(String.self, forKey: .uri))
-        case "watch_event":
-            response = .watchEvent(try container.decode(WatchEvent.self, forKey: .result))
-        case "search_match":
-            response = .searchMatch(try container.decode(SearchMatch.self, forKey: .result))
-        case "search_done":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .searchDone(
-                totalMatches: try result.decode(UInt64.self, forKey: .totalMatches),
-                truncated: try result.decode(Bool.self, forKey: .truncated)
-            )
-        case "exec_output":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .execOutput(
-                stdout: try result.decode(String.self, forKey: .stdout),
-                stderr: try result.decode(String.self, forKey: .stderr)
-            )
-        case "exec_done":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .execDone(exitCode: try result.decodeIfPresent(Int32.self, forKey: .exitCode))
-        case "lsp_stream_started":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .lspStreamStarted(streamId: try result.decode(UInt64.self, forKey: .streamId))
-        case "lsp_stream_chunk":
-            response = .lspStreamChunk(try container.decode(LspStreamChunk.self, forKey: .result))
-        case "lsp_stream_canceled":
-            let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            response = .lspStreamCanceled(streamId: try result.decode(UInt64.self, forKey: .streamId))
-        case "lsp_stream_exit":
-            response = .lspStreamExit(try container.decode(LspStreamExit.self, forKey: .result))
+            response = .spawnKillAck(streamId: try result.decode(UInt64.self, forKey: .streamId))
+        case "spawn_exit":
+            response = .spawnExit(try container.decode(SpawnExit.self, forKey: .result))
         case "canceled":
             let result = try container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
             response = .canceled(targetId: try result.decode(RequestId.self, forKey: .targetId))
@@ -876,62 +956,18 @@ public struct SystemResponseEnvelope: Codable, Sendable, Equatable {
         try container.encode(response.kindName, forKey: .kind)
 
         switch response {
-        case .stat(let meta):
-            try container.encode(meta, forKey: .result)
-        case .read(let uri, let content, let baseRevision, let metadata):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-            try result.encode(content, forKey: .content)
-            try result.encode(baseRevision, forKey: .baseRevision)
-            try result.encode(metadata, forKey: .metadata)
-        case .writeCasOk(let uri, let baseRevision, let metadata):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-            try result.encode(baseRevision, forKey: .baseRevision)
-            try result.encode(metadata, forKey: .metadata)
-        case .writeCasConflict(let info):
-            try container.encode(info, forKey: .result)
-        case .list(let uri, let entries):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-            try result.encode(entries, forKey: .entries)
-        case .renameOk(let from, let to):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(from, forKey: .from)
-            try result.encode(to, forKey: .to)
-        case .removeOk(let uri):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-        case .watchAck(let uri):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-        case .unwatchAck(let uri):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(uri, forKey: .uri)
-        case .watchEvent(let event):
-            try container.encode(event, forKey: .result)
-        case .searchMatch(let match):
-            try container.encode(match, forKey: .result)
-        case .searchDone(let totalMatches, let truncated):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(totalMatches, forKey: .totalMatches)
-            try result.encode(truncated, forKey: .truncated)
-        case .execOutput(let stdout, let stderr):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encode(stdout, forKey: .stdout)
-            try result.encode(stderr, forKey: .stderr)
-        case .execDone(let exitCode):
-            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
-            try result.encodeNullable(exitCode, forKey: .exitCode)
-        case .lspStreamStarted(let streamId):
+        case .spawnStarted(let streamId):
             var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
             try result.encode(streamId, forKey: .streamId)
-        case .lspStreamChunk(let chunk):
-            try container.encode(chunk, forKey: .result)
-        case .lspStreamCanceled(let streamId):
+        case .spawnStdinAck(let streamId):
             var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
             try result.encode(streamId, forKey: .streamId)
-        case .lspStreamExit(let exit):
+        case .spawnOutput(let output):
+            try container.encode(output, forKey: .result)
+        case .spawnKillAck(let streamId):
+            var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
+            try result.encode(streamId, forKey: .streamId)
+        case .spawnExit(let exit):
             try container.encode(exit, forKey: .result)
         case .canceled(let targetId):
             var result = container.nestedContainer(keyedBy: ResultKeys.self, forKey: .result)
@@ -941,9 +977,6 @@ public struct SystemResponseEnvelope: Codable, Sendable, Equatable {
         }
     }
 }
-
-/// Alias matching JSON-RPC notification terminology for unsolicited daemon events.
-public typealias SystemNotification = WatchEvent
 
 private extension KeyedEncodingContainer {
     mutating func encodeNullable<T: Encodable>(_ value: T?, forKey key: Key) throws {
