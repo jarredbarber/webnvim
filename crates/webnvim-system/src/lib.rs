@@ -33,10 +33,10 @@ pub use host_fs::{HostFsDirEntry, HostFsError, HostFsService, HostFsStat, HostFs
 pub use lsp_service::LspStreamManager;
 pub use path_guard::{
     PathGuardError, canonicalize_root, resolve_candidate_within_canon_root,
-    resolve_child_in_verified_dir, resolve_nofollow_within_canon_roots,
-    resolve_removed_within_canon_root, resolve_target_within_canon_root,
-    resolve_target_within_canon_roots, resolve_within_canon_root, resolve_within_canon_roots,
-    resolve_within_root,
+    resolve_child_in_verified_dir, resolve_nofollow_target_within_canon_roots,
+    resolve_nofollow_within_canon_roots, resolve_removed_within_canon_root,
+    resolve_target_within_canon_root, resolve_target_within_canon_roots,
+    resolve_within_canon_root, resolve_within_canon_roots, resolve_within_root,
 };
 pub use provider::{SystemError, SystemEvent};
 pub use spawn_service::{SpawnEvent, SpawnManager};

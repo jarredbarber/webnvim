@@ -10,7 +10,8 @@ use crate::file_service::{
     AtomicWriteError, FileService, PathWriteLease, PathWriteLocks, RevisionCache, write_atomic_temp,
 };
 use crate::path_guard::{
-    PathGuardError, resolve_nofollow_within_canon_roots, resolve_target_within_canon_roots,
+    PathGuardError, resolve_nofollow_target_within_canon_roots,
+    resolve_nofollow_within_canon_roots, resolve_target_within_canon_roots,
     resolve_within_canon_roots,
 };
 
@@ -629,7 +630,8 @@ impl HostFsService {
         if self.is_root(&old_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot rename root directory"));
         }
-        let new_resolved = resolve_target_within_canon_roots(&self.canon_roots, new_path)?;
+        let new_resolved =
+            resolve_nofollow_target_within_canon_roots(&self.canon_roots, new_path)?;
         if self.is_root(&new_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
         }
@@ -653,7 +655,8 @@ impl HostFsService {
         if target.as_os_str().is_empty() || target.to_string_lossy().contains('\0') {
             return Err(HostFsError::new("EINVAL", "invalid symlink target"));
         }
-        let link_resolved = resolve_target_within_canon_roots(&self.canon_roots, link_path)?;
+        let link_resolved =
+            resolve_nofollow_target_within_canon_roots(&self.canon_roots, link_path)?;
         if self.is_root(&link_resolved) {
             return Err(HostFsError::new("EEXIST", "file exists"));
         }
@@ -683,5 +686,142 @@ impl HostFsService {
 
         let lmeta = std::fs::symlink_metadata(&link_resolved)?;
         Ok(metadata_to_stat(&lmeta))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn make_service(root: &Path) -> HostFsService {
+        let fs = FileService::new(root, 1024 * 1024)
+            .unwrap_or_else(|e| panic!("file service: {e}"));
+        HostFsService::from_file_service(&fs, Vec::new())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_replaces_live_and_dangling_symlinks_without_dereferencing() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+
+        let src_live = canon.join("src_live.txt");
+        let target_file = canon.join("precious_target.txt");
+        let live_link = canon.join("live_link");
+        std::fs::write(&src_live, b"replacement-live").unwrap_or_else(|e| panic!("write src: {e}"));
+        std::fs::write(&target_file, b"keep-me").unwrap_or_else(|e| panic!("write target: {e}"));
+        symlink(&target_file, &live_link).unwrap_or_else(|e| panic!("symlink live: {e}"));
+
+        svc.rename(&src_live, &live_link)
+            .unwrap_or_else(|e| panic!("rename onto live symlink: {e}"));
+
+        assert!(!src_live.exists(), "source should be moved");
+        let live_lmeta =
+            std::fs::symlink_metadata(&live_link).unwrap_or_else(|e| panic!("lmeta: {e}"));
+        assert!(
+            !live_lmeta.file_type().is_symlink(),
+            "destination symlink must be replaced by regular file"
+        );
+        assert_eq!(
+            std::fs::read(&live_link).unwrap_or_else(|e| panic!("read replaced: {e}")),
+            b"replacement-live"
+        );
+        assert_eq!(
+            std::fs::read(&target_file).unwrap_or_else(|e| panic!("read target: {e}")),
+            b"keep-me"
+        );
+
+        let src_dangling = canon.join("src_dangling.txt");
+        let dangling_link = canon.join("dangling_link");
+        std::fs::write(&src_dangling, b"replacement-dangling")
+            .unwrap_or_else(|e| panic!("write src dangling: {e}"));
+        symlink("nonexistent.txt", &dangling_link)
+            .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
+
+        svc.rename(&src_dangling, &dangling_link)
+            .unwrap_or_else(|e| panic!("rename onto dangling symlink: {e}"));
+
+        assert!(!src_dangling.exists(), "source should be moved");
+        let dangling_lmeta =
+            std::fs::symlink_metadata(&dangling_link).unwrap_or_else(|e| panic!("lmeta: {e}"));
+        assert!(!dangling_lmeta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read(&dangling_link).unwrap_or_else(|e| panic!("read dangling: {e}")),
+            b"replacement-dangling"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_onto_live_or_dangling_symlink_returns_eexist() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+
+        let real_file = canon.join("real.txt");
+        std::fs::write(&real_file, b"hi").unwrap_or_else(|e| panic!("write real: {e}"));
+
+        let live_link = canon.join("live_sym");
+        symlink(&real_file, &live_link).unwrap_or_else(|e| panic!("symlink live: {e}"));
+        let err_live = svc
+            .symlink(Path::new("real.txt"), &live_link)
+            .err()
+            .unwrap_or_else(|| panic!("expected EEXIST for live symlink"));
+        assert_eq!(err_live.errno, "EEXIST");
+
+        let dangling_link = canon.join("dangling_sym");
+        symlink("missing.txt", &dangling_link).unwrap_or_else(|e| panic!("symlink dangling: {e}"));
+        let err_dangling = svc
+            .symlink(Path::new("real.txt"), &dangling_link)
+            .err()
+            .unwrap_or_else(|| panic!("expected EEXIST for dangling symlink"));
+        assert_eq!(err_dangling.errno, "EEXIST");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_and_symlink_reject_parent_escape_and_protect_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let outside = TempDir::new().unwrap_or_else(|e| panic!("outside: {e}"));
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+
+        let src = canon.join("src.txt");
+        std::fs::write(&src, b"data").unwrap_or_else(|e| panic!("write src: {e}"));
+
+        symlink(outside.path(), canon.join("esc_dir"))
+            .unwrap_or_else(|e| panic!("symlink esc_dir: {e}"));
+
+        let rename_esc = svc
+            .rename(&src, &canon.join("esc_dir/out.txt"))
+            .err()
+            .unwrap_or_else(|| panic!("expected EACCES on parent escape rename"));
+        assert_eq!(rename_esc.errno, "EACCES");
+
+        let symlink_esc = svc
+            .symlink(Path::new("src.txt"), &canon.join("esc_dir/link"))
+            .err()
+            .unwrap_or_else(|| panic!("expected EACCES on parent escape symlink"));
+        assert_eq!(symlink_esc.errno, "EACCES");
+
+        let rename_root = svc
+            .rename(&src, &canon)
+            .err()
+            .unwrap_or_else(|| panic!("expected EBUSY on rename onto root"));
+        assert_eq!(rename_root.errno, "EBUSY");
+
+        let symlink_root = svc
+            .symlink(Path::new("src.txt"), &canon)
+            .err()
+            .unwrap_or_else(|| panic!("expected EEXIST on symlink onto root"));
+        assert_eq!(symlink_root.errno, "EEXIST");
     }
 }
