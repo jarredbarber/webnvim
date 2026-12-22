@@ -774,25 +774,30 @@ export async function mountEditorView(
         reply('editor disposed', null);
         return;
       }
-      void systemBridge.handleRequest(method, params).then((sysResult) => {
-        if (disposed) return;
-        if (sysResult.handled) {
-          if (sysResult.error !== undefined) {
-            reply(sysResult.error, null);
-          } else {
-            reply(null, sysResult.result ?? null);
+      void (async () => {
+        try {
+          const sysResult = await systemBridge.handleRequest(method, params);
+          if (disposed) return;
+          if (sysResult.handled) {
+            if (sysResult.error !== undefined) {
+              reply(sysResult.error, null);
+            } else {
+              reply(null, sysResult.result ?? null);
+            }
+            return;
           }
-          return;
-        }
-        void clipboardBridge.handleRequest(method).then((result) => {
+          const result = await clipboardBridge.handleRequest(method);
           if (disposed) return;
           if (result !== null) {
             reply(null, result);
           } else {
             reply(`unhandled rpc request: ${method}`, null);
           }
-        });
-      });
+        } catch (err) {
+          if (disposed) return;
+          reply(err instanceof Error ? err.message : String(err), null);
+        }
+      })();
     },
     onClose: () => {
       if (!disposed) {

@@ -278,8 +278,70 @@ export class RpcClient {
     if (!this.transport.isOpen()) {
       return;
     }
-    const payload = encode([RPC_RESPONSE, msgid, error ?? null, result ?? null]);
-    this.transport.send(payload);
+
+    let payload: Uint8Array;
+    try {
+      payload = encode([RPC_RESPONSE, msgid, error ?? null, result ?? null]);
+    } catch (err) {
+      const msg = `Failed to encode RPC response: ${err instanceof Error ? err.message : String(err)}`;
+      this.options.onError?.(msg);
+      this.sendFallbackErrorResponse(msgid, msg, expectedGeneration);
+      return;
+    }
+
+    const onAsyncFailure = (err: Error) => {
+      if (expectedGeneration !== undefined && expectedGeneration !== this.sessionGeneration) {
+        return;
+      }
+      if (!this.transport.isOpen()) {
+        return;
+      }
+      this.options.onError?.(err.message);
+      if (error == null || payload.length > 512) {
+        this.sendFallbackErrorResponse(msgid, err.message, expectedGeneration);
+      }
+    };
+
+    let accepted = false;
+    try {
+      accepted = this.transport.send(payload, onAsyncFailure);
+    } catch (err) {
+      const msg = `Failed to send RPC response: ${err instanceof Error ? err.message : String(err)}`;
+      this.options.onError?.(msg);
+      if (error == null || payload.length > 512) {
+        this.sendFallbackErrorResponse(msgid, msg, expectedGeneration);
+      }
+      return;
+    }
+
+    if (!accepted && this.transport.isOpen()) {
+      const msg = `Failed to deliver RPC response (${payload.length} bytes)`;
+      this.options.onError?.(msg);
+      if (error == null || payload.length > 512) {
+        this.sendFallbackErrorResponse(msgid, msg, expectedGeneration);
+      }
+    }
+  }
+
+  private sendFallbackErrorResponse(
+    msgid: number,
+    message: string,
+    expectedGeneration?: number,
+  ): void {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.sessionGeneration) {
+      return;
+    }
+    if (!this.transport.isOpen()) {
+      return;
+    }
+    const maxLen = 200;
+    const truncated = message.length > maxLen ? `${message.slice(0, maxLen - 3)}...` : message;
+    try {
+      const errPayload = encode([RPC_RESPONSE, msgid, truncated, null]);
+      this.transport.send(errPayload);
+    } catch {
+      // Ignore secondary failures during fallback error delivery
+    }
   }
 
   sendMouseInput(
@@ -338,11 +400,22 @@ export class RpcClient {
             const msgid = Number(decoded[1]);
             const method = String(decoded[2]);
             const params = Array.isArray(decoded[3]) ? decoded[3] : [];
+            let replied = false;
             const reply: RpcReplyFn = (error, result) => {
+              if (replied) {
+                return;
+              }
+              replied = true;
               this.sendResponse(msgid, error, result, generation);
             };
             if (this.options.onRequest) {
-              this.options.onRequest(msgid, method, params, reply);
+              try {
+                this.options.onRequest(msgid, method, params, reply);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.options.onError?.(`RPC request handler error (${method}): ${msg}`);
+                reply(msg, null);
+              }
             } else {
               reply(`unhandled rpc request: ${method}`, null);
             }

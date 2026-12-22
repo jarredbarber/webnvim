@@ -6,6 +6,7 @@ export {
   type MouseAction,
 } from './rpcClient';
 export {
+  DEFAULT_MAX_QUEUED_BYTES,
   DEFAULT_RING_CAPACITY,
   WorkerTransport,
   type RpcTransport,

@@ -469,7 +469,7 @@ async function startTcpProxy(targetUrl: string): Promise<TcpProxyHandle> {
   };
 }
 
-test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, notifies futex, and rejects overflow', () => {
+test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, queues overflow, notifies futex, and enforces queue cap', async () => {
   const workers: MockWorker[] = [];
   const errors: string[] = [];
   const bytesOut: Uint8Array[] = [];
@@ -477,6 +477,8 @@ test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, notifi
 
   const transport = new WorkerTransport({
     ringCapacity: 16,
+    maxQueuedBytes: 16,
+    drainPollIntervalMs: 1,
     workerUrl: '/nvim-worker.js',
     wasmBaseUrl: '/nvim-wasm/',
     createWorker: () => {
@@ -527,10 +529,23 @@ test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, notifi
   expect(Atomics.load(sharedView, 1 + 9)).toBe(10);
   expect(w.posted.some((m) => (m as { type?: string }).type === 'readable-hint')).toBe(true);
 
-  // Overflow (free is 5 bytes, requesting 8) must reject without writing partial bytes
-  expect(transport.send(new Uint8Array(8))).toBe(false);
-  expect(Atomics.load(ringState, 0)).toBe(4);
+  // Overflow beyond free (free is 5 bytes, requesting 8 <= maxQueuedBytes=16) queues and drains in FIFO order
+  expect(transport.send(new Uint8Array([20, 21, 22, 23, 24, 25, 26, 27]))).toBe(true);
+  expect(Atomics.load(ringState, 0)).toBe(9);
+  expect(errors).toHaveLength(0);
+
+  // Message exceeding maxQueuedBytes rejects cleanly without writing partial bytes
+  expect(transport.send(new Uint8Array(20))).toBe(false);
+  expect(Atomics.load(ringState, 0)).toBe(9);
   expect(errors).toHaveLength(1);
+
+  // Consumer drains ring and queued tail bytes stream out
+  Atomics.store(ringState, 1, 9);
+  Atomics.notify(ringState, 1);
+  await expect
+    .poll(() => Atomics.load(ringState, 0), { timeout: 1000 })
+    .toBe(12);
+  expect(Array.from(ringData.slice(9, 12))).toEqual([25, 26, 27]);
 
   w.emitMessage({ type: 'stdout', bytes: new Uint8Array([0x93, 0x02]) });
   expect(bytesOut).toHaveLength(1);
