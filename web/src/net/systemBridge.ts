@@ -1,6 +1,6 @@
 import { parseIdbfsMountSnapshots, type IdbfsMountSnapshot } from './idbfsSync';
 import type { BaseRevision, WatchEvent } from './systemProtocol';
-import { SystemProtocolError, type SystemWsClient } from './systemWsClient';
+import { SystemProtocolError, type ExecHandle, type SystemWsClient } from './systemWsClient';
 
 export const NOTIFY_SYNC_FS = 'webnvim_sync_fs' as const;
 export const REQUEST_SYNC_FS = 'webnvim_sync_fs' as const;
@@ -12,10 +12,15 @@ export const REQUEST_SYS_LIST = 'webnvim_sys_list' as const;
 export const REQUEST_SYS_RENAME = 'webnvim_sys_rename' as const;
 export const REQUEST_SYS_REMOVE = 'webnvim_sys_remove' as const;
 export const REQUEST_SYS_SEARCH = 'webnvim_sys_search' as const;
+export const REQUEST_SYS_EXEC = 'webnvim_sys_exec' as const;
+export const REQUEST_SYS_EXEC_START = 'webnvim_sys_exec_start' as const;
+export const REQUEST_SYS_EXEC_CANCEL = 'webnvim_sys_exec_cancel' as const;
 export const NOTIFY_SYS_WATCH = 'webnvim_sys_watch' as const;
 export const NOTIFY_SYS_UNWATCH = 'webnvim_sys_unwatch' as const;
 export const NOTIFY_SYS_LIST = 'webnvim_sys_list' as const;
 export const NOTIFY_SYS_SEARCH = 'webnvim_sys_search' as const;
+export const NOTIFY_SYS_EXEC_START = 'webnvim_sys_exec_start' as const;
+export const NOTIFY_SYS_EXEC_CANCEL = 'webnvim_sys_exec_cancel' as const;
 
 export interface SystemBridgeOptions {
   client: SystemWsClient;
@@ -61,6 +66,31 @@ function formatBridgeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+type ExecJobId = number | string;
+
+interface ActiveExecEntry {
+  canceled: boolean;
+  handle: ExecHandle | null;
+  chain: Promise<void>;
+}
+
+function parseJobId(value: unknown): ExecJobId | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  return null;
+}
+
+function parseExecArgs(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.map((item) => String(item));
+}
+
 /**
  * Bridges companion Lua `webnvim_sys_*` / `webnvim_sync_fs` RPC calls to
  * `SystemWsClient` and Emscripten IDBFS persistence.
@@ -71,6 +101,7 @@ export class SystemBridge {
   private readonly getWorkspaceRoot: () => Promise<string | null>;
   private readonly execLua: (code: string, args: unknown[]) => Promise<unknown>;
   private readonly syncFs: (mounts?: IdbfsMountSnapshot[]) => Promise<void>;
+  private readonly activeExecs = new Map<ExecJobId, ActiveExecEntry>();
 
   constructor(options: SystemBridgeOptions) {
     this.client = options.client;
@@ -159,6 +190,16 @@ export class SystemBridge {
           ]).catch(() => {});
         }
       })();
+      return true;
+    }
+
+    if (method === NOTIFY_SYS_EXEC_START) {
+      this.startStreamingExec(payloadRecord(params));
+      return true;
+    }
+
+    if (method === NOTIFY_SYS_EXEC_CANCEL) {
+      this.cancelStreamingExec(payloadRecord(params));
       return true;
     }
 
@@ -286,6 +327,174 @@ export class SystemBridge {
       }
     }
 
+    if (method === REQUEST_SYS_EXEC) {
+      const command = asString(rec.command);
+      if (!command) return { handled: true, error: 'invalid_request: missing command' };
+      try {
+        await this.ensureConnected();
+        return {
+          handled: true,
+          result: await this.client.exec({
+            command,
+            args: parseExecArgs(rec.args),
+            cwd: asString(rec.cwd),
+          }),
+        };
+      } catch (err) {
+        return { handled: true, error: formatBridgeError(err) };
+      }
+    }
+
+    if (method === REQUEST_SYS_EXEC_START) {
+      const jobId = this.startStreamingExec(rec);
+      if (jobId === null) {
+        return { handled: true, error: 'invalid_request: missing job_id or command' };
+      }
+      return { handled: true, result: { job_id: jobId } };
+    }
+
+    if (method === REQUEST_SYS_EXEC_CANCEL) {
+      return { handled: true, result: this.cancelStreamingExec(rec) };
+    }
+
     return { handled: false };
+  }
+
+  private enqueueExecLua(entry: ActiveExecEntry, payload: Record<string, unknown>): void {
+    entry.chain = entry.chain
+      .then(() => this.execLua('require("webnvim.exec")._on_event(...)', [payload]))
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+  }
+
+  private startStreamingExec(rec: Record<string, unknown>): ExecJobId | null {
+    const jobId = parseJobId(rec.job_id);
+    const command = asString(rec.command);
+    const args = parseExecArgs(rec.args);
+    const cwd = asString(rec.cwd);
+
+    if (jobId === null) {
+      return null;
+    }
+
+    const entry: ActiveExecEntry = {
+      canceled: false,
+      handle: null,
+      chain: Promise.resolve(),
+    };
+
+    if (!command) {
+      this.enqueueExecLua(entry, {
+        job_id: jobId,
+        kind: 'error',
+        code: 'invalid_request',
+        error: 'invalid_request: missing command',
+      });
+      return null;
+    }
+
+    this.activeExecs.set(jobId, entry);
+
+    void (async () => {
+      try {
+        await this.ensureConnected();
+        if (entry.canceled) {
+          this.activeExecs.delete(jobId);
+          this.enqueueExecLua(entry, { job_id: jobId, kind: 'canceled' });
+          return;
+        }
+        const handle = this.client.startExec(
+          { command, args, cwd },
+          {
+            onOutput: (chunk) => {
+              if (chunk.stdout.length === 0 && chunk.stderr.length === 0) {
+                return;
+              }
+              this.enqueueExecLua(entry, {
+                job_id: jobId,
+                kind: 'output',
+                stdout: chunk.stdout,
+                stderr: chunk.stderr,
+              });
+            },
+            onDone: (res) => {
+              if (this.activeExecs.get(jobId) === entry) {
+                this.activeExecs.delete(jobId);
+              }
+              this.enqueueExecLua(entry, {
+                job_id: jobId,
+                kind: 'done',
+                exit_code: res.exit_code,
+              });
+            },
+            onCanceled: () => {
+              if (this.activeExecs.get(jobId) === entry) {
+                this.activeExecs.delete(jobId);
+              }
+              this.enqueueExecLua(entry, {
+                job_id: jobId,
+                kind: 'canceled',
+              });
+            },
+            onError: (err) => {
+              if (this.activeExecs.get(jobId) === entry) {
+                this.activeExecs.delete(jobId);
+              }
+              this.enqueueExecLua(entry, {
+                job_id: jobId,
+                kind: 'error',
+                code: err instanceof SystemProtocolError ? err.code : 'internal',
+                error: formatBridgeError(err),
+              });
+            },
+          },
+        );
+        entry.handle = handle;
+        handle.promise.catch(() => {});
+        if (entry.canceled) {
+          void handle.cancel().catch(() => {
+            if (this.activeExecs.get(jobId) === entry) {
+              this.activeExecs.delete(jobId);
+              this.enqueueExecLua(entry, { job_id: jobId, kind: 'canceled' });
+            }
+          });
+        }
+      } catch (err) {
+        if (this.activeExecs.get(jobId) === entry) {
+          this.activeExecs.delete(jobId);
+        }
+        this.enqueueExecLua(entry, {
+          job_id: jobId,
+          kind: 'error',
+          code: err instanceof SystemProtocolError ? err.code : 'internal',
+          error: formatBridgeError(err),
+        });
+      }
+    })();
+
+    return jobId;
+  }
+
+  private cancelStreamingExec(rec: Record<string, unknown>): boolean {
+    const jobId = parseJobId(rec.job_id);
+    if (jobId === null) {
+      return false;
+    }
+    const entry = this.activeExecs.get(jobId);
+    if (!entry) {
+      return false;
+    }
+    entry.canceled = true;
+    if (entry.handle) {
+      void entry.handle.cancel().catch(() => {
+        if (this.activeExecs.get(jobId) === entry) {
+          this.activeExecs.delete(jobId);
+          this.enqueueExecLua(entry, { job_id: jobId, kind: 'canceled' });
+        }
+      });
+    }
+    return true;
   }
 }
