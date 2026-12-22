@@ -63,6 +63,24 @@ fn read_handle(c: &mut MsgpackCursor<'_>) -> Result<u64, MsgpackError> {
     Ok(c.read_u64()?.unwrap_or(0))
 }
 
+/// Returns `true` if `bytes` encodes a Msgpack-RPC `redraw` notification (`[2, "redraw", ...]`).
+pub fn is_redraw_notification(bytes: &[u8]) -> bool {
+    let mut c = MsgpackCursor::new(bytes);
+    let Ok(Some(arr_len)) = c.read_array_len() else {
+        return false;
+    };
+    if arr_len < 3 {
+        return false;
+    }
+    let Ok(Some(msg_type)) = c.read_u64() else {
+        return false;
+    };
+    if msg_type != RPC_NOTIFICATION {
+        return false;
+    }
+    matches!(c.read_str(), Ok(Some(method)) if method == REDRAW_METHOD)
+}
+
 /// Decodes a single Msgpack-RPC binary frame and updates `EditorState` for `redraw` notifications
 /// using zero-copy slice streaming without allocating an intermediate `Value` tree.
 pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKind, String> {

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {
-  MockRpcWebSocket,
+  MockRpcTransport,
+  MockWorker,
   openEditor,
   runNvimLua,
   sampleCanvasCellRects,
@@ -13,7 +14,6 @@ import {
   waitForAnimationsSettled,
   waitForCanvasText,
   waitForEditorConnected,
-  withMockRpcEnv,
 } from './helpers';
 import {
   CanvasMetricsCache,
@@ -26,7 +26,7 @@ import {
 } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
-import { RpcClient } from '../src/net/rpcClient';
+import { RpcClient, WorkerTransport } from '../src/net';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import { InputLatencyTracker } from '../src/ui/App';
 import {
@@ -450,119 +450,127 @@ async function startTcpProxy(targetUrl: string): Promise<TcpProxyHandle> {
   };
 }
 
-test('RpcClient reconnect backoff, visibilitychange/online resume, and close suppression', async () => {
-  await withMockRpcEnv(async (env) => {
-    let openCount = 0;
-    const rpc = new RpcClient({
-      url: 'ws://127.0.0.1:9999/ws',
-      onBinaryFrame: () => {},
-      onOpen: () => {
-        openCount += 1;
-      },
-      initialBackoffMs: 25,
-      maxBackoffMs: 60,
-      jitterRatio: 0,
-    });
+test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, notifies futex, and rejects overflow', () => {
+  const workers: MockWorker[] = [];
+  const errors: string[] = [];
+  const bytesOut: Uint8Array[] = [];
+  let readyCount = 0;
 
-    // Rapid connect calls never create duplicate WebSockets
-    rpc.connect();
-    rpc.connect();
-    expect(MockRpcWebSocket.instances).toHaveLength(1);
-    MockRpcWebSocket.instances[0].open();
-    expect(openCount).toBe(1);
-    expect(rpc.getReconnectAttempt()).toBe(0);
-
-    // Unexpected drop schedules backoff attempt 1 (~25ms)
-    MockRpcWebSocket.instances[0].drop();
-    expect(rpc.getReconnectAttempt()).toBe(1);
-    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(2);
-
-    // Second drop schedules backoff attempt 2 (~50ms)
-    MockRpcWebSocket.instances[1].drop();
-    expect(rpc.getReconnectAttempt()).toBe(2);
-    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(3);
-
-    // Opening resets backoff attempt back to 0
-    MockRpcWebSocket.instances[2].open();
-    expect(rpc.getReconnectAttempt()).toBe(0);
-
-    // visibilitychange -> visible and online fire back-to-back: immediate single socket
-    MockRpcWebSocket.instances[2].drop();
-    env.setVisibility('visible');
-    env.dispatchVisibilityChange();
-    env.dispatchOnline();
-    expect(MockRpcWebSocket.instances).toHaveLength(4);
-    expect(rpc.getReconnectAttempt()).toBe(0);
-
-    // Intentional close suppresses reconnect even if drop/visibilitychange/online fire
-    rpc.close();
-    const countAfterClose = MockRpcWebSocket.instances.length;
-    env.setVisibility('visible');
-    env.dispatchVisibilityChange();
-    env.dispatchOnline();
-    await new Promise((r) => setTimeout(r, 80));
-    expect(MockRpcWebSocket.instances).toHaveLength(countAfterClose);
+  const transport = new WorkerTransport({
+    ringCapacity: 16,
+    workerUrl: '/nvim-worker.js',
+    wasmBaseUrl: '/nvim-wasm/',
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
   });
+  transport.onReady(() => {
+    readyCount += 1;
+  });
+  transport.onBytes((chunk) => bytesOut.push(chunk));
+  transport.onError((msg) => errors.push(msg));
+
+  expect(transport.send(new Uint8Array([1, 2]))).toBe(false);
+  transport.connect();
+  expect(workers).toHaveLength(1);
+  const w = workers[0];
+  const initMsg = w.posted[0] as {
+    type: string;
+    sab: SharedArrayBuffer;
+    cap: number;
+    wasmBaseUrl: string;
+  };
+  expect(initMsg.type).toBe('init');
+  expect(initMsg.cap).toBe(16);
+  expect(initMsg.wasmBaseUrl).toBe('/nvim-wasm/');
+
+  const sharedMem = new SharedArrayBuffer(4 * (1 + 256 + 256));
+  const sharedView = new Int32Array(sharedMem);
+  w.emitMessage({ type: 'shared-info', memory: sharedMem, statePtr: 0, stdinFd: 9 });
+  w.emitMessage({ type: 'ready' });
+  expect(readyCount).toBe(1);
+  expect(transport.isOpen()).toBe(true);
+
+  const ringState = new Int32Array(initMsg.sab, 0, 3);
+  const ringData = new Uint8Array(initMsg.sab, 12, 16);
+
+  // Advance tail to index 10 so next 10-byte write wraps around capacity 16
+  Atomics.store(ringState, 0, 10);
+  Atomics.store(ringState, 1, 10);
+  const payload = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  expect(transport.send(payload)).toBe(true);
+  expect(Atomics.load(ringState, 0)).toBe(4);
+  expect(Array.from(ringData.slice(10, 16))).toEqual([10, 11, 12, 13, 14, 15]);
+  expect(Array.from(ringData.slice(0, 4))).toEqual([16, 17, 18, 19]);
+  expect(Atomics.load(sharedView, 0)).toBe(1);
+  expect(Atomics.load(sharedView, 1 + 9)).toBe(10);
+  expect(w.posted.some((m) => (m as { type?: string }).type === 'readable-hint')).toBe(true);
+
+  // Overflow (free is 5 bytes, requesting 8) must reject without writing partial bytes
+  expect(transport.send(new Uint8Array(8))).toBe(false);
+  expect(Atomics.load(ringState, 0)).toBe(4);
+  expect(errors).toHaveLength(1);
+
+  w.emitMessage({ type: 'stdout', bytes: new Uint8Array([0x93, 0x02]) });
+  expect(bytesOut).toHaveLength(1);
+
+  transport.close();
+  expect(Atomics.load(ringState, 2)).toBe(1);
+  expect(w.terminated).toBe(true);
 });
 
-test('RpcClient resolves/rejects sendRequest responses and replaces stale CONNECTING sockets', async () => {
-  await withMockRpcEnv(async () => {
-    const forwardedFrames: Uint8Array[] = [];
-    const rpc = new RpcClient({
-      url: 'ws://127.0.0.1:9999/ws',
-      onBinaryFrame: (bytes) => forwardedFrames.push(bytes),
-      staleConnectingMs: 40,
-      autoReconnect: true,
-    });
-
-    // Rejects immediately when socket is not open
-    await expect(rpc.sendRequest('nvim_eval', ['1'])).rejects.toThrow('WebSocket is not open');
-
-    rpc.connect();
-    expect(MockRpcWebSocket.instances).toHaveLength(1);
-    const ws1 = MockRpcWebSocket.instances[0];
-
-    // Reconnect while CONNECTING and before staleConnectingMs keeps existing socket
-    rpc.reconnectNow();
-    expect(MockRpcWebSocket.instances).toHaveLength(1);
-    expect(ws1.readyState).toBe(MockRpcWebSocket.CONNECTING);
-
-    // Once staleConnectingMs elapses, reconnectNow() closes and replaces the stale CONNECTING socket
-    await new Promise((r) => setTimeout(r, 55));
-    rpc.reconnectNow();
-    expect(MockRpcWebSocket.instances).toHaveLength(2);
-    expect(ws1.readyState).toBe(MockRpcWebSocket.CLOSED);
-
-    const ws2 = MockRpcWebSocket.instances[1];
-    ws2.open();
-
-    // sendRequest resolves on [1, msgid, null, res] without forwarding to onBinaryFrame
-    const okPromise = rpc.sendRequest('nvim_eval', ['1 + 1']);
-    expect(ws2.sent).toHaveLength(1);
-    expect(decodeMsgpack(ws2.sent[0])).toEqual([0, 1, 'nvim_eval', ['1 + 1']]);
-    ws2.emitBinary(encodeMsgpack([1, 1, null, { answer: 2 }]));
-    await expect(okPromise).resolves.toEqual({ answer: 2 });
-    expect(forwardedFrames).toHaveLength(0);
-
-    // sendRequest rejects on [1, msgid, err, null] without forwarding to onBinaryFrame
-    const errPromise = rpc.sendRequest('nvim_eval', ['bad()']);
-    expect(ws2.sent).toHaveLength(2);
-    expect(decodeMsgpack(ws2.sent[1])).toEqual([0, 2, 'nvim_eval', ['bad()']]);
-    ws2.emitBinary(encodeMsgpack([1, 2, [0, 'eval failed'], null]));
-    await expect(errPromise).rejects.toEqual([0, 'eval failed']);
-    expect(forwardedFrames).toHaveLength(0);
-
-    // Non-response frames (e.g. redraw notification) still reach onBinaryFrame
-    const redrawBytes = encodeMsgpack([2, 'redraw', []]);
-    ws2.emitBinary(redrawBytes);
-    expect(forwardedFrames).toHaveLength(1);
-    expect(decodeMsgpack(forwardedFrames[0])).toEqual([2, 'redraw', []]);
-
-    // Pending in-flight request rejects when socket closes
-    const inflight = rpc.sendRequest('nvim_get_mode', []);
-    rpc.close();
-    await expect(inflight).rejects.toThrow('WebSocket closed');
+test('RpcClient resolves/rejects sendRequest responses, splits partial/concatenated frames, and rejects on close', async () => {
+  const transport = new MockRpcTransport();
+  const forwardedFrames: Uint8Array[] = [];
+  const rpc = new RpcClient({
+    transport,
+    onBinaryFrame: (bytes) => forwardedFrames.push(bytes.slice()),
   });
+
+  // Rejects immediately when transport is not open
+  await expect(rpc.sendRequest('nvim_eval', ['1'])).rejects.toThrow('Worker transport is not open');
+
+  rpc.connect();
+  transport.emitReady();
+
+  // sendRequest resolves on [1, msgid, null, res] without forwarding to onBinaryFrame
+  const okPromise = rpc.sendRequest('nvim_eval', ['1 + 1']);
+  expect(transport.sent).toHaveLength(1);
+  expect(decodeMsgpack(transport.sent[0])).toEqual([0, 1, 'nvim_eval', ['1 + 1']]);
+
+  // Split response across two chunks + concatenate trailing redraw notification
+  const respBytes = encodeMsgpack([1, 1, null, { answer: 2 }]);
+  const redrawBytes = encodeMsgpack([2, 'redraw', []]);
+  const combined = new Uint8Array(respBytes.length + redrawBytes.length);
+  combined.set(respBytes, 0);
+  combined.set(redrawBytes, respBytes.length);
+
+  transport.emitBytes(combined.subarray(0, 4));
+  transport.emitBytes(combined.subarray(4));
+  await expect(okPromise).resolves.toEqual({ answer: 2 });
+  expect(forwardedFrames).toHaveLength(1);
+  expect(decodeMsgpack(forwardedFrames[0])).toEqual([2, 'redraw', []]);
+
+  // sendRequest rejects on [1, msgid, err, null] without forwarding to onBinaryFrame
+  const errPromise = rpc.sendRequest('nvim_eval', ['bad()']);
+  expect(transport.sent).toHaveLength(2);
+  expect(decodeMsgpack(transport.sent[1])).toEqual([0, 2, 'nvim_eval', ['bad()']]);
+  transport.emitBytes(encodeMsgpack([1, 2, [0, 'eval failed'], null]));
+  await expect(errPromise).rejects.toEqual([0, 'eval failed']);
+  expect(forwardedFrames).toHaveLength(1);
+
+  // Pending request rejects when worker exits
+  const exitPending = rpc.sendRequest('nvim_eval', ['3']);
+  transport.emitExit(1);
+  await expect(exitPending).rejects.toThrow('nvim-wasm exited with code 1');
+
+  // Pending in-flight request rejects when transport closes
+  transport.emitReady();
+  const inflight = rpc.sendRequest('nvim_get_mode', []);
+  rpc.close();
+  await expect(inflight).rejects.toThrow('Worker transport closed');
 });
 
 test('silently reconnects on WebSocket drop and visibilitychange while preserving edits, undo, and :terminal', async ({
@@ -945,74 +953,63 @@ test('renders procedural shader primitives PRIM_ARC, PRIM_DIAGONAL, PRIM_SHADE, 
   }
 });
 
-test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes async reply to socket', async () => {
-  await withMockRpcEnv(async () => {
-    const notifications: Array<{ method: string; params: unknown[] }> = [];
-    const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
-    const redrawFrames: Uint8Array[] = [];
-    let deferredReply: ((error: unknown, result: unknown) => void) | null = null;
+test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes async reply to generation', async () => {
+  const transport = new MockRpcTransport();
+  const notifications: Array<{ method: string; params: unknown[] }> = [];
+  const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
+  const redrawFrames: Uint8Array[] = [];
+  let deferredReply: ((error: unknown, result: unknown) => void) | null = null;
 
-    const rpc = new RpcClient({
-      url: 'ws://127.0.0.1:9999/ws',
-      autoReconnect: true,
-      initialBackoffMs: 10,
-      maxBackoffMs: 20,
-      jitterRatio: 0,
-      onBinaryFrame: (bytes) => redrawFrames.push(bytes),
-      onNotification: (method, params) => notifications.push({ method, params }),
-      onRequest: (msgid, method, params, reply) => {
-        requests.push({ msgid, method, params });
-        if (msgid === 99) {
-          reply(null, [['from-mock'], 'v']);
-        } else {
-          deferredReply = reply;
-        }
-      },
-    });
-
-    rpc.connect();
-    MockRpcWebSocket.instances[0].open();
-
-    // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
-    MockRpcWebSocket.instances[0].emitBinary(encodeMsgpack([2, 'redraw', []]));
-    expect(redrawFrames).toHaveLength(1);
-    expect(notifications).toHaveLength(0);
-
-    // 2. custom notification goes to onNotification
-    MockRpcWebSocket.instances[0].emitBinary(
-      encodeMsgpack([2, NOTIFY_CLIPBOARD_SET, [{ register: '+', lines: ['hi', ''], regtype: 'V' }]]),
-    );
-    expect(notifications).toHaveLength(1);
-    expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
-
-    // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
-    MockRpcWebSocket.instances[0].emitBinary(
-      encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]),
-    );
-    expect(requests).toEqual([
-      { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
-    ]);
-    expect(MockRpcWebSocket.instances[0].sent).toHaveLength(1);
-    const decodedResp = decodeMsgpack(MockRpcWebSocket.instances[0].sent[0]) as unknown[];
-    expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
-
-    // 4. Reconnect race: async request on socket 0 resolves after socket drops and socket 1 connects
-    MockRpcWebSocket.instances[0].emitBinary(
-      encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]),
-    );
-    expect(deferredReply).not.toBeNull();
-
-    MockRpcWebSocket.instances[0].drop();
-    await expect.poll(() => MockRpcWebSocket.instances.length, { timeout: 1000 }).toBe(2);
-    MockRpcWebSocket.instances[1].open();
-
-    // Resolving the old socket's reply must NOT send a stale response onto socket 1
-    deferredReply!(null, [['stale-clipboard'], 'v']);
-    expect(MockRpcWebSocket.instances[0].sent).toHaveLength(1);
-    expect(MockRpcWebSocket.instances[1].sent).toHaveLength(0);
-
-    rpc.close();
+  const rpc = new RpcClient({
+    transport,
+    onBinaryFrame: (bytes) => redrawFrames.push(bytes.slice()),
+    onNotification: (method, params) => notifications.push({ method, params }),
+    onRequest: (msgid, method, params, reply) => {
+      requests.push({ msgid, method, params });
+      if (msgid === 99) {
+        reply(null, [['from-mock'], 'v']);
+      } else {
+        deferredReply = reply;
+      }
+    },
   });
+
+  rpc.connect();
+  transport.emitReady();
+
+  // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
+  transport.emitBytes(encodeMsgpack([2, 'redraw', []]));
+  expect(redrawFrames).toHaveLength(1);
+  expect(notifications).toHaveLength(0);
+
+  // 2. custom notification goes to onNotification
+  transport.emitBytes(
+    encodeMsgpack([2, NOTIFY_CLIPBOARD_SET, [{ register: '+', lines: ['hi', ''], regtype: 'V' }]]),
+  );
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
+
+  // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
+  transport.emitBytes(encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]));
+  expect(requests).toEqual([
+    { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
+  ]);
+  expect(transport.sent).toHaveLength(1);
+  const decodedResp = decodeMsgpack(transport.sent[0]) as unknown[];
+  expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
+
+  // 4. Generation race: async request in session 1 resolves after restart in session 2
+  transport.emitBytes(encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]));
+  expect(deferredReply).not.toBeNull();
+
+  transport.emitExit(0);
+  transport.emitReady();
+
+  // Resolving the old session's reply must NOT send a stale response into session 2
+  deferredReply!(null, [['stale-clipboard'], 'v']);
+  expect(transport.sent).toHaveLength(1);
+
+  rpc.close();
 });
 
 test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mouse', async () => {
@@ -1052,70 +1049,43 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
   expect(pageWheel.consume(10, 0, 0)).toEqual([]);
 
   // Verify RpcClient.attachUi sends ext_multigrid: true and sendMouseInput sends nvim_input_mouse
-  const sentFrames: Uint8Array[] = [];
-  class CaptureWebSocket {
-    static readonly CONNECTING = 0;
-    static readonly OPEN = 1;
-    static readonly CLOSING = 2;
-    static readonly CLOSED = 3;
-    binaryType = 'blob';
-    readyState = CaptureWebSocket.OPEN;
-    private listeners = new Map<string, Array<(ev: unknown) => void>>();
-    addEventListener(type: string, cb: (ev: unknown) => void): void {
-      const list = this.listeners.get(type) ?? [];
-      list.push(cb);
-      this.listeners.set(type, list);
-      if (type === 'open') cb({});
-    }
-    send(data: Uint8Array): void {
-      sentFrames.push(data);
-    }
-    close(): void {
-      this.readyState = CaptureWebSocket.CLOSED;
-    }
-  }
-  const origWs = globalThis.WebSocket;
-  (globalThis as { WebSocket: unknown }).WebSocket = CaptureWebSocket;
-  try {
-    const rpc = new RpcClient({
-      url: 'ws://127.0.0.1:9999/ws',
-      onBinaryFrame: () => {},
-      autoReconnect: false,
-    });
-    rpc.connect();
-    void rpc.attachUi(80, 24).catch(() => {});
-    rpc.sendInput('jj');
-    rpc.sendMouseInput('left', 'press', 'C', 4, 3, 7);
-    rpc.sendNotification('custom_notify', [{ ok: true }]);
+  const transport = new MockRpcTransport();
+  const rpc = new RpcClient({
+    transport,
+    onBinaryFrame: () => {},
+  });
+  rpc.connect();
+  transport.emitReady();
+  void rpc.attachUi(80, 24).catch(() => {});
+  rpc.sendInput('jj');
+  rpc.sendMouseInput('left', 'press', 'C', 4, 3, 7);
+  rpc.sendNotification('custom_notify', [{ ok: true }]);
 
-    const { decode } = await import('@msgpack/msgpack');
-    const attachReq = decode(sentFrames[0]) as unknown[];
-    expect(attachReq[0]).toBe(0);
-    expect(attachReq[2]).toBe('nvim_ui_attach');
-    expect((attachReq[3] as unknown[])[2]).toEqual({
-      ext_linegrid: true,
-      ext_multigrid: true,
-      rgb: true,
-    });
+  const { decode } = await import('@msgpack/msgpack');
+  const attachReq = decode(transport.sent[0]) as unknown[];
+  expect(attachReq[0]).toBe(0);
+  expect(attachReq[2]).toBe('nvim_ui_attach');
+  expect((attachReq[3] as unknown[])[2]).toEqual({
+    ext_linegrid: true,
+    ext_multigrid: true,
+    rgb: true,
+  });
 
-    const inputNotif = decode(sentFrames[1]) as unknown[];
-    expect(inputNotif).toEqual([2, 'nvim_input', ['jj']]);
+  const inputNotif = decode(transport.sent[1]) as unknown[];
+  expect(inputNotif).toEqual([2, 'nvim_input', ['jj']]);
 
-    const mouseNotif = decode(sentFrames[2]) as unknown[];
-    expect(mouseNotif).toEqual([2, 'nvim_input_mouse', ['left', 'press', 'C', 4, 3, 7]]);
+  const mouseNotif = decode(transport.sent[2]) as unknown[];
+  expect(mouseNotif).toEqual([2, 'nvim_input_mouse', ['left', 'press', 'C', 4, 3, 7]]);
 
-    const customNotif = decode(sentFrames[3]) as unknown[];
-    expect(customNotif).toEqual([2, 'custom_notify', [{ ok: true }]]);
-    rpc.close();
+  const customNotif = decode(transport.sent[3]) as unknown[];
+  expect(customNotif).toEqual([2, 'custom_notify', [{ ok: true }]]);
+  rpc.close();
 
-    // Notifications sent while closed are ignored cleanly without throwing
-    rpc.sendInput('x');
-    rpc.sendMouseInput('left', 'release', '', 1, 0, 0);
-    rpc.sendNotification('ignored', []);
-    expect(sentFrames).toHaveLength(4);
-  } finally {
-    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
-  }
+  // Notifications sent while closed are ignored cleanly without throwing
+  rpc.sendInput('x');
+  rpc.sendMouseInput('left', 'release', '', 1, 0, 0);
+  rpc.sendNotification('ignored', []);
+  expect(transport.sent).toHaveLength(4);
 });
 
 test('MouseController unit: pointer capture, hitTestGrid lock, dedup, cancel, wheel modes, and dispose', () => {

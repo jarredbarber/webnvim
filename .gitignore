@@ -2,6 +2,7 @@ target/
 web/node_modules/
 web/dist/
 web/src/wasm-pkg/
+web/public/nvim-wasm/
 playwright-report/
 test-results/
 .DS_Store

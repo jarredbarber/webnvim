@@ -5,18 +5,21 @@ pub mod grid;
 pub mod primitives;
 pub mod renderer_data;
 pub mod shaper;
+pub mod slicer;
 
+use std::collections::VecDeque;
 use wasm_bindgen::prelude::*;
 
 use crate::animation::AnimationState;
 use crate::atlas::GlyphAtlas;
-use crate::decoder::{decode_rpc_frame, FrameKind};
+use crate::decoder::{decode_rpc_frame, is_redraw_notification, FrameKind};
 use crate::grid::{CursorShape, EditorState};
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{
     rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
     QUAD_STRIDE_FLOATS,
 };
+use crate::slicer::MsgpackStreamSlicer;
 
 #[wasm_bindgen]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,8 @@ pub struct WebNvimCore {
     buffers: InstanceBuffers,
     anim: AnimationState,
     buffers_dirty: bool,
+    rpc_slicer: MsgpackStreamSlicer,
+    non_redraw_frames: VecDeque<Vec<u8>>,
 }
 
 impl WebNvimCore {
@@ -65,6 +70,8 @@ impl WebNvimCore {
             buffers: InstanceBuffers::default(),
             anim: AnimationState::default(),
             buffers_dirty: false,
+            rpc_slicer: MsgpackStreamSlicer::new(),
+            non_redraw_frames: VecDeque::new(),
         };
         core.anim
             .snap_all(&core.state, core.atlas.cell_width, core.atlas.cell_height);
@@ -105,6 +112,65 @@ impl WebNvimCore {
             }
             _ => false,
         }
+    }
+
+    /// Streams raw Msgpack-RPC stdout byte chunks through the frame-boundary slicer.
+    /// Complete `redraw` frames are decoded in-place without JS heap allocations; any
+    /// non-`redraw` frames (`Response`, `Request`, or custom `Notification`) are queued for
+    /// retrieval via `pending_non_redraw_count()` / `pop_non_redraw_frame()`.
+    /// When `apply_redraw` is `false`, `redraw` frames are skipped while still slicing and
+    /// queuing control frames. Returns `true` if one or more `redraw` flushes occurred.
+    pub fn process_rpc_stream(&mut self, chunk: &[u8], apply_redraw: bool) -> bool {
+        let mut any_flushed = false;
+        let state = &mut self.state;
+        let anim = &mut self.anim;
+        let atlas = &self.atlas;
+        let buffers_dirty = &mut self.buffers_dirty;
+        let non_redraw_frames = &mut self.non_redraw_frames;
+
+        self.rpc_slicer.push_with(chunk, |frame| {
+            if !apply_redraw {
+                if !is_redraw_notification(frame) {
+                    non_redraw_frames.push_back(frame.to_vec());
+                }
+                return;
+            }
+            match decode_rpc_frame(frame, state) {
+                Ok(FrameKind::Redraw { flushed }) => {
+                    if flushed {
+                        anim.on_redraw_flush(state, atlas.cell_width, atlas.cell_height);
+                        *buffers_dirty = true;
+                        any_flushed = true;
+                    }
+                }
+                Ok(
+                    FrameKind::Response { .. }
+                    | FrameKind::Request { .. }
+                    | FrameKind::Notification { .. },
+                ) => {
+                    non_redraw_frames.push_back(frame.to_vec());
+                }
+                Err(_) => {}
+            }
+        });
+
+        any_flushed
+    }
+
+    /// Returns the number of non-`redraw` RPC frames queued by `process_rpc_stream`.
+    pub fn pending_non_redraw_count(&self) -> u32 {
+        self.non_redraw_frames.len() as u32
+    }
+
+    /// Pops the next queued non-`redraw` RPC frame, or returns an empty buffer if none exist.
+    pub fn pop_non_redraw_frame(&mut self) -> Vec<u8> {
+        self.non_redraw_frames.pop_front().unwrap_or_default()
+    }
+
+    /// Resets any buffered partial stream state and queued non-`redraw` frames.
+    pub fn clear_rpc_stream(&mut self) {
+        self.rpc_slicer.clear();
+        self.non_redraw_frames.clear();
     }
 
     pub fn buffers_dirty(&self) -> bool {
@@ -537,15 +603,19 @@ mod tests {
     use super::*;
     use rmpv::Value;
 
+    fn encode_value(val: &Value) -> Vec<u8> {
+        let mut buf = Vec::new();
+        rmpv::encode::write_value(&mut buf, val).expect("encode msgpack value");
+        buf
+    }
+
     fn encode_redraw(events: Vec<Value>) -> Vec<u8> {
         let frame = Value::Array(vec![
             Value::from(2),
             Value::from("redraw"),
             Value::Array(events),
         ]);
-        let mut buf = Vec::new();
-        rmpv::encode::write_value(&mut buf, &frame).expect("encode redraw frame");
-        buf
+        encode_value(&frame)
     }
 
     fn process_and_rebuild(core: &mut WebNvimCore, frame: &[u8]) -> bool {
@@ -3211,5 +3281,85 @@ mod tests {
         assert!(core.process_rpc_frame(&unrelated_redraw));
         assert!(core.rebuild_if_dirty());
         assert!(core.layer_has_blend(2));
+    }
+
+    #[test]
+    fn process_rpc_stream_splits_mixed_chunks_and_queues_non_redraw_frames() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+
+        let response = encode_value(&Value::Array(vec![
+            Value::from(1),
+            Value::from(42),
+            Value::Nil,
+            Value::from("ok"),
+        ]));
+        let redraw = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("H")]),
+                        Value::Array(vec![Value::from("i")]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        let custom_notif = encode_value(&Value::Array(vec![
+            Value::from(2),
+            Value::from("webnvim_fs"),
+            Value::Array(vec![Value::from("ready")]),
+        ]));
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&response);
+        stream.extend_from_slice(&redraw);
+        stream.extend_from_slice(&custom_notif);
+
+        // Split mid-redraw so first chunk does not flush yet, then feed rest
+        let split = response.len() + 7;
+        assert!(!core.process_rpc_stream(&stream[..split], true));
+        assert_eq!(core.pending_non_redraw_count(), 1);
+        assert_eq!(core.pop_non_redraw_frame(), response);
+        assert_eq!(core.pending_non_redraw_count(), 0);
+
+        assert!(core.process_rpc_stream(&stream[split..], true));
+        assert_eq!(core.row_text(0).trim_end(), "Hi");
+        assert_eq!(core.pending_non_redraw_count(), 1);
+        assert_eq!(core.pop_non_redraw_frame(), custom_notif);
+        assert_eq!(core.pending_non_redraw_count(), 0);
+        assert!(core.pop_non_redraw_frame().is_empty());
+
+        // When apply_redraw=false (resync in flight), redraw is skipped but response is kept
+        let mut resync_stream = Vec::new();
+        let redraw_ignored = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![Value::from("X")])]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        resync_stream.extend_from_slice(&redraw_ignored);
+        resync_stream.extend_from_slice(&response);
+
+        assert!(!core.process_rpc_stream(&resync_stream, false));
+        assert_eq!(core.row_text(0).trim_end(), "Hi");
+        assert_eq!(core.pending_non_redraw_count(), 1);
+        assert_eq!(core.pop_non_redraw_frame(), response);
+
+        core.clear_rpc_stream();
+        assert_eq!(core.pending_non_redraw_count(), 0);
     }
 }

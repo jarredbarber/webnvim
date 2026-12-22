@@ -9,7 +9,8 @@ if [[ -x "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh" ]];
   "$ROOT_DIR/.agents/skills/deploy-gigahector/scripts/test-deploy.sh"
 fi
 
-echo "=== 1. Building WASM package ==="
+echo "=== 1. Fetching nvim-wasm & building WASM package ==="
+"$ROOT_DIR/scripts/fetch-nvim-wasm.sh"
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
 
 echo "=== 2. Running Rust workspace tests & building daemon ==="
