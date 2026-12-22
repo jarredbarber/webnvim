@@ -56,3 +56,8 @@ export {
   validateDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
+export {
+  bindUnloadGuard,
+  type UnloadGuardOptions,
+  type UnloadGuardTarget,
+} from './unloadGuard';

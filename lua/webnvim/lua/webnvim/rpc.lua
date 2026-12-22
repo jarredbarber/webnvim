@@ -5,6 +5,7 @@ M.methods = {
   clipboard_set = "webnvim_clipboard_set",
   clipboard_get = "webnvim_clipboard_get",
   settings = "webnvim_settings",
+  unsaved_state = "webnvim_unsaved_state",
   sys_workspace = "webnvim_sys_workspace",
   sys_stat = "webnvim_sys_stat",
   sys_read = "webnvim_sys_read",

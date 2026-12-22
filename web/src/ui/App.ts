@@ -24,6 +24,7 @@ import {
   resolveHostFsFlag,
   type MultigridResyncOptions,
 } from './sessionLifecycle';
+import { bindUnloadGuard } from './unloadGuard';
 
 export {
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
@@ -85,6 +86,7 @@ export interface WebNvimLatencyStats {
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
   isSystemConnected: () => boolean;
+  hasUnsavedWork: () => boolean;
   workspaceRoot: () => string | null;
   flushWatches: () => Promise<void>;
   cols: () => number;
@@ -236,6 +238,7 @@ export async function mountEditorView(
   let outerDisposed = false;
   let sessionGeneration = 0;
   let activeDispose: (() => void) | null = null;
+  let activeSession: SessionLifecycle | null = null;
   let restartPromise: Promise<void> | null = null;
   const hostFs = resolveHostFsFlag(options);
 
@@ -274,17 +277,23 @@ export async function mountEditorView(
   shell.replaceChildren(overlay.element);
   root.replaceChildren(shell);
 
+  let unbindUnloadGuard: (() => void) | null = null;
   const dispose = (): void => {
     if (outerDisposed) return;
     outerDisposed = true;
     sessionGeneration += 1;
-    window.removeEventListener('beforeunload', dispose);
+    unbindUnloadGuard?.();
+    unbindUnloadGuard = null;
     activeDispose?.();
     activeDispose = null;
+    activeSession = null;
     overlay.dispose();
     delete window.__webnvim;
   };
-  window.addEventListener('beforeunload', dispose);
+  unbindUnloadGuard = bindUnloadGuard({
+    shouldWarn: () => Boolean(activeSession?.hasUnsavedWork()),
+    onPageHide: dispose,
+  });
 
   async function startSessionInstance(generation: number): Promise<void> {
     if (outerDisposed || generation !== sessionGeneration || !shell.isConnected) {
@@ -353,12 +362,16 @@ export async function mountEditorView(
     const disposeInstance = (): void => {
       if (instanceDisposed) return;
       instanceDisposed = true;
+      if (activeSession === session) {
+        activeSession = null;
+      }
       cleanupUi?.();
       cleanupUi = null;
       session.dispose();
       canvas.remove();
       editorInput.remove();
     };
+    activeSession = session;
     activeDispose = disposeInstance;
 
     const probesPromise = session.probeHost();
@@ -599,6 +612,7 @@ export async function mountEditorView(
     window.__webnvim = {
       isConnected: () => session.isConnected(),
       isSystemConnected: () => session.isSystemConnected(),
+      hasUnsavedWork: () => session.hasUnsavedWork(),
       workspaceRoot: () => session.getWorkspaceRoot(),
       flushWatches: () => session.flushWatches(),
       cols: () => core.cols(),

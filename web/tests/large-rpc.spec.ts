@@ -596,12 +596,21 @@ test('E2E: "+p with >= 1 MB clipboard text inserts all content and editor stays 
     await waitForAnimationsSettled(page);
     await waitForCanvasText(page, 'RESPONSIVE_AFTER_1MB_PASTE');
 
-    // Trigger clean editor teardown via beforeunload without runtime errors
+    // Non-destructive beforeunload does not prompt or tear down after :w; pagehide triggers clean teardown
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
-    await page.evaluate(() => {
-      window.dispatchEvent(new Event('beforeunload'));
+    const beforeUnloadPrevented = await page.evaluate(() => {
+      const ev = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(ev);
+      return ev.defaultPrevented;
     });
+    expect(beforeUnloadPrevented).toBe(false);
+    expect(await page.evaluate(() => window.__webnvim?.isConnected())).toBe(true);
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(await page.evaluate(() => window.__webnvim === undefined)).toBe(true);
     expect(pageErrors).toEqual([]);
   } finally {
     await daemon.stop();
