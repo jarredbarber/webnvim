@@ -348,7 +348,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-test('E2E: ?host_fs=1 built-in vim.lsp attaches, updates diagnostics, jumps inside & outside workspace, and stops on :qa', async ({
+test('E2E: default host_fs built-in vim.lsp attaches, updates diagnostics, jumps inside & outside workspace, and stops on :qa', async ({
   page,
 }) => {
   const fixture = await startLspDaemon();
@@ -356,7 +356,7 @@ test('E2E: ?host_fs=1 built-in vim.lsp attaches, updates diagnostics, jumps insi
 
   try {
     await page.setViewportSize({ width: 1200, height: 760 });
-    await page.goto(`${fixture.url}/?host_fs=1`, { waitUntil: 'domcontentloaded' });
+    await page.goto(fixture.url, { waitUntil: 'domcontentloaded' });
     await waitForEditorConnected(page);
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
@@ -472,7 +472,7 @@ test('E2E: ?host_fs=1 built-in vim.lsp attaches, updates diagnostics, jumps insi
   }
 });
 
-test('E2E: ?host_fs=1 reaps stubborn LSP server on :qa! AND on browser tab close', async ({
+test('E2E: default host_fs reaps stubborn LSP server on :qa! AND on browser tab close', async ({
   browser,
 }) => {
   const fixture = await startLspDaemon();
@@ -484,7 +484,7 @@ test('E2E: ?host_fs=1 reaps stubborn LSP server on :qa! AND on browser tab close
     const pidFile1 = path.join(fixture.workdir, 'lsp-stubborn-qa.pid');
 
     await page1.setViewportSize({ width: 1024, height: 700 });
-    await page1.goto(`${fixture.url}/?host_fs=1`, { waitUntil: 'domcontentloaded' });
+    await page1.goto(fixture.url, { waitUntil: 'domcontentloaded' });
     await waitForEditorConnected(page1);
     await waitForSystemConnected(page1);
     await waitForAnimationsSettled(page1);
@@ -539,7 +539,7 @@ test('E2E: ?host_fs=1 reaps stubborn LSP server on :qa! AND on browser tab close
     const pidFile2 = path.join(fixture.workdir, 'lsp-stubborn-tab.pid');
 
     await page2.setViewportSize({ width: 1024, height: 700 });
-    await page2.goto(`${fixture.url}/?host_fs=1`, { waitUntil: 'domcontentloaded' });
+    await page2.goto(fixture.url, { waitUntil: 'domcontentloaded' });
     await waitForEditorConnected(page2);
     await waitForSystemConnected(page2);
     await waitForAnimationsSettled(page2);

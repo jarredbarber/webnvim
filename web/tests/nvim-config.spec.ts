@@ -266,7 +266,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
     expect(cfgJson.truncated).toBe(false);
 
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${daemon.url}/?host_fs=0`, { waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
 

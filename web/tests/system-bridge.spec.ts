@@ -394,7 +394,7 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${daemon.url}/?host_fs=0`, { waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
 
@@ -522,7 +522,7 @@ test('E2E: transparent workspace paths (:e, :w, :enew + :w, :e ., :Ex), MEMFS by
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
-    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${daemon.url}/?host_fs=0`, { waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
 

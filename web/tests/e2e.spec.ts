@@ -1802,7 +1802,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
       });
     });
 
-    await openEditor(page, daemon.url, { focusCanvas: false });
+    await openEditor(page, daemon.url, { openFile: false, focusCanvas: false });
     const tabCalls = await page.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
     );

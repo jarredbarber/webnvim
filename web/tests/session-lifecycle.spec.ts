@@ -241,6 +241,7 @@ test('SessionLifecycle disposes cleanly mid-probe before fetch resolves', async 
       transport,
       systemWsClient: systemWs,
       fetch: hangingFetch,
+      hostFs: false,
     });
 
     const startPromise = session.start(createMockRuntime());
@@ -271,6 +272,7 @@ test('SessionLifecycle disposes cleanly after rpc.connect() before worker ready'
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-pre-ready'),
+      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -304,6 +306,7 @@ test('SessionLifecycle disposes cleanly mid-attachUi without post-dispose lua or
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-mid-attach'),
+      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -346,6 +349,7 @@ test('SessionLifecycle.dispose() is idempotent across repeated calls', async () 
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-idempotent'),
+      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -439,13 +443,48 @@ test('SessionLifecycle replies with RPC error on request handler throw and suppo
 });
 
 test('SessionLifecycle resolves and exposes hostFs flag option', () => {
-  expect(resolveHostFsFlag()).toBe(false);
+  expect(resolveHostFsFlag()).toBe(true);
   expect(resolveHostFsFlag({ hostFs: false })).toBe(false);
   expect(resolveHostFsFlag({ hostFs: true })).toBe(true);
 
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  try {
+    (globalThis as { window?: { location: { search: string } } }).window = {
+      location: { search: '' },
+    };
+    expect(resolveHostFsFlag()).toBe(true);
+    (globalThis as { window?: { location: { search: string } } }).window = {
+      location: { search: '?host_fs=0' },
+    };
+    expect(resolveHostFsFlag()).toBe(false);
+    expect(resolveHostFsFlag({ hostFs: true })).toBe(true);
+    (globalThis as { window?: { location: { search: string } } }).window = {
+      location: { search: '?host_fs=false' },
+    };
+    expect(resolveHostFsFlag()).toBe(false);
+    (globalThis as { window?: { location: { search: string } } }).window = {
+      location: { search: '?host_fs=1' },
+    };
+    expect(resolveHostFsFlag()).toBe(true);
+    (globalThis as { window?: { location: { search: string } } }).window = {
+      location: { search: '?host_fs=true' },
+    };
+    expect(resolveHostFsFlag()).toBe(true);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+
   const defaultSession = new SessionLifecycle({ systemWsUrl: false });
-  expect(defaultSession.isHostFsEnabled()).toBe(false);
+  expect(defaultSession.isHostFsEnabled()).toBe(true);
   defaultSession.dispose();
+
+  const rollbackSession = new SessionLifecycle({ systemWsUrl: false, hostFs: false });
+  expect(rollbackSession.isHostFsEnabled()).toBe(false);
+  rollbackSession.dispose();
 
   const hostFsSession = new SessionLifecycle({ systemWsUrl: false, hostFs: true });
   expect(hostFsSession.isHostFsEnabled()).toBe(true);
@@ -453,6 +492,7 @@ test('SessionLifecycle resolves and exposes hostFs flag option', () => {
 });
 
 async function connectWorkerSession(options?: {
+  hostFs?: boolean;
   onExit?: (code: number) => void;
   onClose?: () => void;
   onError?: (message: string) => void;
@@ -466,7 +506,9 @@ async function connectWorkerSession(options?: {
 }> {
   const timers = trackTimers();
   const workers: MockWorker[] = [];
+  const hostFs = options?.hostFs ?? false;
   const transport = new WorkerTransport({
+    hostFs,
     createWorker: () => {
       const w = new MockWorker();
       workers.push(w);
@@ -476,6 +518,7 @@ async function connectWorkerSession(options?: {
   const { client: systemWs } = createSpySystemWsClient();
   const session = new SessionLifecycle({
     transport,
+    hostFs,
     systemWsClient: systemWs,
     fetch: createQuickProbeFetch('/tmp/ws-worker'),
     onExit: options?.onExit,
