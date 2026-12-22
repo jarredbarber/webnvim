@@ -1,28 +1,36 @@
 # webnvim
 
-GPU-accelerated, mobile-friendly web GUI for full Neovim hosted on a Linux VM (`jarredbarber/webnvim`).
+Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon and a native iOS client (`jarredbarber/webnvim`).
 
 ## Architecture & Single Sources of Truth
 
-- `crates/webnvim-protocol` — **Single source of truth** for wire constants, `ServerSettings`, `SessionInfo`, `SessionMode`, and custom RPC notification contracts (clipboard, image, preview, mode, split-zoom). Shared by both `webnvim-daemon` and `webnvim-wasm`.
-- `crates/webnvim-daemon` — Axum + Tokio single-port HTTP/WebSocket daemon.
-  - `path_guard` — **Single source of truth** (`resolve_within_root`) used by `/f/`, `/p/`, and `/api/images`. Never duplicate path containment logic.
-  - `session` — Multi-session `nvim --headless --listen` manager, TTL reaper, pin/unpin, automatic Lua companion plugin injection (`WEBNVIM=1`).
-  - `rpc_bridge` — Binary Msgpack-RPC WebSocket bridge with 25s heartbeats and `nvim_ui_detach` on disconnect.
-- `crates/webnvim-wasm` — `cdylib` (`wasm-bindgen`), zero DOM/Canvas calls. Decodes Msgpack-RPC frames, owns `ext_multigrid` state, shapes runs (`rustybuzz` + `swash`), runs scroll/cursor springs, packs flat GPU instance buffers in WASM linear memory.
-- `lua/webnvim/` — Embedded Lua companion runtime extracted by the daemon and injected automatically into every spawned `nvim`.
-- `web/` — Vite + TypeScript + Playwright PWA frontend:
-  - `web/src/renderer/` — WebGL2 instanced renderer reading WASM linear memory views directly + grid-anchored image overlays.
-  - `web/src/input/` — **Single source of truth** for keyboard/IME encoding (`keydown` + `beforeinput` + `compositionend`), mouse, touch gestures, and `navigator.keyboard.lock()`.
-  - `web/src/net/` — **Single source of truth** for WebSocket client (25s heartbeat, backoff, `visibilitychange` reconnect) and REST API client.
-  - `web/src/ui/` — **Single source of truth** for responsive device mode detection (phone / folded Fold vs tablet / unfolded Fold / iPad vs desktop), router, views, accessory bar, and bottom sheet / drawer.
-- `scripts/` — `test-all.sh` (full-stack local verification across WASM, Rust, and Playwright E2E).
+- **Browser Neovim + GPU Renderer**:
+  - `nvim-wasm` (`v0.14.0`) runs in a dedicated Web Worker using `SharedArrayBuffer` for stdin ring buffering, requiring `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on all static/HTML responses.
+  - `crates/webnvim-wasm` (`cdylib` via `wasm-bindgen`, zero DOM/Canvas calls) decodes Msgpack-RPC `redraw` frames, owns `ext_multigrid` state, shapes runs (`rustybuzz` + `swash`), steps scroll/cursor springs, and packs flat GPU instance buffers in WASM linear memory.
+  - `web/src/renderer/` (`WebGL2Renderer`) reads WASM linear memory views directly for instanced WebGL2 rendering.
+  - `web/src/input/` — **Single source of truth** for keyboard/IME encoding (`keydown` + `beforeinput` + `compositionend`), mouse encoding, and `navigator.keyboard.lock()`.
+  - `web/src/net/` (`RpcClient`, `ClipboardBridge`) — **Single source of truth** for Msgpack-RPC transport and browser clipboard integration.
+  - `web/src/ui/` (`App.ts`, `settingsStore.ts`) — Minimal editor shell mounting the WebGL2 canvas, input controllers, and RPC client.
+- **Stateless Host Capability Daemon**:
+  - `crates/webnvim-protocol` — **Single source of truth** for wire constants, RPC contracts, and shared protocol types across the daemon, web frontend, and iOS client.
+  - `crates/webnvim-system` — Stateless host filesystem, `rg` search, and revision/CAS capability primitives.
+  - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws`, health checks, and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_root`).
+- **Companion Lua Bridge**:
+  - `lua/webnvim/` — Companion Lua modules for remote VFS (`BufReadCmd`/`BufWriteCmd` with `BaseRevision` CAS), `rg` search, clipboard sync, and IDBFS persistence.
+- **Native iOS Client**:
+  - `ios/` (`WebNvimApp` + `WebNvimKit`) — Native SwiftUI + `UITextView` client connecting directly to `webnvim-daemon` `/ws`.
+- `scripts/` — `test-all.sh` (full-stack local verification across Rust, WASM, web build, and Playwright E2E).
 
-## Testing Seams & Conventions
+## Repo Invariants & Testing Conventions
 
-1. **Daemon integration tests**: `cargo test --workspace` — run against real `nvim --headless` using `--clean-nvim` or an isolated temp `XDG_CONFIG_HOME` (never load host `~/.config/nvim` in tests; test custom user `init.lua` via temp `XDG_CONFIG_HOME`).
-2. **WASM core tests**: `cargo test -p webnvim-wasm` (native target) + `wasm-pack build crates/webnvim-wasm --target web` — verify redraw decoding, layout, shaping, and instance buffer packing without a browser GPU.
-3. **Full-stack E2E tests**: `cd web && npm run typecheck && npm run build && npx playwright test` — run against real `webnvim-daemon` + real `nvim --headless` with Chromium SwiftShader WebGL2 flags (`--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader`).
+1. **Rust lint & safety**: `cargo clippy --workspace --all-targets -- -D warnings` must pass cleanly. Zero `unwrap()`/`expect()` or unsafe indexing in non-test code, zero `#[allow(dead_code)]`, and prefer `.as_chunks::<N>().0` instead of `chunks_exact`.
+2. **COOP/COEP headers**: Static/HTML responses from `webnvim-daemon` and Caddy must emit `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`.
+3. **Isolated Neovim tests**: Tests invoking `nvim` must pass `--clean` or use an isolated temp `XDG_CONFIG_HOME` (never load host `~/.config/nvim`).
+4. **Secret / deploy hygiene**: Keep `git ls-files '.agents/skills/deploy-*'` empty; host deploy skills remain gitignored.
+5. **Web & WASM verification**:
+   - `wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg`
+   - `cd web && npm run typecheck && npm run build`
+   - `cargo test --workspace`
 
 ## Workflow Skills
 

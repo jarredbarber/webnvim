@@ -1,13 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use webnvim_daemon::session::NvimSessionConfig;
-use webnvim_daemon::settings::{SettingsStore, default_config_path};
 use webnvim_daemon::{AppState, build_router};
 use webnvim_protocol::{DEFAULT_HOST, DEFAULT_PORT};
 
@@ -22,21 +19,6 @@ struct Cli {
 
     #[arg(long, env = "WEBNVIM_STATIC_DIR")]
     static_dir: Option<PathBuf>,
-
-    #[arg(long, env = "WEBNVIM_CONFIG")]
-    config: Option<PathBuf>,
-
-    #[arg(long, env = "WEBNVIM_NVIM_BIN", default_value = "nvim")]
-    nvim_bin: PathBuf,
-
-    #[arg(long, env = "WEBNVIM_CLEAN_NVIM")]
-    clean_nvim: bool,
-
-    #[arg(long, env = "WEBNVIM_WORKDIR")]
-    workdir: Option<PathBuf>,
-
-    #[arg(long)]
-    file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -48,22 +30,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let config_path = cli.config.unwrap_or_else(default_config_path);
-    let settings_store = Arc::new(SettingsStore::load_or_default(&config_path)?);
-    let initial_settings = settings_store.get().await;
-
-    let nvim_config = NvimSessionConfig {
-        nvim_bin: cli.nvim_bin,
-        clean_nvim: cli.clean_nvim,
-        xdg_config_home: None,
-        workdir: cli
-            .workdir
-            .or_else(|| Some(PathBuf::from(&initial_settings.default_base_dir))),
-        initial_file: cli.file,
-    };
-
-    let state = AppState::new(nvim_config, cli.static_dir, settings_store).await?;
-    let sessions = state.sessions.clone();
+    let state = AppState::new(cli.static_dir);
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
@@ -75,7 +42,6 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
-    sessions.shutdown_all().await;
     Ok(())
 }
 
@@ -121,14 +87,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_accepts_config_flag() {
-        let cli = Cli::try_parse_from([
-            "webnvim-daemon",
-            "--config",
-            "/tmp/custom-settings.json",
-        ])
-        .expect("parse --config");
-        assert_eq!(cli.config, Some(PathBuf::from("/tmp/custom-settings.json")));
+    fn cli_accepts_static_dir_flag() {
+        let cli = Cli::try_parse_from(["webnvim-daemon", "--static-dir", "/tmp/web-dist"])
+            .expect("parse --static-dir");
+        assert_eq!(cli.static_dir, Some(PathBuf::from("/tmp/web-dist")));
     }
 
     #[tokio::test]
@@ -139,9 +101,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut listener = with_tcp_nodelay(listener);
 
-        let client_task = tokio::spawn(async move {
-            tokio::net::TcpStream::connect(addr).await.unwrap()
-        });
+        let client_task =
+            tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
 
         let (accepted_stream, _peer_addr) = listener.accept().await;
         assert!(
