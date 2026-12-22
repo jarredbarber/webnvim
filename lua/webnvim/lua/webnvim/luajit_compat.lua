@@ -342,15 +342,31 @@ local function install_uv_fs_async_shims_on(uv)
     local orig = uv[name]
     if type(orig) == "function" then
       local is_mkstemp = (name == "fs_mkstemp")
+      local is_opendir = (name == "fs_opendir")
       uv[name] = function(...)
         local argc = select("#", ...)
-        local cb = argc > 0 and select(argc, ...) or nil
-        if type(cb) ~= "function" then
-          return orig(...)
+        local args = { ... }
+        local cb
+        local r1, r2
+        if is_opendir then
+          -- luv signature: uv.fs_opendir(path, [callback], [entries])
+          if argc >= 2 and type(args[2]) == "function" then
+            cb = args[2]
+            r1, r2 = orig(args[1], nil, unpack_fn(args, 3, argc))
+          elseif argc >= 1 and type(args[argc]) == "function" then
+            cb = args[argc]
+            r1, r2 = orig(unpack_fn(args, 1, argc - 1))
+          else
+            return orig(...)
+          end
+        else
+          cb = argc > 0 and args[argc] or nil
+          if type(cb) ~= "function" then
+            return orig(...)
+          end
+          r1, r2 = orig(unpack_fn(args, 1, argc - 1))
         end
 
-        local args = { ... }
-        local r1, r2 = orig(unpack_fn(args, 1, argc - 1))
         vim.schedule(function()
           if r1 == nil then
             if r2 ~= nil then
