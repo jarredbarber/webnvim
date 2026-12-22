@@ -46,7 +46,11 @@ function markReadable() {
   if (!moduleRef) return;
   const n = unreadCount();
   try {
-    moduleRef.ccall('uv_browser_set_readable', null, ['number', 'number'], [stdinFd, n]);
+    if (typeof moduleRef._uv_browser_set_readable === 'function') {
+      moduleRef._uv_browser_set_readable(stdinFd, n);
+    } else {
+      moduleRef.ccall('uv_browser_set_readable', null, ['number', 'number'], [stdinFd, n]);
+    }
   } catch (e) {
     postMessage({ type: 'status', text: 'uv_browser_set_readable failed: ' + e });
   }
@@ -57,7 +61,11 @@ function popByte() {
   const tail = Atomics.load(state, 1);
   if (head === tail) return -1;
   const b = ringData[tail];
-  Atomics.store(state, 1, (tail + 1) % cap);
+  const nextTail = (tail + 1) % cap;
+  Atomics.store(state, 1, nextTail);
+  if ((nextTail & 0x3fff) === 0) {
+    Atomics.notify(state, 1, 1);
+  }
   return b;
 }
 
@@ -129,6 +137,8 @@ function installStdinGetChar(stdinStream) {
       markReadable();
       return b;
     }
+    markReadable();
+    Atomics.notify(state, 1, 1);
     if (Atomics.load(state, 2) === 1) {
       return null;
     }
@@ -533,6 +543,7 @@ self.onmessage = async (ev) => {
     }
     if (state) {
       Atomics.store(state, 2, 1);
+      Atomics.notify(state, 1);
       Atomics.notify(state, 0);
       markReadable();
     }

@@ -1,6 +1,9 @@
 import { getWebnvimLuaFiles } from './luaBundle';
 
 export const DEFAULT_RING_CAPACITY = 1 << 18;
+export const DEFAULT_MAX_QUEUED_BYTES = 16 * 1024 * 1024;
+const DEFAULT_DRAIN_POLL_INTERVAL_MS = 4;
+const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 const SAB_HEADER_BYTES = 12;
 const SHARED_STATE_WORDS = 1 + 256 + 256;
 const PERSIST_TIMEOUT_MS = 5_000;
@@ -15,7 +18,7 @@ export interface WorkerLike {
 export interface RpcTransport {
   connect(): void;
   isOpen(): boolean;
-  send(bytes: Uint8Array): boolean;
+  send(bytes: Uint8Array, onFailure?: (err: Error) => void): boolean;
   close(): void;
   onReady(handler: () => void): () => void;
   onBytes(handler: (bytes: Uint8Array) => void): () => void;
@@ -33,7 +36,31 @@ export interface WorkerTransportOptions {
   rtpFiles?: Record<string, string>;
   nvimConfigFiles?: Record<string, string>;
   ringCapacity?: number;
+  maxQueuedBytes?: number;
+  drainPollIntervalMs?: number;
+  drainTimeoutMs?: number;
   createWorker?: (url: string) => WorkerLike;
+}
+
+interface OutboundQueueEntry {
+  bytes: Uint8Array;
+  offset: number;
+  onFailure?: (err: Error) => void;
+}
+
+type AtomicsWaitAsyncResult =
+  | { async: false; value: 'not-equal' | 'timed-out' }
+  | { async: true; value: Promise<'ok' | 'timed-out'> };
+
+type AtomicsWaitAsyncFn = (
+  typedArray: Int32Array,
+  index: number,
+  value: number,
+) => AtomicsWaitAsyncResult;
+
+function getAtomicsWaitAsync(): AtomicsWaitAsyncFn | null {
+  const candidate = (Atomics as unknown as { waitAsync?: AtomicsWaitAsyncFn }).waitAsync;
+  return typeof candidate === 'function' ? candidate : null;
 }
 
 interface WorkerOutboundMessage {
@@ -83,6 +110,9 @@ function toUint8Array(raw: Uint8Array | ArrayBuffer | number[]): Uint8Array {
 export class WorkerTransport implements RpcTransport {
   private readonly options: WorkerTransportOptions;
   private readonly cap: number;
+  private readonly maxQueuedBytes: number;
+  private readonly drainPollIntervalMs: number;
+  private readonly drainTimeoutMs: number;
   private state: Int32Array | null = null;
   private ringData: Uint8Array | null = null;
   private sharedState: Int32Array | null = null;
@@ -90,6 +120,12 @@ export class WorkerTransport implements RpcTransport {
   private worker: WorkerLike | null = null;
   private open = false;
   private intentionalClose = false;
+  private outboundQueue: OutboundQueueEntry[] = [];
+  private queuedBytes = 0;
+  private drainTimer: ReturnType<typeof setTimeout> | null = null;
+  private drainGeneration = 0;
+  private waitAsyncTail: number | null = null;
+  private lastDrainProgressAtMs = 0;
   private nextPersistId = 1;
   private readonly pendingPersists = new Map<
     number,
@@ -105,6 +141,12 @@ export class WorkerTransport implements RpcTransport {
   constructor(options: WorkerTransportOptions = {}) {
     this.options = options;
     this.cap = options.ringCapacity ?? DEFAULT_RING_CAPACITY;
+    this.maxQueuedBytes = options.maxQueuedBytes ?? DEFAULT_MAX_QUEUED_BYTES;
+    this.drainPollIntervalMs = Math.max(
+      1,
+      options.drainPollIntervalMs ?? DEFAULT_DRAIN_POLL_INTERVAL_MS,
+    );
+    this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   }
 
   connect(): void {
@@ -129,6 +171,7 @@ export class WorkerTransport implements RpcTransport {
     this.open = false;
     this.sharedState = null;
     this.stdinFd = 9;
+    this.cancelOutboundQueue();
 
     const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + this.cap);
     this.state = new Int32Array(sab, 0, 3);
@@ -167,7 +210,7 @@ export class WorkerTransport implements RpcTransport {
     return this.open && this.worker !== null && !this.intentionalClose;
   }
 
-  send(bytes: Uint8Array): boolean {
+  send(bytes: Uint8Array, onFailure?: (err: Error) => void): boolean {
     if (!this.isOpen() || !this.state || !this.ringData || !this.worker) {
       return false;
     }
@@ -175,24 +218,55 @@ export class WorkerTransport implements RpcTransport {
       return true;
     }
 
-    const head = Atomics.load(this.state, 0);
-    const tail = Atomics.load(this.state, 1);
-    const used = (head - tail + this.cap) % this.cap;
-    const free = this.cap - 1 - used;
-    if (bytes.length > free) {
-      this.emitError(`stdin ring buffer full (needed ${bytes.length}, free ${free})`);
+    if (this.outboundQueue.length === 0) {
+      const head = Atomics.load(this.state, 0);
+      const tail = Atomics.load(this.state, 1);
+      const used = (head - tail + this.cap) % this.cap;
+      const free = this.cap - 1 - used;
+      if (bytes.length <= free) {
+        this.writeRingSpan(bytes, 0, bytes.length, head);
+        this.commitRingHead((head + bytes.length) % this.cap);
+        return true;
+      }
+    }
+
+    if (this.queuedBytes + bytes.length > this.maxQueuedBytes) {
+      this.emitError(
+        `stdin outbound queue full (needed ${bytes.length}, queued ${this.queuedBytes}, max ${this.maxQueuedBytes})`,
+      );
       return false;
     }
 
-    const firstSpan = Math.min(bytes.length, this.cap - head);
-    this.ringData.set(bytes.subarray(0, firstSpan), head);
-    if (firstSpan < bytes.length) {
-      this.ringData.set(bytes.subarray(firstSpan), 0);
+    this.outboundQueue.push({
+      bytes: bytes.slice(),
+      offset: 0,
+      onFailure,
+    });
+    this.queuedBytes += bytes.length;
+    this.lastDrainProgressAtMs = Date.now();
+    this.flushQueueToRing();
+    if (this.outboundQueue.length > 0) {
+      this.scheduleDrain();
     }
+    return true;
+  }
 
-    const nextHead = (head + bytes.length) % this.cap;
+  private writeRingSpan(bytes: Uint8Array, offset: number, length: number, head: number): void {
+    if (!this.ringData || length <= 0) {
+      return;
+    }
+    const firstSpan = Math.min(length, this.cap - head);
+    this.ringData.set(bytes.subarray(offset, offset + firstSpan), head);
+    if (firstSpan < length) {
+      this.ringData.set(bytes.subarray(offset + firstSpan, offset + length), 0);
+    }
+  }
+
+  private commitRingHead(nextHead: number): void {
+    if (!this.state || !this.worker) {
+      return;
+    }
     Atomics.store(this.state, 0, nextHead);
-
     if (this.sharedState) {
       const currentTail = Atomics.load(this.state, 1);
       const unread = (nextHead - currentTail + this.cap) % this.cap;
@@ -200,9 +274,147 @@ export class WorkerTransport implements RpcTransport {
       Atomics.add(this.sharedState, 0, 1);
       Atomics.notify(this.sharedState, 0, 1);
     }
-
     this.worker.postMessage({ type: 'readable-hint' });
-    return true;
+  }
+
+  private flushQueueToRing(): number {
+    if (!this.isOpen() || !this.state || !this.ringData || !this.worker) {
+      return 0;
+    }
+    if (this.outboundQueue.length === 0) {
+      return 0;
+    }
+
+    let head = Atomics.load(this.state, 0);
+    const tail = Atomics.load(this.state, 1);
+    const used = (head - tail + this.cap) % this.cap;
+    let free = this.cap - 1 - used;
+    if (free <= 0) {
+      return 0;
+    }
+
+    let totalWritten = 0;
+    while (free > 0 && this.outboundQueue.length > 0) {
+      const entry = this.outboundQueue[0];
+      const remaining = entry.bytes.length - entry.offset;
+      const chunkLen = Math.min(free, remaining);
+      if (chunkLen > 0) {
+        this.writeRingSpan(entry.bytes, entry.offset, chunkLen, head);
+        head = (head + chunkLen) % this.cap;
+        entry.offset += chunkLen;
+        this.queuedBytes -= chunkLen;
+        free -= chunkLen;
+        totalWritten += chunkLen;
+      }
+      if (entry.offset >= entry.bytes.length) {
+        this.outboundQueue.shift();
+      }
+    }
+
+    if (totalWritten > 0) {
+      this.commitRingHead(head);
+    }
+    return totalWritten;
+  }
+
+  private clearDrainTimer(): void {
+    if (this.drainTimer !== null) {
+      clearTimeout(this.drainTimer);
+      this.drainTimer = null;
+    }
+  }
+
+  private cancelOutboundQueue(failureError?: Error): void {
+    this.drainGeneration += 1;
+    this.clearDrainTimer();
+    this.waitAsyncTail = null;
+    const dropped = this.outboundQueue;
+    this.outboundQueue = [];
+    this.queuedBytes = 0;
+    if (failureError) {
+      for (const entry of dropped) {
+        if (entry.offset === 0) {
+          entry.onFailure?.(failureError);
+        }
+      }
+    }
+  }
+
+  private scheduleDrain(immediate = false): void {
+    if (!this.isOpen() || !this.state || this.outboundQueue.length === 0) {
+      return;
+    }
+    const gen = this.drainGeneration;
+    const observedTail = Atomics.load(this.state, 1);
+    const waitAsync = getAtomicsWaitAsync();
+
+    if (!immediate && waitAsync && this.waitAsyncTail !== observedTail) {
+      this.waitAsyncTail = observedTail;
+      const waitRes = waitAsync(this.state, 1, observedTail);
+      if (!waitRes.async) {
+        this.waitAsyncTail = null;
+        this.clearDrainTimer();
+        this.drainTimer = setTimeout(() => {
+          this.drainTimer = null;
+          if (gen === this.drainGeneration) {
+            this.runDrainStep();
+          }
+        }, 0);
+        return;
+      }
+      void waitRes.value.then(() => {
+        if (this.waitAsyncTail === observedTail) {
+          this.waitAsyncTail = null;
+        }
+        if (gen !== this.drainGeneration || !this.isOpen() || this.outboundQueue.length === 0) {
+          return;
+        }
+        this.clearDrainTimer();
+        this.runDrainStep();
+      });
+    }
+
+    if (this.drainTimer === null) {
+      const delayMs = immediate ? 0 : this.drainPollIntervalMs;
+      this.drainTimer = setTimeout(() => {
+        this.drainTimer = null;
+        if (gen !== this.drainGeneration) {
+          return;
+        }
+        this.runDrainStep();
+      }, delayMs);
+    }
+  }
+
+  private runDrainStep(): void {
+    if (!this.isOpen() || !this.state || this.outboundQueue.length === 0) {
+      return;
+    }
+    const written = this.flushQueueToRing();
+    if (written > 0) {
+      this.lastDrainProgressAtMs = Date.now();
+      this.waitAsyncTail = null;
+      if (this.outboundQueue.length > 0) {
+        const head = Atomics.load(this.state, 0);
+        const tail = Atomics.load(this.state, 1);
+        const used = (head - tail + this.cap) % this.cap;
+        const free = this.cap - 1 - used;
+        this.scheduleDrain(free > 0);
+      }
+      return;
+    }
+
+    if (
+      this.drainTimeoutMs > 0 &&
+      Date.now() - this.lastDrainProgressAtMs >= this.drainTimeoutMs
+    ) {
+      const msg = `stdin ring buffer drain timed out after ${this.drainTimeoutMs}ms`;
+      this.emitError(msg);
+      this.cancelOutboundQueue(new Error(msg));
+      return;
+    }
+
+    this.scheduleDrain(false);
   }
 
   persist(): Promise<void> {
@@ -229,6 +441,7 @@ export class WorkerTransport implements RpcTransport {
   close(): void {
     this.intentionalClose = true;
     this.open = false;
+    this.cancelOutboundQueue();
     for (const [, entry] of this.pendingPersists) {
       clearTimeout(entry.timer);
       entry.resolve();
@@ -236,6 +449,7 @@ export class WorkerTransport implements RpcTransport {
     this.pendingPersists.clear();
     if (this.state) {
       Atomics.store(this.state, 2, 1);
+      Atomics.notify(this.state, 1);
       Atomics.notify(this.state, 0);
     }
     const prev = this.worker;
@@ -309,6 +523,7 @@ export class WorkerTransport implements RpcTransport {
 
     if (msg.type === 'exited') {
       this.open = false;
+      this.cancelOutboundQueue();
       const code = typeof msg.code === 'number' ? msg.code : 0;
       for (const handler of this.exitHandlers) {
         handler(code);

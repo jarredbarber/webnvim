@@ -49,12 +49,29 @@ local function make_copy_handler(register)
   end
 end
 
+local function format_error(err)
+  if type(err) == "string" then
+    return err
+  end
+  if vim and type(vim.inspect) == "function" then
+    return vim.inspect(err)
+  end
+  return tostring(err)
+end
+
 local function make_paste_handler(register)
   return function()
     local ok, res = rpc.request(rpc.methods.clipboard_get, {
       register = register,
     })
     if not ok then
+      local msg = "webnvim clipboard paste failed (" .. tostring(register) .. "): " .. format_error(res)
+      if vim and type(vim.schedule) == "function" and type(vim.notify) == "function" then
+        local level = (vim.log and vim.log.levels and vim.log.levels.ERROR) or 4
+        vim.schedule(function()
+          vim.notify(msg, level)
+        end)
+      end
       return { {}, "v" }
     end
     return normalize_paste_result(res)
