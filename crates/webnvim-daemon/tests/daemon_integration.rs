@@ -1,8 +1,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
@@ -16,8 +20,8 @@ use webnvim_daemon::{
 };
 use webnvim_protocol::{
     BaseRevision, ErrorCode, LspStreamCancel, LspStreamChunk, LspStreamExit, LspStreamStart,
-    RequestId, SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri,
-    WatchEvent,
+    RequestId, SpawnExit, SpawnKill, SpawnSignal, SpawnStart, SpawnStdin,
+    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri, WatchEvent,
 };
 
 type WsStream =
@@ -89,10 +93,11 @@ fn assert_coop_coep_headers(headers: &reqwest::header::HeaderMap) {
     );
 }
 
-async fn connect_ws_with_headers(
+async fn connect_ws_with_all_headers(
     addr: SocketAddr,
     origin: Option<&str>,
     host: Option<&str>,
+    sec_fetch_site: Option<&str>,
 ) -> Result<WsStream, u16> {
     let url = format!("ws://{addr}{WS_ROUTE}");
     let mut req = url
@@ -110,12 +115,26 @@ async fn connect_ws_with_headers(
             .unwrap_or_else(|e| panic!("host header value {host_val}: {e}"));
         req.headers_mut().insert("Host", val);
     }
+    if let Some(sfs) = sec_fetch_site {
+        let val = sfs
+            .parse()
+            .unwrap_or_else(|e| panic!("sec-fetch-site header value {sfs}: {e}"));
+        req.headers_mut().insert("Sec-Fetch-Site", val);
+    }
 
     match tokio_tungstenite::connect_async(req).await {
         Ok((stream, _resp)) => Ok(stream),
         Err(tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
         Err(other) => panic!("unexpected ws connect error: {other}"),
     }
+}
+
+async fn connect_ws_with_headers(
+    addr: SocketAddr,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> Result<WsStream, u16> {
+    connect_ws_with_all_headers(addr, origin, host, None).await
 }
 
 async fn connect_ws(addr: SocketAddr, origin: Option<&str>) -> Result<WsStream, u16> {
@@ -2245,4 +2264,433 @@ async fn nvim_config_endpoint_returns_json_with_coop_coep_and_filters_unsafe_fil
     assert_eq!(body.skipped_binary, 1);
     assert_eq!(body.skipped_large, 0);
     assert!(!body.truncated);
+}
+
+async fn recv_next_ws_envelope(ws: &mut WsStream, timeout: Duration) -> SystemResponseEnvelope {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("timeout waiting for ws envelope"))
+            .unwrap_or_else(|| panic!("ws stream ended"))
+            .unwrap_or_else(|e| panic!("ws recv error: {e}"));
+        if let Message::Text(txt) = msg {
+            return serde_json::from_str(&txt)
+                .unwrap_or_else(|e| panic!("decode response {txt}: {e}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_origin_guard_rejects_sec_fetch_site_cross_site() {
+    let srv = spawn_daemon(|_| {}).await;
+
+    // Missing Origin + Sec-Fetch-Site: cross-site -> 403
+    assert_eq!(
+        connect_ws_with_all_headers(srv.addr, None, None, Some("cross-site"))
+            .await
+            .err(),
+        Some(403)
+    );
+    // Loopback Origin + Sec-Fetch-Site: cross-site -> 403
+    assert_eq!(
+        connect_ws_with_all_headers(
+            srv.addr,
+            Some("http://localhost:5173"),
+            None,
+            Some("cross-site"),
+        )
+        .await
+        .err(),
+        Some(403)
+    );
+    // Host-matching Origin + Sec-Fetch-Site: cross-site -> 403
+    assert_eq!(
+        connect_ws_with_all_headers(
+            srv.addr,
+            Some("http://editor.lan:3000"),
+            Some("editor.lan:3000"),
+            Some("CROSS-SITE"),
+        )
+        .await
+        .err(),
+        Some(403)
+    );
+    // Same-origin with Sec-Fetch-Site: same-origin -> allowed
+    assert!(
+        connect_ws_with_all_headers(
+            srv.addr,
+            Some("http://editor.lan:3000"),
+            Some("editor.lan:3000"),
+            Some("same-origin"),
+        )
+        .await
+        .is_ok()
+    );
+    // Native client (no Origin, no Sec-Fetch-Site) -> allowed
+    assert!(connect_ws_with_all_headers(srv.addr, None, None, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn spawn_multi_stdin_eof_and_byte_exact_non_utf8() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect failed: {code}"));
+
+    let py_script = r#"
+import sys
+while True:
+    hdr = sys.stdin.buffer.read(2)
+    if not hdr:
+        break
+    n = int.from_bytes(hdr, "big")
+    data = sys.stdin.buffer.read(n)
+    sys.stdout.buffer.write(b"OUT:" + data)
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(b"ERR:" + data[::-1])
+    sys.stderr.buffer.flush()
+"#;
+
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 501,
+            command: "python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(), py_script.to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: false,
+            stdin_b64: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 501),
+        other => panic!("expected SpawnStarted, got {other:?}"),
+    }
+
+    // Write 1: arbitrary non-UTF-8 + NUL bytes
+    let chunk1: Vec<u8> = vec![0x00, 0x80, 0xff, 0xfe, 0x41, 0x0a];
+    let mut frame1 = u16::try_from(chunk1.len())
+        .unwrap_or(0)
+        .to_be_bytes()
+        .to_vec();
+    frame1.extend_from_slice(&chunk1);
+
+    match rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::SpawnStdin(SpawnStdin {
+            stream_id: 501,
+            data_b64: BASE64_STANDARD.encode(&frame1),
+            eof: false,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStdinAck { stream_id } => assert_eq!(stream_id, 501),
+        other => panic!("expected SpawnStdinAck, got {other:?}"),
+    }
+
+    let mut stdout_acc = Vec::new();
+    let mut stderr_acc = Vec::new();
+    let expected_out1: Vec<u8> = [b"OUT:".as_slice(), &chunk1].concat();
+    let mut rev1 = chunk1.clone();
+    rev1.reverse();
+    let expected_err1: Vec<u8> = [b"ERR:".as_slice(), &rev1].concat();
+
+    while stdout_acc.len() < expected_out1.len() || stderr_acc.len() < expected_err1.len() {
+        let env = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnOutput(out) = env.response {
+            assert_eq!(out.stream_id, 501);
+            let bytes = BASE64_STANDARD
+                .decode(&out.data_b64)
+                .unwrap_or_else(|e| panic!("base64 decode: {e}"));
+            if out.is_stderr {
+                stderr_acc.extend_from_slice(&bytes);
+            } else {
+                stdout_acc.extend_from_slice(&bytes);
+            }
+        }
+    }
+    assert_eq!(stdout_acc, expected_out1);
+    assert_eq!(stderr_acc, expected_err1);
+
+    // Write 2 + EOF in same SpawnStdin
+    let chunk2: Vec<u8> = vec![0xc3, 0x28, 0x00, 0x99];
+    let mut frame2 = u16::try_from(chunk2.len())
+        .unwrap_or(0)
+        .to_be_bytes()
+        .to_vec();
+    frame2.extend_from_slice(&chunk2);
+
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::SpawnStdin(SpawnStdin {
+            stream_id: 501,
+            data_b64: BASE64_STANDARD.encode(&frame2),
+            eof: true,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStdinAck { stream_id } => assert_eq!(stream_id, 501),
+        other => panic!("expected SpawnStdinAck 2, got {other:?}"),
+    }
+
+    let mut exit_ev: Option<SpawnExit> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && exit_ev.is_none() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let env = recv_next_ws_envelope(&mut ws, remaining).await;
+        match env.response {
+            SystemResponse::SpawnOutput(out) if out.stream_id == 501 => {
+                let bytes = BASE64_STANDARD
+                    .decode(&out.data_b64)
+                    .unwrap_or_else(|e| panic!("base64 decode: {e}"));
+                if out.is_stderr {
+                    stderr_acc.extend_from_slice(&bytes);
+                } else {
+                    stdout_acc.extend_from_slice(&bytes);
+                }
+            }
+            SystemResponse::SpawnExit(exit) if exit.stream_id == 501 => {
+                exit_ev = Some(exit);
+            }
+            _ => {}
+        }
+    }
+
+    let expected_out_all: Vec<u8> = [expected_out1.as_slice(), b"OUT:", &chunk2].concat();
+    let mut rev2 = chunk2.clone();
+    rev2.reverse();
+    let expected_err_all: Vec<u8> = [expected_err1.as_slice(), b"ERR:", &rev2].concat();
+    assert_eq!(stdout_acc, expected_out_all);
+    assert_eq!(stderr_acc, expected_err_all);
+    assert_eq!(
+        exit_ev,
+        Some(SpawnExit {
+            stream_id: 501,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        })
+    );
+}
+
+#[tokio::test]
+async fn spawn_cwd_env_timeout_and_kill_signals() {
+    let srv = spawn_daemon(|_| {}).await;
+    let sub = srv.canon_root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|e| panic!("mkdir sub: {e}"));
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    // 1. cwd + env + clear_env
+    let mut env = BTreeMap::new();
+    env.insert("WEBNVIM_TEST_VAR".to_owned(), "hello-env".to_owned());
+    match rpc_call(
+        &mut ws,
+        10,
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 601,
+            command: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                "printf '%s|%s' \"$(pwd)\" \"$WEBNVIM_TEST_VAR\"".to_owned(),
+            ],
+            cwd: Some(file_uri(&sub)),
+            env,
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: true,
+            stdin_b64: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 601),
+        other => panic!("expected SpawnStarted, got {other:?}"),
+    }
+
+    let mut out601 = Vec::new();
+    let mut exit601 = None;
+    while exit601.is_none() {
+        let ev = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        match ev.response {
+            SystemResponse::SpawnOutput(o) if o.stream_id == 601 && !o.is_stderr => {
+                out601.extend_from_slice(
+                    &BASE64_STANDARD
+                        .decode(&o.data_b64)
+                        .unwrap_or_else(|e| panic!("b64: {e}")),
+                );
+            }
+            SystemResponse::SpawnExit(e) if e.stream_id == 601 => exit601 = Some(e),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&out601),
+        format!("{}|hello-env", sub.display())
+    );
+    assert_eq!(exit601.as_ref().and_then(|e| e.exit_code), Some(0));
+
+    // 2. timeout_ms triggers timed_out=true and signal=Some(15)
+    match rpc_call(
+        &mut ws,
+        11,
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 602,
+            command: "sleep".to_owned(),
+            args: vec!["30".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: Some(120),
+            close_stdin: true,
+            stdin_b64: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 602),
+        other => panic!("expected SpawnStarted, got {other:?}"),
+    }
+    let mut exit602 = None;
+    while exit602.is_none() {
+        let ev = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnExit(e) = ev.response {
+            if e.stream_id == 602 {
+                exit602 = Some(e);
+            }
+        }
+    }
+    assert_eq!(
+        exit602,
+        Some(SpawnExit {
+            stream_id: 602,
+            exit_code: None,
+            signal: Some(15),
+            timed_out: true,
+        })
+    );
+
+    // 3. Explicit SIGKILL via SpawnKill
+    match rpc_call(
+        &mut ws,
+        12,
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 603,
+            command: "sleep".to_owned(),
+            args: vec!["30".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: true,
+            stdin_b64: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 603),
+        other => panic!("expected SpawnStarted, got {other:?}"),
+    }
+    match rpc_call(
+        &mut ws,
+        13,
+        SystemRequest::SpawnKill(SpawnKill {
+            stream_id: 603,
+            signal: Some(SpawnSignal::Name("SIGKILL".to_owned())),
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnKillAck { stream_id } => assert_eq!(stream_id, 603),
+        other => panic!("expected SpawnKillAck, got {other:?}"),
+    }
+    let mut exit603 = None;
+    while exit603.is_none() {
+        let ev = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnExit(e) = ev.response {
+            if e.stream_id == 603 {
+                exit603 = Some(e);
+            }
+        }
+    }
+    assert_eq!(
+        exit603,
+        Some(SpawnExit {
+            stream_id: 603,
+            exit_code: None,
+            signal: Some(9),
+            timed_out: false,
+        })
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_ws_disconnect_terminates_and_reaps_children() {
+    let srv = spawn_daemon(|_| {}).await;
+    let pid_file = srv.canon_root.join("spawn_disconnect.pid");
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let script = format!("echo $$ > \"{}\"; exec sleep 30", pid_file.display());
+    match rpc_call(
+        &mut ws,
+        1,
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 701,
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: true,
+            stdin_b64: None,
+        }),
+    )
+    .await
+    {
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 701),
+        other => panic!("expected SpawnStarted, got {other:?}"),
+    }
+
+    let mut child_pid = None;
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                child_pid = Some(pid);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pid = child_pid.unwrap_or_else(|| panic!("child never wrote pid file"));
+
+    // Close WebSocket connection -> daemon must terminate and reap child
+    let _ = ws.close(None).await;
+    drop(ws);
+
+    let mut alive = true;
+    for _ in 0..100 {
+        if !is_pid_alive(pid) {
+            alive = false;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!alive, "spawned child pid {pid} still alive after WS close");
 }

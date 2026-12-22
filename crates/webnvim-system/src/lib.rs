@@ -7,6 +7,7 @@ pub mod path_guard;
 mod process_guard;
 pub mod provider;
 pub mod search_service;
+pub mod spawn_service;
 pub mod task_guard;
 pub mod utf8_stream;
 pub mod watch_service;
@@ -34,6 +35,7 @@ pub use path_guard::{
     resolve_target_within_canon_root, resolve_within_canon_root, resolve_within_root,
 };
 pub use provider::{SystemError, SystemEvent};
+pub use spawn_service::{SpawnEvent, SpawnManager};
 pub use watch_service::WatchManager;
 
 #[cfg(test)]

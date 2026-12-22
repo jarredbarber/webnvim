@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::Uri;
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +122,71 @@ pub struct LspStreamExit {
     pub reason: Option<String>,
 }
 
+/// Signal identifier for `SpawnKill` (either POSIX signal number or signal name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SpawnSignal {
+    Number(i32),
+    Name(String),
+}
+
+/// Request to spawn a host process with streaming stdin/stdout/stderr.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnStart {
+    pub stream_id: u64,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<Uri>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub clear_env: bool,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub close_stdin: bool,
+    #[serde(default)]
+    pub stdin_b64: Option<String>,
+}
+
+/// Stdin write and/or EOF payload for an active spawned process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnStdin {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub data_b64: String,
+    #[serde(default)]
+    pub eof: bool,
+}
+
+/// Request to deliver a signal to an active spawned process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnKill {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub signal: Option<SpawnSignal>,
+}
+
+/// Byte-exact base64-encoded stdout or stderr chunk from a spawned process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnOutput {
+    pub stream_id: u64,
+    pub is_stderr: bool,
+    pub data_b64: String,
+}
+
+/// Notification emitted when a spawned process terminates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnExit {
+    pub stream_id: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
+}
+
 /// JSON-RPC request correlation identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -199,6 +266,9 @@ pub enum SystemRequest {
     LspStreamStart(LspStreamStart),
     LspStreamChunk(LspStreamChunk),
     LspStreamCancel(LspStreamCancel),
+    SpawnStart(SpawnStart),
+    SpawnStdin(SpawnStdin),
+    SpawnKill(SpawnKill),
     Cancel {
         target_id: RequestId,
     },
@@ -259,6 +329,17 @@ pub enum SystemResponse {
         stream_id: u64,
     },
     LspStreamExit(LspStreamExit),
+    SpawnStarted {
+        stream_id: u64,
+    },
+    SpawnStdinAck {
+        stream_id: u64,
+    },
+    SpawnOutput(SpawnOutput),
+    SpawnKillAck {
+        stream_id: u64,
+    },
+    SpawnExit(SpawnExit),
     Canceled {
         target_id: RequestId,
     },

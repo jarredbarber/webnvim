@@ -12,7 +12,7 @@ M._jobs = {}
 M._finished_order = {}
 M._event_queue = {}
 M._drain_scheduled = false
-M._next_job_id = 1
+M._next_job_id = 100000
 M._setup_done = false
 M._shell_error = nil
 M._originals = {}
@@ -20,6 +20,31 @@ M._run_buf = nil
 M._run_win = nil
 
 local unpack_fn = table.unpack or unpack
+
+local SIGNAL_NUMBERS = {
+  HUP = 1,
+  INT = 2,
+  QUIT = 3,
+  KILL = 9,
+  USR1 = 10,
+  USR2 = 12,
+  TERM = 15,
+  CONT = 18,
+  STOP = 19,
+}
+
+local function parse_signal_number(signal)
+  if type(signal) == "number" and signal > 0 then
+    return signal
+  end
+  if type(signal) == "string" then
+    local upper = vim.trim(signal):upper():gsub("^SIG", "")
+    if SIGNAL_NUMBERS[upper] then
+      return SIGNAL_NUMBERS[upper]
+    end
+  end
+  return 15
+end
 
 local function safe_call(fn, ...)
   if type(fn) ~= "function" then
@@ -70,24 +95,26 @@ local function resolve_cwd(cwd)
   return uri, nil
 end
 
+local function normalize_env(env)
+  if type(env) ~= "table" then
+    return vim.NIL
+  end
+  local out = {}
+  local has_any = false
+  for k, v in pairs(env) do
+    if type(k) == "string" and k ~= "" and v ~= nil then
+      out[k] = tostring(v)
+      has_any = true
+    end
+  end
+  return has_any and out or vim.NIL
+end
+
 local function normalize_text_chunk(text, is_text)
   if not is_text or type(text) ~= "string" then
     return text
   end
   return (text:gsub("\r\n", "\n"))
-end
-
-local function stop_timer(job)
-  if job.timeout_timer then
-    local timer = job.timeout_timer
-    job.timeout_timer = nil
-    pcall(function()
-      timer:stop()
-      if not timer:is_closing() then
-        timer:close()
-      end
-    end)
-  end
 end
 
 local function prune_finished_jobs()
@@ -118,7 +145,6 @@ local function emit_job_output(cb, job_id, event_name, chunk)
 end
 
 local function finalize_job(job, exit_code)
-  stop_timer(job)
   if job.done then
     return
   end
@@ -174,6 +200,7 @@ local function finalize_job(job, exit_code)
   end
 
   job.done = true
+  job.stdin_closed = true
   if job.collect_combined then
     job.combined_output = table.concat(job.combined_chunks)
   end
@@ -194,8 +221,10 @@ local function process_event(ev)
   end
 
   if ev.kind == "output" then
-    local stdout = type(ev.stdout) == "string" and normalize_text_chunk(ev.stdout, job.text) or ""
-    local stderr = type(ev.stderr) == "string" and normalize_text_chunk(ev.stderr, job.text) or ""
+    local raw_stdout = type(ev.stdout_bytes) == "string" and ev.stdout_bytes or ev.stdout
+    local raw_stderr = type(ev.stderr_bytes) == "string" and ev.stderr_bytes or ev.stderr
+    local stdout = type(raw_stdout) == "string" and normalize_text_chunk(raw_stdout, job.text) or ""
+    local stderr = type(raw_stderr) == "string" and normalize_text_chunk(raw_stderr, job.text) or ""
 
     if stdout ~= "" then
       if job.collect_combined then
@@ -237,6 +266,46 @@ local function process_event(ev)
     return
   end
 
+  if ev.kind == "exit" then
+    local has_ev_code = type(ev.exit_code) == "number"
+    local ev_sig = (type(ev.signal) == "number" and ev.signal > 0) and ev.signal or nil
+    if ev.timed_out == true then
+      job.timed_out = true
+    end
+    if ev_sig then
+      job.signal = ev_sig
+    elseif job.timed_out and not has_ev_code then
+      job.signal = 15
+    else
+      job.signal = 0
+    end
+
+    local exit_code
+    if job.kind == "system" then
+      if job.timed_out then
+        exit_code = 124
+      elseif has_ev_code then
+        exit_code = ev.exit_code
+      elseif job.signal > 0 then
+        exit_code = 0
+      else
+        exit_code = 1
+      end
+    else
+      if has_ev_code then
+        exit_code = ev.exit_code
+      elseif job.signal > 0 then
+        exit_code = 128 + job.signal
+      elseif job.timed_out then
+        exit_code = 124
+      else
+        exit_code = 1
+      end
+    end
+    finalize_job(job, exit_code)
+    return
+  end
+
   if ev.kind == "done" then
     local exit_code
     if type(ev.exit_code) == "number" then
@@ -264,7 +333,7 @@ local function process_event(ev)
   end
 
   if ev.kind == "error" then
-    job.error = type(ev.error) == "string" and ev.error or "exec failed"
+    job.error = type(ev.error) == "string" and ev.error or "spawn failed"
     local exit_code = map_error_code(ev.code)
     finalize_job(job, exit_code)
   end
@@ -283,7 +352,7 @@ local function drain_event_queue()
   end
 end
 
---- Receives streaming exec events from `SystemBridge` via `nvim_exec_lua`.
+--- Receives streaming spawn/exec events from `SystemBridge` via `nvim_exec_lua`.
 function M._on_event(ev)
   if vim.in_fast_event() or M._drain_scheduled or #M._event_queue > 0 then
     M._event_queue[#M._event_queue + 1] = ev
@@ -296,23 +365,28 @@ function M._on_event(ev)
   end
 end
 
-local function create_job(kind, command, args, cwd_uri, opts, on_exit)
+local function create_job(kind, command, args, cwd_uri, opts, on_exit, stdin_cfg)
   local job_id = M._next_job_id
   M._next_job_id = M._next_job_id + 1
+
+  local close_stdin = stdin_cfg.close_stdin == true
+  local timeout_ms = (type(opts.timeout) == "number" and opts.timeout > 0) and opts.timeout or nil
 
   local job = {
     id = job_id,
     kind = kind,
     done = false,
-    canceling = false,
+    killing = false,
     timed_out = false,
     signal = 0,
     code = nil,
     error = nil,
+    stdin_open = stdin_cfg.stdin_open == true,
+    stdin_closed = close_stdin,
     text = opts.text == true,
     collect_combined = opts.collect_combined == true,
     combined_output = nil,
-    timeout = (type(opts.timeout) == "number" and opts.timeout > 0) and opts.timeout or nil,
+    timeout = timeout_ms,
     stdout_chunks = {},
     stderr_chunks = {},
     combined_chunks = {},
@@ -327,27 +401,77 @@ local function create_job(kind, command, args, cwd_uri, opts, on_exit)
     on_job_stderr = type(opts.on_stderr) == "function" and opts.on_stderr or nil,
     on_job_exit = type(opts.on_exit) == "function" and opts.on_exit or nil,
     result = nil,
-    timeout_timer = nil,
   }
 
   M._jobs[job_id] = job
-  rpc.notify(rpc.methods.sys_exec_start, {
+  rpc.notify(rpc.methods.sys_spawn_start, {
     job_id = job_id,
     command = command,
     args = args,
     cwd = cwd_uri,
+    env = normalize_env(opts.env),
+    clear_env = opts.clear_env == true,
+    timeout_ms = timeout_ms or vim.NIL,
+    close_stdin = close_stdin,
+    stdin_b64 = stdin_cfg.stdin_b64 or vim.NIL,
   })
   return job
 end
 
-local function cancel_job(job, signal)
-  if not job or job.done or job.canceling then
+local function kill_job(job, signal)
+  if not job or job.done then
     return false
   end
-  job.canceling = true
-  job.signal = (type(signal) == "number" and signal > 0) and signal or 15
-  rpc.notify(rpc.methods.sys_exec_cancel, { job_id = job.id })
+  job.killing = true
+  job.signal = parse_signal_number(signal)
+  rpc.notify(rpc.methods.sys_spawn_kill, {
+    job_id = job.id,
+    signal = signal ~= nil and signal or 15,
+  })
   return true
+end
+
+local function send_stdin_bytes(job, bytes, eof)
+  if not job or job.done or job.stdin_closed then
+    return 0
+  end
+  local payload = type(bytes) == "string" and bytes or ""
+  if eof then
+    job.stdin_closed = true
+  elseif payload == "" then
+    return 0
+  end
+  rpc.notify(rpc.methods.sys_spawn_stdin, {
+    job_id = job.id,
+    data_b64 = payload ~= "" and vim.base64.encode(payload) or "",
+    eof = eof == true,
+  })
+  return #payload
+end
+
+local function resolve_system_stdin(stdin)
+  if stdin == nil or stdin == false then
+    return { stdin_open = false, close_stdin = true, stdin_b64 = nil }
+  end
+  if stdin == true then
+    return { stdin_open = true, close_stdin = false, stdin_b64 = nil }
+  end
+  if type(stdin) == "string" then
+    return {
+      stdin_open = false,
+      close_stdin = true,
+      stdin_b64 = vim.base64.encode(stdin),
+    }
+  end
+  if type(stdin) == "table" then
+    local joined = (#stdin > 0) and (table.concat(stdin, "\n") .. "\n") or ""
+    return {
+      stdin_open = false,
+      close_stdin = true,
+      stdin_b64 = vim.base64.encode(joined),
+    }
+  end
+  error("invalid stdin option")
 end
 
 --- Starts a remote process via `webnvim-daemon`, returning a Neovim-compatible `SystemObj`.
@@ -372,35 +496,49 @@ function M.system(cmd, opts, on_exit)
     error(cwd_err)
   end
 
-  local job = create_job("system", command, args_or_err, cwd_uri, opts, on_exit)
+  local stdin_cfg = resolve_system_stdin(opts.stdin)
+  local job = create_job("system", command, args_or_err, cwd_uri, opts, on_exit, stdin_cfg)
 
   local obj = {
     pid = job.id,
   }
 
   function obj:kill(signal)
-    cancel_job(job, signal)
+    kill_job(job, signal)
   end
 
   function obj:is_closing()
-    return job.done or job.canceling
+    return job.done or job.killing
   end
 
-  function obj:write(_data)
-    -- Remote Exec does not stream stdin in the current protocol.
+  function obj:write(data)
+    if not job.stdin_open then
+      error("stdin is not writable")
+    end
+    if job.done or job.stdin_closed then
+      return
+    end
+    if data == nil then
+      send_stdin_bytes(job, "", true)
+    elseif type(data) == "string" then
+      send_stdin_bytes(job, data, false)
+    elseif type(data) == "table" then
+      local joined = (#data > 0) and (table.concat(data, "\n") .. "\n") or ""
+      send_stdin_bytes(job, joined, false)
+    end
   end
 
   function obj:wait(timeout)
     if job.done then
       return job.result
     end
-    local wait_ms = (type(timeout) == "number" and timeout >= 0) and timeout or (job.timeout or DEFAULT_WAIT_MS)
+    local wait_ms = (type(timeout) == "number" and timeout >= 0) and timeout or (job.timeout and (job.timeout + 2000) or DEFAULT_WAIT_MS)
     local completed = vim.wait(wait_ms, function()
       return job.done == true
     end, WAIT_POLL_MS, false)
     if not completed and not job.done then
       job.timed_out = true
-      cancel_job(job, 9)
+      kill_job(job, 9)
       vim.wait(1000, function()
         return job.done == true
       end, WAIT_POLL_MS, false)
@@ -411,42 +549,48 @@ function M.system(cmd, opts, on_exit)
     return job.result
   end
 
-  if job.timeout then
-    local uv = vim.uv or vim.loop
-    if uv and type(uv.new_timer) == "function" then
-      local timer = uv.new_timer()
-      if timer then
-        job.timeout_timer = timer
-        timer:start(job.timeout, 0, function()
-          stop_timer(job)
-          vim.schedule(function()
-            if not job.done then
-              job.timed_out = true
-              cancel_job(job, 15)
-            end
-          end)
-        end)
-      end
-    end
-  end
-
   return obj
 end
 
-local function exec_sync_for_fn(cmd)
+local function resolve_fn_input(input)
+  if input == nil then
+    return nil
+  end
+  if type(input) == "string" then
+    return vim.base64.encode(input)
+  end
+  if type(input) == "number" then
+    return vim.base64.encode(tostring(input))
+  end
+  if type(input) == "table" then
+    return vim.base64.encode(table.concat(input, "\n"))
+  end
+  return nil
+end
+
+local function exec_sync_for_fn(cmd, input)
   local command, args_or_err = normalize_cmd(cmd, true)
   if not command then
     M._shell_error = 1
     return args_or_err or "invalid command"
   end
 
-  local job = create_job("system", command, args_or_err, vim.NIL, { collect_combined = true }, nil)
+  local stdin_b64 = resolve_fn_input(input)
+  local job = create_job(
+    "system",
+    command,
+    args_or_err,
+    vim.NIL,
+    { collect_combined = true },
+    nil,
+    { stdin_open = false, close_stdin = true, stdin_b64 = stdin_b64 }
+  )
   local completed = vim.wait(DEFAULT_WAIT_MS, function()
     return job.done == true
   end, WAIT_POLL_MS, false)
   if not completed and not job.done then
     job.timed_out = true
-    cancel_job(job, 9)
+    kill_job(job, 9)
     vim.wait(1000, function()
       return job.done == true
     end, WAIT_POLL_MS, false)
@@ -472,7 +616,7 @@ function M.fn_system(cmd, input)
   if not rpc.active_ui_channel() and M._originals.fn_system then
     return M._originals.fn_system(cmd, input)
   end
-  return exec_sync_for_fn(cmd)
+  return exec_sync_for_fn(cmd, input)
 end
 
 --- Synchronous command execution returning output lines and updating `vim.v.shell_error`.
@@ -480,7 +624,7 @@ function M.fn_systemlist(cmd, input, keepempty)
   if not rpc.active_ui_channel() and M._originals.fn_systemlist then
     return M._originals.fn_systemlist(cmd, input, keepempty)
   end
-  local out = exec_sync_for_fn(cmd)
+  local out = exec_sync_for_fn(cmd, input)
   local keep = keepempty == true or keepempty == 1
   if not keep and out:sub(-1) == "\n" then
     out = out:sub(1, -2)
@@ -491,7 +635,8 @@ function M.fn_systemlist(cmd, input, keepempty)
   return vim.split(out, "\n", { plain = true })
 end
 
---- Starts an async job via `webnvim-daemon`, supporting `on_stdout`/`on_stderr`/`on_exit`.
+--- Starts an async job via `webnvim-daemon`, supporting `on_stdout`/`on_stderr`/`on_exit`,
+--- `chansend`, and `chanclose`.
 function M.jobstart(cmd, opts)
   opts = opts or {}
   if not rpc.active_ui_channel() and M._originals.jobstart then
@@ -508,20 +653,79 @@ function M.jobstart(cmd, opts)
     return -1
   end
 
-  local job = create_job("job", command, args_or_err, cwd_uri, opts, nil)
+  local close_stdin = opts.stdin == "null"
+  local job = create_job(
+    "job",
+    command,
+    args_or_err,
+    cwd_uri,
+    opts,
+    nil,
+    { stdin_open = not close_stdin, close_stdin = close_stdin, stdin_b64 = nil }
+  )
   return job.id
+end
+
+--- Sends data to a job's stdin via `webnvim-daemon`, delegating non-webnvim channels to original `chansend`.
+function M.chansend(id, data)
+  local job = M._jobs[id]
+  if not rpc.active_ui_channel() or not job then
+    if M._originals.chansend then
+      return M._originals.chansend(id, data)
+    end
+    return 0
+  end
+
+  local bytes
+  if type(data) == "string" then
+    bytes = data
+  elseif type(data) == "table" then
+    bytes = table.concat(data, "\n")
+  else
+    bytes = tostring(data)
+  end
+  return send_stdin_bytes(job, bytes, false)
+end
+
+--- Closes a job stream (typically `"stdin"` EOF) or stops the job when stream is omitted.
+function M.chanclose(id, stream)
+  local job = M._jobs[id]
+  if not rpc.active_ui_channel() or not job then
+    if M._originals.chanclose then
+      return M._originals.chanclose(id, stream)
+    end
+    return 0
+  end
+
+  if stream == "stdin" then
+    if job.done or job.stdin_closed then
+      return 0
+    end
+    send_stdin_bytes(job, "", true)
+    return 1
+  end
+
+  if stream == nil or stream == "" then
+    if not job.done and not job.stdin_closed then
+      send_stdin_bytes(job, "", true)
+    end
+    kill_job(job, 15)
+    return 1
+  end
+
+  return 1
 end
 
 --- Cancels a running job started by `jobstart`.
 function M.jobstop(id)
-  if not rpc.active_ui_channel() and M._originals.jobstop then
+  local job = M._jobs[id]
+  if not rpc.active_ui_channel() or (not job and M._originals.jobstop) then
     return M._originals.jobstop(id)
   end
-  local job = M._jobs[id]
   if not job or job.done then
     return 0
   end
-  return cancel_job(job, 15) and 1 or 0
+  return kill_job(job, 15) and 1 or 0
 end
 
 --- Waits for one or more jobs started by `jobstart` to exit.
@@ -698,7 +902,7 @@ local function install_vim_v_shell_error_wrapper()
   })
 end
 
---- Overrides `vim.system`, `vim.fn.system*`, and `vim.fn.job*` and registers `:Run`.
+--- Overrides `vim.system`, `vim.fn.system*`, `vim.fn.job*`, and `vim.fn.chan*`, and registers `:Run`.
 function M.setup()
   if M._setup_done then
     return
@@ -711,6 +915,8 @@ function M.setup()
   M._originals.jobstart = vim.fn.jobstart
   M._originals.jobstop = vim.fn.jobstop
   M._originals.jobwait = vim.fn.jobwait
+  M._originals.chansend = vim.fn.chansend
+  M._originals.chanclose = vim.fn.chanclose
 
   install_vim_v_shell_error_wrapper()
 
@@ -720,6 +926,8 @@ function M.setup()
   vim.fn.jobstart = M.jobstart
   vim.fn.jobstop = M.jobstop
   vim.fn.jobwait = M.jobwait
+  vim.fn.chansend = M.chansend
+  vim.fn.chanclose = M.chanclose
 
   vim.api.nvim_create_user_command("Run", function(opts)
     M.run(opts.args)

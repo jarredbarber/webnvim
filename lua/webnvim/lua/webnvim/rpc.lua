@@ -22,6 +22,9 @@ M.methods = {
   sys_exec = "webnvim_sys_exec",
   sys_exec_start = "webnvim_sys_exec_start",
   sys_exec_cancel = "webnvim_sys_exec_cancel",
+  sys_spawn_start = "webnvim_sys_spawn_start",
+  sys_spawn_stdin = "webnvim_sys_spawn_stdin",
+  sys_spawn_kill = "webnvim_sys_spawn_kill",
   sync_fs = "webnvim_sync_fs",
 }
 
