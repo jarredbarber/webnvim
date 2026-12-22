@@ -95,8 +95,8 @@ impl SpawnManager {
             Some(_) | None => None,
         };
 
-        let resolved_cwd =
-            resolve_cwd_within_canon_root(&self.canon_root, req.cwd.as_ref())?;
+        let resolved_cwd = resolve_cwd_within_canon_root(&self.canon_root, req.cwd.as_ref())
+            .map_err(SystemError::from_protocol)?;
 
         {
             let guard = self

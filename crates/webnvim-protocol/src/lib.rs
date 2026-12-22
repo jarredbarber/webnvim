@@ -5,10 +5,9 @@ pub mod msgpack;
 pub mod uri;
 
 pub use messages::{
-    BaseRevision, ConflictInfo, ErrorCode, FileMetadata, JSONRPC_VERSION, LspStreamCancel,
-    LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError, RequestId, SearchMatch,
-    SearchSubmatch, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart, SpawnStdin,
-    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, WatchEvent,
+    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SpawnExit, SpawnKill, SpawnOutput,
+    SpawnSignal, SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse,
+    SystemResponseEnvelope,
 };
 pub use uri::{Uri, UriError, UriScheme};
 
@@ -52,9 +51,6 @@ pub const FS_RENAME_ROUTE: &str = "/api/fs/rename";
 pub const FS_READLINK_ROUTE: &str = "/api/fs/readlink";
 pub const FS_SYMLINK_ROUTE: &str = "/api/fs/symlink";
 pub const FS_UTIME_ROUTE: &str = "/api/fs/utime";
-
-/// Environment variable indicating mounted host filesystem mode (`WEBNVIM_HOST_FS=1`).
-pub const WEBNVIM_HOST_FS_ENV_VAR: &str = "WEBNVIM_HOST_FS";
 
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;

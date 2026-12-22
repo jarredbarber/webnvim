@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -10,7 +9,6 @@ pub enum PathGuardError {
     Traversal,
     OutsideRoot,
     NotFound,
-    NotRegularFile,
     Io(io::Error),
 }
 
@@ -21,7 +19,6 @@ impl fmt::Display for PathGuardError {
             Self::Traversal => write!(f, "path traversal (`..`) outside root is not allowed"),
             Self::OutsideRoot => write!(f, "path resolves outside allowed root"),
             Self::NotFound => write!(f, "path not found"),
-            Self::NotRegularFile => write!(f, "path is not a regular file"),
             Self::Io(err) => write!(f, "path resolution failed: {err}"),
         }
     }
@@ -75,7 +72,7 @@ fn reconstruct_from_existing_ancestor(
     canon_base: &Path,
     clean_target: &Path,
 ) -> Option<PathBuf> {
-    let mut tail_rev: Vec<&OsStr> = Vec::new();
+    let mut tail_rev: Vec<&std::ffi::OsStr> = Vec::new();
     let mut cur = clean_target;
     while let Some(parent) = cur.parent() {
         if let Some(name) = cur.file_name() {
@@ -288,83 +285,6 @@ pub fn resolve_target_within_canon_roots(
     Err(PathGuardError::InvalidPath)
 }
 
-/// Resolves a target path for `write_cas` creation or `rename` destination where the leaf
-/// file does not yet exist, while still rejecting escaping symlinks and traversal.
-pub fn resolve_target_within_canon_root(
-    canon_base: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    resolve_target_within_canon_roots(&[canon_base.to_path_buf()], candidate)
-}
-
-/// Resolves a path that may already have been deleted (e.g. a `notify` removal event where both
-/// the file and its parent directory were removed) by verifying its deepest existing ancestor
-/// lies inside `canon_base`.
-pub fn resolve_removed_within_canon_root(
-    canon_base: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    if candidate.as_os_str().is_empty() {
-        return Err(PathGuardError::InvalidPath);
-    }
-    let clean = if candidate.is_relative() {
-        let clean_rel = ensure_safe_components(candidate, false)?;
-        if clean_rel.as_os_str().is_empty() {
-            return Ok(canon_base.to_path_buf());
-        }
-        canon_base.join(clean_rel)
-    } else {
-        ensure_safe_components(candidate, true)?
-    };
-
-    if let Ok(canon_target) = std::fs::canonicalize(&clean) {
-        if canon_target.starts_with(canon_base) {
-            return Ok(canon_target);
-        }
-        return Err(PathGuardError::OutsideRoot);
-    }
-
-    reconstruct_from_existing_ancestor(canon_base, &clean).ok_or(PathGuardError::OutsideRoot)
-}
-
-/// Resolves a direct child `name` inside `verified_canon_parent` (which must already be canonical
-/// and contained in `canon_base`) using its `lstat` metadata (`lmeta`).
-///
-/// Non-symlink entries avoid `canonicalize()` syscalls while symlinks are strictly canonicalized
-/// against `canon_base` to prevent symlink escapes.
-pub fn resolve_child_in_verified_dir(
-    canon_base: &Path,
-    verified_canon_parent: &Path,
-    name: &OsStr,
-    lmeta: &std::fs::Metadata,
-) -> Result<(PathBuf, std::fs::Metadata), PathGuardError> {
-    if !verified_canon_parent.starts_with(canon_base) {
-        return Err(PathGuardError::OutsideRoot);
-    }
-    let name_lossy = name.to_string_lossy();
-    if name.is_empty()
-        || name_lossy.contains('\0')
-        || name_lossy.chars().any(std::path::is_separator)
-    {
-        return Err(PathGuardError::InvalidPath);
-    }
-    let mut comps = Path::new(name).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => {}
-        (Some(Component::ParentDir), _) => return Err(PathGuardError::Traversal),
-        _ => return Err(PathGuardError::InvalidPath),
-    }
-
-    let child_path = verified_canon_parent.join(name);
-    if lmeta.file_type().is_symlink() {
-        let canon_child = canonicalize_within_base(canon_base, &child_path)?;
-        let target_meta = std::fs::metadata(&canon_child).map_err(map_canonicalize_err)?;
-        Ok((canon_child, target_meta))
-    } else {
-        Ok((child_path, lmeta.clone()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,40 +330,6 @@ mod tests {
         ));
         assert!(matches!(
             resolve_within_root(root.path(), Path::new("assets/missing.png")),
-            Err(PathGuardError::NotFound)
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_target_within_canon_root_handles_new_files_and_rejects_escapes() {
-        use std::os::unix::fs::symlink;
-
-        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let outside = TempDir::new().unwrap_or_else(|e| panic!("outside: {e}"));
-        let canon_root =
-            canonicalize_root(root.path()).unwrap_or_else(|e| panic!("canon root: {e}"));
-
-        let new_file = resolve_target_within_canon_root(&canon_root, Path::new("new_doc.txt"))
-            .unwrap_or_else(|e| panic!("new file target: {e}"));
-        assert_eq!(new_file, canon_root.join("new_doc.txt"));
-
-        symlink(outside.path(), canon_root.join("escape_dir"))
-            .unwrap_or_else(|e| panic!("symlink escape_dir: {e}"));
-        assert!(matches!(
-            resolve_target_within_canon_root(&canon_root, Path::new("escape_dir/new.txt")),
-            Err(PathGuardError::OutsideRoot)
-        ));
-
-        symlink(outside.path().join("nope.txt"), canon_root.join("dangling_out"))
-            .unwrap_or_else(|e| panic!("symlink dangling_out: {e}"));
-        assert!(matches!(
-            resolve_target_within_canon_root(&canon_root, Path::new("dangling_out")),
-            Err(PathGuardError::OutsideRoot)
-        ));
-
-        assert!(matches!(
-            resolve_target_within_canon_root(&canon_root, Path::new("missing_dir/new.txt")),
             Err(PathGuardError::NotFound)
         ));
     }

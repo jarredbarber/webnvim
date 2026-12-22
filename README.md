@@ -8,10 +8,10 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 
 ## Features
 
-- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, with IDBFS persistence and companion Lua configuration (`:WebnvimSettings`).
+- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host workspace and `$HOME` directly through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua configuration (`:WebnvimSettings`) and `rg`-backed file picker/search (`:WebnvimFiles`, `:WebnvimSearch`).
 - **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
-- **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers and exposes `/ws` JSON-RPC capabilities for host filesystem access (with CAS revision checks), `rg` search, and command execution.
-- **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/ws`.
+- **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands, `rg`, and host language servers.
+- **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/api/fs/*` and `/ws`.
 
 ## Getting Started
 
@@ -20,7 +20,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - Rust toolchain (`rustup` + `wasm32-unknown-unknown` target) and `wasm-pack`
 - Node.js 20+ and `npm`
 - `curl` and `unzip` (used by `./scripts/fetch-nvim-wasm.sh`)
-- `ripgrep` (`rg` in `PATH`, optional, for daemon workspace search)
+- `ripgrep` (`rg` in `PATH`, optional, for `:WebnvimFiles` and `:WebnvimSearch`)
 
 ### Build and Run
 
@@ -45,6 +45,8 @@ By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it wi
 - `WEBNVIM_HOST` (default `127.0.0.1`)
 - `WEBNVIM_PORT` (default `3000`)
 - `WEBNVIM_WORKSPACE` (default `.`, host workspace root exposed to the client)
+- `WEBNVIM_FS_ROOTS` (optional comma-separated extra host directories mounted for `HOSTFS`)
+- `WEBNVIM_HOME` (optional host `$HOME` directory mounted for Neovim config, plugins, and state)
 - `WEBNVIM_STATIC_DIR` (path to `web/dist`)
 - `WEBNVIM_ORIGINS` (comma-separated allowed origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
 - `WEBNVIM_MAX_FILE_BYTES` (default `16777216`, maximum file size in bytes)

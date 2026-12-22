@@ -2,33 +2,15 @@ import { decodeBase64, encodeBase64 } from './base64';
 import {
   JSONRPC_VERSION,
   resolveDefaultSystemWsUrl,
-  type BaseRevision,
-  type CanceledResult,
   type ErrorCode,
-  type ExecDoneResult,
-  type ExecOutputResult,
-  type ExecRequestParams,
-  type ExecResult,
-  type FileMetadata,
-  type ListResult,
   type ProtocolError,
-  type ReadResult,
-  type RemoveResult,
-  type RenameResult,
   type RequestId,
-  type SearchMatch,
-  type SearchRequestParams,
-  type SearchResult,
   type SpawnExit,
   type SpawnRequestParams,
   type SpawnSignal,
   type SystemRequest,
   type SystemRequestEnvelope,
   type SystemResponseEnvelope,
-  type UnwatchAckResult,
-  type WatchAckResult,
-  type WatchEvent,
-  type WriteCasResult,
 } from './systemProtocol';
 
 export const WS_CONNECTING = 0;
@@ -69,25 +51,6 @@ export interface SystemWsClientOptions {
   requestTimeoutMs?: number;
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
   random?: () => number;
-}
-
-export interface ExecStreamCallbacks {
-  onStdout?: (chunk: string) => void;
-  onStderr?: (chunk: string) => void;
-  onOutput?: (chunk: ExecOutputResult) => void;
-  onDone?: (result: ExecDoneResult) => void;
-  onError?: (err: Error) => void;
-  onCanceled?: () => void;
-}
-
-export interface ExecStreamOptions {
-  timeoutMs?: number;
-}
-
-export interface ExecHandle {
-  readonly requestId: RequestId;
-  readonly promise: Promise<ExecResult>;
-  cancel: () => Promise<CanceledResult>;
 }
 
 export interface SpawnCallbacks {
@@ -195,7 +158,6 @@ export class SystemWsClient {
   private readonly pending = new Map<RequestId, PendingRequest>();
   private readonly spawnStreams = new Map<number, ActiveSpawnStream>();
   private readonly openWaiters = new Set<OpenWaiter>();
-  private readonly watchEventHandlers = new Set<(event: WatchEvent) => void>();
   private readonly openHandlers = new Set<() => void>();
   private readonly closeHandlers = new Set<(ev: { code: number; reason: string }) => void>();
   private readonly errorHandlers = new Set<(err: Error) => void>();
@@ -293,16 +255,10 @@ export class SystemWsClient {
     }
     this.disposed = true;
     this.close();
-    this.watchEventHandlers.clear();
     this.openHandlers.clear();
     this.closeHandlers.clear();
     this.errorHandlers.clear();
     this.protocolErrorHandlers.clear();
-  }
-
-  onWatchEvent(handler: (event: WatchEvent) => void): () => void {
-    this.watchEventHandlers.add(handler);
-    return () => this.watchEventHandlers.delete(handler);
   }
 
   onOpen(handler: () => void): () => void {
@@ -323,234 +279,6 @@ export class SystemWsClient {
   onProtocolError(handler: (err: ProtocolError) => void): () => void {
     this.protocolErrorHandlers.add(handler);
     return () => this.protocolErrorHandlers.delete(handler);
-  }
-
-  stat(uri: string): Promise<FileMetadata> {
-    return this.unaryRequest({ method: 'stat', params: { uri } }, (env) => {
-      if (env.kind === 'stat') return env.result;
-      throw new Error(`Unexpected response kind for stat: ${env.kind}`);
-    });
-  }
-
-  read(uri: string): Promise<ReadResult> {
-    return this.unaryRequest({ method: 'read', params: { uri } }, (env) => {
-      if (env.kind === 'read') return env.result;
-      throw new Error(`Unexpected response kind for read: ${env.kind}`);
-    });
-  }
-
-  writeCas(
-    uri: string,
-    expectedBase: BaseRevision | null,
-    content: string,
-  ): Promise<WriteCasResult> {
-    return this.unaryRequest(
-      {
-        method: 'write_cas',
-        params: { uri, expected_base: expectedBase, content },
-      },
-      (env) => {
-        if (env.kind === 'write_cas_ok') {
-          return {
-            status: 'ok',
-            uri: env.result.uri,
-            base_revision: env.result.base_revision,
-            metadata: env.result.metadata,
-          };
-        }
-        if (env.kind === 'write_cas_conflict') {
-          return {
-            status: 'conflict',
-            conflict: env.result,
-          };
-        }
-        throw new Error(`Unexpected response kind for write_cas: ${env.kind}`);
-      },
-    );
-  }
-
-  list(uri: string, recursive = false): Promise<ListResult> {
-    return this.unaryRequest({ method: 'list', params: { uri, recursive } }, (env) => {
-      if (env.kind === 'list') return env.result;
-      throw new Error(`Unexpected response kind for list: ${env.kind}`);
-    });
-  }
-
-  rename(from: string, to: string): Promise<RenameResult> {
-    return this.unaryRequest({ method: 'rename', params: { from, to } }, (env) => {
-      if (env.kind === 'rename_ok') return env.result;
-      throw new Error(`Unexpected response kind for rename: ${env.kind}`);
-    });
-  }
-
-  remove(uri: string): Promise<RemoveResult> {
-    return this.unaryRequest({ method: 'remove', params: { uri } }, (env) => {
-      if (env.kind === 'remove_ok') return env.result;
-      throw new Error(`Unexpected response kind for remove: ${env.kind}`);
-    });
-  }
-
-  watch(uri: string, recursive = false): Promise<WatchAckResult> {
-    return this.unaryRequest({ method: 'watch', params: { uri, recursive } }, (env) => {
-      if (env.kind === 'watch_ack') return env.result;
-      throw new Error(`Unexpected response kind for watch: ${env.kind}`);
-    });
-  }
-
-  unwatch(uri: string): Promise<UnwatchAckResult> {
-    return this.unaryRequest({ method: 'unwatch', params: { uri } }, (env) => {
-      if (env.kind === 'unwatch_ack') return env.result;
-      throw new Error(`Unexpected response kind for unwatch: ${env.kind}`);
-    });
-  }
-
-  async cancel(targetId: RequestId): Promise<CanceledResult> {
-    const res = await this.unaryRequest(
-      { method: 'cancel', params: { target_id: targetId } },
-      (env) => {
-        if (env.kind === 'canceled') return env.result;
-        throw new Error(`Unexpected response kind for cancel: ${env.kind}`);
-      },
-    );
-    const pending = this.pending.get(res.target_id);
-    if (pending) {
-      pending.onEnvelope({
-        jsonrpc: JSONRPC_VERSION,
-        id: res.target_id,
-        kind: 'canceled',
-        result: res,
-      });
-    }
-    return res;
-  }
-
-  search(
-    params: SearchRequestParams,
-    onMatch?: (match: SearchMatch) => void,
-  ): Promise<SearchResult> {
-    const matches: SearchMatch[] = [];
-    return this.streamRequest(
-      {
-        method: 'search',
-        params: {
-          query: params.query,
-          root: params.root ?? null,
-          case_sensitive: params.case_sensitive ?? false,
-          max_results: params.max_results ?? null,
-        },
-      },
-      (env, resolve, reject) => {
-        if (env.kind === 'search_match') {
-          matches.push(env.result);
-          onMatch?.(env.result);
-          return false;
-        }
-        if (env.kind === 'search_done') {
-          resolve({
-            matches,
-            total_matches: env.result.total_matches,
-            truncated: env.result.truncated,
-          });
-          return true;
-        }
-        if (env.kind === 'canceled') {
-          reject(new Error('Search canceled'));
-          return true;
-        }
-        reject(new Error(`Unexpected response kind for search: ${env.kind}`));
-        return true;
-      },
-    );
-  }
-
-  startExec(
-    params: ExecRequestParams,
-    callbacks?: ExecStreamCallbacks,
-    options?: ExecStreamOptions,
-  ): ExecHandle {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    let cancelPromise: Promise<CanceledResult> | null = null;
-    const timeoutMs =
-      options?.timeoutMs ?? (this.options.requestTimeoutMs !== undefined ? this.requestTimeoutMs : 65_000);
-
-    const { id, promise } = this.startStreamRequest<ExecResult>(
-      {
-        method: 'exec',
-        params: {
-          command: params.command,
-          args: params.args ?? [],
-          cwd: params.cwd ?? null,
-        },
-      },
-      (env, resolve, reject) => {
-        if (env.kind === 'exec_output') {
-          stdout += env.result.stdout;
-          stderr += env.result.stderr;
-          if (env.result.stdout.length > 0) {
-            callbacks?.onStdout?.(env.result.stdout);
-          }
-          if (env.result.stderr.length > 0) {
-            callbacks?.onStderr?.(env.result.stderr);
-          }
-          callbacks?.onOutput?.(env.result);
-          return false;
-        }
-        if (env.kind === 'exec_done') {
-          settled = true;
-          callbacks?.onDone?.(env.result);
-          resolve({ stdout, stderr, exit_code: env.result.exit_code });
-          return true;
-        }
-        if (env.kind === 'canceled') {
-          settled = true;
-          callbacks?.onCanceled?.();
-          reject(
-            new SystemProtocolError({
-              code: 'canceled',
-              message: 'Exec canceled',
-              retryable: false,
-            }),
-          );
-          return true;
-        }
-        const unexpected = new Error(`Unexpected response kind for exec: ${env.kind}`);
-        settled = true;
-        callbacks?.onError?.(unexpected);
-        reject(unexpected);
-        return true;
-      },
-      timeoutMs,
-    );
-
-    void promise.catch((err: unknown) => {
-      if (!settled) {
-        settled = true;
-        callbacks?.onError?.(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-
-    return {
-      requestId: id,
-      promise,
-      cancel: () => {
-        if (settled || id === -1) {
-          return Promise.resolve({ target_id: id });
-        }
-        if (!cancelPromise) {
-          cancelPromise = this.cancel(id);
-        }
-        return cancelPromise;
-      },
-    };
-  }
-
-  exec(
-    params: ExecRequestParams,
-    onOutput?: (chunk: ExecOutputResult) => void,
-  ): Promise<ExecResult> {
-    return this.startExec(params, onOutput ? { onOutput } : undefined).promise;
   }
 
   spawn(params: SpawnRequestParams, callbacks?: SpawnCallbacks): SpawnHandle {
@@ -672,42 +400,11 @@ export class SystemWsClient {
     req: SystemRequest,
     extract: (env: SystemResponseEnvelope) => T,
   ): Promise<T> {
-    return this.streamRequest<T>(req, (env, resolve, reject) => {
-      try {
-        resolve(extract(env));
-      } catch (err) {
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-      return true;
-    });
-  }
-
-  private streamRequest<T>(
-    req: SystemRequest,
-    handler: (
-      env: SystemResponseEnvelope,
-      resolve: (value: T) => void,
-      reject: (reason: Error) => void,
-    ) => boolean,
-    timeoutMs = this.requestTimeoutMs,
-  ): Promise<T> {
-    return this.startStreamRequest(req, handler, timeoutMs).promise;
-  }
-
-  private startStreamRequest<T>(
-    req: SystemRequest,
-    handler: (
-      env: SystemResponseEnvelope,
-      resolve: (value: T) => void,
-      reject: (reason: Error) => void,
-    ) => boolean,
-    timeoutMs = this.requestTimeoutMs,
-  ): { id: RequestId; promise: Promise<T> } {
     if (this.disposed) {
-      return { id: -1, promise: Promise.reject(new Error('SystemWsClient disposed')) };
+      return Promise.reject(new Error('SystemWsClient disposed'));
     }
     if (!this.isOpen() || !this.ws) {
-      return { id: -1, promise: Promise.reject(new Error('System WebSocket is not connected')) };
+      return Promise.reject(new Error('System WebSocket is not connected'));
     }
 
     const id = this.nextRequestId++;
@@ -721,10 +418,10 @@ export class SystemWsClient {
     try {
       serialized = JSON.stringify(envelope);
     } catch (err) {
-      return { id: -1, promise: Promise.reject(err instanceof Error ? err : new Error(String(err))) };
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
 
-    const promise = new Promise<T>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       const cleanup = () => {
         const entry = this.pending.get(id);
         if (entry?.timer !== null && entry?.timer !== undefined) {
@@ -744,10 +441,10 @@ export class SystemWsClient {
       };
 
       const timer =
-        timeoutMs > 0
+        this.requestTimeoutMs > 0
           ? setTimeout(() => {
               finishReject(new Error(`System request ${req.method} (${id}) timed out`));
-            }, timeoutMs)
+            }, this.requestTimeoutMs)
           : null;
 
       this.pending.set(id, {
@@ -758,7 +455,12 @@ export class SystemWsClient {
             finishReject(new SystemProtocolError(env.result));
             return true;
           }
-          return handler(env, finishResolve, finishReject);
+          try {
+            finishResolve(extract(env));
+          } catch (err) {
+            finishReject(err instanceof Error ? err : new Error(String(err)));
+          }
+          return true;
         },
       });
 
@@ -768,8 +470,6 @@ export class SystemWsClient {
         finishReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
-
-    return { id, promise };
   }
 
   private async openSocketForGeneration(generation: number): Promise<void> {
@@ -897,13 +597,6 @@ export class SystemWsClient {
   }
 
   private handleEnvelope(envelope: SystemResponseEnvelope): void {
-    if (envelope.kind === 'watch_event') {
-      for (const handler of this.watchEventHandlers) {
-        handler(envelope.result);
-      }
-      return;
-    }
-
     if (envelope.kind === 'spawn_output') {
       const stream = this.spawnStreams.get(envelope.result.stream_id);
       if (stream) {

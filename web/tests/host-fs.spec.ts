@@ -20,39 +20,21 @@ import {
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport defaults hostFs to true, honors hostFs=false rollback, and forwards fsRoots and homeDir', () => {
-  const defaultWorker = new MockWorker();
-  const defaultTransport = new WorkerTransport({
-    createWorker: () => defaultWorker,
-    workspaceRoot: '/tmp/ws',
+test('WorkerTransport allocates hostFsSab when workspaceRoot is set, forwards fsRoots and homeDir, and leaves standalone without hostFsSab', () => {
+  const standaloneWorker = new MockWorker();
+  const standaloneTransport = new WorkerTransport({
+    createWorker: () => standaloneWorker,
   });
-  defaultTransport.connect();
-  const defaultInitMsg = defaultWorker.posted[0] as {
-    hostFs?: boolean;
+  standaloneTransport.connect();
+  const standaloneInitMsg = standaloneWorker.posted[0] as {
+    workspaceRoot?: string | null;
     fsRoots?: string[];
     hostFsSab?: SharedArrayBuffer | null;
   };
-  expect(defaultInitMsg.hostFs).toBe(true);
-  expect(defaultInitMsg.fsRoots).toEqual([]);
-  expect(defaultInitMsg.hostFsSab).toBeInstanceOf(SharedArrayBuffer);
-  defaultTransport.close();
-
-  const disabledWorker = new MockWorker();
-  const disabledTransport = new WorkerTransport({
-    createWorker: () => disabledWorker,
-    workspaceRoot: '/tmp/ws',
-    hostFs: false,
-  });
-  disabledTransport.connect();
-  const disabledInitMsg = disabledWorker.posted[0] as {
-    hostFs?: boolean;
-    fsRoots?: string[];
-    hostFsSab?: SharedArrayBuffer | null;
-  };
-  expect(disabledInitMsg.hostFs).toBe(false);
-  expect(disabledInitMsg.fsRoots).toEqual([]);
-  expect(disabledInitMsg.hostFsSab).toBeNull();
-  disabledTransport.close();
+  expect(standaloneInitMsg.workspaceRoot).toBeNull();
+  expect(standaloneInitMsg.fsRoots).toEqual([]);
+  expect(standaloneInitMsg.hostFsSab).toBeNull();
+  standaloneTransport.close();
 
   const enabledWorker = new MockWorker();
   const enabledTransport = new WorkerTransport({
@@ -60,16 +42,15 @@ test('WorkerTransport defaults hostFs to true, honors hostFs=false rollback, and
     workspaceRoot: '/tmp/ws',
     fsRoots: ['/tmp/ws', '/tmp/ext'],
     homeDir: '/tmp/home',
-    hostFs: true,
   });
   enabledTransport.connect();
   const initMsg = enabledWorker.posted[0] as {
-    hostFs?: boolean;
+    workspaceRoot?: string | null;
     fsRoots?: string[];
     homeDir?: string | null;
     hostFsSab?: SharedArrayBuffer | null;
   };
-  expect(initMsg.hostFs).toBe(true);
+  expect(initMsg.workspaceRoot).toBe('/tmp/ws');
   expect(initMsg.fsRoots).toEqual(['/tmp/ws', '/tmp/ext']);
   expect(initMsg.homeDir).toBe('/tmp/home');
   expect(initMsg.hostFsSab).toBeInstanceOf(SharedArrayBuffer);
@@ -82,33 +63,7 @@ test('WorkerTransport defaults hostFs to true, honors hostFs=false rollback, and
   enabledTransport.close();
 });
 
-test('E2E: ?host_fs=0 rollback flag preserves legacy WebnvimVfs autocmds', async ({ page }) => {
-  const daemon = await startDaemon({ initialContent: 'flag off baseline\n' });
-  try {
-    await openEditor(page, `${daemon.url}/?host_fs=0`, { expectedText: 'flag off baseline' });
-    await runNvimLua(
-      page,
-      [
-        "local vfs_ac = vim.api.nvim_get_autocmds({ group = 'WebnvimVfs', event = { 'BufReadCmd', 'BufWriteCmd' } })",
-        "local ws_ac = vim.api.nvim_get_autocmds({ group = 'WebnvimWorkspaceVfs', event = { 'BufReadCmd', 'BufWriteCmd' } })",
-        "vim.g._flag_off_check = string.format('%s|%d|%d', tostring(vim.env.WEBNVIM_HOST_FS), #vfs_ac, #ws_ac)",
-      ].join('; '),
-    );
-    await runNvimCommand(page, ':echo g:_flag_off_check');
-    await waitForCanvasText(page, 'nil|');
-    const rowText = await page.evaluate(() => {
-      const w = window.__webnvim!;
-      const lines: string[] = [];
-      for (let r = 0; r < w.rows(); r += 1) lines.push(w.getRowText(r));
-      return lines.join('\n');
-    });
-    expect(rowText).toMatch(/nil\|[1-9]\d*\|[1-9]\d*/);
-  } finally {
-    await daemon.stop();
-  }
-});
-
-test('E2E: default host_fs disables Lua VFS autocmds and supports :e, :w, :saveas, netrw, and vim.uv on host files', async ({
+test('E2E: host_fs disables Lua VFS autocmds and supports :e, :w, :saveas, netrw, and vim.uv on host files', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'initial host line\n' });
@@ -119,7 +74,7 @@ test('E2E: default host_fs disables Lua VFS autocmds and supports :e, :w, :savea
 
     await openEditor(page, daemon.url, { openFile: false });
 
-    // 1. Verify WEBNVIM_HOST_FS=1 and WebnvimVfs / WebnvimWorkspaceVfs autocmds are absent.
+    // 1. Verify WebnvimVfs / WebnvimWorkspaceVfs autocmds are absent.
     await runNvimLua(
       page,
       [
@@ -127,11 +82,11 @@ test('E2E: default host_fs disables Lua VFS autocmds and supports :e, :w, :savea
         "local ok2, ac2 = pcall(vim.api.nvim_get_autocmds, { group = 'WebnvimWorkspaceVfs', event = { 'BufReadCmd', 'BufWriteCmd', 'FileReadCmd', 'FileWriteCmd' } })",
         'local n1 = ok1 and #ac1 or 0',
         'local n2 = ok2 and #ac2 or 0',
-        "vim.g._host_fs_meta = string.format('%s|%d|%d|%s', tostring(vim.env.WEBNVIM_HOST_FS), n1, n2, tostring(vim.fn.filereadable('/runtime/doc/help.txt')))",
+        "vim.g._host_fs_meta = string.format('%s|%d|%d|%s', tostring(vim.env.WEBNVIM_WORKSPACE_ROOT), n1, n2, tostring(vim.fn.filereadable('/runtime/doc/help.txt')))",
       ].join('; '),
     );
     await runNvimCommand(page, ':echo g:_host_fs_meta');
-    await waitForCanvasText(page, '1|0|0|1');
+    await waitForCanvasText(page, `${daemon.workdir}|0|0|1`);
 
     // 2. :e opens host file directly (buftype is empty, not 'acwrite') and :w mutates host disk.
     await runNvimCommand(page, ':e note.txt');

@@ -423,12 +423,11 @@ export async function runNvimLua(
   await runNvimCommand(page, `:lua ${escaped}`, options);
 }
 
-/** Read and execute a Lua file from the daemon workspace inside `nvim-wasm` via `webnvim_sys_read`. */
+/** Execute a Lua file from the daemon workspace inside `nvim-wasm` via `dofile` on `HOSTFS`. */
 export async function runNvimRemoteLuaFile(page: Page, luaPath: string): Promise<void> {
-  const uri = JSON.stringify(`file://${luaPath}`);
   await runNvimLua(
     page,
-    `local ok,r=require('webnvim.rpc').request('webnvim_sys_read',{uri=${uri}}); assert(ok and r and r.content,'read failed'); assert((loadstring or load)(r.content))()`,
+    `pcall((vim.uv or vim.loop).fs_lstat, (vim.env.WEBNVIM_WORKSPACE_ROOT or '') .. '/.__webnvim_invalidate_all__'); dofile(${JSON.stringify(luaPath)})`,
   );
 }
 

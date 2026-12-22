@@ -3,7 +3,6 @@ import { expect, test } from '@playwright/test';
 import { KeyboardController } from '../src/input';
 import {
   API_HEALTH_ROUTE,
-  API_NVIM_CONFIG_ROUTE,
   SystemWsClient,
   WS_CLOSED,
   WS_CONNECTING,
@@ -14,7 +13,6 @@ import {
 import { describeSessionEnd } from '../src/ui/exitOverlay';
 import {
   SessionLifecycle,
-  resolveHostFsFlag,
   type SessionCoreTarget,
   type SessionRuntime,
 } from '../src/ui/sessionLifecycle';
@@ -23,7 +21,6 @@ import { MockRpcTransport, MockWorker } from './helpers';
 class SpyRpcTransport extends MockRpcTransport {
   connectCalls = 0;
   closeCalls = 0;
-  persistCalls = 0;
 
   override connect(): void {
     this.connectCalls += 1;
@@ -33,10 +30,6 @@ class SpyRpcTransport extends MockRpcTransport {
   override close(): void {
     this.closeCalls += 1;
     super.close();
-  }
-
-  persist(): void {
-    this.persistCalls += 1;
   }
 }
 
@@ -122,12 +115,6 @@ function createQuickProbeFetch(workspaceRoot = '/tmp/workspace'): typeof fetch {
     const url = typeof input === 'string' ? input : input.toString();
     if (url === API_HEALTH_ROUTE) {
       return new Response(JSON.stringify({ status: 'ok', workspace_root: workspaceRoot }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url === API_NVIM_CONFIG_ROUTE) {
-      return new Response(JSON.stringify({ files: { 'init.lua': '-- test' } }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -241,11 +228,10 @@ test('SessionLifecycle disposes cleanly mid-probe before fetch resolves', async 
       transport,
       systemWsClient: systemWs,
       fetch: hangingFetch,
-      hostFs: false,
     });
 
     const startPromise = session.start(createMockRuntime());
-    expect(abortSignals.length).toBeGreaterThanOrEqual(2);
+    expect(abortSignals.length).toBeGreaterThanOrEqual(1);
     expect(abortSignals.every((s) => !s.aborted)).toBe(true);
 
     session.dispose();
@@ -272,7 +258,6 @@ test('SessionLifecycle disposes cleanly after rpc.connect() before worker ready'
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-pre-ready'),
-      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -283,7 +268,6 @@ test('SessionLifecycle disposes cleanly after rpc.connect() before worker ready'
 
     expect(session.isDisposed()).toBe(true);
     expect(transport.closeCalls).toBe(1);
-    expect(transport.persistCalls).toBe(1);
     expect(getDisposeCalls()).toBe(1);
     expect(systemWs.isDisposed()).toBe(true);
     expect(timers.activeIntervals.size).toBe(0);
@@ -306,7 +290,6 @@ test('SessionLifecycle disposes cleanly mid-attachUi without post-dispose lua or
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-mid-attach'),
-      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -330,7 +313,6 @@ test('SessionLifecycle disposes cleanly mid-attachUi without post-dispose lua or
     expect(session.isConnected()).toBe(false);
     expect(transport.sent.length).toBe(1); // no nvim_exec_lua sent
     expect(transport.closeCalls).toBe(1);
-    expect(transport.persistCalls).toBe(1);
     expect(getDisposeCalls()).toBe(1);
     expect(systemWs.isDisposed()).toBe(true);
     expect(timers.activeIntervals.size).toBe(0);
@@ -349,7 +331,6 @@ test('SessionLifecycle.dispose() is idempotent across repeated calls', async () 
       transport,
       systemWsClient: systemWs,
       fetch: createQuickProbeFetch('/tmp/ws-idempotent'),
-      hostFs: false,
     });
 
     await session.start(createMockRuntime());
@@ -359,7 +340,6 @@ test('SessionLifecycle.dispose() is idempotent across repeated calls', async () 
     expect(session.isDisposed()).toBe(true);
     expect(session.getStatus()).toBe('disposed');
     expect(transport.closeCalls).toBe(1);
-    expect(transport.persistCalls).toBe(1);
     expect(getDisposeCalls()).toBe(1);
     expect(timers.activeIntervals.size).toBe(0);
   } finally {
@@ -405,7 +385,7 @@ test('SessionLifecycle tracks exit and close state cleanly', async () => {
   expect(session.getStatus()).toBe('disposed');
 });
 
-test('SessionLifecycle replies with RPC error on request handler throw and supports flushWatches', async () => {
+test('SessionLifecycle replies with RPC error on request handler throw', async () => {
   const transport = new SpyRpcTransport();
   const { client: systemWs } = createSpySystemWsClient();
   const session = new SessionLifecycle({
@@ -417,17 +397,11 @@ test('SessionLifecycle replies with RPC error on request handler throw and suppo
     },
   });
 
-  // Before start, flushWatches resolves cleanly
-  await expect(session.flushWatches()).resolves.toBeUndefined();
-
   await session.start(createMockRuntime());
   transport.emitReady();
   const attachReq = decodeMsgpack(transport.sent[0]) as [number, number, string, unknown[]];
   transport.emitBytes(encodeMsgpack([1, attachReq[1], null, null]));
   await new Promise((resolve) => setTimeout(resolve, 0));
-
-  // flushWatches resolves cleanly with no pending watch dispatches
-  await expect(session.flushWatches()).resolves.toBeUndefined();
 
   // Incoming RPC request whose handler throws must reply with an RPC error instead of hanging
   const msgid = 77;
@@ -439,60 +413,9 @@ test('SessionLifecycle replies with RPC error on request handler throw and suppo
   expect(rpcResp).toEqual([1, msgid, 'clipboard sync exploded', null]);
 
   session.dispose();
-  await expect(session.flushWatches()).resolves.toBeUndefined();
-});
-
-test('SessionLifecycle resolves and exposes hostFs flag option', () => {
-  expect(resolveHostFsFlag()).toBe(true);
-  expect(resolveHostFsFlag({ hostFs: false })).toBe(false);
-  expect(resolveHostFsFlag({ hostFs: true })).toBe(true);
-
-  const prevWindow = (globalThis as { window?: unknown }).window;
-  try {
-    (globalThis as { window?: { location: { search: string } } }).window = {
-      location: { search: '' },
-    };
-    expect(resolveHostFsFlag()).toBe(true);
-    (globalThis as { window?: { location: { search: string } } }).window = {
-      location: { search: '?host_fs=0' },
-    };
-    expect(resolveHostFsFlag()).toBe(false);
-    expect(resolveHostFsFlag({ hostFs: true })).toBe(true);
-    (globalThis as { window?: { location: { search: string } } }).window = {
-      location: { search: '?host_fs=false' },
-    };
-    expect(resolveHostFsFlag()).toBe(false);
-    (globalThis as { window?: { location: { search: string } } }).window = {
-      location: { search: '?host_fs=1' },
-    };
-    expect(resolveHostFsFlag()).toBe(true);
-    (globalThis as { window?: { location: { search: string } } }).window = {
-      location: { search: '?host_fs=true' },
-    };
-    expect(resolveHostFsFlag()).toBe(true);
-  } finally {
-    if (prevWindow === undefined) {
-      delete (globalThis as { window?: unknown }).window;
-    } else {
-      (globalThis as { window?: unknown }).window = prevWindow;
-    }
-  }
-
-  const defaultSession = new SessionLifecycle({ systemWsUrl: false });
-  expect(defaultSession.isHostFsEnabled()).toBe(true);
-  defaultSession.dispose();
-
-  const rollbackSession = new SessionLifecycle({ systemWsUrl: false, hostFs: false });
-  expect(rollbackSession.isHostFsEnabled()).toBe(false);
-  rollbackSession.dispose();
-
-  const hostFsSession = new SessionLifecycle({ systemWsUrl: false, hostFs: true });
-  expect(hostFsSession.isHostFsEnabled()).toBe(true);
-  hostFsSession.dispose();
 });
 
 async function connectWorkerSession(options?: {
-  hostFs?: boolean;
   onExit?: (code: number) => void;
   onClose?: () => void;
   onError?: (message: string) => void;
@@ -506,9 +429,7 @@ async function connectWorkerSession(options?: {
 }> {
   const timers = trackTimers();
   const workers: MockWorker[] = [];
-  const hostFs = options?.hostFs ?? false;
   const transport = new WorkerTransport({
-    hostFs,
     createWorker: () => {
       const w = new MockWorker();
       workers.push(w);
@@ -518,7 +439,6 @@ async function connectWorkerSession(options?: {
   const { client: systemWs } = createSpySystemWsClient();
   const session = new SessionLifecycle({
     transport,
-    hostFs,
     systemWsClient: systemWs,
     fetch: createQuickProbeFetch('/tmp/ws-worker'),
     onExit: options?.onExit,
@@ -563,7 +483,7 @@ test('SessionLifecycle transitions to error, clears timers, terminates worker, a
   try {
     expect(session.isConnected()).toBe(true);
     expect(session.getStatus()).toBe('connected');
-    expect(timers.activeIntervals.size).toBe(1);
+    expect(timers.activeIntervals.size).toBe(0);
 
     worker.emitMessage({ type: 'error', message: 'RuntimeError: memory access out of bounds' });
 
@@ -664,7 +584,7 @@ test('SessionLifecycle stays connected on non-fatal RPC handler error while Work
     expect(session.isConnected()).toBe(true);
     expect(session.getStatus()).toBe('connected');
     expect(worker.terminated).toBe(false);
-    expect(timers.activeIntervals.size).toBe(1);
+    expect(timers.activeIntervals.size).toBe(0);
     expect(errors).toEqual([]);
   } finally {
     session.dispose();
@@ -926,58 +846,18 @@ test('MouseController ignores click, pointerdown, and wheel when isPaused() is t
   }
 });
 
-test('SessionLifecycle with hostFs=true skips /api/nvim-config, IDBFS sync, and persist() while hostFs=false preserves them', async () => {
+test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS timers and invalidates hostFs cache on focus', async () => {
   const timers = trackTimers();
   try {
-    const requestedUrlsOff: string[] = [];
-    const fetchOff = (async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      requestedUrlsOff.push(url);
-      if (url === API_HEALTH_ROUTE) {
-        return new Response(
-          JSON.stringify({ status: 'ok', workspace_root: '/tmp/ws-off', home_dir: '/tmp/home-off' }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
-      }
-      if (url === API_NVIM_CONFIG_ROUTE) {
-        return new Response(JSON.stringify({ files: { '.config/nvim/init.lua': '-- off' } }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      return new Response('not found', { status: 404 });
-    }) as typeof fetch;
-
-    const transportOff = new SpyRpcTransport();
-    const { client: sysWsOff } = createSpySystemWsClient();
-    const sessionOff = new SessionLifecycle({
-      transport: transportOff,
-      systemWsClient: sysWsOff,
-      fetch: fetchOff,
-      hostFs: false,
-      syncIntervalMs: 60_000,
-    });
-
-    await sessionOff.start(createMockRuntime());
-    expect([...requestedUrlsOff].sort()).toEqual([API_HEALTH_ROUTE, API_NVIM_CONFIG_ROUTE]);
-    expect(timers.activeIntervals.size).toBe(1);
-    sessionOff.dispose();
-    expect(transportOff.persistCalls).toBe(1);
-    expect(timers.activeIntervals.size).toBe(0);
-
-    // hostFs: true skips /api/nvim-config, periodic IDBFS sync, and transport.persist()
-    const requestedUrlsOn: string[] = [];
+    const requestedUrls: string[] = [];
     const fetchOn = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
-      requestedUrlsOn.push(url);
+      requestedUrls.push(url);
       if (url === API_HEALTH_ROUTE) {
         return new Response(
           JSON.stringify({ status: 'ok', workspace_root: '/tmp/ws-on', home_dir: '/tmp/home-on' }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
-      }
-      if (url === API_NVIM_CONFIG_ROUTE) {
-        throw new Error('/api/nvim-config must not be called when hostFs=true');
       }
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
@@ -989,37 +869,33 @@ test('SessionLifecycle with hostFs=true skips /api/nvim-config, IDBFS sync, and 
       }
     }
 
-    const transportOn = new HostFsSpyTransport();
-    const { client: sysWsOn } = createSpySystemWsClient();
-    const sessionOn = new SessionLifecycle({
-      transport: transportOn,
-      systemWsClient: sysWsOn,
+    const transport = new HostFsSpyTransport();
+    const { client: sysWs } = createSpySystemWsClient();
+    const session = new SessionLifecycle({
+      transport,
+      systemWsClient: sysWs,
       fetch: fetchOn,
-      hostFs: true,
-      syncIntervalMs: 60_000,
     });
 
-    const probes = await sessionOn.probeHost();
+    const probes = await session.probeHost();
     expect(probes.workspaceRoot).toBe('/tmp/ws-on');
     expect(probes.homeDir).toBe('/tmp/home-on');
-    expect(probes.nvimConfigFiles).toEqual({});
-    expect(requestedUrlsOn).toEqual([API_HEALTH_ROUTE]);
+    expect(requestedUrls).toEqual([API_HEALTH_ROUTE]);
 
-    await sessionOn.start(createMockRuntime());
+    await session.start(createMockRuntime());
     expect(timers.activeIntervals.size).toBe(0);
 
-    transportOn.emitReady();
-    const attachReq = decodeMsgpack(transportOn.sent[0]) as [number, number, string, unknown[]];
-    transportOn.emitBytes(encodeMsgpack([1, attachReq[1], null, null]));
+    transport.emitReady();
+    const attachReq = decodeMsgpack(transport.sent[0]) as [number, number, string, unknown[]];
+    transport.emitBytes(encodeMsgpack([1, attachReq[1], null, null]));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    // Focus/visibilitychange invalidates worker cache and triggers :checktime when connected
     if (typeof window !== 'undefined') {
-      const sentBefore = transportOn.sent.length;
+      const sentBefore = transport.sent.length;
       window.dispatchEvent(new Event('focus'));
-      expect(transportOn.invalidateCalls).toBe(1);
-      expect(transportOn.sent.length).toBeGreaterThan(sentBefore);
-      const decoded = transportOn.sent
+      expect(transport.invalidateCalls).toBe(1);
+      expect(transport.sent.length).toBeGreaterThan(sentBefore);
+      const decoded = transport.sent
         .slice(sentBefore)
         .map((bytes) => decodeMsgpack(bytes) as [number, number, string, unknown[]]);
       expect(
@@ -1032,14 +908,13 @@ test('SessionLifecycle with hostFs=true skips /api/nvim-config, IDBFS sync, and 
       ).toBe(true);
     }
 
-    sessionOn.dispose();
-    expect(transportOn.persistCalls).toBe(0);
+    session.dispose();
     expect(timers.activeIntervals.size).toBe(0);
 
     if (typeof window !== 'undefined') {
-      const prevInv = transportOn.invalidateCalls;
+      const prevInv = transport.invalidateCalls;
       window.dispatchEvent(new Event('focus'));
-      expect(transportOn.invalidateCalls).toBe(prevInv);
+      expect(transport.invalidateCalls).toBe(prevInv);
     }
   } finally {
     timers.restore();

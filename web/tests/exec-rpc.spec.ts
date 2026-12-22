@@ -13,7 +13,6 @@ import {
 } from './helpers';
 import {
   SystemBridge,
-  SystemProtocolError,
   SystemWsClient,
   WS_CLOSED,
   WS_CONNECTING,
@@ -145,201 +144,6 @@ async function waitForSystemConnected(page: Page, timeout = 15_000): Promise<voi
   );
 }
 
-test('SystemWsClient streams exec_output/exec_done and settles pending request on cancel', async () => {
-  const sockets: MockWebSocket[] = [];
-  const client = new SystemWsClient({
-    url: 'ws://127.0.0.1:3000/ws',
-    autoReconnect: false,
-    createWebSocket: (url) => {
-      const ws = new MockWebSocket(url);
-      sockets.push(ws);
-      return ws;
-    },
-  });
-
-  client.connect();
-  sockets[0].emitOpen();
-
-  // 1. Streaming exec_output + exec_done
-  const stdoutChunks: string[] = [];
-  const stderrChunks: string[] = [];
-  let doneCode: number | null | undefined;
-  const handle1 = client.startExec(
-    { command: 'sh', args: ['-c', 'echo a; echo b >&2'], cwd: null },
-    {
-      onStdout: (c) => stdoutChunks.push(c),
-      onStderr: (c) => stderrChunks.push(c),
-      onDone: (d) => {
-        doneCode = d.exit_code;
-      },
-    },
-  );
-
-  const req1 = JSON.parse(sockets[0].sent[0]) as { id: number; method: string };
-  expect(req1.method).toBe('exec');
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: req1.id,
-    kind: 'exec_output',
-    result: { stdout: 'a\n', stderr: '' },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: req1.id,
-    kind: 'exec_output',
-    result: { stdout: '', stderr: 'b\n' },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: req1.id,
-    kind: 'exec_done',
-    result: { exit_code: 3 },
-  });
-
-  const res1 = await handle1.promise;
-  expect(res1).toEqual({ stdout: 'a\n', stderr: 'b\n', exit_code: 3 });
-  expect(stdoutChunks).toEqual(['a\n']);
-  expect(stderrChunks).toEqual(['b\n']);
-  expect(doneCode).toBe(3);
-
-  // 2. Cancel settles original ExecHandle without waiting for exec_done
-  let canceledCount = 0;
-  let errorCount = 0;
-  const handle2 = client.startExec(
-    { command: 'sleep', args: ['30'], cwd: null },
-    {
-      onCanceled: () => {
-        canceledCount += 1;
-      },
-      onError: () => {
-        errorCount += 1;
-      },
-    },
-  );
-  const req2 = JSON.parse(sockets[0].sent[1]) as { id: number; method: string };
-  expect(req2.method).toBe('exec');
-
-  const cancelPromise = handle2.cancel();
-  const cancelReq = JSON.parse(sockets[0].sent[2]) as {
-    id: number;
-    method: string;
-    params: { target_id: number };
-  };
-  expect(cancelReq.method).toBe('cancel');
-  expect(cancelReq.params.target_id).toBe(req2.id);
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: cancelReq.id,
-    kind: 'canceled',
-    result: { target_id: req2.id },
-  });
-
-  await expect(cancelPromise).resolves.toEqual({ target_id: req2.id });
-  await expect(handle2.promise).rejects.toBeInstanceOf(SystemProtocolError);
-  expect(canceledCount).toBe(1);
-  expect(errorCount).toBe(0);
-
-  client.dispose();
-});
-
-test('SystemBridge forwards streaming exec events and cancel to webnvim.exec._on_event', async () => {
-  const sockets: MockWebSocket[] = [];
-  const client = new SystemWsClient({
-    url: 'ws://127.0.0.1:3000/ws',
-    autoReconnect: false,
-    createWebSocket: (url) => {
-      const ws = new MockWebSocket(url);
-      sockets.push(ws);
-      return ws;
-    },
-  });
-  client.connect();
-  sockets[0].emitOpen();
-
-  const luaCalls: Array<{ code: string; args: unknown[] }> = [];
-  const bridge = new SystemBridge({
-    client,
-    ensureConnected: () => client.waitUntilOpen(),
-    getWorkspaceRoot: async () => '/tmp/demo',
-    execLua: async (code, args) => {
-      luaCalls.push({ code, args });
-      return null;
-    },
-    syncFs: async () => {},
-  });
-
-  // Start streaming exec notification
-  const handledStart = await bridge.handleNotification('webnvim_sys_exec_start', [
-    { job_id: 7, command: 'echo', args: ['hi'], cwd: null },
-  ]);
-  expect(handledStart).toBe(true);
-  await expect.poll(() => sockets[0].sent.length).toBe(1);
-
-  const req = JSON.parse(sockets[0].sent[0]) as { id: number; method: string };
-  expect(req.method).toBe('exec');
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: req.id,
-    kind: 'exec_output',
-    result: { stdout: 'hi\n', stderr: '' },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: req.id,
-    kind: 'exec_done',
-    result: { exit_code: 0 },
-  });
-
-  await expect.poll(() => luaCalls.length).toBe(2);
-  expect(luaCalls).toEqual([
-    {
-      code: 'require("webnvim.exec")._on_event(...)',
-      args: [{ job_id: 7, kind: 'output', stdout: 'hi\n', stderr: '' }],
-    },
-    {
-      code: 'require("webnvim.exec")._on_event(...)',
-      args: [{ job_id: 7, kind: 'done', exit_code: 0 }],
-    },
-  ]);
-
-  // Cancel active job
-  const handledStart2 = await bridge.handleNotification('webnvim_sys_exec_start', [
-    { job_id: 8, command: 'sleep', args: ['10'], cwd: null },
-  ]);
-  expect(handledStart2).toBe(true);
-  await expect.poll(() => sockets[0].sent.length).toBe(2);
-  const req2 = JSON.parse(sockets[0].sent[1]) as { id: number };
-
-  const handledCancel = await bridge.handleNotification('webnvim_sys_exec_cancel', [{ job_id: 8 }]);
-  expect(handledCancel).toBe(true);
-  await expect.poll(() => sockets[0].sent.length).toBe(3);
-  const cancelReq = JSON.parse(sockets[0].sent[2]) as {
-    id: number;
-    method: string;
-    params: { target_id: number };
-  };
-  expect(cancelReq.method).toBe('cancel');
-  expect(cancelReq.params.target_id).toBe(req2.id);
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: cancelReq.id,
-    kind: 'canceled',
-    result: { target_id: req2.id },
-  });
-
-  await expect.poll(() => luaCalls.length).toBe(3);
-  expect(luaCalls[2]).toEqual({
-    code: 'require("webnvim.exec")._on_event(...)',
-    args: [{ job_id: 8, kind: 'canceled' }],
-  });
-
-  client.dispose();
-});
-
 test('SystemWsClient.spawn and SystemBridge handle multi-write stdin, EOF, binary bytes, and kill', async () => {
   const sockets: MockWebSocket[] = [];
   const client = new SystemWsClient({
@@ -454,12 +258,10 @@ test('SystemWsClient.spawn and SystemBridge handle multi-write stdin, EOF, binar
   const bridge = new SystemBridge({
     client,
     ensureConnected: () => client.waitUntilOpen(),
-    getWorkspaceRoot: async () => '/tmp/demo',
     execLua: async (code, args) => {
       luaCalls.push({ code, args });
       return null;
     },
-    syncFs: async () => {},
   });
 
   expect(

@@ -8,26 +8,20 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tracing::debug;
 use webnvim_protocol::{
-    ErrorCode, JSONRPC_VERSION, LspStreamChunk, ProtocolError, RequestId, SystemRequest,
-    SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, WatchEvent,
+    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
+    SystemResponse, SystemResponseEnvelope,
 };
 use webnvim_system::task_guard::{
-    CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
+    DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
 };
-use webnvim_system::{SpawnEvent, SpawnManager, SystemEvent, ws_payload_limit};
+use webnvim_system::{SpawnEvent, SpawnManager, ws_payload_limit};
 
 use crate::AppState;
-use crate::exec_service::{ExecParams, run_exec};
-use crate::lsp_service::LspStreamManager;
-use crate::search_service::{SearchParams, run_search};
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
-const WATCH_CHANNEL_CAP: usize = 256;
-const LSP_EVENT_CHANNEL_CAP: usize = 512;
-const LSP_STDIN_CHANNEL_CAP: usize = 512;
 const SPAWN_EVENT_CHANNEL_CAP: usize = 512;
 
 fn spawn_tracked_request<F, Fut>(
@@ -299,22 +293,12 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<SystemResponseEnvelope>(OUTBOUND_CHANNEL_CAP);
-    let (watch_tx, mut watch_rx) = mpsc::channel::<WatchEvent>(WATCH_CHANNEL_CAP);
-    let (lsp_events_tx, mut lsp_events_rx) = broadcast::channel::<SystemEvent>(LSP_EVENT_CHANNEL_CAP);
-    let lsp_manager = LspStreamManager::new(
-        state.file_service.canon_root().to_path_buf(),
-        lsp_events_tx,
-    );
-    let (lsp_stdin_tx, mut lsp_stdin_rx) =
-        mpsc::channel::<(RequestId, LspStreamChunk)>(LSP_STDIN_CHANNEL_CAP);
     let (spawn_events_tx, mut spawn_events_rx) =
         mpsc::channel::<SpawnEvent>(SPAWN_EVENT_CHANNEL_CAP);
     let spawn_manager = SpawnManager::new(
-        state.file_service.canon_root().to_path_buf(),
+        state.canon_workspace_root.clone(),
         spawn_events_tx,
     );
-
-    state.watch_manager.register_connection(conn_id, watch_tx);
 
     let writer_task = tokio::spawn(async move {
         while let Some(envelope) = outbound_rx.recv().await {
@@ -327,32 +311,6 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    let watch_outbound = outbound_tx.clone();
-    let watch_forwarder = tokio::spawn(async move {
-        while let Some(ev) = watch_rx.recv().await {
-            let env = SystemResponseEnvelope::new(None, SystemResponse::WatchEvent(ev));
-            if watch_outbound.send(env).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let lsp_outbound = outbound_tx.clone();
-    let lsp_forwarder = tokio::spawn(async move {
-        loop {
-            match lsp_events_rx.recv().await {
-                Ok(ev) => {
-                    let env = SystemResponseEnvelope::new(None, ev.into_response());
-                    if lsp_outbound.send(env).await.is_err() {
-                        break;
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-
     let spawn_outbound = outbound_tx.clone();
     let spawn_forwarder = tokio::spawn(async move {
         while let Some(ev) = spawn_events_rx.recv().await {
@@ -360,25 +318,6 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
             if spawn_outbound.send(env).await.is_err() {
                 break;
             }
-        }
-    });
-
-    let lsp_stdin_manager = lsp_manager.clone();
-    let lsp_stdin_outbound = outbound_tx.clone();
-    let lsp_stdin_task = tokio::spawn(async move {
-        while let Some((req_id, chunk)) = lsp_stdin_rx.recv().await {
-            let stream_id = chunk.stream_id;
-            let response = match lsp_stdin_manager.send_chunk(chunk).await {
-                Ok(()) => SystemResponse::LspStreamChunk(LspStreamChunk {
-                    stream_id,
-                    payload: String::new(),
-                    is_stderr: false,
-                }),
-                Err(err) => SystemResponse::Error(err.to_protocol_error()),
-            };
-            let _ = lsp_stdin_outbound
-                .send(SystemResponseEnvelope::new(Some(req_id), response))
-                .await;
         }
     });
 
@@ -433,100 +372,6 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
 
                 let req_id = envelope.id;
                 match envelope.request {
-                    SystemRequest::Cancel { target_id } => {
-                        let active_task = {
-                            let mut guard = active_requests
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.remove(&target_id)
-                        };
-                        if let Some(mut task) = active_task {
-                            task.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
-                        }
-                        let _ = outbound_tx
-                            .send(SystemResponseEnvelope::new(
-                                Some(req_id),
-                                SystemResponse::Canceled { target_id },
-                            ))
-                            .await;
-                    }
-                    SystemRequest::LspStreamStart(start) => {
-                        match lsp_manager.start_gated(start).await {
-                            Ok((stream_id, ready_tx)) => {
-                                let _ = outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id),
-                                        SystemResponse::LspStreamStarted { stream_id },
-                                    ))
-                                    .await;
-                                let _ = ready_tx.send(());
-                            }
-                            Err(err) => {
-                                let _ = outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id),
-                                        SystemResponse::Error(err.to_protocol_error()),
-                                    ))
-                                    .await;
-                            }
-                        }
-                    }
-                    SystemRequest::LspStreamChunk(chunk) => {
-                        if chunk.is_stderr {
-                            let _ = outbound_tx
-                                .send(SystemResponseEnvelope::new(
-                                    Some(req_id),
-                                    SystemResponse::Error(ProtocolError {
-                                        code: ErrorCode::InvalidRequest,
-                                        message: "inbound LSP stdin chunk cannot have is_stderr=true"
-                                            .to_owned(),
-                                        retryable: false,
-                                    }),
-                                ))
-                                .await;
-                        } else if let Err(try_err) = lsp_stdin_tx.try_send((req_id.clone(), chunk)) {
-                            let (code, message, retryable) = match try_err {
-                                mpsc::error::TrySendError::Full(_) => (
-                                    ErrorCode::IoError,
-                                    "LSP stdin queue backpressure limit exceeded".to_owned(),
-                                    true,
-                                ),
-                                mpsc::error::TrySendError::Closed(_) => (
-                                    ErrorCode::InvalidRequest,
-                                    "LSP stdin worker is closed".to_owned(),
-                                    false,
-                                ),
-                            };
-                            let _ = outbound_tx
-                                .send(SystemResponseEnvelope::new(
-                                    Some(req_id),
-                                    SystemResponse::Error(ProtocolError {
-                                        code,
-                                        message,
-                                        retryable,
-                                    }),
-                                ))
-                                .await;
-                        }
-                    }
-                    SystemRequest::LspStreamCancel(cancel) => {
-                        let lsp_clone = lsp_manager.clone();
-                        let outbound_clone = outbound_tx.clone();
-                        spawn_tracked_request(
-                            &active_requests,
-                            &next_task_token,
-                            req_id,
-                            |id_for_task, _cancel_rx| async move {
-                                let response = match lsp_clone.cancel(cancel).await {
-                                    Ok(stream_id) => SystemResponse::LspStreamCanceled { stream_id },
-                                    Err(err) => SystemResponse::Error(err.to_protocol_error()),
-                                };
-                                let _ = outbound_clone
-                                    .send(SystemResponseEnvelope::new(Some(id_for_task), response))
-                                    .await;
-                            },
-                        );
-                    }
                     SystemRequest::SpawnStart(start) => {
                         match spawn_manager.start_gated(start).await {
                             Ok((stream_id, ready_tx)) => {
@@ -607,26 +452,6 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                             },
                         );
                     }
-                    request => {
-                        let state_clone = state.clone();
-                        let outbound_clone = outbound_tx.clone();
-                        spawn_tracked_request(
-                            &active_requests,
-                            &next_task_token,
-                            req_id,
-                            |id_for_task, cancel_rx| async move {
-                                dispatch_request(
-                                    &state_clone,
-                                    conn_id,
-                                    id_for_task,
-                                    request,
-                                    outbound_clone,
-                                    cancel_rx,
-                                )
-                                .await;
-                            },
-                        );
-                    }
                 }
             }
             Message::Close(_) => break,
@@ -634,118 +459,10 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         }
     }
 
-    state.watch_manager.unregister_connection(conn_id);
-    drop(lsp_stdin_tx);
-    lsp_stdin_task.abort();
-    lsp_manager.shutdown_all().await;
     spawn_manager.shutdown_all().await;
     cancel_all_tracked_sync(&active_requests);
     spawn_forwarder.abort();
-    lsp_forwarder.abort();
-    watch_forwarder.abort();
     writer_task.abort();
-}
-
-async fn dispatch_request(
-    state: &AppState,
-    conn_id: u64,
-    req_id: RequestId,
-    request: SystemRequest,
-    outbound_tx: mpsc::Sender<SystemResponseEnvelope>,
-    cancel_rx: watch::Receiver<bool>,
-) {
-    let fs = state.file_service.clone();
-    let wm = state.watch_manager.clone();
-
-    match request {
-        SystemRequest::Search {
-            query,
-            root,
-            case_sensitive,
-            max_results,
-        } => {
-            run_search(
-                fs,
-                state.config.rg_bin.clone(),
-                SearchParams {
-                    query,
-                    root,
-                    case_sensitive,
-                    max_results,
-                },
-                req_id,
-                outbound_tx,
-                cancel_rx,
-            )
-            .await;
-            return;
-        }
-        SystemRequest::Exec { command, args, cwd } => {
-            run_exec(
-                fs,
-                ExecParams { command, args, cwd },
-                req_id,
-                outbound_tx,
-                cancel_rx,
-            )
-            .await;
-            return;
-        }
-        _ => {}
-    }
-
-    let blocking_res = tokio::task::spawn_blocking(move || -> SystemResponse {
-        let res = match request {
-            SystemRequest::Stat { uri } => fs.stat(&uri),
-            SystemRequest::Read { uri } => fs.read(&uri),
-            SystemRequest::WriteCas {
-                uri,
-                expected_base,
-                content,
-            } => fs.write_cas(&uri, expected_base, &content),
-            SystemRequest::List { uri, recursive } => fs.list(&uri, recursive),
-            SystemRequest::Rename { from, to } => fs.rename(&from, &to),
-            SystemRequest::Remove { uri } => fs.remove(&uri),
-            SystemRequest::Watch { uri, recursive } => wm
-                .watch(conn_id, &uri, recursive)
-                .map(|canon_uri| SystemResponse::WatchAck { uri: canon_uri }),
-            SystemRequest::Unwatch { uri } => wm
-                .unwatch(conn_id, &uri)
-                .map(|canon_uri| SystemResponse::UnwatchAck { uri: canon_uri }),
-            SystemRequest::LspStreamStart(_)
-            | SystemRequest::LspStreamChunk(_)
-            | SystemRequest::LspStreamCancel(_)
-            | SystemRequest::SpawnStart(_)
-            | SystemRequest::SpawnStdin(_)
-            | SystemRequest::SpawnKill(_)
-            | SystemRequest::Search { .. }
-            | SystemRequest::Exec { .. }
-            | SystemRequest::Cancel { target_id: _ } => {
-                return SystemResponse::Error(ProtocolError {
-                    code: ErrorCode::Internal,
-                    message: "unexpected request dispatch branch".to_owned(),
-                    retryable: false,
-                });
-            }
-        };
-        res.unwrap_or_else(|err| SystemResponse::Error(err.to_protocol_error()))
-    })
-    .await;
-
-    let response = match blocking_res {
-        Ok(resp) => resp,
-        Err(join_err) => SystemResponse::Error(ProtocolError {
-            code: ErrorCode::Internal,
-            message: format!("request execution failed: {join_err}"),
-            retryable: false,
-        }),
-    };
-
-    if !*cancel_rx.borrow() {
-        let _ = outbound_tx
-            .send(SystemResponseEnvelope::new(Some(req_id), response))
-            .await;
-    }
 }
 
 #[cfg(test)]

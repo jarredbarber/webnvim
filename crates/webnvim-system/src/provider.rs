@@ -1,8 +1,4 @@
-use webnvim_protocol::{
-    ErrorCode, LspStreamChunk, LspStreamExit, ProtocolError, SystemResponse, WatchEvent,
-};
-
-use crate::file_service::FileServiceError;
+use webnvim_protocol::{ErrorCode, ProtocolError};
 
 /// Unified error type for system services.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -86,30 +82,5 @@ impl SystemError {
 impl From<ProtocolError> for SystemError {
     fn from(err: ProtocolError) -> Self {
         Self::from_protocol(err)
-    }
-}
-
-impl From<FileServiceError> for SystemError {
-    fn from(err: FileServiceError) -> Self {
-        Self::from_protocol(err.to_protocol_error())
-    }
-}
-
-/// Unsolicited host notifications emitted by system services.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SystemEvent {
-    Watch(WatchEvent),
-    LspStreamChunk(LspStreamChunk),
-    LspStreamExit(LspStreamExit),
-}
-
-impl SystemEvent {
-    #[must_use]
-    pub fn into_response(self) -> SystemResponse {
-        match self {
-            Self::Watch(ev) => SystemResponse::WatchEvent(ev),
-            Self::LspStreamChunk(chunk) => SystemResponse::LspStreamChunk(chunk),
-            Self::LspStreamExit(exit) => SystemResponse::LspStreamExit(exit),
-        }
     }
 }

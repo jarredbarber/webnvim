@@ -21,7 +21,6 @@ import {
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
   MultigridResyncController,
   SessionLifecycle,
-  resolveHostFsFlag,
   type MultigridResyncOptions,
 } from './sessionLifecycle';
 import { bindUnloadGuard } from './unloadGuard';
@@ -29,7 +28,6 @@ import { bindUnloadGuard } from './unloadGuard';
 export {
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
   MultigridResyncController,
-  resolveHostFsFlag,
   type MultigridResyncOptions,
 };
 
@@ -88,7 +86,6 @@ export interface WebNvimDebugApi {
   isSystemConnected: () => boolean;
   hasUnsavedWork: () => boolean;
   workspaceRoot: () => string | null;
-  flushWatches: () => Promise<void>;
   cols: () => number;
   rows: () => number;
   cursorGrid: () => number;
@@ -217,7 +214,6 @@ export interface MountEditorOptions {
   transport?: RpcTransport;
   workerUrl?: string;
   wasmBaseUrl?: string;
-  hostFs?: boolean;
   systemWsUrl?: string | false;
   systemWsAuth?:
     | SystemWsAuthConfig
@@ -240,7 +236,6 @@ export async function mountEditorView(
   let activeDispose: (() => void) | null = null;
   let activeSession: SessionLifecycle | null = null;
   let restartPromise: Promise<void> | null = null;
-  const hostFs = resolveHostFsFlag(options);
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
@@ -341,7 +336,6 @@ export async function mountEditorView(
       transport: options?.transport,
       workerUrl: options?.workerUrl,
       wasmBaseUrl: options?.wasmBaseUrl,
-      hostFs,
       systemWsUrl: options?.systemWsUrl,
       systemWsAuth: options?.systemWsAuth,
       systemWsClient: options?.systemWsClient,
@@ -614,7 +608,6 @@ export async function mountEditorView(
       isSystemConnected: () => session.isSystemConnected(),
       hasUnsavedWork: () => session.hasUnsavedWork(),
       workspaceRoot: () => session.getWorkspaceRoot(),
-      flushWatches: () => session.flushWatches(),
       cols: () => core.cols(),
       rows: () => core.rows(),
       cursorGrid: () => core.cursor_grid(),

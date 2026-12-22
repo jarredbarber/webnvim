@@ -1,16 +1,15 @@
+use std::collections::HashMap;
 use std::fs::{FileTimes, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
-use crate::file_service::{
-    AtomicWriteError, FileService, PathWriteLease, PathWriteLocks, RevisionCache, write_atomic_temp,
-};
 use crate::path_guard::{
-    PathGuardError, resolve_nofollow_target_within_canon_roots,
+    PathGuardError, canonicalize_root, resolve_nofollow_target_within_canon_roots,
     resolve_nofollow_within_canon_roots, resolve_target_within_canon_roots,
     resolve_within_canon_roots,
 };
@@ -92,9 +91,7 @@ impl From<PathGuardError> for HostFsError {
     fn from(err: PathGuardError) -> Self {
         match err {
             PathGuardError::NotFound => Self::new("ENOENT", "no such file or directory"),
-            PathGuardError::InvalidPath | PathGuardError::NotRegularFile => {
-                Self::new("EINVAL", err.to_string())
-            }
+            PathGuardError::InvalidPath => Self::new("EINVAL", err.to_string()),
             PathGuardError::Traversal | PathGuardError::OutsideRoot => {
                 Self::new("EACCES", err.to_string())
             }
@@ -103,11 +100,102 @@ impl From<PathGuardError> for HostFsError {
     }
 }
 
+enum AtomicWriteError {
+    Io(io::Error),
+}
+
+impl From<io::Error> for AtomicWriteError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 impl From<AtomicWriteError> for HostFsError {
     fn from(err: AtomicWriteError) -> Self {
         match err {
-            AtomicWriteError::AlreadyExists => Self::new("EEXIST", "file exists"),
             AtomicWriteError::Io(io_err) => Self::from_io(&io_err),
+        }
+    }
+}
+
+fn write_atomic_temp(
+    parent_dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    preserve_permissions: Option<std::fs::Permissions>,
+) -> Result<(), AtomicWriteError> {
+    let mut tmp = NamedTempFile::new_in(parent_dir)?;
+    tmp.write_all(bytes)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    if let Some(perms) = preserve_permissions {
+        tmp.as_file().set_permissions(perms)?;
+    }
+    tmp.persist(target)
+        .map_err(|err| AtomicWriteError::Io(err.error))?;
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct PathWriteLocks {
+    locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
+}
+
+impl PathWriteLocks {
+    fn acquire(&self, path: &Path) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(path).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(Mutex::new(()));
+        guard.insert(path.to_path_buf(), Arc::downgrade(&mutex));
+        mutex
+    }
+
+    fn release_if_unused(&self, path: &Path, mutex_ptr: *const Mutex<()>) {
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(weak) = guard.get(path) {
+            if std::ptr::eq(weak.as_ptr(), mutex_ptr) && weak.strong_count() == 0 {
+                guard.remove(path);
+            }
+        }
+    }
+}
+
+struct PathWriteLease<'a> {
+    table: &'a PathWriteLocks,
+    path: PathBuf,
+    mutex: Option<Arc<Mutex<()>>>,
+}
+
+impl<'a> PathWriteLease<'a> {
+    fn lock(table: &'a PathWriteLocks, path: &Path) -> Self {
+        let mutex = table.acquire(path);
+        Self {
+            table,
+            path: path.to_path_buf(),
+            mutex: Some(mutex),
+        }
+    }
+
+    fn mutex(&self) -> &Mutex<()> {
+        static FALLBACK: Mutex<()> = Mutex::new(());
+        self.mutex.as_deref().unwrap_or(&FALLBACK)
+    }
+}
+
+impl Drop for PathWriteLease<'_> {
+    fn drop(&mut self) {
+        if let Some(mutex) = self.mutex.take() {
+            let ptr = Arc::as_ptr(&mutex);
+            drop(mutex);
+            self.table.release_if_unused(&self.path, ptr);
         }
     }
 }
@@ -260,14 +348,40 @@ fn lexically_normalize(path: &Path) -> Result<PathBuf, HostFsError> {
 pub struct HostFsService {
     canon_roots: Vec<PathBuf>,
     max_file_bytes: u64,
-    revision_cache: Arc<RevisionCache>,
     write_locks: Arc<PathWriteLocks>,
 }
 
 impl HostFsService {
+    pub fn new(
+        workspace_root: &Path,
+        extra_roots: &[PathBuf],
+        max_file_bytes: u64,
+    ) -> Result<Self, HostFsError> {
+        let canon_ws = canonicalize_root(workspace_root)?;
+        if !std::fs::metadata(&canon_ws)?.is_dir() {
+            return Err(HostFsError::new("ENOTDIR", "workspace root is not a directory"));
+        }
+        let mut canon_extra = Vec::with_capacity(extra_roots.len());
+        for root in extra_roots {
+            if root.as_os_str().is_empty() {
+                continue;
+            }
+            let canon = canonicalize_root(root)?;
+            if !std::fs::metadata(&canon)?.is_dir() {
+                return Err(HostFsError::new("ENOTDIR", "extra root is not a directory"));
+            }
+            canon_extra.push(canon);
+        }
+        Ok(Self::from_canon_roots(canon_ws, canon_extra, max_file_bytes))
+    }
+
     #[must_use]
-    pub fn from_file_service(file_service: &FileService, extra_roots: Vec<PathBuf>) -> Self {
-        let mut canon_roots = vec![file_service.canon_root().to_path_buf()];
+    pub fn from_canon_roots(
+        canon_workspace_root: PathBuf,
+        extra_roots: Vec<PathBuf>,
+        max_file_bytes: u64,
+    ) -> Self {
+        let mut canon_roots = vec![canon_workspace_root];
         for root in extra_roots {
             if !canon_roots.contains(&root) {
                 canon_roots.push(root);
@@ -275,9 +389,8 @@ impl HostFsService {
         }
         Self {
             canon_roots,
-            max_file_bytes: file_service.max_file_bytes(),
-            revision_cache: Arc::clone(file_service.revision_cache()),
-            write_locks: Arc::clone(file_service.write_locks()),
+            max_file_bytes,
+            write_locks: Arc::new(PathWriteLocks::default()),
         }
     }
 
@@ -463,8 +576,7 @@ impl HostFsService {
             &final_bytes_owned
         };
 
-        write_atomic_temp(parent_dir, &target, final_slice, preserve_permissions, false)?;
-        self.revision_cache.invalidate(&target);
+        write_atomic_temp(parent_dir, &target, final_slice, preserve_permissions)?;
 
         let new_meta = std::fs::metadata(&target)?;
         let stat = metadata_to_stat(&new_meta);
@@ -500,7 +612,6 @@ impl HostFsService {
         let file = OpenOptions::new().write(true).open(&canon_path)?;
         file.set_len(size)?;
         file.sync_all()?;
-        self.revision_cache.invalidate(&canon_path);
 
         let new_meta = file.metadata()?;
         Ok(metadata_to_stat(&new_meta))
@@ -548,7 +659,6 @@ impl HostFsService {
             file.set_permissions(std::fs::Permissions::from_mode(raw_mode & 0o777))?;
         }
         file.sync_all()?;
-        self.revision_cache.invalidate(&target);
 
         let meta = file.metadata()?;
         Ok(metadata_to_stat(&meta))
@@ -616,7 +726,6 @@ impl HostFsService {
             return Err(HostFsError::new("EISDIR", "is a directory"));
         }
         std::fs::remove_file(&target)?;
-        self.revision_cache.invalidate(&target);
         Ok(())
     }
 
@@ -626,7 +735,6 @@ impl HostFsService {
             return Err(HostFsError::new("EBUSY", "cannot remove root directory"));
         }
         std::fs::remove_dir(&target)?;
-        self.revision_cache.invalidate(&target);
         Ok(())
     }
 
@@ -641,8 +749,6 @@ impl HostFsService {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
         }
         std::fs::rename(&old_resolved, &new_resolved)?;
-        self.revision_cache.invalidate(&old_resolved);
-        self.revision_cache.invalidate(&new_resolved);
         Ok(())
     }
 
@@ -700,9 +806,8 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_service(root: &Path) -> HostFsService {
-        let fs = FileService::new(root, 1024 * 1024)
-            .unwrap_or_else(|e| panic!("file service: {e}"));
-        HostFsService::from_file_service(&fs, Vec::new())
+        HostFsService::new(root, &[], 1024 * 1024)
+            .unwrap_or_else(|e| panic!("host fs service: {e}"))
     }
 
     #[cfg(unix)]
