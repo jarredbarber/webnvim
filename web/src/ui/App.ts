@@ -84,6 +84,7 @@ export interface WebNvimDebugApi {
   isConnected: () => boolean;
   isSystemConnected: () => boolean;
   workspaceRoot: () => string | null;
+  flushWatches: () => Promise<void>;
   cols: () => number;
   rows: () => number;
   cursorGrid: () => number;
@@ -939,6 +940,7 @@ export async function mountEditorView(
     isConnected: () => connected && rpc.isOpen(),
     isSystemConnected: () => Boolean(systemWs?.isOpen()),
     workspaceRoot: () => cachedWorkspaceRoot,
+    flushWatches: () => systemBridge.flushWatches(),
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorGrid: () => core.cursor_grid(),
