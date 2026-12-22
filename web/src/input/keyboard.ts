@@ -180,6 +180,7 @@ export interface KeyboardControllerOptions {
   target: HTMLElement | Window;
   inputElement?: HTMLTextAreaElement;
   onInput: (keys: string) => void;
+  onPaste?: (text: string) => void;
   keyboardLock?: boolean;
   isPaused?: () => boolean;
 }
@@ -224,6 +225,20 @@ function isInteractiveControlOutsideCanvas(
   return el.closest(INTERACTIVE_CONTROL_SELECTOR) !== null;
 }
 
+/**
+ * Lets `Ctrl+Shift+V` (Linux/Windows browser paste) pass through to trigger a native `paste`
+ * event while leaving `<C-v>` free for Neovim Visual Block mode (`Cmd+V` already passes via `metaKey`).
+ */
+function isBrowserPasteShortcut(event: KeyboardEvent): boolean {
+  return (
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.metaKey &&
+    event.key.toLowerCase() === 'v'
+  );
+}
+
 const SUPPRESSION_WINDOW_MS = 50;
 
 function readNowMs(): number {
@@ -234,6 +249,7 @@ export class KeyboardController {
   private readonly target: HTMLElement | Window;
   private readonly inputElement: HTMLTextAreaElement | null;
   private readonly onInput: (keys: string) => void;
+  private readonly onPaste?: (text: string) => void;
   private readonly isPaused?: () => boolean;
   private readonly keyboardLock: KeyboardLockController | null;
   private disposed = false;
@@ -245,18 +261,25 @@ export class KeyboardController {
   private compositionSuppression: string | null = null;
   private compositionSuppressionExpiresAt = 0;
   private handledTurnExpiresAt = 0;
+  private pasteSuppressionExpiresAt = 0;
+  private readonly handledPasteEvents = new WeakSet<object>();
 
   constructor(options: KeyboardControllerOptions) {
     this.target = options.target;
     this.inputElement = options.inputElement ?? null;
     this.onInput = options.onInput;
+    this.onPaste = options.onPaste;
     this.isPaused = options.isPaused;
     this.keyboardLock = options.keyboardLock === false ? null : new KeyboardLockController();
 
     this.target.addEventListener('keydown', this.handleKeyDown as EventListener);
     this.target.addEventListener('keyup', this.handleKeyUp as EventListener);
+    this.target.addEventListener('paste', this.handlePaste as EventListener);
 
     if (this.inputElement) {
+      if ((this.inputElement as unknown) !== this.target) {
+        this.inputElement.addEventListener('paste', this.handlePaste as EventListener);
+      }
       this.inputElement.addEventListener('beforeinput', this.handleBeforeInput as EventListener);
       this.inputElement.addEventListener(
         'compositionstart',
@@ -292,6 +315,7 @@ export class KeyboardController {
     this.clearKeydownSuppression();
     this.clearCompositionSuppression();
     this.clearHandledInCurrentTurn();
+    this.clearPasteSuppression();
     this.clearInputValue();
   }
 
@@ -318,6 +342,23 @@ export class KeyboardController {
       return false;
     }
     return true;
+  }
+
+  private markPasteSuppression(): void {
+    this.pasteSuppressionExpiresAt = readNowMs() + SUPPRESSION_WINDOW_MS;
+  }
+
+  private clearPasteSuppression(): void {
+    this.pasteSuppressionExpiresAt = 0;
+  }
+
+  private consumePasteSuppression(): boolean {
+    if (this.pasteSuppressionExpiresAt === 0) {
+      return false;
+    }
+    const active = readNowMs() <= this.pasteSuppressionExpiresAt;
+    this.pasteSuppressionExpiresAt = 0;
+    return active;
   }
 
   private clearKeydownSuppression(): void {
@@ -385,6 +426,17 @@ export class KeyboardController {
     this.onInput(encoded);
   }
 
+  private dispatchPaste(text: string): void {
+    if (text.length === 0) {
+      return;
+    }
+    if (this.onPaste) {
+      this.onPaste(text);
+      return;
+    }
+    this.dispatchText(text);
+  }
+
   private dispatchSpecialKey(key: 'Enter' | 'Backspace' | 'Delete'): void {
     const encoded = encodeKeyboardEvent({
       key,
@@ -407,6 +459,9 @@ export class KeyboardController {
       return;
     }
     if (this.isComposing || event.isComposing) {
+      return;
+    }
+    if (isBrowserPasteShortcut(event)) {
       return;
     }
 
@@ -527,13 +582,48 @@ export class KeyboardController {
       return;
     }
 
-    if (inputType === 'insertReplacementText' || inputType === 'insertFromPaste') {
+    if (inputType === 'insertReplacementText') {
       const data = event.data ?? '';
       if (data.length > 0) {
         this.consumeBeforeInputEvent(event);
         this.dispatchText(data);
       }
+      return;
     }
+
+    if (inputType === 'insertFromPaste') {
+      if (this.consumePasteSuppression()) {
+        this.consumeBeforeInputEvent(event);
+        return;
+      }
+      const data = event.data ?? event.dataTransfer?.getData('text/plain') ?? '';
+      if (data.length > 0) {
+        this.consumeBeforeInputEvent(event);
+        this.dispatchPaste(data);
+      }
+    }
+  };
+
+  private handlePaste = (event: ClipboardEvent): void => {
+    if (this.disposed || this.isPaused?.()) {
+      return;
+    }
+    if (isInteractiveControlOutsideCanvas(event.target, this.inputElement ?? undefined)) {
+      return;
+    }
+    if (this.handledPasteEvents.has(event)) {
+      return;
+    }
+    this.handledPasteEvents.add(event);
+
+    event.preventDefault();
+    event.stopPropagation?.();
+    this.clearInputValue();
+    this.markHandledInCurrentTurn();
+    this.markPasteSuppression();
+
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    this.dispatchPaste(text);
   };
 
   private handleInput = (): void => {
@@ -565,7 +655,11 @@ export class KeyboardController {
     this.disposed = true;
     this.target.removeEventListener('keydown', this.handleKeyDown as EventListener);
     this.target.removeEventListener('keyup', this.handleKeyUp as EventListener);
+    this.target.removeEventListener('paste', this.handlePaste as EventListener);
     if (this.inputElement) {
+      if ((this.inputElement as unknown) !== this.target) {
+        this.inputElement.removeEventListener('paste', this.handlePaste as EventListener);
+      }
       this.inputElement.removeEventListener('beforeinput', this.handleBeforeInput as EventListener);
       this.inputElement.removeEventListener(
         'compositionstart',

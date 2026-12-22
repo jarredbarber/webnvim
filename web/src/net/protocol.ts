@@ -2,6 +2,7 @@ export {
   FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
   NVIM_INPUT_MOUSE,
+  NVIM_PASTE,
   REDRAW_METHOD,
   REQUEST_CLIPBOARD_GET,
   RPC_NOTIFICATION,
@@ -35,12 +36,16 @@ export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload
   return { register, lines, regtype };
 }
 
+export function normalizeClipboardText(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
 export function clipboardLinesToText(lines: readonly string[]): string {
   return lines.join('\n');
 }
 
 export function textToClipboardPasteResult(text: string): ClipboardGetResult {
-  const normalized = text.replace(/\r\n/g, '\n');
+  const normalized = normalizeClipboardText(text);
   if (normalized.length === 0) {
     return [[], 'v'];
   }
