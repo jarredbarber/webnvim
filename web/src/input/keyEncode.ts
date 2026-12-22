@@ -5,6 +5,7 @@ export interface KeyEventLike {
   shiftKey: boolean;
   metaKey: boolean;
   isComposing?: boolean;
+  getModifierState?: (keyArg: string) => boolean;
 }
 
 const SPECIAL_KEYS: Record<string, string> = {
@@ -65,22 +66,26 @@ export function encodeKeyboardEvent(e: KeyEventLike): string | null {
     return null;
   }
 
+  const isAltGraph = e.getModifierState?.('AltGraph') === true;
+  const ctrlKey = !isAltGraph && e.ctrlKey;
+  const altKey = !isAltGraph && e.altKey;
+
   const special = SPECIAL_KEYS[e.key];
   if (special) {
     const mods: string[] = [];
-    if (e.ctrlKey) mods.push('C');
-    if (e.altKey) mods.push('M');
+    if (ctrlKey) mods.push('C');
+    if (altKey) mods.push('M');
     if (e.shiftKey) mods.push('S');
     return mods.length > 0 ? `<${mods.join('-')}-${special}>` : `<${special}>`;
   }
 
   if (e.key.length === 1) {
-    if (e.ctrlKey || e.altKey) {
+    if (ctrlKey || altKey) {
       const mods: string[] = [];
-      if (e.ctrlKey) mods.push('C');
-      if (e.altKey) mods.push('M');
+      if (ctrlKey) mods.push('C');
+      if (altKey) mods.push('M');
       const base =
-        e.key === '<' ? 'lt' : e.key === ' ' ? 'Space' : e.ctrlKey ? e.key.toLowerCase() : e.key;
+        e.key === '<' ? 'lt' : e.key === ' ' ? 'Space' : ctrlKey ? e.key.toLowerCase() : e.key;
       return `<${mods.join('-')}-${base}>`;
     }
     return e.key === '<' ? '<lt>' : e.key;
