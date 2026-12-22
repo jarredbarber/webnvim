@@ -20,6 +20,7 @@ import {
   CanvasMetricsCache,
   encodeKeyboardEvent,
   encodeMouseModifiers,
+  encodeTextForNvim,
   KeyboardLockController,
   mapPointerButton,
   MouseController,
@@ -122,6 +123,10 @@ test('keyEncode unit expectations', () => {
       isComposing: true,
     }),
   ).toBeNull();
+
+  expect(encodeTextForNvim('')).toBe('');
+  expect(encodeTextForNvim('hello')).toBe('hello');
+  expect(encodeTextForNvim('a<b\r\nc\nd')).toBe('a<lt>b<CR>c<CR>d');
 });
 
 test('InputLatencyTracker drains coalesced input timestamps on flush without skewing later samples', () => {
@@ -209,7 +214,6 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
     resetDeviceSettings();
     expect(loadDeviceSettings()).toEqual({
       clipboardSync: true,
-      fontFamily: 'JetBrains Mono',
       fontSize: DEFAULT_FONT_SIZE,
       lineHeight: DEFAULT_LINE_HEIGHT,
       smoothScroll: true,
@@ -220,27 +224,27 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
     expect(parseLuaSettingsNotification([])).toBeNull();
     expect(parseLuaSettingsNotification(['bad'])).toBeNull();
 
-    expect(
-      parseLuaSettingsNotification([
-        {
-          clipboard_sync: false,
-          font_family: '  Fira Code  ',
-          font_size: 999,
-          line_height: 0.5,
-          smooth_scroll: false,
-          cursor_animation: true,
-          backdrop_blur: false,
-        },
-      ]),
-    ).toEqual({
+    const withDeprecatedFontFamily = parseLuaSettingsNotification([
+      {
+        clipboard_sync: false,
+        font_family: '  Fira Code  ',
+        fontFamily: 'Ignored Legacy',
+        font_size: 999,
+        line_height: 0.5,
+        smooth_scroll: false,
+        cursor_animation: true,
+        backdrop_blur: false,
+      },
+    ]);
+    expect(withDeprecatedFontFamily).toEqual({
       clipboardSync: false,
-      fontFamily: 'Fira Code',
       fontSize: MAX_FONT_SIZE,
       lineHeight: MIN_LINE_HEIGHT,
       smoothScroll: false,
       cursorAnimation: true,
       backdropBlur: false,
     });
+    expect(withDeprecatedFontFamily).not.toHaveProperty('fontFamily');
 
     expect(
       parseLuaSettingsNotification([
@@ -256,7 +260,6 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
       ]),
     ).toEqual({
       clipboardSync: true,
-      fontFamily: 'JetBrains Mono',
       fontSize: DEFAULT_FONT_SIZE,
       lineHeight: MAX_LINE_HEIGHT,
       smoothScroll: true,

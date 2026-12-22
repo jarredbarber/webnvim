@@ -10,7 +10,6 @@ local MAX_LINE_HEIGHT = 2.5
 
 local DEFAULTS = {
   font_size = 14,
-  font_family = "JetBrains Mono",
   line_height = 1.25,
   smooth_scroll = true,
   cursor_animation = false,
@@ -31,9 +30,6 @@ local STARTER_TEMPLATE = {
   "return {",
   "  -- Font size in CSS pixels (8..72)",
   "  font_size = 14,",
-  "",
-  "  -- Primary font family name (non-empty string)",
-  '  font_family = "JetBrains Mono",',
   "",
   "  -- Line height multiplier (1.0..2.5)",
   "  line_height = 1.25,",
@@ -73,7 +69,6 @@ end
 local function copy_defaults()
   return {
     font_size = DEFAULTS.font_size,
-    font_family = DEFAULTS.font_family,
     line_height = DEFAULTS.line_height,
     smooth_scroll = DEFAULTS.smooth_scroll,
     cursor_animation = DEFAULTS.cursor_animation,
@@ -89,13 +84,6 @@ local function merge_layer(target, source)
 
   if is_finite_number(source.font_size) then
     target.font_size = clamp(source.font_size, MIN_FONT_SIZE, MAX_FONT_SIZE)
-  end
-
-  if type(source.font_family) == "string" then
-    local trimmed = vim.trim(source.font_family)
-    if trimmed ~= "" then
-      target.font_family = trimmed
-    end
   end
 
   if is_finite_number(source.line_height) then

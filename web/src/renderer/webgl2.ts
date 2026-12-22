@@ -1,5 +1,4 @@
 import type { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
-import type { ImageManager, ResolvedLayerImage } from './imageManager';
 
 const QUAD_VS = `#version 300 es
 layout(location = 0) in vec2 a_pos;
@@ -211,31 +210,6 @@ void main() {
 }
 `;
 
-const IMAGE_VS = `#version 300 es
-layout(location = 0) in vec2 a_pos;
-uniform vec2 u_resolution;
-uniform vec4 u_rect;
-out vec2 v_uv;
-
-void main() {
-  vec2 px = u_rect.xy + a_pos * u_rect.zw;
-  vec2 clip = (px / u_resolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  v_uv = a_pos;
-}
-`;
-
-const IMAGE_FS = `#version 300 es
-precision mediump float;
-uniform sampler2D u_tex;
-in vec2 v_uv;
-out vec4 outColor;
-
-void main() {
-  outColor = texture(u_tex, v_uv);
-}
-`;
-
 function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
@@ -387,17 +361,11 @@ export class WebGL2Renderer {
   private readonly blitProgram: WebGLProgram;
   private readonly blitTexLoc: WebGLUniformLocation | null;
 
-  private imageProgram: WebGLProgram | null = null;
-  private imageResolutionLoc: WebGLUniformLocation | null = null;
-  private imageRectLoc: WebGLUniformLocation | null = null;
-  private imageTexLoc: WebGLUniformLocation | null = null;
-
   private readonly screenQuadVao: WebGLVertexArrayObject;
   private readonly unitQuadVbo: WebGLBuffer;
   private readonly atlasTexture: WebGLTexture;
   private atlasTexWidth = 0;
   private atlasTexHeight = 0;
-  private readonly imageTextures = new Map<string, { tex: WebGLTexture; version: number }>();
   private disposed = false;
 
   private readonly emptyFloat32 = new Float32Array(0);
@@ -796,71 +764,6 @@ export class WebGL2Renderer {
     }
   }
 
-  private pruneImageTextures(activeKeys: Set<string>): void {
-    const gl = this.gl;
-    for (const [key, entry] of this.imageTextures) {
-      if (!activeKeys.has(key)) {
-        gl.deleteTexture(entry.tex);
-        this.imageTextures.delete(key);
-      }
-    }
-  }
-
-  private getOrUploadImageTexture(img: ResolvedLayerImage): WebGLTexture | null {
-    if (!img.drawable) return null;
-    const gl = this.gl;
-    let entry = this.imageTextures.get(img.assetKey);
-    if (!entry) {
-      const tex = gl.createTexture();
-      if (!tex) return null;
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      entry = { tex, version: -1 };
-      this.imageTextures.set(img.assetKey, entry);
-    }
-
-    if (entry.version !== img.assetVersion) {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, entry.tex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img.drawable);
-      entry.version = img.assetVersion;
-    }
-
-    return entry.tex;
-  }
-
-  private ensureImageProgram(): WebGLProgram {
-    if (!this.imageProgram) {
-      const gl = this.gl;
-      this.imageProgram = createProgram(gl, IMAGE_VS, IMAGE_FS);
-      this.imageResolutionLoc = gl.getUniformLocation(this.imageProgram, 'u_resolution');
-      this.imageRectLoc = gl.getUniformLocation(this.imageProgram, 'u_rect');
-      this.imageTexLoc = gl.getUniformLocation(this.imageProgram, 'u_tex');
-    }
-    return this.imageProgram;
-  }
-
-  private drawImageQuad(img: ResolvedLayerImage, w: number, h: number): void {
-    const tex = this.getOrUploadImageTexture(img);
-    if (!tex) return;
-    const gl = this.gl;
-    const program = this.ensureImageProgram();
-    this.setScissorTopLeft(img.clipX, img.clipY, img.clipW, img.clipH, w, h);
-    gl.useProgram(program);
-    gl.uniform2f(this.imageResolutionLoc, w, h);
-    gl.uniform4f(this.imageRectLoc, img.screenX, img.screenY, img.screenW, img.screenH);
-    gl.uniform1i(this.imageTexLoc, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.bindVertexArray(this.screenQuadVao);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  }
-
   private drawDeferredOverlay(
     deferred: { start: number; count: number } | null,
     overlayAll: Float32Array,
@@ -890,7 +793,6 @@ export class WebGL2Renderer {
     w: number,
     h: number,
     bgAlphaScale: number,
-    images?: readonly ResolvedLayerImage[],
     deferCursorOverlay = false,
   ): { start: number; count: number } | null {
     const cx = core.layer_clip_x(idx);
@@ -921,14 +823,6 @@ export class WebGL2Renderer {
         h,
         primCount,
       );
-    }
-
-    if (images && images.length > 0) {
-      for (const img of images) {
-        if (!img.visible || !img.drawable) continue;
-        this.drawImageQuad(img, w, h);
-      }
-      this.setScissorTopLeft(cx, cy, cw, ch, w, h);
     }
 
     const overlayStart = core.layer_overlay_start(idx);
@@ -1061,15 +955,12 @@ export class WebGL2Renderer {
     return len > 0 ? new Float32Array(this.memory.buffer, ptr, len) : this.emptyFloat32;
   }
 
-  render(core: WebNvimCore, imageManager?: ImageManager): void {
+  render(core: WebNvimCore): void {
     if (this.disposed) return;
     const gl = this.gl;
     const w = this.canvas.width;
     const h = this.canvas.height;
     this.uploadAtlasIfDirty(core);
-    if (imageManager) {
-      this.pruneImageTextures(imageManager.activeAssetKeys());
-    }
 
     const layerCount = core.layer_count();
     const bgAll = this.wasmFloatSlice(core.bg_ptr(), core.bg_len());
@@ -1110,7 +1001,6 @@ export class WebGL2Renderer {
       const kind = core.layer_kind(i);
       const isFloat = kind === LAYER_KIND_FLOAT;
       const isOverlay = isFloat || kind === LAYER_KIND_MESSAGE;
-      const layerImages = imageManager?.resolveForLayer(core, i, this.currentDpr);
       const deferOverlay = cursorAnimating && core.layer_grid_id(i) === cursorGrid;
 
       if (isOverlay) {
@@ -1147,7 +1037,6 @@ export class WebGL2Renderer {
         w,
         h,
         translucentFloat && useBlur ? this.floatingOpacity : 1.0,
-        layerImages,
         deferOverlay,
       );
       if (deferred) {
@@ -1199,10 +1088,6 @@ export class WebGL2Renderer {
       gl.deleteBuffer(buffer);
     }
     gl.deleteTexture(this.atlasTexture);
-    for (const entry of this.imageTextures.values()) {
-      gl.deleteTexture(entry.tex);
-    }
-    this.imageTextures.clear();
     for (const program of [
       this.quadProgram,
       this.glyphProgram,
@@ -1211,10 +1096,6 @@ export class WebGL2Renderer {
       this.blitProgram,
     ]) {
       gl.deleteProgram(program);
-    }
-    if (this.imageProgram) {
-      gl.deleteProgram(this.imageProgram);
-      this.imageProgram = null;
     }
   }
 }

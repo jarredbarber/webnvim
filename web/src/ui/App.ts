@@ -21,7 +21,7 @@ import {
   type RpcTransport,
   type SystemWsAuthConfig,
 } from '../net';
-import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
+import { normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
   createDefaultDeviceSettings,
   parseLuaSettingsNotification,
@@ -50,30 +50,6 @@ export interface WebNvimLayerInfo {
   marginBottom: number;
   marginLeft: number;
   marginRight: number;
-}
-
-export interface WebNvimImageInfo {
-  imageId: string;
-  src: string;
-  gridId: number;
-  winId: number;
-  row: number;
-  col: number;
-  width: number;
-  height: number;
-  zindex: number;
-  status: 'loading' | 'ready' | 'error';
-  naturalWidth: number;
-  naturalHeight: number;
-  screenX: number;
-  screenY: number;
-  screenW: number;
-  screenH: number;
-  clipX: number;
-  clipY: number;
-  clipW: number;
-  clipH: number;
-  visible: boolean;
 }
 
 export interface WebNvimCursorRect {
@@ -118,8 +94,6 @@ export interface WebNvimDebugApi {
   getGridRowText: (gridId: number, row: number) => string;
   layerCount: () => number;
   getLayers: () => WebNvimLayerInfo[];
-  imageCount: () => number;
-  getImages: () => WebNvimImageInfo[];
   hitTest: (
     xPx: number,
     yPx: number,
@@ -599,7 +573,7 @@ export async function mountEditorView(
 
     if (shouldDraw) {
       const renderStartMs = performance.now();
-      renderer.render(core, imageManager);
+      renderer.render(core);
       latencyTracker.recordRender(performance.now() - renderStartMs);
       renderCount += 1;
     }
@@ -636,11 +610,6 @@ export async function mountEditorView(
     );
     scheduleRender();
   };
-
-  const imageManager = new ImageManager({
-    onChange: scheduleRender,
-    getTargetRasterScale: () => window.devicePixelRatio || 1,
-  });
 
   const applyCanvasMetrics = (notifyResize: boolean): void => {
     if (disposed) return;
@@ -755,9 +724,6 @@ export async function mountEditorView(
         if (parsed) {
           saveDeviceSettings(parsed);
         }
-        return;
-      }
-      if (imageManager.handleNotification(method, params)) {
         return;
       }
       void systemBridge.handleNotification(method, params).then((sysHandled) => {
@@ -963,7 +929,6 @@ export async function mountEditorView(
     rpc.close();
     resync.dispose();
     delete window.__webnvim;
-    imageManager.dispose();
     renderer.dispose();
     core.free();
   };
@@ -1014,33 +979,6 @@ export async function mountEditorView(
         });
       }
       return layers;
-    },
-    imageCount: () => imageManager.placementCount(),
-    getImages: () => {
-      core.rebuild_if_dirty();
-      return imageManager.resolveAllLayers(core, normalizeDpr(window.devicePixelRatio)).map((img) => ({
-        imageId: img.imageId,
-        src: img.src,
-        gridId: img.gridId,
-        winId: img.winId,
-        row: img.row,
-        col: img.col,
-        width: img.width,
-        height: img.height,
-        zindex: img.zindex,
-        status: img.status,
-        naturalWidth: img.naturalWidth,
-        naturalHeight: img.naturalHeight,
-        screenX: img.screenX,
-        screenY: img.screenY,
-        screenW: img.screenW,
-        screenH: img.screenH,
-        clipX: img.clipX,
-        clipY: img.clipY,
-        clipW: img.clipW,
-        clipH: img.clipH,
-        visible: img.visible,
-      }));
     },
     hitTest: hitTestCoords,
     glyphCount: () => {
