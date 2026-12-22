@@ -4,6 +4,7 @@ import path from 'node:path';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import {
   openEditor,
+  runNvimCommand,
   runNvimLua,
   runNvimRemoteLuaFile,
   startDaemon,
@@ -1033,8 +1034,9 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
       })
       .toBe(true);
     const metrics1x = await readMetrics(p1);
-    // Close ctx1x before opening ctxHalf so only one UI attaches to 'default'
-    // and MultigridResyncController does not transiently resize cols to lastCols - 1.
+    // Wipe the buffer so Neovim removes its host swap file before closing ctx1x,
+    // and close ctx1x before opening ctxHalf so only one UI attaches cleanly.
+    await runNvimCommand(p1, ':bwipeout!');
     await ctx1x.close();
     ctx1x = null;
 

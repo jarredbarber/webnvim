@@ -117,6 +117,7 @@ export class WorkerTransport implements RpcTransport {
   private readonly maxQueuedBytes: number;
   private readonly drainPollIntervalMs: number;
   private readonly drainTimeoutMs: number;
+  private readonly hostFs: boolean;
   private state: Int32Array | null = null;
   private ringData: Uint8Array | null = null;
   private hostFsControl: Int32Array | null = null;
@@ -152,6 +153,7 @@ export class WorkerTransport implements RpcTransport {
       options.drainPollIntervalMs ?? DEFAULT_DRAIN_POLL_INTERVAL_MS,
     );
     this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
+    this.hostFs = options.hostFs !== false;
   }
 
   connect(): void {
@@ -181,7 +183,7 @@ export class WorkerTransport implements RpcTransport {
     const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + this.cap);
     this.state = new Int32Array(sab, 0, 3);
     this.ringData = new Uint8Array(sab, SAB_HEADER_BYTES, this.cap);
-    const hostFsSab = this.options.hostFs ? new SharedArrayBuffer(4) : null;
+    const hostFsSab = this.hostFs ? new SharedArrayBuffer(4) : null;
     this.hostFsControl = hostFsSab ? new Int32Array(hostFsSab, 0, 1) : null;
 
     const workerUrl = this.options.workerUrl ?? defaultWorkerUrl();
@@ -212,7 +214,7 @@ export class WorkerTransport implements RpcTransport {
       workspaceRoot: this.options.workspaceRoot ?? null,
       fsRoots: this.options.fsRoots ?? [],
       homeDir: this.options.homeDir ?? null,
-      hostFs: Boolean(this.options.hostFs),
+      hostFs: this.hostFs,
       args: this.options.args,
       rtpFiles,
       nvimConfigFiles: this.options.nvimConfigFiles ?? {},

@@ -171,6 +171,7 @@ local function finalize_job(job, exit_code)
       signal = job.signal or 0,
       stdout = stdout_str,
       stderr = stderr_str,
+      error = job.error,
     }
     if job.on_system_exit then
       safe_call(job.on_system_exit, job.result)

@@ -28,10 +28,16 @@ export function resolveHostFsFlag(options?: { hostFs?: boolean }): boolean {
     return Boolean(options.hostFs);
   }
   if (typeof window === 'undefined' || !window.location?.search) {
-    return false;
+    return true;
   }
   const value = new URLSearchParams(window.location.search).get('host_fs');
-  return value === '1' || value === 'true';
+  if (value === '0' || value === 'false') {
+    return false;
+  }
+  if (value === '1' || value === 'true') {
+    return true;
+  }
+  return true;
 }
 
 export interface MultigridResyncOptions {

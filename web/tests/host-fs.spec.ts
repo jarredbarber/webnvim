@@ -20,7 +20,7 @@ import {
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport defaults hostFs to false and forwards hostFs=true, fsRoots, and homeDir when enabled', () => {
+test('WorkerTransport defaults hostFs to true, honors hostFs=false rollback, and forwards fsRoots and homeDir', () => {
   const defaultWorker = new MockWorker();
   const defaultTransport = new WorkerTransport({
     createWorker: () => defaultWorker,
@@ -32,10 +32,27 @@ test('WorkerTransport defaults hostFs to false and forwards hostFs=true, fsRoots
     fsRoots?: string[];
     hostFsSab?: SharedArrayBuffer | null;
   };
-  expect(defaultInitMsg.hostFs).toBe(false);
+  expect(defaultInitMsg.hostFs).toBe(true);
   expect(defaultInitMsg.fsRoots).toEqual([]);
-  expect(defaultInitMsg.hostFsSab).toBeNull();
+  expect(defaultInitMsg.hostFsSab).toBeInstanceOf(SharedArrayBuffer);
   defaultTransport.close();
+
+  const disabledWorker = new MockWorker();
+  const disabledTransport = new WorkerTransport({
+    createWorker: () => disabledWorker,
+    workspaceRoot: '/tmp/ws',
+    hostFs: false,
+  });
+  disabledTransport.connect();
+  const disabledInitMsg = disabledWorker.posted[0] as {
+    hostFs?: boolean;
+    fsRoots?: string[];
+    hostFsSab?: SharedArrayBuffer | null;
+  };
+  expect(disabledInitMsg.hostFs).toBe(false);
+  expect(disabledInitMsg.fsRoots).toEqual([]);
+  expect(disabledInitMsg.hostFsSab).toBeNull();
+  disabledTransport.close();
 
   const enabledWorker = new MockWorker();
   const enabledTransport = new WorkerTransport({
@@ -65,10 +82,10 @@ test('WorkerTransport defaults hostFs to false and forwards hostFs=true, fsRoots
   enabledTransport.close();
 });
 
-test('E2E: flag OFF preserves legacy WebnvimVfs autocmds and default behavior', async ({ page }) => {
+test('E2E: ?host_fs=0 rollback flag preserves legacy WebnvimVfs autocmds', async ({ page }) => {
   const daemon = await startDaemon({ initialContent: 'flag off baseline\n' });
   try {
-    await openEditor(page, daemon.url, { expectedText: 'flag off baseline' });
+    await openEditor(page, `${daemon.url}/?host_fs=0`, { expectedText: 'flag off baseline' });
     await runNvimLua(
       page,
       [
@@ -91,7 +108,7 @@ test('E2E: flag OFF preserves legacy WebnvimVfs autocmds and default behavior', 
   }
 });
 
-test('E2E: ?host_fs=1 disables Lua VFS autocmds and supports :e, :w, :saveas, netrw, and vim.uv on host files', async ({
+test('E2E: default host_fs disables Lua VFS autocmds and supports :e, :w, :saveas, netrw, and vim.uv on host files', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'initial host line\n' });
@@ -100,8 +117,7 @@ test('E2E: ?host_fs=1 disables Lua VFS autocmds and supports :e, :w, :saveas, ne
     fs.mkdirSync(subDir, { recursive: true });
     fs.writeFileSync(path.join(subDir, 'inside.txt'), 'inside sub\n', 'utf8');
 
-    const hostFsUrl = `${daemon.url}/?host_fs=1`;
-    await openEditor(page, hostFsUrl, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
 
     // 1. Verify WEBNVIM_HOST_FS=1 and WebnvimVfs / WebnvimWorkspaceVfs autocmds are absent.
     await runNvimLua(
@@ -180,7 +196,7 @@ test('E2E: ?host_fs=1 disables Lua VFS autocmds and supports :e, :w, :saveas, ne
   }
 });
 
-test('E2E: ?host_fs=1 preserves binary bytes, missing final newline, and 0755/0644 permissions across saves', async ({
+test('E2E: default host_fs preserves binary bytes, missing final newline, and 0755/0644 permissions across saves', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -200,7 +216,7 @@ test('E2E: ?host_fs=1 preserves binary bytes, missing final newline, and 0755/06
     fs.writeFileSync(stdFile, 'plain v1\n', { mode: 0o644 });
     fs.chmodSync(stdFile, 0o644);
 
-    await openEditor(page, `${daemon.url}/?host_fs=1`, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
 
     // 1. File without final newline preserves eol=false and survives :e -> :w with nofixeol unchanged
     await runNvimCommand(page, ':e no_eol.txt');
@@ -256,7 +272,7 @@ test('E2E: ?host_fs=1 preserves binary bytes, missing final newline, and 0755/06
   }
 });
 
-test('E2E: ?host_fs=1 warns on external host modification and preserves intact file on failed/aborted write and surfaces POSIX errors', async ({
+test('E2E: default host_fs warns on external host modification and preserves intact file on failed/aborted write and surfaces POSIX errors', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'v1 on disk\n' });
@@ -332,7 +348,7 @@ test('E2E: ?host_fs=1 warns on external host modification and preserves intact f
     const safeFile = path.join(daemon.workdir, 'abort_target.txt');
     fs.writeFileSync(safeFile, 'must remain intact\n', 'utf8');
 
-    await openEditor(page, `${proxyUrl}/?host_fs=1`, { openFile: false });
+    await openEditor(page, proxyUrl, { openFile: false });
 
     // 1. Open note.txt, modify on host externally (with future mtime), then attempt :w -> warns and does NOT overwrite.
     await runNvimCommand(page, ':e note.txt');
@@ -544,7 +560,7 @@ async function startFsProxy(
   };
 }
 
-test('E2E: ?host_fs=1 boots host config, lazy.nvim plugins (>512K & >16M), shada, and undofile without /api/nvim-config or IDBFS', async ({
+test('E2E: default host_fs boots host config, lazy.nvim plugins (>512K & >16M), shada, and undofile without /api/nvim-config or IDBFS', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'undo baseline line\n' });
@@ -703,7 +719,7 @@ test('E2E: ?host_fs=1 boots host config, lazy.nvim plugins (>512K & >16M), shada
       'utf8',
     );
 
-    await openEditor(page, `${daemon.url}/?host_fs=1`, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
 
     // 1. 0 requests to /api/nvim-config
     expect(nvimConfigRequests).toEqual([]);
@@ -803,7 +819,7 @@ test('E2E: ?host_fs=1 boots host config, lazy.nvim plugins (>512K & >16M), shada
   }
 });
 
-test('E2E: ?host_fs=1 shims async vim.uv.fs_* callbacks via vim.schedule without deadlocking while preserving sync forms', async ({
+test('E2E: default host_fs shims async vim.uv.fs_* callbacks via vim.schedule without deadlocking while preserving sync forms', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -886,7 +902,7 @@ test('E2E: ?host_fs=1 shims async vim.uv.fs_* callbacks via vim.schedule without
       'utf8',
     );
 
-    await openEditor(page, `${daemon.url}/?host_fs=1`, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
     await runNvimCommand(page, `:luafile ${asyncScript}`);
     await runNvimLua(
       page,
@@ -899,7 +915,7 @@ test('E2E: ?host_fs=1 shims async vim.uv.fs_* callbacks via vim.schedule without
   }
 });
 
-test('E2E: ?host_fs=1 caches stat/ENOENT/readlink/readdir, invalidates on mutations, and detects external changes on :checktime and focus/visibilitychange', async ({
+test('E2E: default host_fs caches stat/ENOENT/readlink/readdir, invalidates on mutations, and detects external changes on :checktime and focus/visibilitychange', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'ext-v1\n' });
@@ -914,7 +930,7 @@ test('E2E: ?host_fs=1 caches stat/ENOENT/readlink/readdir, invalidates on mutati
     fs.writeFileSync(path.join(subDir, 'item.txt'), 'item\n', 'utf8');
     fs.symlinkSync('cached_dir', path.join(daemon.workdir, 'dir_link'));
 
-    await openEditor(page, `${proxy.url}/?host_fs=1`, { openFile: false });
+    await openEditor(page, proxy.url, { openFile: false });
 
     // 1. Repeated stat, ENOENT, readlink, and readdir hit worker cache (0 XHRs on repeat)
     await runNvimLua(
@@ -1025,7 +1041,7 @@ test('E2E: ?host_fs=1 caches stat/ENOENT/readlink/readdir, invalidates on mutati
   }
 });
 
-test('E2E: ?host_fs=1 with separate --home root mounts both workspace and home cleanly', async ({
+test('E2E: default host_fs with separate --home root mounts both workspace and home cleanly', async ({
   page,
 }) => {
   const rawWs = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-ws-216-'));
@@ -1081,7 +1097,7 @@ test('E2E: ?host_fs=1 with separate --home root mounts both workspace and home c
       });
     });
 
-    await openEditor(page, `${url}/?host_fs=1`, { openFile: false });
+    await openEditor(page, url, { openFile: false });
     await runNvimCommand(
       page,
       ":echo g:separate_home_loaded . '|' . (stdpath('config') == '" +
@@ -1113,5 +1129,228 @@ test('E2E: ?host_fs=1 with separate --home root mounts both workspace and home c
     });
     fs.rmSync(wsDir, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('E2E: default path runs :WebnvimFiles (<leader>e, <leader>ff) and :WebnvimSearch (<leader>fg) via host rg spawn stream', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'alpha host line\nneedle_rg_token_one\n' });
+  try {
+    fs.mkdirSync(path.join(daemon.workdir, 'sub'), { recursive: true });
+    fs.writeFileSync(
+      path.join(daemon.workdir, 'sub', 'inside.txt'),
+      'inside host line\nneedle_rg_token_two\n',
+      'utf8',
+    );
+    for (const ignoredDir of ['.git', 'node_modules', 'target', '.hg', '.svn']) {
+      fs.mkdirSync(path.join(daemon.workdir, ignoredDir), { recursive: true });
+      fs.writeFileSync(
+        path.join(daemon.workdir, ignoredDir, `ignored_${ignoredDir.replace('.', '')}.txt`),
+        'needle_rg_token_ignored\n',
+        'utf8',
+      );
+    }
+
+    const legacySearchListMethods: string[] = [];
+    await page.addInitScript(() => {
+      const OrigWs = window.WebSocket;
+      const methods: string[] = [];
+      (window as unknown as { __legacyMethods: string[] }).__legacyMethods = methods;
+      window.WebSocket = class extends OrigWs {
+        send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
+          if (typeof data === 'string') {
+            try {
+              const parsed = JSON.parse(data) as { method?: string };
+              if (parsed.method === 'list' || parsed.method === 'search') {
+                methods.push(parsed.method);
+              }
+            } catch {
+              // ignore
+            }
+          }
+          super.send(data);
+        }
+      };
+    });
+
+    await openEditor(page, daemon.url, { openFile: false });
+
+    // 1. :WebnvimFiles lists host files via rg --files (excluding .git/node_modules/target/.hg/.svn)
+    await runNvimCommand(page, ':WebnvimFiles');
+    await waitForCanvasText(page, ['Webnvim Files', 'note.txt', 'sub/inside.txt']);
+    const pickerScreen = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      const rows: string[] = [];
+      for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
+      return rows.join('\n');
+    });
+    expect(pickerScreen).not.toContain('ignored_git.txt');
+    expect(pickerScreen).not.toContain('ignored_node_modules.txt');
+    expect(pickerScreen).not.toContain('ignored_target.txt');
+    expect(pickerScreen).not.toContain('ignored_hg.txt');
+    expect(pickerScreen).not.toContain('ignored_svn.txt');
+
+    // Selecting sub/inside.txt opens the host file directly (buftype == '')
+    await page.keyboard.press('j');
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, 'inside host line');
+    await runNvimLua(
+      page,
+      "vim.g._picker_buftype = vim.bo.buftype == '' and 'normal-buf' or vim.bo.buftype",
+    );
+    await runNvimCommand(page, ':echo g:_picker_buftype');
+    await waitForCanvasText(page, 'normal-buf');
+
+    // 2. Fallback keymaps <leader>e and <leader>ff open Webnvim Files
+    await page.keyboard.type('\\e', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
+    await page.keyboard.press('q');
+    await waitForAnimationsSettled(page);
+
+    await page.keyboard.type('\\ff', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
+    await page.keyboard.press('q');
+    await waitForAnimationsSettled(page);
+
+    // 3. :WebnvimSearch and <leader>fg run host rg via spawn stream and populate quickfix
+    await runNvimCommand(page, ':WebnvimSearch needle_rg_token');
+    await waitForCanvasText(page, ['Quickfix List', 'needle_rg_token_one', 'needle_rg_token_two']);
+    const qfScreen = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      const rows: string[] = [];
+      for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
+      return rows.join('\n');
+    });
+    expect(qfScreen).not.toContain('needle_rg_token_ignored');
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, 'alpha host line');
+    await runNvimCommand(page, ':cclose');
+
+    await page.keyboard.type('\\fg', { delay: 10 });
+    await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
+    await page.keyboard.type('needle_rg_token_two', { delay: 5 });
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, ['Quickfix List', 'needle_rg_token_two']);
+    await runNvimCommand(page, ':cclose');
+
+    // 4. User init.lua mapping for <leader>e is NOT clobbered by fallback keymaps on default path
+    const hostInitDir = path.join(daemon.workdir, '.config', 'nvim');
+    fs.mkdirSync(hostInitDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hostInitDir, 'init.lua'),
+      [
+        "vim.g.mapleader = ' '",
+        `vim.keymap.set('n', '<leader>e', ":echo 'user-custom-e-hostfs'<CR>")`,
+        "vim.g.user_init_hostfs = 'loaded'",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForEditorConnected(page);
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+    await page.locator('#editor-canvas').click();
+
+    await runNvimCommand(page, ':echo g:user_init_hostfs');
+    await waitForCanvasText(page, 'loaded');
+
+    await page.keyboard.type(' e', { delay: 10 });
+    await waitForCanvasText(page, 'user-custom-e-hostfs');
+
+    await page.keyboard.type(' ff', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
+    await page.keyboard.press('q');
+
+    const recordedLegacy = await page.evaluate(
+      () => (window as unknown as { __legacyMethods?: string[] }).__legacyMethods ?? [],
+    );
+    legacySearchListMethods.push(...recordedLegacy);
+    expect(legacySearchListMethods).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: default path reports clear PATH error when rg is missing for :WebnvimFiles and :WebnvimSearch', async ({
+  page,
+}) => {
+  const rawWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-no-rg-ws-'));
+  const workdir = fs.realpathSync(rawWorkdir);
+  const emptyBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-empty-bin-'));
+  fs.writeFileSync(path.join(workdir, 'note.txt'), 'hello without rg\n', 'utf8');
+
+  const child: ChildProcess = spawn(
+    DAEMON_BIN,
+    ['--host', '127.0.0.1', '--port', '0', '--workspace', workdir, '--static-dir', STATIC_DIR],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, PATH: emptyBinDir, RUST_LOG: 'info' },
+    },
+  );
+
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      let logs = '';
+      const timer = setTimeout(() => reject(new Error(`Daemon timeout:\n${logs}`)), 10_000);
+      const onData = (chunk: Buffer): void => {
+        logs += chunk.toString('utf8');
+        const m = logs.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      };
+      child.stdout?.on('data', onData);
+      child.stderr?.on('data', onData);
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Daemon exited (${code}):\n${logs}`));
+      });
+    });
+
+    await openEditor(page, url, { openFile: false });
+
+    await runNvimCommand(page, ':WebnvimFiles');
+    await expect
+      .poll(async () => {
+        await runNvimCommand(page, ':messages');
+        return page.evaluate(() => {
+          const w = window.__webnvim!;
+          const rows: string[] = [];
+          for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
+          return rows.join('\n');
+        });
+      })
+      .toMatch(/ripgrep \(rg\) not found in PATH/);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    await runNvimCommand(page, ':messages clear');
+    await runNvimCommand(page, ':WebnvimSearch hello');
+    await expect
+      .poll(async () => {
+        await runNvimCommand(page, ':messages');
+        return page.evaluate(() => {
+          const w = window.__webnvim!;
+          const rows: string[] = [];
+          for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
+          return rows.join('\n');
+        });
+      })
+      .toMatch(/ripgrep \(rg\) not found in PATH/);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve();
+      }, 2000);
+    });
+    fs.rmSync(workdir, { recursive: true, force: true });
+    fs.rmSync(emptyBinDir, { recursive: true, force: true });
   }
 });

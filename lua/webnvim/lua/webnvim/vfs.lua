@@ -17,6 +17,16 @@ local SKIPPED_SEGMENTS = {
   ["/.svn/"] = true,
 }
 
+local RG_EXCLUDED_GLOBS = {
+  "!.git",
+  "!node_modules",
+  "!target",
+  "!.hg",
+  "!.svn",
+}
+
+local MAX_RG_SEARCH_RESULTS = 1000
+
 local function trim_trailing_slash(path)
   if type(path) ~= "string" then
     return ""
@@ -1010,7 +1020,226 @@ function M.open(target)
   vim.cmd("edit " .. vim.fn.fnameescape(uri))
 end
 
+local function is_missing_rg_result(res)
+  if type(res) ~= "table" then
+    return false
+  end
+  if res.code == 127 then
+    return true
+  end
+  if type(res.error) == "string" and res.error:match("^not_found:") then
+    return true
+  end
+  return false
+end
+
+local function is_missing_cmd_error(err)
+  local msg = tostring(err or ""):lower()
+  return msg:match("enoent") ~= nil or msg:match("no such file") ~= nil or msg:match("not executable") ~= nil
+end
+
+local function notify_missing_rg(action)
+  vim.schedule(function()
+    vim.notify(
+      "webnvim: ripgrep (rg) not found in PATH; install rg to use " .. action,
+      vim.log.levels.ERROR
+    )
+  end)
+end
+
+local function build_rg_glob_args(cmd)
+  for _, glob in ipairs(RG_EXCLUDED_GLOBS) do
+    cmd[#cmd + 1] = "--glob"
+    cmd[#cmd + 1] = glob
+  end
+end
+
+local function parse_rg_json_line(line, prefix, matches)
+  if type(line) ~= "string" or line == "" then
+    return false
+  end
+  local ok, decoded = pcall(vim.json.decode, line)
+  if not ok or type(decoded) ~= "table" or decoded.type ~= "match" then
+    return false
+  end
+  local data = decoded.data
+  if type(data) ~= "table" then
+    return false
+  end
+  local path_tbl = data.path
+  local lines_tbl = data.lines
+  local rel_path = type(path_tbl) == "table" and path_tbl.text or nil
+  local line_text = type(lines_tbl) == "table" and lines_tbl.text or nil
+  if type(rel_path) ~= "string" or rel_path == "" or type(line_text) ~= "string" then
+    return false
+  end
+  rel_path = rel_path:gsub("^%./", "")
+  local full_path = (rel_path:sub(1, 1) == "/") and rel_path or (prefix .. rel_path)
+  local col = 1
+  if type(data.submatches) == "table" and type(data.submatches[1]) == "table" then
+    local start_pos = data.submatches[1].start
+    if type(start_pos) == "number" then
+      col = start_pos + 1
+    end
+  end
+  if #matches >= MAX_RG_SEARCH_RESULTS then
+    return true
+  end
+  matches[#matches + 1] = {
+    uri = local_path_to_uri(full_path),
+    line_number = type(data.line_number) == "number" and data.line_number or 1,
+    column = col,
+    line_text = line_text,
+  }
+  return false
+end
+
+local function files_via_rg(dir)
+  local uri, err = M.resolve_uri(dir or "")
+  if not uri then
+    vim.notify("webnvim: " .. tostring(err or "workspace root unavailable"), vim.log.levels.ERROR)
+    return
+  end
+  local base_path = uri_to_local_path(uri)
+  if not base_path or base_path == "" or vim.fn.isdirectory(base_path) == 0 then
+    vim.notify(
+      "webnvim files failed: directory not found: " .. tostring(base_path or uri),
+      vim.log.levels.ERROR
+    )
+    return
+  end
+
+  local cmd = { "rg", "--files", "--color=never" }
+  build_rg_glob_args(cmd)
+
+  local ok, sys_err = pcall(vim.system, cmd, { cwd = base_path, text = true }, function(res)
+    if is_missing_rg_result(res) then
+      notify_missing_rg(":WebnvimFiles")
+      return
+    end
+    local code = type(res) == "table" and res.code or 1
+    if code ~= 0 and code ~= 1 then
+      local msg = (type(res) == "table" and type(res.error) == "string" and res.error ~= "" and res.error)
+        or (type(res) == "table" and type(res.stderr) == "string" and vim.trim(res.stderr) ~= "" and vim.trim(res.stderr))
+        or ("rg exited with code " .. tostring(code))
+      M._on_list_result({ uri = uri, error = msg })
+      return
+    end
+
+    local entries = {}
+    local stdout = (type(res) == "table" and type(res.stdout) == "string") and res.stdout or ""
+    local prefix = base_path == "/" and "/" or (base_path .. "/")
+    for _, raw_line in ipairs(vim.split(stdout, "\n", { plain = true, trimempty = true })) do
+      local rel = raw_line:gsub("^%./", "")
+      if rel ~= "" then
+        entries[#entries + 1] = {
+          uri = local_path_to_uri(prefix .. rel),
+          is_dir = false,
+        }
+      end
+    end
+    M._on_list_result({ uri = uri, entries = entries })
+  end)
+  if not ok then
+    if is_missing_cmd_error(sys_err) then
+      notify_missing_rg(":WebnvimFiles")
+    else
+      vim.notify("webnvim files failed: " .. tostring(sys_err), vim.log.levels.ERROR)
+    end
+  end
+end
+
+local function search_via_rg(query)
+  local root = ensure_workspace_root()
+  if not root or root == "" then
+    local cwd = normalize_path(vim.fn.getcwd())
+    root = cwd ~= "" and cwd or nil
+  end
+  if not root or root == "" then
+    vim.notify("webnvim: workspace root unavailable", vim.log.levels.ERROR)
+    return
+  end
+
+  local cmd = { "rg", "--json", "--color=never", "--ignore-case" }
+  build_rg_glob_args(cmd)
+  cmd[#cmd + 1] = "--"
+  cmd[#cmd + 1] = query
+
+  local prefix = root == "/" and "/" or (root .. "/")
+  local matches = {}
+  local truncated = false
+  local partial = ""
+  local handle = nil
+
+  local function handle_chunk(chunk)
+    local combined = partial .. chunk
+    local lines = vim.split(combined, "\n", { plain = true })
+    partial = table.remove(lines) or ""
+    for _, line in ipairs(lines) do
+      if parse_rg_json_line(line, prefix, matches) then
+        truncated = true
+        if handle then
+          pcall(function()
+            handle:kill(15)
+          end)
+        end
+        return
+      end
+    end
+  end
+
+  local ok, obj_or_err = pcall(vim.system, cmd, {
+    cwd = root,
+    text = true,
+    stdout = function(_err, data)
+      if truncated then
+        return
+      end
+      if type(data) == "string" and data ~= "" then
+        handle_chunk(data)
+      elseif data == nil and partial ~= "" then
+        if parse_rg_json_line(partial, prefix, matches) then
+          truncated = true
+        end
+        partial = ""
+      end
+    end,
+  }, function(res)
+    if is_missing_rg_result(res) then
+      notify_missing_rg(":WebnvimSearch")
+      return
+    end
+    local code = type(res) == "table" and res.code or 1
+    if not truncated and code ~= 0 and code ~= 1 then
+      local msg = (type(res) == "table" and type(res.error) == "string" and res.error ~= "" and res.error)
+        or (type(res) == "table" and type(res.stderr) == "string" and vim.trim(res.stderr) ~= "" and vim.trim(res.stderr))
+        or ("rg exited with code " .. tostring(code))
+      M._on_search_result({ query = query, error = msg })
+      return
+    end
+    M._on_search_result({
+      query = query,
+      matches = matches,
+      truncated = truncated,
+    })
+  end)
+
+  if not ok then
+    if is_missing_cmd_error(obj_or_err) then
+      notify_missing_rg(":WebnvimSearch")
+    else
+      vim.notify("webnvim search failed: " .. tostring(obj_or_err), vim.log.levels.ERROR)
+    end
+    return
+  end
+  handle = obj_or_err
+end
+
 function M.files(dir)
+  if is_host_fs_enabled() then
+    files_via_rg(dir)
+    return
+  end
   local uri, err = M.resolve_uri(dir or "")
   if not uri then
     vim.notify("webnvim: " .. tostring(err or "workspace root unavailable"), vim.log.levels.ERROR)
@@ -1022,6 +1251,10 @@ end
 function M.search(query)
   if type(query) ~= "string" or query == "" then
     vim.notify("Usage: :WebnvimSearch <query>", vim.log.levels.WARN)
+    return
+  end
+  if is_host_fs_enabled() then
+    search_via_rg(query)
     return
   end
   rpc.notify(rpc.methods.sys_search, {
