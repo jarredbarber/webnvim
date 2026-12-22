@@ -1788,9 +1788,7 @@ checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
 dependencies = [
  "futures-util",
  "log",
- "native-tls",
  "tokio",
- "tokio-native-tls",
  "tungstenite 0.26.2",
 ]
 
@@ -1962,7 +1960,6 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "native-tls",
  "rand",
  "sha1",
  "thiserror",
@@ -2223,7 +2220,6 @@ dependencies = [
 name = "webnvim-system"
 version = "0.1.0"
 dependencies = [
- "futures-util",
  "notify",
  "serde",
  "serde_json",
@@ -2231,7 +2227,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-tungstenite 0.26.2",
  "tracing",
  "webnvim-protocol",
 ]
