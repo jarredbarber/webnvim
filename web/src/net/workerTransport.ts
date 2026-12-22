@@ -28,6 +28,7 @@ export interface RpcTransport {
 export interface WorkerTransportOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
+  workspaceRoot?: string | null;
   args?: string[];
   rtpFiles?: Record<string, string>;
   ringCapacity?: number;
@@ -152,6 +153,7 @@ export class WorkerTransport implements RpcTransport {
       sab,
       cap: this.cap,
       wasmBaseUrl,
+      workspaceRoot: this.options.workspaceRoot ?? null,
       args: this.options.args,
       rtpFiles,
     });

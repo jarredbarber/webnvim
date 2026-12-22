@@ -11,13 +11,16 @@ let persistTimer = null;
 let activeSyncPromise = null;
 
 const WEBNVIM_RTP_DIR = '/webnvim/rtp';
-const IDBFS_MOUNT_DIR = '/home/user';
-const IDBFS_PERSIST_DIRS = [
-  '/home/user/.config/nvim',
-  '/home/user/.local/share/nvim',
-  '/home/user/.local/state/nvim',
-];
+const DEFAULT_HOME_DIR = '/home/user';
 const IDBFS_SYNC_INTERVAL_MS = 30_000;
+
+function getPersistDirs(homeDir) {
+  return [
+    `${homeDir}/.config/nvim`,
+    `${homeDir}/.local/share/nvim`,
+    `${homeDir}/.local/state/nvim`,
+  ];
+}
 
 function unreadCount() {
   if (!state) return 0;
@@ -159,8 +162,8 @@ function patchFsStat(m) {
   });
 }
 
-function ensureRuntimeDirsAndParserStubs(m) {
-  [...IDBFS_PERSIST_DIRS, '/runtime/parser', WEBNVIM_RTP_DIR].forEach(
+function ensureRuntimeDirsAndParserStubs(m, persistDirs) {
+  [...persistDirs, '/runtime/parser', WEBNVIM_RTP_DIR].forEach(
     (dir) => {
       try {
         m.FS.mkdirTree(dir);
@@ -196,10 +199,10 @@ function runSyncFs(m, populate) {
   return next;
 }
 
-async function setupIdbfsPersistence(m) {
+async function setupIdbfsPersistence(m, mountDir, persistDirs) {
   idbfsMounted = false;
   try {
-    m.FS.mkdirTree(IDBFS_MOUNT_DIR);
+    m.FS.mkdirTree(mountDir);
   } catch {
     // Ignore if directory already exists
   }
@@ -208,15 +211,15 @@ async function setupIdbfsPersistence(m) {
     typeof indexedDB !== 'undefined' &&
     Boolean(m.FS && m.FS.filesystems && m.FS.filesystems.IDBFS);
   if (!hasIdbfs) {
-    ensurePersistDirsExist(m);
+    ensurePersistDirsExist(m, persistDirs);
     return false;
   }
 
   try {
-    m.FS.mount(m.FS.filesystems.IDBFS, {}, IDBFS_MOUNT_DIR);
+    m.FS.mount(m.FS.filesystems.IDBFS, {}, mountDir);
     idbfsMounted = true;
   } catch (err) {
-    postMessage({ type: 'status', text: `[idbfs] mount ${IDBFS_MOUNT_DIR} skipped: ${err}` });
+    postMessage({ type: 'status', text: `[idbfs] mount ${mountDir} skipped: ${err}` });
   }
 
   if (idbfsMounted) {
@@ -233,12 +236,12 @@ async function setupIdbfsPersistence(m) {
       await new Promise((r) => setTimeout(r, 50));
     }
   }
-  ensurePersistDirsExist(m);
+  ensurePersistDirsExist(m, persistDirs);
   return idbfsMounted;
 }
 
-function ensurePersistDirsExist(m) {
-  for (const dir of IDBFS_PERSIST_DIRS) {
+function ensurePersistDirsExist(m, persistDirs) {
+  for (const dir of persistDirs) {
     try {
       m.FS.mkdirTree(dir);
     } catch {
@@ -314,6 +317,15 @@ self.onmessage = async (ev) => {
       : '/nvim-wasm/';
     const wasmBaseUrl = rawBase.endsWith('/') ? rawBase : rawBase + '/';
 
+    const rawWorkspaceRoot =
+      typeof msg.workspaceRoot === 'string' ? msg.workspaceRoot.trim() : '';
+    const workspaceRoot =
+      rawWorkspaceRoot.length > 1
+        ? rawWorkspaceRoot.replace(/\/+$/, '') || '/'
+        : rawWorkspaceRoot;
+    const homeDir = workspaceRoot.length > 0 ? workspaceRoot : DEFAULT_HOME_DIR;
+    const persistDirs = getPersistDirs(homeDir);
+
     try {
       importScripts(wasmBaseUrl + 'nvim.js');
 
@@ -329,9 +341,15 @@ self.onmessage = async (ev) => {
         preRun: [
           (mod) => {
             mod.ENV.TERM = 'xterm-256color';
-            mod.ENV.HOME = '/home/user';
+            mod.ENV.HOME = homeDir;
+            mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
+            mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
+            mod.ENV.XDG_STATE_HOME = `${homeDir}/.local/state`;
             mod.ENV.VIMRUNTIME = '/runtime';
             mod.ENV.WEBNVIM = '1';
+            if (workspaceRoot.length > 0) {
+              mod.ENV.WEBNVIM_WORKSPACE_ROOT = workspaceRoot;
+            }
           },
         ],
       });
@@ -343,17 +361,32 @@ self.onmessage = async (ev) => {
       installStdinGetChar(stdinStream);
       installStdoutWrite(stdoutStream);
 
-      await setupIdbfsPersistence(m);
-      ensureRuntimeDirsAndParserStubs(m);
+      await setupIdbfsPersistence(m, homeDir, persistDirs);
+      ensureRuntimeDirsAndParserStubs(m, persistDirs);
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
+      if (workspaceRoot.length > 0) {
+        try {
+          m.FS.mkdirTree(workspaceRoot);
+          m.FS.chdir(workspaceRoot);
+        } catch (err) {
+          postMessage({ type: 'status', text: `[fs] chdir ${workspaceRoot} skipped: ${err}` });
+        }
+      }
 
       const baseArgs =
         Array.isArray(msg.args) && msg.args.length > 0
           ? [...msg.args]
           : ['nvim', '--embed', '--cmd', 'set noautoread'];
-      if (hasWebnvimRtp && !baseArgs.some((a) => typeof a === 'string' && a.includes(WEBNVIM_RTP_DIR))) {
-        baseArgs.push('--cmd', `set rtp^=${WEBNVIM_RTP_DIR}`);
+      if (hasWebnvimRtp) {
+        if (!baseArgs.some((a) => typeof a === 'string' && a.includes(WEBNVIM_RTP_DIR))) {
+          baseArgs.push('--cmd', `set rtp^=${WEBNVIM_RTP_DIR}`);
+        }
+        if (
+          !baseArgs.some((a) => typeof a === 'string' && a.includes('require("webnvim").setup()'))
+        ) {
+          baseArgs.push('--cmd', 'lua require("webnvim").setup()');
+        }
       }
       const { argc, argv } = makeArgv(m, baseArgs);
 

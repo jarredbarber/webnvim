@@ -7,11 +7,46 @@ local M = {}
 M.rpc = rpc
 M.clipboard = clipboard
 M.vfs = vfs
+M._setup_done = false
+
+local function setup_fallback_ux()
+  vim.o.termguicolors = true
+
+  local group = vim.api.nvim_create_augroup("WebnvimFallbackUx", { clear = true })
+  vim.api.nvim_create_autocmd("VimEnter", {
+    group = group,
+    callback = function()
+      local function map_if_unmapped(lhs, rhs, opts)
+        local existing = vim.fn.maparg(lhs, "n", false, true)
+        if type(existing) ~= "table" or next(existing) == nil then
+          vim.keymap.set("n", lhs, rhs, opts)
+        end
+      end
+
+      map_if_unmapped("<leader>e", "<cmd>WebnvimFiles<CR>", {
+        silent = true,
+        desc = "Webnvim: list workspace files",
+      })
+      map_if_unmapped("<leader>ff", "<cmd>WebnvimFiles<CR>", {
+        silent = true,
+        desc = "Webnvim: find files",
+      })
+      map_if_unmapped("<leader>fg", ":WebnvimSearch ", {
+        desc = "Webnvim: search workspace",
+      })
+    end,
+  })
+end
 
 --- Initializes built-in webnvim companion modules.
 function M.setup()
+  if M._setup_done then
+    return
+  end
+  M._setup_done = true
   clipboard.setup()
   vfs.setup()
+  setup_fallback_ux()
 end
 
 return M

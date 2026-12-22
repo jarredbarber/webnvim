@@ -467,7 +467,7 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
       `local cfg = vim.fn.stdpath('config'); vim.fn.mkdir(cfg, 'p'); vim.fn.writefile({"vim.g.idbfs_persisted = 'yes-persisted'"}, cfg .. '/init.lua'); vim.g._cfg_dir = cfg`,
     );
     await runNvimCommand(page, `:echo g:_cfg_dir . ' ' . filereadable(g:_cfg_dir . '/init.lua')`);
-    await waitForCanvasText(page, '/home/user/.config/nvim 1');
+    await waitForCanvasText(page, `${daemon.workdir}/.config/nvim 1`);
     await runNvimCommand(page, `:WebnvimSyncFs`);
     await waitForCanvasText(page, 'synced persistent filesystem');
 
@@ -477,6 +477,132 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
     await page.locator('#editor-canvas').click();
     await runNvimCommand(page, `:echo g:idbfs_persisted`);
     await waitForCanvasText(page, 'yes-persisted');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: transparent workspace paths (:e, :w, :enew + :w, :e ., :Ex), MEMFS bypass, and non-clobbering fallback keymaps', async ({
+  page,
+}) => {
+  const daemon = await startStatelessDaemon();
+  const notesFile = path.join(daemon.workdir, 'notes.md');
+  fs.writeFileSync(notesFile, '# Notes\ninitial remote content\n', 'utf8');
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+
+    const canvas = page.locator('#editor-canvas');
+    await canvas.click();
+
+    // 1. Verify cwd/HOME/termguicolors defaults
+    await runNvimLua(
+      page,
+      `vim.g._env_ok = (vim.fn.getcwd() == ${JSON.stringify(daemon.workdir)} and vim.env.HOME == ${JSON.stringify(daemon.workdir)} and vim.o.termguicolors) and 'env-ok' or 'env-bad'`,
+    );
+    await runNvimCommand(page, `:echo g:_env_ok`);
+    await waitForCanvasText(page, 'env-ok');
+
+    // 2. Plain relative path :e notes.md (no file://), edit, and :w
+    await runNvimCommand(page, `:e notes.md`);
+    await waitForCanvasText(page, 'initial remote content');
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'# Notes', 'edited plain path'})`);
+    await runNvimCommand(page, `:w`);
+    await expect.poll(() => fs.readFileSync(notesFile, 'utf8')).toBe('# Notes\nedited plain path\n');
+
+    // 3. :enew, edit, and :w new.md creates the remote file and updates buffer state
+    await runNvimCommand(page, `:enew`);
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'created via enew'})`);
+    await runNvimCommand(page, `:w new.md`);
+    const newFile = path.join(daemon.workdir, 'new.md');
+    await expect.poll(() => fs.readFileSync(newFile, 'utf8')).toBe('created via enew\n');
+
+    // Subsequent :w on the newly created buffer uses CAS and updates the same remote file
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'updated after enew'})`);
+    await runNvimCommand(page, `:w`);
+    await expect.poll(() => fs.readFileSync(newFile, 'utf8')).toBe('updated after enew\n');
+
+    // 4. :e new_not_found.md opens [New File] buffer cleanly and :w creates it
+    await runNvimCommand(page, `:e missing.md`);
+    await waitForCanvasText(page, 'New remote file');
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'created from missing'})`);
+    await runNvimCommand(page, `:w`);
+    const missingFile = path.join(daemon.workdir, 'missing.md');
+    await expect.poll(() => fs.readFileSync(missingFile, 'utf8')).toBe('created from missing\n');
+
+    // 5. :e . and :Ex open the remote WebnvimFiles picker instead of empty MEMFS netrw
+    await runNvimCommand(page, `:e .`);
+    await waitForCanvasText(page, ['Webnvim Files', 'notes.md']);
+    await page.keyboard.press('q');
+    await waitForAnimationsSettled(page);
+
+    await runNvimCommand(page, `:Ex`);
+    await waitForCanvasText(page, ['Webnvim Files', 'new.md']);
+    await page.keyboard.press('q');
+    await waitForAnimationsSettled(page);
+
+    await runNvimCommand(page, `:e src`);
+    await waitForCanvasText(page, ['Webnvim Files', 'lib.rs']);
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, 'magic_needle_fn');
+
+    // 6. Bypassed local config paths read/write cleanly via MEMFS/IDBFS without hitting daemon
+    await runNvimCommand(page, `:e ~/.config/nvim/local_only.lua`);
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'-- local config only'})`);
+    await runNvimCommand(page, `:w`);
+    await runNvimLua(
+      page,
+      `vim.g._local_cfg_ok = (vim.fn.filereadable(vim.fn.stdpath('config') .. '/local_only.lua') == 1 and vim.bo.buftype == '') and 'local-cfg-ok' or 'local-cfg-bad'`,
+    );
+    await runNvimCommand(page, `:echo g:_local_cfg_ok`);
+    await waitForCanvasText(page, 'local-cfg-ok');
+    expect(fs.existsSync(path.join(daemon.workdir, '.config/nvim/local_only.lua'))).toBe(false);
+
+    // 7. Unmapped fallback keymaps (<leader>e, <leader>ff, <leader>fg)
+    await page.keyboard.type('\\e', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'notes.md']);
+    await page.keyboard.press('Escape');
+    await waitForAnimationsSettled(page);
+
+    await page.keyboard.type('\\ff', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'notes.md']);
+    await page.keyboard.press('q');
+    await waitForAnimationsSettled(page);
+
+    await page.keyboard.type('\\fg', { delay: 10 });
+    await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
+    await page.keyboard.type('magic_needle_fn', { delay: 5 });
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, ['Quickfix List', 'magic_needle_fn']);
+    await runNvimCommand(page, `:cclose`);
+
+    // 8. User init.lua mappings are NOT clobbered by fallback keymaps after reload
+    await runNvimLua(
+      page,
+      `local cfg = vim.fn.stdpath('config'); vim.fn.mkdir(cfg, 'p'); vim.fn.writefile({[[vim.g.mapleader = ' ']], [[vim.keymap.set('n', '<leader>e', ":echo 'user-custom-e'<CR>")]], [[vim.g.user_init_ok = 'user-init-loaded']]}, cfg .. '/init.lua')`,
+    );
+    await runNvimCommand(page, `:WebnvimSyncFs`);
+    await waitForCanvasText(page, 'synced persistent filesystem');
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+    await page.locator('#editor-canvas').click();
+
+    await runNvimCommand(page, `:echo g:user_init_ok`);
+    await waitForCanvasText(page, 'user-init-loaded');
+
+    // User's <Space>e mapping is preserved (not clobbered by WebnvimFiles fallback)
+    await page.keyboard.type(' e', { delay: 10 });
+    await waitForCanvasText(page, 'user-custom-e');
+
+    // Unmapped <Space>ff still gets the WebnvimFiles fallback
+    await page.keyboard.type(' ff', { delay: 10 });
+    await waitForCanvasText(page, ['Webnvim Files', 'notes.md']);
+    await page.keyboard.press('q');
   } finally {
     await daemon.stop();
   }
