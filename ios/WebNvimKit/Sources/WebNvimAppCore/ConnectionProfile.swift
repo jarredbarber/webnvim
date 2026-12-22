@@ -1,34 +1,40 @@
 import Foundation
 import WebNvimKit
 
-/// Server URL and Cloudflare Access credentials persisted per user device.
+/// Daemon WebSocket URL, workspace root URI, and authentication credentials persisted per user device.
 public struct ConnectionProfile: Codable, Sendable, Equatable {
-    public static let defaultServerURL = "http://127.0.0.1:3000"
-    public static let userDefaultsKey = "com.jarredbarber.webnvim.connectionProfile"
+    public static let defaultServerURL = "ws://127.0.0.1:3000/ws"
+    public static let userDefaultsKey = "com.jarredbarber.webnvim.connectionProfile.v2"
 
     public var serverURLString: String
+    public var workspaceRootURI: String
+    public var bearerToken: String
     public var cfAuthorizationCookie: String
     public var serviceTokenClientId: String
     public var serviceTokenClientSecret: String
 
     public init(
         serverURLString: String = ConnectionProfile.defaultServerURL,
+        workspaceRootURI: String = "",
+        bearerToken: String = "",
         cfAuthorizationCookie: String = "",
         serviceTokenClientId: String = "",
         serviceTokenClientSecret: String = ""
     ) {
         self.serverURLString = serverURLString
+        self.workspaceRootURI = workspaceRootURI
+        self.bearerToken = bearerToken
         self.cfAuthorizationCookie = cfAuthorizationCookie
         self.serviceTokenClientId = serviceTokenClientId
         self.serviceTokenClientSecret = serviceTokenClientSecret
     }
 
-    public var parsedBaseURL: URL? {
+    public var parsedServerURL: URL? {
         let trimmed = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
+              scheme == "ws" || scheme == "wss" || scheme == "http" || scheme == "https",
               let host = components.host,
               !host.isEmpty
         else {
@@ -37,11 +43,19 @@ public struct ConnectionProfile: Codable, Sendable, Equatable {
         return components.url
     }
 
-    public var accessAuth: CloudflareAccessAuth {
+    public var normalizedWorkspaceRootURI: String? {
+        let trimmed = workspaceRootURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return SystemURI.file(trimmed)
+    }
+
+    public var authConfig: AuthConfig {
+        let bearer = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let cookie = cfAuthorizationCookie.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientId = serviceTokenClientId.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientSecret = serviceTokenClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        return CloudflareAccessAuth(
+        return AuthConfig(
+            bearerToken: bearer.isEmpty ? nil : bearer,
             cfAuthorizationCookie: cookie.isEmpty ? nil : cookie,
             serviceTokenClientId: clientId.isEmpty ? nil : clientId,
             serviceTokenClientSecret: clientSecret.isEmpty ? nil : clientSecret
