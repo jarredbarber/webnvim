@@ -573,3 +573,137 @@ async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_a
         .unwrap_or_else(|e| panic!("bad host: {e}"));
     assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let srv = spawn_daemon(|_| {}).await;
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let client = reqwest::Client::new();
+    let root = srv.canon_root.clone();
+
+    // 1. Renaming onto a live symlink replaces the symlink entry and preserves target contents
+    let src_live = root.join("src_live.txt");
+    let target_file = root.join("target.txt");
+    let live_link = root.join("live_link");
+    std::fs::write(&src_live, b"new-content").unwrap_or_else(|e| panic!("write src_live: {e}"));
+    std::fs::write(&target_file, b"original-target")
+        .unwrap_or_else(|e| panic!("write target: {e}"));
+    symlink(&target_file, &live_link).unwrap_or_else(|e| panic!("symlink live: {e}"));
+
+    let rename_live = client
+        .post(format!("{}{FS_RENAME_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "old_path": src_live, "new_path": live_link }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("rename live: {e}"));
+    assert_eq!(rename_live.status(), reqwest::StatusCode::OK);
+    let live_lmeta =
+        std::fs::symlink_metadata(&live_link).unwrap_or_else(|e| panic!("lmeta live: {e}"));
+    assert!(!live_lmeta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read(&live_link).unwrap_or_else(|e| panic!("read live_link: {e}")),
+        b"new-content"
+    );
+    assert_eq!(
+        std::fs::read(&target_file).unwrap_or_else(|e| panic!("read target_file: {e}")),
+        b"original-target"
+    );
+
+    // 2. Renaming onto a dangling symlink succeeds (200 OK) and replaces the dangling symlink
+    let src_dangling = root.join("src_dangling.txt");
+    let dangling_link = root.join("dangling_link");
+    std::fs::write(&src_dangling, b"dangling-replacement")
+        .unwrap_or_else(|e| panic!("write src_dangling: {e}"));
+    symlink("missing_target.txt", &dangling_link)
+        .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
+
+    let rename_dangling = client
+        .post(format!("{}{FS_RENAME_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "old_path": src_dangling, "new_path": dangling_link }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("rename dangling: {e}"));
+    assert_eq!(rename_dangling.status(), reqwest::StatusCode::OK);
+    let dangling_lmeta =
+        std::fs::symlink_metadata(&dangling_link).unwrap_or_else(|e| panic!("lmeta dangling: {e}"));
+    assert!(!dangling_lmeta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read(&dangling_link).unwrap_or_else(|e| panic!("read dangling_link: {e}")),
+        b"dangling-replacement"
+    );
+
+    // 3. Creating a symlink at an existing live or dangling symlink returns 409 Conflict / EEXIST
+    let existing_live_link = root.join("existing_live_link");
+    symlink(&target_file, &existing_live_link)
+        .unwrap_or_else(|e| panic!("symlink existing live: {e}"));
+    let sym_over_live = client
+        .post(format!("{}{FS_SYMLINK_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "target": "target.txt", "link_path": existing_live_link }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("symlink over live: {e}"));
+    assert_eq!(sym_over_live.status(), reqwest::StatusCode::CONFLICT);
+    let sym_over_live_json: Value = sym_over_live
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("sym_over_live json: {e}"));
+    assert_eq!(
+        sym_over_live_json.get("errno").and_then(Value::as_str),
+        Some("EEXIST")
+    );
+
+    let existing_dangling_link = root.join("existing_dangling_link");
+    symlink("nowhere.txt", &existing_dangling_link)
+        .unwrap_or_else(|e| panic!("symlink existing dangling: {e}"));
+    let sym_over_dangling = client
+        .post(format!("{}{FS_SYMLINK_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "target": "target.txt", "link_path": existing_dangling_link }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("symlink over dangling: {e}"));
+    assert_eq!(sym_over_dangling.status(), reqwest::StatusCode::CONFLICT);
+    let sym_over_dangling_json: Value = sym_over_dangling
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("sym_over_dangling json: {e}"));
+    assert_eq!(
+        sym_over_dangling_json.get("errno").and_then(Value::as_str),
+        Some("EEXIST")
+    );
+
+    // 4. Escaping parent symlinks and `..` traversal on new_path or link_path fail with EACCES
+    symlink(outside.path(), root.join("esc_parent"))
+        .unwrap_or_else(|e| panic!("symlink esc_parent: {e}"));
+
+    for (route, body) in [
+        (
+            FS_RENAME_ROUTE,
+            json!({ "old_path": target_file, "new_path": root.join("esc_parent/out.txt") }),
+        ),
+        (
+            FS_RENAME_ROUTE,
+            json!({ "old_path": target_file, "new_path": root.join("../out.txt") }),
+        ),
+        (
+            FS_SYMLINK_ROUTE,
+            json!({ "target": "target.txt", "link_path": root.join("esc_parent/link") }),
+        ),
+        (
+            FS_SYMLINK_ROUTE,
+            json!({ "target": "target.txt", "link_path": root.join("../link") }),
+        ),
+    ] {
+        let resp = client
+            .post(format!("{}{route}", base_url(srv.addr)))
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("escape request: {e}"));
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let err_json: Value = resp.json().await.unwrap_or_else(|e| panic!("err json: {e}"));
+        assert_eq!(err_json.get("errno").and_then(Value::as_str), Some("EACCES"));
+    }
+}

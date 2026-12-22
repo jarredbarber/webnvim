@@ -190,33 +190,45 @@ pub fn resolve_within_canon_roots(
     canonicalize_within_roots(canon_roots, &clean)
 }
 
+/// Resolves a target path across multiple canonicalized roots without dereferencing a leaf
+/// symlink (live or dangling) and without requiring the leaf to exist, while verifying all
+/// parent directories resolve inside `canon_roots`.
+pub fn resolve_nofollow_target_within_canon_roots(
+    canon_roots: &[PathBuf],
+    candidate: &Path,
+) -> Result<PathBuf, PathGuardError> {
+    let clean = normalize_candidate_for_roots(canon_roots, candidate)?;
+    if canon_roots.iter().any(|root| root == &clean) {
+        return Ok(clean);
+    }
+    let (Some(parent), Some(file_name)) = (clean.parent(), clean.file_name()) else {
+        return canonicalize_within_roots(canon_roots, &clean);
+    };
+
+    match std::fs::canonicalize(parent) {
+        Ok(canon_parent) => {
+            let joined = canon_parent.join(file_name);
+            if !is_within_any_root(canon_roots, &joined) {
+                return Err(PathGuardError::OutsideRoot);
+            }
+            Ok(joined)
+        }
+        Err(err) => {
+            if !is_ancestor_within_roots(canon_roots, &clean) {
+                return Err(PathGuardError::OutsideRoot);
+            }
+            Err(map_canonicalize_err(err))
+        }
+    }
+}
+
 /// Resolves an existing path against multiple canonicalized roots without dereferencing a
 /// leaf symlink, while verifying all parent directories resolve inside `canon_roots`.
 pub fn resolve_nofollow_within_canon_roots(
     canon_roots: &[PathBuf],
     candidate: &Path,
 ) -> Result<PathBuf, PathGuardError> {
-    let clean = normalize_candidate_for_roots(canon_roots, candidate)?;
-    let (Some(parent), Some(file_name)) = (clean.parent(), clean.file_name()) else {
-        return canonicalize_within_roots(canon_roots, &clean);
-    };
-
-    let joined = match std::fs::canonicalize(parent) {
-        Ok(canon_parent) => {
-            let joined = canon_parent.join(file_name);
-            if !is_within_any_root(canon_roots, &joined) {
-                return Err(PathGuardError::OutsideRoot);
-            }
-            joined
-        }
-        Err(err) => {
-            if !is_ancestor_within_roots(canon_roots, &clean) {
-                return Err(PathGuardError::OutsideRoot);
-            }
-            return Err(map_canonicalize_err(err));
-        }
-    };
-
+    let joined = resolve_nofollow_target_within_canon_roots(canon_roots, candidate)?;
     std::fs::symlink_metadata(&joined).map_err(map_canonicalize_err)?;
     Ok(joined)
 }
@@ -539,6 +551,107 @@ mod tests {
         assert!(matches!(
             resolve_target_within_canon_roots(&roots, &canon_b.join("no_dir/new.txt")),
             Err(PathGuardError::NotFound)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_nofollow_target_handles_new_existing_symlinks_roots_and_rejects_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let root_a = TempDir::new().unwrap_or_else(|e| panic!("root_a: {e}"));
+        let root_b = TempDir::new().unwrap_or_else(|e| panic!("root_b: {e}"));
+        let outside = TempDir::new().unwrap_or_else(|e| panic!("outside: {e}"));
+        let canon_a = canonicalize_root(root_a.path()).unwrap_or_else(|e| panic!("canon_a: {e}"));
+        let canon_b = canonicalize_root(root_b.path()).unwrap_or_else(|e| panic!("canon_b: {e}"));
+        let canon_out =
+            canonicalize_root(outside.path()).unwrap_or_else(|e| panic!("canon_out: {e}"));
+        let roots = vec![canon_a.clone(), canon_b.clone()];
+
+        let file_a = canon_a.join("existing.txt");
+        let file_out = canon_out.join("secret.txt");
+        std::fs::write(&file_a, b"a").unwrap_or_else(|e| panic!("write a: {e}"));
+        std::fs::write(&file_out, b"s").unwrap_or_else(|e| panic!("write out: {e}"));
+
+        // New leaf under valid parent & existing regular file
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_b.join("fresh.txt"))
+                .unwrap_or_else(|e| panic!("new leaf: {e}")),
+            canon_b.join("fresh.txt")
+        );
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &file_a)
+                .unwrap_or_else(|e| panic!("existing file: {e}")),
+            file_a
+        );
+
+        // Existing live symlinks (inside and outside targets) return the symlink path itself
+        let live_in = canon_a.join("live_in");
+        let live_out = canon_a.join("live_out");
+        symlink(&file_a, &live_in).unwrap_or_else(|e| panic!("live_in: {e}"));
+        symlink(&file_out, &live_out).unwrap_or_else(|e| panic!("live_out: {e}"));
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &live_in)
+                .unwrap_or_else(|e| panic!("live_in: {e}")),
+            live_in
+        );
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &live_out)
+                .unwrap_or_else(|e| panic!("live_out: {e}")),
+            live_out
+        );
+
+        // Existing dangling symlinks (inside and outside targets) return the symlink path itself
+        let dangling_in = canon_a.join("dangling_in");
+        let dangling_out = canon_a.join("dangling_out");
+        symlink("future.txt", &dangling_in).unwrap_or_else(|e| panic!("dangling_in: {e}"));
+        symlink(canon_out.join("nope.txt"), &dangling_out)
+            .unwrap_or_else(|e| panic!("dangling_out: {e}"));
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &dangling_in)
+                .unwrap_or_else(|e| panic!("dangling_in: {e}")),
+            dangling_in
+        );
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &dangling_out)
+                .unwrap_or_else(|e| panic!("dangling_out: {e}")),
+            dangling_out
+        );
+
+        // Candidate equals one of canon_roots (or ".")
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_a)
+                .unwrap_or_else(|e| panic!("root_a exact: {e}")),
+            canon_a
+        );
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_b)
+                .unwrap_or_else(|e| panic!("root_b exact: {e}")),
+            canon_b
+        );
+        assert_eq!(
+            resolve_nofollow_target_within_canon_roots(&roots, Path::new("."))
+                .unwrap_or_else(|e| panic!("dot exact: {e}")),
+            canon_a
+        );
+
+        // Missing parent (inside vs outside), escaping parent symlink, and `..` traversal
+        assert!(matches!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_a.join("missing_dir/f.txt")),
+            Err(PathGuardError::NotFound)
+        ));
+        assert!(matches!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_out.join("missing_dir/f.txt")),
+            Err(PathGuardError::OutsideRoot)
+        ));
+        symlink(&canon_out, canon_a.join("esc_dir")).unwrap_or_else(|e| panic!("esc_dir: {e}"));
+        assert!(matches!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_a.join("esc_dir/f.txt")),
+            Err(PathGuardError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_nofollow_target_within_canon_roots(&roots, &canon_a.join("../escape.txt")),
+            Err(PathGuardError::Traversal)
         ));
     }
 }
