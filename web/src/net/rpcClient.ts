@@ -211,8 +211,6 @@ export interface RpcClientOptions {
   workspaceRoot?: string | null;
   fsRoots?: string[];
   homeDir?: string | null;
-  hostFs?: boolean;
-  nvimConfigFiles?: Record<string, string>;
   /**
    * Fast-path stream receiver. When provided, raw worker `stdout` byte chunks are handed
    * straight to `onStreamBytes` (e.g. `WebNvimCore.process_rpc_stream`) with zero JS heap
@@ -251,8 +249,6 @@ export class RpcClient {
         workspaceRoot: options.workspaceRoot,
         fsRoots: options.fsRoots,
         homeDir: options.homeDir,
-        hostFs: options.hostFs,
-        nvimConfigFiles: options.nvimConfigFiles,
       });
   }
 

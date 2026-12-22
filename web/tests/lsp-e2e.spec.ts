@@ -410,19 +410,22 @@ test('E2E: default host_fs built-in vim.lsp attaches, updates diagnostics, jumps
       "vim.api.nvim_buf_set_lines(0, 0, 1, false, { 'local x = GOOD_SYMBOL' })",
     );
     await expect
-      .poll(async () => {
-        await runNvimLua(page, 'vim.g._diag_count = tostring(#vim.diagnostic.get(0))');
-        await runNvimCommand(page, ':echo "DIAG:" .. g:_diag_count');
-        return page.evaluate(() => {
-          const w = window.__webnvim;
-          if (!w) return '';
-          for (let r = 0; r < w.rows(); r += 1) {
-            const line = w.getRowText(r);
-            if (line.includes('DIAG:')) return line.trim();
-          }
-          return '';
-        });
-      })
+      .poll(
+        async () => {
+          await runNvimLua(page, 'vim.g._diag_count = tostring(#vim.diagnostic.get(0))');
+          await runNvimCommand(page, ':echo "DIAG:" .. g:_diag_count');
+          return page.evaluate(() => {
+            const w = window.__webnvim;
+            if (!w) return '';
+            for (let r = 0; r < w.rows(); r += 1) {
+              const line = w.getRowText(r);
+              if (line.includes('DIAG:')) return line.trim();
+            }
+            return '';
+          });
+        },
+        { timeout: 10_000, intervals: [200] },
+      )
       .toContain('DIAG:0');
 
     // 4a. Go-to-definition inside workspace

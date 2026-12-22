@@ -5,20 +5,20 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 ## Architecture & Single Sources of Truth
 
 - **Browser Neovim + GPU Renderer**:
-  - `nvim-wasm` (`v0.14.0`) runs in a dedicated Web Worker using `SharedArrayBuffer` for stdin ring buffering, requiring `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on all static/HTML responses.
+  - `nvim-wasm` (`v0.14.0`) runs in a dedicated Web Worker using `SharedArrayBuffer` for stdin ring buffering, mounts host workspace and `$HOME` paths directly via Emscripten `HOSTFS` over `/api/fs/*` when connected to `webnvim-daemon` (falling back to MEMFS in standalone mode), and requires `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on all static/HTML responses.
   - `crates/webnvim-wasm` (`cdylib` via `wasm-bindgen`, zero DOM/Canvas calls) decodes Msgpack-RPC `redraw` frames, owns `ext_multigrid` state, shapes runs (`rustybuzz` + `swash`), steps scroll/cursor springs, and packs flat GPU instance buffers in WASM linear memory.
   - `web/src/renderer/` (`WebGL2Renderer`) reads WASM linear memory views directly for instanced WebGL2 rendering.
   - `web/src/input/` — **Single source of truth** for keyboard/IME encoding (`keydown` + `beforeinput` + `compositionend`), mouse encoding, and `navigator.keyboard.lock()`.
-  - `web/src/net/` (`RpcClient`, `ClipboardBridge`) — **Single source of truth** for Msgpack-RPC transport and browser clipboard integration.
+  - `web/src/net/` (`RpcClient`, `SystemWsClient`, `SystemBridge`, `ClipboardBridge`) — **Single source of truth** for Msgpack-RPC transport, `/ws` `spawn_*` process streaming, and browser clipboard integration.
   - `web/src/ui/` (`App.ts`, `settingsStore.ts`) — Minimal editor shell mounting the WebGL2 canvas, input controllers, and RPC client.
 - **Stateless Host Capability Daemon**:
-  - `crates/webnvim-protocol` — **Single source of truth** for wire constants, RPC contracts, and shared protocol types across the daemon, web frontend, and iOS client.
-  - `crates/webnvim-system` — Stateless host filesystem, `rg` search, and revision/CAS capability primitives.
-  - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws`, health checks, and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_root`).
+  - `crates/webnvim-protocol` — **Single source of truth** for wire constants, `/api/fs/*` routes, `spawn_*` RPC contracts, and shared protocol types across the daemon, web frontend, and iOS client.
+  - `crates/webnvim-system` — Stateless multi-root `HostFsService` backing `/api/fs/*` and streaming `SpawnManager` (`spawn_*`) primitives with `path_guard` containment.
+  - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws` (`spawn_*`), `/api/fs/*` (`HOSTFS`), health checks (`/health`, `/api/health`), and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_root`).
 - **Companion Lua Bridge**:
-  - `lua/webnvim/` — Companion Lua modules for remote VFS (`BufReadCmd`/`BufWriteCmd` with `BaseRevision` CAS), `rg` search, clipboard sync, and IDBFS persistence.
+  - `lua/webnvim/` — Companion Lua modules for `HOSTFS` cache invalidation, `rg`-backed file picker/search (`:WebnvimFiles`, `:WebnvimSearch`, `:WebnvimOpen`), host process spawning (`vim.system` / `job*` / `:Run` over `spawn_*`), clipboard sync, unsaved-buffer tracking, `:WebnvimSettings`, and LuaJIT compatibility shims.
 - **Native iOS Client**:
-  - `ios/` (`WebNvimApp` + `WebNvimKit`) — Native SwiftUI + `UITextView` client connecting directly to `webnvim-daemon` `/ws`.
+  - `ios/` (`WebNvimApp` + `WebNvimKit`) — Native SwiftUI + `UITextView` client connecting directly to `webnvim-daemon` `/api/fs/*` and `/ws`.
 - `scripts/` — `test-all.sh` (full-stack local verification across Rust, WASM, web build, and Playwright E2E).
 
 ## Repo Invariants & Testing Conventions

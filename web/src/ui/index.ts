@@ -15,11 +15,9 @@ export {
   type WebNvimLayerInfo,
 } from './App';
 export {
-  DEFAULT_IDBFS_SYNC_INTERVAL_MS,
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
   MultigridResyncController,
   SessionLifecycle,
-  resolveHostFsFlag,
   type MultigridResyncOptions,
   type SessionCoreTarget,
   type SessionHostProbes,

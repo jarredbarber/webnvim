@@ -1,17 +1,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-pub mod exec_service;
-pub mod file_service;
 pub mod host_fs;
-pub mod lsp_service;
 pub mod path_guard;
 mod process_guard;
 pub mod provider;
-pub mod search_service;
 pub mod spawn_service;
 pub mod task_guard;
 pub mod utf8_stream;
-pub mod watch_service;
 
 /// Default maximum editable file size in bytes (16 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -28,19 +23,15 @@ pub fn ws_payload_limit(max_file_bytes: u64) -> usize {
         .max(MIN_WS_PAYLOAD_LIMIT)
 }
 
-pub use file_service::{FileService, FileServiceError, RevisionCache};
 pub use host_fs::{HostFsDirEntry, HostFsError, HostFsService, HostFsStat, HostFsWriteResult};
-pub use lsp_service::LspStreamManager;
 pub use path_guard::{
     PathGuardError, canonicalize_root, resolve_candidate_within_canon_root,
-    resolve_child_in_verified_dir, resolve_nofollow_target_within_canon_roots,
-    resolve_nofollow_within_canon_roots, resolve_removed_within_canon_root,
-    resolve_target_within_canon_root, resolve_target_within_canon_roots,
-    resolve_within_canon_root, resolve_within_canon_roots, resolve_within_root,
+    resolve_nofollow_target_within_canon_roots, resolve_nofollow_within_canon_roots,
+    resolve_target_within_canon_roots, resolve_within_canon_root, resolve_within_canon_roots,
+    resolve_within_root,
 };
-pub use provider::{SystemError, SystemEvent};
+pub use provider::SystemError;
 pub use spawn_service::{SpawnEvent, SpawnManager};
-pub use watch_service::WatchManager;
 
 #[cfg(test)]
 mod tests {

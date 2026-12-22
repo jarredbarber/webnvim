@@ -6,23 +6,9 @@ M.methods = {
   clipboard_get = "webnvim_clipboard_get",
   settings = "webnvim_settings",
   unsaved_state = "webnvim_unsaved_state",
-  sys_workspace = "webnvim_sys_workspace",
-  sys_stat = "webnvim_sys_stat",
-  sys_read = "webnvim_sys_read",
-  sys_write_cas = "webnvim_sys_write_cas",
-  sys_list = "webnvim_sys_list",
-  sys_rename = "webnvim_sys_rename",
-  sys_remove = "webnvim_sys_remove",
-  sys_watch = "webnvim_sys_watch",
-  sys_unwatch = "webnvim_sys_unwatch",
-  sys_search = "webnvim_sys_search",
-  sys_exec = "webnvim_sys_exec",
-  sys_exec_start = "webnvim_sys_exec_start",
-  sys_exec_cancel = "webnvim_sys_exec_cancel",
   sys_spawn_start = "webnvim_sys_spawn_start",
   sys_spawn_stdin = "webnvim_sys_spawn_stdin",
   sys_spawn_kill = "webnvim_sys_spawn_kill",
-  sync_fs = "webnvim_sync_fs",
 }
 
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.

@@ -1,5 +1,4 @@
 local rpc = require("webnvim.rpc")
-local vfs = require("webnvim.vfs")
 
 local M = {}
 
@@ -116,23 +115,8 @@ function M.config_path()
   return cfg_dir .. "/webnvim.lua"
 end
 
---- Returns `<stdpath("config")>/webnvim.lua` when `host_fs` is active,
---- `<workspace_root>/.config/nvim/webnvim.lua` when attached to a workspace,
---- or `<stdpath("config")>/webnvim.lua` in standalone mode.
+--- Returns `<stdpath("config")>/webnvim.lua`.
 function M.editable_path()
-  if vim.env.WEBNVIM_HOST_FS == "1" then
-    local cfg = M.config_path()
-    if cfg ~= "" then
-      return cfg
-    end
-  end
-  local root = vfs.workspace_root
-  if type(root) ~= "string" or root == "" then
-    root = vim.env.WEBNVIM_WORKSPACE_ROOT
-  end
-  if type(root) == "string" and root ~= "" then
-    return trim_trailing_slash(root) .. "/.config/nvim/webnvim.lua"
-  end
   return M.config_path()
 end
 
@@ -222,29 +206,25 @@ function M.open_settings()
   vim.cmd("silent edit " .. vim.fn.fnameescape(target_path))
   local bufnr = vim.api.nvim_get_current_buf()
 
-  local remote_state = vfs._buffers and vfs._buffers[bufnr]
-  local exists_remotely = remote_state ~= nil and remote_state.base_revision ~= nil
   local exists_locally = vim.fn.filereadable(target_path) == 1
 
-  if not exists_remotely and not exists_locally and is_buffer_empty(bufnr) then
+  if not exists_locally and is_buffer_empty(bufnr) then
     vim.bo[bufnr].modifiable = true
     vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, STARTER_TEMPLATE)
     vim.bo[bufnr].filetype = "lua"
   end
 
   local buf_group = vim.api.nvim_create_augroup("WebnvimSettingsBuffer_" .. tostring(bufnr), { clear = true })
-  if vim.env.WEBNVIM_HOST_FS == "1" then
-    vim.api.nvim_create_autocmd("BufWritePre", {
-      group = buf_group,
-      buffer = bufnr,
-      callback = function()
-        local parent = vim.fn.fnamemodify(target_path, ":h")
-        if type(parent) == "string" and parent ~= "" then
-          pcall(vim.fn.mkdir, parent, "p")
-        end
-      end,
-    })
-  end
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    group = buf_group,
+    buffer = bufnr,
+    callback = function()
+      local parent = vim.fn.fnamemodify(target_path, ":h")
+      if type(parent) == "string" and parent ~= "" then
+        pcall(vim.fn.mkdir, parent, "p")
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = buf_group,
     buffer = bufnr,

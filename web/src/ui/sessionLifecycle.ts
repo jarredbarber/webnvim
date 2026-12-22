@@ -1,44 +1,21 @@
 import {
   API_HEALTH_ROUTE,
-  API_NVIM_CONFIG_ROUTE,
   ClipboardBridge,
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   RpcClient,
   SystemBridge,
   SystemWsClient,
-  parseIdbfsMountSnapshots,
   parseUnsavedStatePayload,
-  persistIdbfsSnapshots,
   type DaemonHealthInfo,
-  type IdbfsMountSnapshot,
   type MouseAction,
   type MouseButton,
-  type NvimConfigResponse,
   type RpcTransport,
   type SystemWsAuthConfig,
 } from '../net';
 import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
-export const DEFAULT_IDBFS_SYNC_INTERVAL_MS = 30_000;
-
-export function resolveHostFsFlag(options?: { hostFs?: boolean }): boolean {
-  if (options?.hostFs !== undefined) {
-    return Boolean(options.hostFs);
-  }
-  if (typeof window === 'undefined' || !window.location?.search) {
-    return true;
-  }
-  const value = new URLSearchParams(window.location.search).get('host_fs');
-  if (value === '0' || value === 'false') {
-    return false;
-  }
-  if (value === '1' || value === 'true') {
-    return true;
-  }
-  return true;
-}
 
 export interface MultigridResyncOptions {
   settleDelayMs?: number;
@@ -222,14 +199,12 @@ export interface SessionHostProbes {
   workspaceRoot: string | null;
   fsRoots: string[];
   homeDir: string | null;
-  nvimConfigFiles: Record<string, string>;
 }
 
 export interface SessionLifecycleOptions {
   transport?: RpcTransport;
   workerUrl?: string;
   wasmBaseUrl?: string;
-  hostFs?: boolean;
   systemWsUrl?: string | false;
   systemWsAuth?:
     | SystemWsAuthConfig
@@ -243,14 +218,13 @@ export interface SessionLifecycleOptions {
   onError?: (message: string) => void;
   isClipboardSyncEnabled?: () => boolean;
   fetch?: typeof fetch;
-  syncIntervalMs?: number;
   resyncSettleDelayMs?: number;
 }
 
 /**
  * Owns the Neovim session lifecycle: host probes, `SystemWsClient`, `SystemBridge`,
- * `ClipboardBridge`, periodic IDBFS sync, `RpcClient`/`WorkerTransport` startup,
- * UI attach, multigrid resync orchestration, exit/close/error tracking, and teardown.
+ * `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, multigrid
+ * resync orchestration, exit/close/error tracking, and teardown.
  */
 export class SessionLifecycle {
   private readonly options: SessionLifecycleOptions;
@@ -260,8 +234,6 @@ export class SessionLifecycle {
   private readonly systemWs: SystemWsClient | null;
   private readonly resync: MultigridResyncController;
   private readonly fetchFn: typeof fetch | null;
-  private readonly syncIntervalMs: number;
-  private readonly hostFs: boolean;
   private readonly abortController = new AbortController();
 
   private fallbackSystemWs: SystemWsClient | null = null;
@@ -270,7 +242,6 @@ export class SessionLifecycle {
   private runtime: SessionRuntime | null = null;
   private unbindSystemWs: Array<() => void> = [];
   private unbindFocusListeners: Array<() => void> = [];
-  private periodicSyncTimer: ReturnType<typeof setInterval> | null = null;
 
   private cachedWorkspaceRoot: string | null = null;
   private cachedFsRoots: string[] = [];
@@ -314,12 +285,6 @@ export class SessionLifecycle {
     this.fetchFn =
       options.fetch ??
       (typeof window !== 'undefined' && typeof fetch === 'function' ? fetch : null);
-    this.syncIntervalMs = options.syncIntervalMs ?? DEFAULT_IDBFS_SYNC_INTERVAL_MS;
-    this.hostFs = resolveHostFsFlag(options);
-  }
-
-  isHostFsEnabled(): boolean {
-    return this.hostFs;
   }
 
   isDisposed(): boolean {
@@ -354,36 +319,23 @@ export class SessionLifecycle {
     return this.lastError;
   }
 
-  flushWatches(): Promise<void> {
-    if (this.disposed || !this.systemBridge) {
-      return Promise.resolve();
-    }
-    return this.systemBridge.flushWatches();
-  }
-
   probeHost(): Promise<SessionHostProbes> {
     if (this.disposed) {
       return Promise.resolve({
         workspaceRoot: this.cachedWorkspaceRoot,
         fsRoots: this.cachedFsRoots,
         homeDir: this.cachedHomeDir,
-        nvimConfigFiles: {},
       });
     }
     if (this.initialProbesResult) {
       return Promise.resolve(this.initialProbesResult);
     }
     if (!this.initialProbesPromise) {
-      const configPromise = this.hostFs ? Promise.resolve({}) : this.fetchNvimConfig();
-      this.initialProbesPromise = Promise.all([
-        this.fetchWorkspaceRoot(),
-        configPromise,
-      ]).then(([workspaceRoot, nvimConfigFiles]) => {
+      this.initialProbesPromise = this.fetchWorkspaceRoot().then((workspaceRoot) => {
         const result: SessionHostProbes = {
           workspaceRoot,
           fsRoots: this.cachedFsRoots,
           homeDir: this.cachedHomeDir,
-          nvimConfigFiles,
         };
         if (!this.disposed) {
           this.initialProbesResult = result;
@@ -415,8 +367,6 @@ export class SessionLifecycle {
       workspaceRoot: probes.workspaceRoot,
       fsRoots: probes.fsRoots,
       homeDir: probes.homeDir,
-      hostFs: this.hostFs,
-      nvimConfigFiles: probes.nvimConfigFiles,
       onOpen: () => {
         if (this.disposed || !this.rpc) return;
         this.exitCode = null;
@@ -428,7 +378,6 @@ export class SessionLifecycle {
         const { cols, rows } = runtime.prepareAttach();
         runtime.core.clear_rpc_stream();
         runtime.core.prepare_reattach();
-        this.startPeriodicSyncTimer();
         void this.rpc
           .attachUi(cols, rows)
           .then(() => {
@@ -583,7 +532,6 @@ export class SessionLifecycle {
           this.lastError = `Neovim exited with code ${code}`;
         }
         this.resync.onClose();
-        this.clearPeriodicSyncTimer();
         this.options.onExit?.(code);
       },
       onClose: () => {
@@ -614,35 +562,21 @@ export class SessionLifecycle {
     this.systemBridge = new SystemBridge({
       client: systemBridgeClient,
       ensureConnected: () => this.ensureSystemWsConnected(),
-      getWorkspaceRoot: () => this.fetchWorkspaceRoot(),
       execLua: (code, args) => {
         if (this.disposed || !rpc.isOpen()) {
           return Promise.resolve(null);
         }
         return rpc.sendRequest('nvim_exec_lua', [code, args]);
       },
-      syncFs: (mounts) => this.syncIdbfs(mounts),
     });
 
-    this.startPeriodicSyncTimer();
     this.bindHostFsFocusListeners();
 
     if (this.systemWs) {
-      const bridge = this.systemBridge;
       this.unbindSystemWs.push(
         this.systemWs.onOpen(() => {
           if (!this.disposed) {
             void this.fetchWorkspaceRoot();
-          }
-        }),
-      );
-      this.unbindSystemWs.push(
-        this.systemWs.onWatchEvent((ev) => {
-          if (!this.disposed) {
-            if (this.hostFs) {
-              this.rpc?.getTransport().invalidateHostFsCache?.();
-            }
-            bridge.handleWatchEvent(ev);
           }
         }),
       );
@@ -733,7 +667,6 @@ export class SessionLifecycle {
     this.unsavedWork = false;
     this.status = 'disposed';
     this.abortController.abort();
-    this.clearPeriodicSyncTimer();
 
     for (const unbind of this.unbindFocusListeners) {
       unbind();
@@ -751,10 +684,6 @@ export class SessionLifecycle {
     this.fallbackSystemWs = null;
 
     if (this.rpc) {
-      const transport = this.rpc.getTransport();
-      if (!this.hostFs && transport.persist) {
-        void Promise.resolve(transport.persist()).catch(() => {});
-      }
       this.rpc.close();
       this.rpc = null;
     }
@@ -777,7 +706,6 @@ export class SessionLifecycle {
       }
     }
     this.resync.onClose();
-    this.clearPeriodicSyncTimer();
     runtime.onClose?.();
     this.connected = false;
     this.unsavedWork = false;
@@ -787,7 +715,7 @@ export class SessionLifecycle {
   }
 
   private bindHostFsFocusListeners(): void {
-    if (!this.hostFs || this.disposed || this.unbindFocusListeners.length > 0) {
+    if (this.disposed || this.unbindFocusListeners.length > 0) {
       return;
     }
     const triggerChecktime = (): void => {
@@ -823,24 +751,6 @@ export class SessionLifecycle {
       this.unbindFocusListeners.push(() => {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       });
-    }
-  }
-
-  private startPeriodicSyncTimer(): void {
-    if (this.hostFs || this.disposed || this.periodicSyncTimer !== null) {
-      return;
-    }
-    this.periodicSyncTimer = setInterval(() => {
-      if (!this.disposed && this.connected && this.rpc?.isOpen()) {
-        void this.syncIdbfs().catch(() => {});
-      }
-    }, this.syncIntervalMs);
-  }
-
-  private clearPeriodicSyncTimer(): void {
-    if (this.periodicSyncTimer !== null) {
-      clearInterval(this.periodicSyncTimer);
-      this.periodicSyncTimer = null;
     }
   }
 
@@ -936,36 +846,6 @@ export class SessionLifecycle {
     return this.workspaceRootPromise;
   }
 
-  private async fetchNvimConfig(): Promise<Record<string, string>> {
-    if (this.disposed || !this.systemWsEnabled || !this.fetchFn) {
-      return {};
-    }
-    try {
-      const resp = await this.fetchWithAbort(API_NVIM_CONFIG_ROUTE);
-      if (this.disposed || !resp || !resp.ok) {
-        return {};
-      }
-      const contentType = resp.headers.get('content-type') ?? '';
-      if (!contentType.toLowerCase().includes('application/json')) {
-        return {};
-      }
-      const data = (await resp.json()) as Partial<NvimConfigResponse> | null;
-      if (this.disposed || !data || typeof data !== 'object' || !data.files || typeof data.files !== 'object') {
-        return {};
-      }
-      const files: Record<string, string> = {};
-      for (const [relPath, content] of Object.entries(data.files)) {
-        if (typeof content === 'string') {
-          files[relPath] = content;
-        }
-      }
-      return files;
-    } catch {
-      // Config hydration optional when running standalone without daemon
-      return {};
-    }
-  }
-
   private async ensureSystemWsConnected(): Promise<void> {
     if (!this.systemWs || this.disposed) {
       throw new Error('System WebSocket is disabled');
@@ -976,25 +856,6 @@ export class SessionLifecycle {
     }
     if (!this.cachedWorkspaceRoot) {
       await this.fetchWorkspaceRoot();
-    }
-  }
-
-  private async syncIdbfs(explicitMounts?: IdbfsMountSnapshot[]): Promise<void> {
-    if (this.hostFs) {
-      return;
-    }
-    let mounts = explicitMounts;
-    if (!mounts && !this.disposed && this.connected && this.rpc?.isOpen()) {
-      const raw = await this.rpc
-        .sendRequest('nvim_exec_lua', [
-          'return require("webnvim.vfs")._collect_persist_snapshot()',
-          [],
-        ])
-        .catch(() => null);
-      mounts = parseIdbfsMountSnapshots(raw);
-    }
-    if (!this.disposed && mounts && mounts.length > 0) {
-      await persistIdbfsSnapshots(mounts);
     }
   }
 }

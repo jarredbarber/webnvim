@@ -6,7 +6,6 @@ const DEFAULT_DRAIN_POLL_INTERVAL_MS = 4;
 const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
 const SAB_HEADER_BYTES = 12;
 const SHARED_STATE_WORDS = 1 + 256 + 256;
-const PERSIST_TIMEOUT_MS = 5_000;
 
 export interface WorkerLike {
   onmessage: ((ev: MessageEvent) => void) | null;
@@ -25,7 +24,6 @@ export interface RpcTransport {
   onExit(handler: (code: number) => void): () => void;
   onStatus?(handler: (text: string) => void): () => void;
   onError?(handler: (message: string) => void): () => void;
-  persist?(): Promise<void> | void;
   invalidateHostFsCache?(): void;
 }
 
@@ -35,10 +33,8 @@ export interface WorkerTransportOptions {
   workspaceRoot?: string | null;
   fsRoots?: string[];
   homeDir?: string | null;
-  hostFs?: boolean;
   args?: string[];
   rtpFiles?: Record<string, string>;
-  nvimConfigFiles?: Record<string, string>;
   ringCapacity?: number;
   maxQueuedBytes?: number;
   drainPollIntervalMs?: number;
@@ -117,7 +113,6 @@ export class WorkerTransport implements RpcTransport {
   private readonly maxQueuedBytes: number;
   private readonly drainPollIntervalMs: number;
   private readonly drainTimeoutMs: number;
-  private readonly hostFs: boolean;
   private state: Int32Array | null = null;
   private ringData: Uint8Array | null = null;
   private hostFsControl: Int32Array | null = null;
@@ -132,11 +127,6 @@ export class WorkerTransport implements RpcTransport {
   private drainGeneration = 0;
   private waitAsyncTail: number | null = null;
   private lastDrainProgressAtMs = 0;
-  private nextPersistId = 1;
-  private readonly pendingPersists = new Map<
-    number,
-    { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
-  >();
 
   private readonly readyHandlers = new Set<() => void>();
   private readonly bytesHandlers = new Set<(bytes: Uint8Array) => void>();
@@ -153,7 +143,6 @@ export class WorkerTransport implements RpcTransport {
       options.drainPollIntervalMs ?? DEFAULT_DRAIN_POLL_INTERVAL_MS,
     );
     this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-    this.hostFs = options.hostFs !== false;
   }
 
   connect(): void {
@@ -183,7 +172,9 @@ export class WorkerTransport implements RpcTransport {
     const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + this.cap);
     this.state = new Int32Array(sab, 0, 3);
     this.ringData = new Uint8Array(sab, SAB_HEADER_BYTES, this.cap);
-    const hostFsSab = this.hostFs ? new SharedArrayBuffer(4) : null;
+    const hasWorkspace =
+      typeof this.options.workspaceRoot === 'string' && this.options.workspaceRoot.trim().length > 0;
+    const hostFsSab = hasWorkspace ? new SharedArrayBuffer(4) : null;
     this.hostFsControl = hostFsSab ? new Int32Array(hostFsSab, 0, 1) : null;
 
     const workerUrl = this.options.workerUrl ?? defaultWorkerUrl();
@@ -214,10 +205,8 @@ export class WorkerTransport implements RpcTransport {
       workspaceRoot: this.options.workspaceRoot ?? null,
       fsRoots: this.options.fsRoots ?? [],
       homeDir: this.options.homeDir ?? null,
-      hostFs: this.hostFs,
       args: this.options.args,
       rtpFiles,
-      nvimConfigFiles: this.options.nvimConfigFiles ?? {},
     });
   }
 
@@ -448,27 +437,6 @@ export class WorkerTransport implements RpcTransport {
     this.scheduleDrain(false);
   }
 
-  persist(): Promise<void> {
-    if (!this.worker || !this.open) {
-      return Promise.resolve();
-    }
-    const id = this.nextPersistId++;
-    return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingPersists.delete(id);
-        resolve();
-      }, PERSIST_TIMEOUT_MS);
-      this.pendingPersists.set(id, { resolve, reject, timer });
-      try {
-        this.worker!.postMessage({ type: 'persist', id });
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingPersists.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
-  }
-
   invalidateHostFsCache(): void {
     if (!this.hostFsControl) {
       return;
@@ -484,11 +452,6 @@ export class WorkerTransport implements RpcTransport {
   private teardownTransport(failureError?: Error, sendShutdown = true): void {
     this.open = false;
     const dropped = this.resetOutboundQueue();
-    const persists = Array.from(this.pendingPersists.values());
-    this.pendingPersists.clear();
-    for (const entry of persists) {
-      clearTimeout(entry.timer);
-    }
     if (sendShutdown && this.state) {
       Atomics.store(this.state, 2, 1);
       Atomics.notify(this.state, 1);
@@ -509,13 +472,6 @@ export class WorkerTransport implements RpcTransport {
         }
       }
       prev.terminate();
-    }
-    for (const entry of persists) {
-      if (failureError) {
-        entry.reject(failureError);
-      } else {
-        entry.resolve();
-      }
     }
     if (failureError) {
       for (const entry of dropped) {
@@ -595,23 +551,6 @@ export class WorkerTransport implements RpcTransport {
 
     if (msg.type === 'status' && typeof msg.text === 'string') {
       this.emitStatus(msg.text);
-      return;
-    }
-
-    if (msg.type === 'persisted') {
-      const id = typeof msg.id === 'number' ? msg.id : null;
-      if (id !== null) {
-        const entry = this.pendingPersists.get(id);
-        if (entry) {
-          clearTimeout(entry.timer);
-          this.pendingPersists.delete(id);
-          if (msg.error) {
-            entry.reject(new Error(msg.error));
-          } else {
-            entry.resolve();
-          }
-        }
-      }
       return;
     }
 

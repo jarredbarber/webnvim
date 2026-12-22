@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   API_HEALTH_ROUTE,
-  API_NVIM_CONFIG_ROUTE,
   NOTIFY_UNSAVED_STATE,
   RPC_NOTIFICATION,
   parseUnsavedStatePayload,
@@ -69,12 +68,6 @@ function createQuickProbeFetch(workspaceRoot = '/tmp/workspace'): typeof fetch {
     const url = typeof input === 'string' ? input : input.toString();
     if (url === API_HEALTH_ROUTE) {
       return new Response(JSON.stringify({ status: 'ok', workspace_root: workspaceRoot }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
-    }
-    if (url === API_NVIM_CONFIG_ROUTE) {
-      return new Response(JSON.stringify({ files: {} }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
@@ -349,7 +342,7 @@ test('bindUnloadGuard guards beforeunload without tearing down session and dispo
   expect(target.listenerCount('pagehide')).toBe(0);
 });
 
-test('E2E: modified VFS buffer triggers beforeunload, cancel keeps session alive for editing and saving, and saved buffer skips prompt', async ({
+test('E2E: modified host-mounted file buffer triggers beforeunload, cancel keeps session alive for editing and saving, and saved buffer skips prompt', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'initial line\n' });
@@ -368,7 +361,7 @@ test('E2E: modified VFS buffer triggers beforeunload, cancel keeps session alive
       await dialog.dismiss();
     });
 
-    // Modify VFS (buftype=acwrite) buffer
+    // Modify host-mounted file buffer
     await page.keyboard.type('iUNSAVED_VFS_EDIT', { delay: 10 });
     await page.keyboard.press('Escape');
     await waitForAnimationsSettled(page);
