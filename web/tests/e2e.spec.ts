@@ -8,12 +8,13 @@ import {
   MockWorker,
   openEditor,
   runNvimLua,
+  runNvimRemoteLuaFile,
   sampleCanvasCellRects,
   sampleCanvasUniqueColors,
   startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
-  waitForEditorConnected,
+  waitForSystemConnected,
 } from './helpers';
 import {
   CanvasMetricsCache,
@@ -573,7 +574,7 @@ test('RpcClient resolves/rejects sendRequest responses, splits partial/concatena
   await expect(inflight).rejects.toThrow('Worker transport closed');
 });
 
-test('silently reconnects on WebSocket drop and visibilitychange while preserving edits, undo, and :terminal', async ({
+test('system WebSocket silently reconnects on drop and visibilitychange while nvim-wasm preserves local edits and undo', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -587,7 +588,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
       expectedRow: 0,
     });
 
-    // Create two unsaved edits without :w
+    // Create two unsaved edits locally in nvim-wasm without :w
     await page.keyboard.type('ounsaved_one', { delay: 10 });
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
@@ -596,26 +597,16 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
 
-    // Open a running :terminal split
-    await page.keyboard.type(
-      ":split | terminal sh -c 'echo e2e_term_ok; sleep 30'",
-      { delay: 5 },
-    );
-    await page.keyboard.press('Enter');
-
-    await waitForCanvasText(page, 'e2e_term_ok');
-
-    // 1. Simulate network drop: block new connections briefly, sever active proxy sockets
+    // 1. Simulate system WS network drop: local nvim-wasm remains live while daemon WS disconnects
     proxy.setAccepting(false);
     proxy.dropAllConnections();
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+    await page.waitForFunction(() => window.__webnvim?.isSystemConnected() === false);
+    expect(await page.evaluate(() => window.__webnvim?.isConnected())).toBe(true);
 
-    // Restore network and verify silent automatic backoff reconnect
+    // Restore network and verify SystemWsClient silently reconnects
     proxy.setAccepting(true);
-    await waitForEditorConnected(page, 5000);
-
-    // Grid should contain both live terminal output and unsaved edit
-    await waitForCanvasText(page, ['e2e_term_ok', 'unsaved_two']);
+    await waitForSystemConnected(page, 10_000);
+    await waitForCanvasText(page, ['unsaved_one', 'unsaved_two']);
 
     // 2. Simulate backgrounded tab drop + visibilitychange resume
     await page.evaluate(() => {
@@ -627,7 +618,7 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
     });
     proxy.setAccepting(false);
     proxy.dropAllConnections();
-    await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+    await page.waitForFunction(() => window.__webnvim?.isSystemConnected() === false);
 
     proxy.setAccepting(true);
     await page.evaluate(() => {
@@ -637,11 +628,9 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
       });
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    await waitForEditorConnected(page, 3000);
+    await waitForSystemConnected(page, 10_000);
 
-    // 3. Switch back to edited buffer and verify undo history works across reconnects
-    await page.keyboard.type(':wincmd j', { delay: 10 });
-    await page.keyboard.press('Enter');
+    // 3. Undo second edit and confirm file on disk remained untouched until :w
     await page.keyboard.press('u');
 
     await page.waitForFunction(() => {
@@ -657,12 +646,14 @@ test('silently reconnects on WebSocket drop and visibilitychange while preservin
       return hasOne && !hasTwo;
     });
 
-    // Confirm file on disk remained untouched (unsaved)
     expect(fs.readFileSync(daemon.targetFile, 'utf8')).toBe('hello world\n');
 
-    // 4. Reload the page and confirm session state persists across reload
-    await page.reload();
-    await waitForCanvasText(page, ['e2e_term_ok', 'unsaved_one']);
+    // 4. Write via CAS over the reconnected system WebSocket
+    await page.keyboard.type(':w', { delay: 10 });
+    await page.keyboard.press('Enter');
+    await expect
+      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5_000 })
+      .toBe('hello world\nunsaved_one\n');
   } finally {
     await proxy.stop();
     await daemon.stop();
@@ -773,8 +764,7 @@ test('renders procedural shader primitives PRIM_ARC, PRIM_DIAGONAL, PRIM_SHADE, 
       expectedText: 'cursor_park',
     });
 
-    await page.keyboard.type(`:luafile ${luaPath}`, { delay: 2 });
-    await page.keyboard.press('Enter');
+    await runNvimRemoteLuaFile(page, luaPath);
     await page.waitForFunction(() => {
       const w = window.__webnvim;
       return w !== undefined && w.cursorRow() === 5 && w.primitiveCount() > 15;
@@ -1694,7 +1684,7 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     );
     expect(tabCalls.filter((c) => c.type === 'lock')).toHaveLength(0);
 
-    // Case B: Standalone PWA mode -> lock(['KeyW', 'KeyT', 'KeyN']), unlock on /settings, re-lock on /, Ctrl+W/T/N forwarded
+    // Case B: Standalone PWA mode -> lock(['KeyW', 'KeyT', 'KeyN']), unlock on hidden, re-lock on visible, Ctrl+W/T/N forwarded
     const standaloneContext = await page.context().browser()!.newContext();
     const standalonePage = await standaloneContext.newPage();
     const standaloneErrors: string[] = [];
@@ -1750,18 +1740,26 @@ test('Keyboard Lock activates in standalone mode, unlocks on dispose, and forwar
     expect(firstLock).toBeDefined();
     expect(firstLock!.keys).toEqual(expect.arrayContaining(['KeyW', 'KeyT', 'KeyN']));
 
-    // Navigating to / calls unlock() via dispose()
-    await standalonePage.locator('#nav-sessions-link').click();
-    await expect(standalonePage).toHaveURL(`${daemon.url}/`);
-    const callsAfterSettings = await standalonePage.evaluate(
+    // Hiding the document calls unlock(); becoming visible again re-acquires keyboard lock
+    await standalonePage.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    const callsAfterHidden = await standalonePage.evaluate(
       () => (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls,
     );
-    expect(callsAfterSettings.some((c) => c.type === 'unlock')).toBe(true);
+    expect(callsAfterHidden.some((c) => c.type === 'unlock')).toBe(true);
 
-    // Re-opening default session re-acquires keyboard lock
-    await standalonePage.locator('[data-session-id="default"] .session-open-btn').click();
-    await expect(standalonePage).toHaveURL(`${daemon.url}/s/default`);
-    await waitForEditorConnected(standalonePage);
+    await standalonePage.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
     const lockCountAfterReturn = await standalonePage.evaluate(
       () =>
         (window as unknown as { __kbdCalls: Array<{ type: string }> }).__kbdCalls.filter(
@@ -1846,44 +1844,6 @@ test('Keyboard Lock degrades safely when navigator.keyboard is unsupported or lo
       await context.close();
       await daemon.stop();
     }
-  }
-});
-
-test('executes interactive :terminal commands and exits Terminal mode via <C-\\><C-n>', async ({
-  page,
-}) => {
-  const daemon = await startDaemon();
-  try {
-    await openEditor(page, daemon.url, {
-      width: 1024,
-      height: 700,
-      expectedText: 'hello world',
-      expectedRow: 0,
-    });
-
-    // Open interactive :terminal running POSIX sh and enter Terminal mode
-    await page.keyboard.type(':terminal sh', { delay: 10 });
-    await page.keyboard.press('Enter');
-    await page.keyboard.press('i');
-    await page.waitForFunction(() => window.__webnvim?.mode() === 'terminal');
-
-    // Execute a shell command interactively inside :terminal
-    await page.keyboard.type('echo webnvim_term_e2e_42', { delay: 10 });
-    await page.keyboard.press('Enter');
-
-    await waitForCanvasText(page, 'webnvim_term_e2e_42');
-
-    // Exit Terminal mode back to Normal mode via <C-\><C-n>
-    await page.keyboard.press('Control+Backslash');
-    await page.keyboard.press('Control+n');
-    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
-
-    // Confirm Normal mode commands execute after leaving Terminal mode
-    await page.keyboard.type(':bd!', { delay: 10 });
-    await page.keyboard.press('Enter');
-    await waitForCanvasText(page, 'hello world', { row: 0 });
-  } finally {
-    await daemon.stop();
   }
 });
 

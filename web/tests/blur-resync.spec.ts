@@ -1,12 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { decode } from '@msgpack/msgpack';
 import fs from 'node:fs';
 import path from 'node:path';
 import { MultigridResyncController } from '../src/ui/App';
 import {
   openEditor,
-  runNvimCommand,
   runNvimLua,
+  runNvimRemoteLuaFile,
   sampleCanvasCellRects,
   startDaemon,
   waitForAnimationsSettled,
@@ -67,7 +66,7 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
     });
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
 
     await page.waitForFunction(() => {
       const api = window.__webnvim;
@@ -200,7 +199,7 @@ test('resizing viewport with backdropBlur enabled reallocates FBO targets withou
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
 
-    await runNvimCommand(page, `:luafile ${luaPath}`);
+    await runNvimRemoteLuaFile(page, luaPath);
     await page.waitForFunction(() => {
       const api = window.__webnvim;
       if (!api) return false;
@@ -395,32 +394,16 @@ test('mid-session :vsplit and float creation do not trigger nvim_ui_detach resyn
   const daemon = await startDaemon({ initialContent: `${lines}\n` });
 
   try {
-    await page.addInitScript(() => {
-      const sentFrames: number[][] = [];
-      (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames = sentFrames;
-      const origSend = WebSocket.prototype.send;
-      WebSocket.prototype.send = function (
-        data: string | ArrayBufferLike | Blob | ArrayBufferView,
-      ) {
-        if (data instanceof ArrayBuffer) {
-          sentFrames.push(Array.from(new Uint8Array(data)));
-        } else if (ArrayBuffer.isView(data)) {
-          sentFrames.push(
-            Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)),
-          );
-        }
-        return origSend.call(this, data);
-      };
-    });
-
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
       expectedText: 'split_row_0',
     });
 
-    const baselineSentCount = await page.evaluate(
-      () => (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames.length,
+    // Track any UIEnter/UILeave cycles caused by nvim_ui_detach/nvim_ui_attach resyncs
+    await runNvimLua(
+      page,
+      `vim.g._ui_resync_events = 0; vim.api.nvim_create_autocmd({'UIEnter','UILeave'}, { callback = function() vim.g._ui_resync_events = (vim.g._ui_resync_events or 0) + 1 end })`,
     );
 
     // Trigger mid-session :vsplit and a floating window
@@ -444,35 +427,36 @@ test('mid-session :vsplit and float creation do not trigger nvim_ui_detach resyn
       return splits.length >= 2 && floats.length >= 1;
     });
 
-    const result = await page.evaluate((startIdx) => {
+    await runNvimLua(
+      page,
+      `vim.api.nvim_echo({{'RESYNC_COUNT:' .. tostring(vim.g._ui_resync_events), 'Normal'}}, false, {})`,
+    );
+    await page.waitForFunction(() => {
+      const w = window.__webnvim;
+      if (!w) return false;
+      for (let r = 0; r < w.rows(); r += 1) {
+        if (w.getRowText(r).includes('RESYNC_COUNT:0')) return true;
+      }
+      return false;
+    });
+
+    const result = await page.evaluate(() => {
       const api = window.__webnvim!;
       const splits = api
         .getLayers()
         .filter((l) => l.kind === 1)
         .sort((a, b) => a.col - b.col);
       const floatLayer = api.getLayers().find((l) => l.isFloating)!;
-      const frames = (window as unknown as { __sentRpcFrames: number[][] }).__sentRpcFrames.slice(
-        startIdx,
-      );
       return {
         leftRow0: api.getGridRowText(splits[0].gridId, 0),
         rightRow0: api.getGridRowText(splits[1].gridId, 0),
         floatRow0: api.getGridRowText(floatLayer.gridId, 0),
-        frames,
       };
-    }, baselineSentCount);
+    });
 
     expect(result.leftRow0).toContain('split_row_0');
     expect(result.rightRow0).toContain('split_row_0');
     expect(result.floatRow0).toContain('FLOAT_OK');
-
-    const sentMethods = result.frames
-      .map((bytes) => decode(new Uint8Array(bytes)))
-      .filter((msg): msg is [number, number, string, unknown[]] => Array.isArray(msg) && msg[0] === 0)
-      .map((msg) => msg[2]);
-
-    expect(sentMethods).not.toContain('nvim_ui_detach');
-    expect(sentMethods).not.toContain('nvim_ui_attach');
   } finally {
     await daemon.stop();
   }

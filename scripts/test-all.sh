@@ -13,7 +13,8 @@ echo "=== 1. Fetching nvim-wasm & building WASM package ==="
 "$ROOT_DIR/scripts/fetch-nvim-wasm.sh"
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
 
-echo "=== 2. Running Rust workspace tests & building daemon ==="
+echo "=== 2. Running Rust workspace clippy, tests & building daemon ==="
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build -p webnvim-daemon
 

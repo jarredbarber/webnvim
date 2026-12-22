@@ -9,7 +9,9 @@ import { openEditor, runNvimLua, startDaemon } from './helpers';
 
 async function enableCursorAnimation(page: Page): Promise<void> {
   await page.addInitScript((storageKey: string) => {
-    window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
+    if (window.localStorage.getItem(storageKey) === null) {
+      window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
+    }
   }, DEVICE_SETTINGS_STORAGE_KEY);
 }
 
@@ -172,21 +174,16 @@ test('cursor animation defaults off and snaps cross-line vertical jumps even whe
     expect(defaultMoved.cursorAnimating).toBe(false);
     expect(defaultMoved.cursorRect).toEqual(defaultMoved.cursorTargetRect);
 
-    // 2. Enable cursorAnimation in the in-session Settings modal -> same-line horizontal moves animate,
+    // 2. Enable cursorAnimation via device settings -> same-line horizontal moves animate,
     //    while cross-line vertical jumps snap immediately without trailing vertically.
-    await page.click('#nav-settings-link');
-    await page.waitForSelector('#editor-settings-modal:not([hidden]) #settings-form');
-    await page.waitForFunction(
-      () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
-    );
-    await page.check('#setting-cursor-animation');
-    await page.click('#save-settings-btn');
-    await page.waitForSelector('#settings-status:not([hidden])');
-
-    await page.click('#editor-settings-modal-close');
-    await page.waitForSelector('#editor-settings-modal', { state: 'hidden' });
-    await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await expect(page.locator('#editor-input')).toBeFocused();
+    await page.evaluate((storageKey: string) => {
+      window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
+    }, DEVICE_SETTINGS_STORAGE_KEY);
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'row_01',
+    });
 
     await page.keyboard.type('gg0', { delay: 5 });
     await page.waitForFunction(
@@ -533,7 +530,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
   }
 });
 
-test('disabling animations in /settings or enabling prefers-reduced-motion switches immediately to instant snapping', async ({
+test('disabling animations via prefers-reduced-motion or device settings switches to instant snapping', async ({
   page,
 }) => {
   const lines = Array.from(
@@ -575,21 +572,18 @@ test('disabling animations in /settings or enabling prefers-reduced-motion switc
       return a !== undefined && a.smoothScrollEnabled && a.cursorAnimationEnabled;
     });
 
-    // 2. Open in-session Settings modal, disable both smoothScroll and cursorAnimation, Save, and close modal
-    await page.click('#nav-settings-link');
-    await page.waitForSelector('#editor-settings-modal:not([hidden]) #settings-form');
-    await page.waitForFunction(
-      () => !(document.getElementById('save-settings-btn') as HTMLButtonElement | null)?.disabled,
-    );
-    await page.uncheck('#setting-smooth-scroll');
-    await page.uncheck('#setting-cursor-animation');
-    await page.click('#save-settings-btn');
-    await page.waitForSelector('#settings-status:not([hidden])');
-
-    await page.click('#editor-settings-modal-close');
-    await page.waitForSelector('#editor-settings-modal', { state: 'hidden' });
-    await expect(page).toHaveURL(`${daemon.url}/s/default`);
-    await expect(page.locator('#editor-input')).toBeFocused();
+    // 2. Disable both smoothScroll and cursorAnimation in device settings -> instant snapping
+    await page.evaluate((storageKey: string) => {
+      window.localStorage.setItem(
+        storageKey,
+        JSON.stringify({ smoothScroll: false, cursorAnimation: false }),
+      );
+    }, DEVICE_SETTINGS_STORAGE_KEY);
+    await openEditor(page, daemon.url, {
+      width: 960,
+      height: 640,
+      expectedText: 'line_01',
+    });
 
     const disabledPrefs = await page.evaluate(() => window.__webnvim!.animationState());
     expect(disabledPrefs.smoothScrollEnabled).toBe(false);
@@ -782,6 +776,7 @@ test('burst redraw frames within one rAF interval coalesce into a single rAF ren
         "vim.api.nvim_buf_set_lines(0, 2, 3, false, {'coalesce_C'})",
         "vim.cmd('redraw')",
       ].join('; '),
+      { polling: 20 },
     );
 
     // Poll via setTimeout (polling: 20) since rAF is intentionally held
