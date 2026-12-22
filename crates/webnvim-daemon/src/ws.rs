@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -165,7 +165,45 @@ fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
     false
 }
 
+/// Validates the request `Host` against loopback, IP literals, and hosts in `allowed_origins`.
+///
+/// Other domain names are rejected: a page can point its own domain at this daemon, which
+/// makes its requests same-origin and defeats the `Origin` check. IP literals are safe
+/// because they involve no DNS lookup.
+pub fn validate_host(
+    headers: &HeaderMap,
+    uri: &Uri,
+    allowed_origins: &[String],
+) -> Result<(), StatusCode> {
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    let authority = match host_iter.next() {
+        Some(value) => value.to_str().ok(),
+        // HTTP/2 carries the host in `:authority`.
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    if host_iter.next().is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some((host, _port)) = authority.and_then(parse_host_authority) else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let bare_ip = host.trim_start_matches('[').trim_end_matches(']');
+    let allowed = is_loopback_host(host)
+        || bare_ip.parse::<std::net::IpAddr>().is_ok()
+        || allowed_origins
+            .iter()
+            .filter_map(|origin| parse_origin(origin))
+            .any(|origin| origin.host.eq_ignore_ascii_case(host));
+    if allowed {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
 /// Validates the WebSocket upgrade `Origin` and `Sec-Fetch-Site` headers.
+///
+/// `Host` must already have passed `validate_host`; the same-origin match relies on it.
 ///
 /// Rejects `Sec-Fetch-Site: cross-site` (unless explicitly matched by `allowed_origins`),
 /// opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
@@ -707,6 +745,55 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use std::time::Duration;
+
+    #[test]
+    fn validate_host_allows_only_loopback_ips_and_configured_hosts() {
+        let allowed = vec!["https://webnvim.example".to_owned()];
+        let relative = Uri::from_static("/ws");
+        let check = |host: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(host));
+            validate_host(&headers, &relative, &allowed)
+        };
+        for host in [
+            "localhost:3000",
+            "127.0.0.1:3000",
+            "[::1]:3000",
+            "192.168.1.5:3000",
+            "webnvim.example",
+            "WEBNVIM.example:8443",
+        ] {
+            assert_eq!(check(host), Ok(()), "{host}");
+        }
+        for host in [
+            "evil.example:3000",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "webnvim.example.evil.example",
+            "",
+        ] {
+            assert_eq!(check(host), Err(StatusCode::FORBIDDEN), "{host}");
+        }
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            validate_host(&empty, &relative, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let h2 = Uri::from_static("http://evil.example/ws");
+        assert_eq!(
+            validate_host(&empty, &h2, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(header::HOST, HeaderValue::from_static("localhost"));
+        duplicate.append(header::HOST, HeaderValue::from_static("evil.example"));
+        assert_eq!(
+            validate_host(&duplicate, &relative, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
 
     #[test]
     fn validate_ws_origin_accepts_and_rejects_correctly() {

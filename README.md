@@ -46,6 +46,7 @@ By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it wi
 - `WEBNVIM_HOST` (default `127.0.0.1`)
 - `WEBNVIM_PORT` (default `3000`)
 - `WEBNVIM_WORKDIR` (default starting directory for Neovim sessions)
+- `WEBNVIM_ORIGINS` (comma-separated origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
 - `WEBNVIM_STATIC_DIR` (path to `web/dist`)
 - `WEBNVIM_NVIM_BIN` (default `nvim`)
 - `WEBNVIM_CONFIG` (path to settings JSON file)
