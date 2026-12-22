@@ -201,9 +201,58 @@ local function create_ffi_shim()
   }
 end
 
---- Installs LuaJIT compatibility shims (`jit`, `ffi`, `bit`) on Lua 5.1 WASM builds.
+local function apply_env(chunk, err, env)
+  if chunk and type(env) == "table" then
+    setfenv(chunk, env)
+  end
+  return chunk, err
+end
+
+local function install_load_env_shims()
+  if type(setfenv) ~= "function" then
+    return
+  end
+
+  local orig_load, orig_loadfile, orig_loadstring = _G.load, _G.loadfile, _G.loadstring
+
+  if type(orig_load) == "function" then
+    _G.load = function(ld, source, mode, env)
+      local chunk, err
+      if type(ld) == "string" and type(orig_loadstring) == "function" then
+        if mode == "b" and not ld:find("^\27Lua") then
+          return nil, "attempt to load a text chunk (mode is 'b')"
+        end
+        if mode == "t" and ld:find("^\27Lua") then
+          return nil, "attempt to load a binary chunk (mode is 't')"
+        end
+        chunk, err = orig_loadstring(ld, source)
+      else
+        chunk, err = orig_load(ld, source)
+      end
+      return apply_env(chunk, err, env)
+    end
+  end
+
+  if type(orig_loadfile) == "function" then
+    _G.loadfile = function(filename, _mode, env)
+      local chunk, err = orig_loadfile(filename)
+      return apply_env(chunk, err, env)
+    end
+  end
+
+  if type(orig_loadstring) == "function" then
+    _G.loadstring = function(str, chunkname, env)
+      local chunk, err = orig_loadstring(str, chunkname)
+      return apply_env(chunk, err, env)
+    end
+  end
+end
+
+--- Installs LuaJIT compatibility shims (`jit`, `ffi`, `bit`, and Lua 5.2-style `env` loaders) on Lua 5.1 WASM builds.
 function M.setup()
   if _G.jit == nil then
+    install_load_env_shims()
+
     _G.jit = {
       version = "Lua 5.1 (webnvim)",
       version_num = 20100,
