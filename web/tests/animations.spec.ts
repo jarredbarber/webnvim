@@ -4,15 +4,13 @@ import {
   computeInitialAnimationStepDt,
   STALLED_FRAME_SETTLE_DT_SECS,
 } from '../src/ui/App';
-import { DEVICE_SETTINGS_STORAGE_KEY } from '../src/ui/settingsStore';
 import { openEditor, runNvimLua, startDaemon } from './helpers';
 
 async function enableCursorAnimation(page: Page): Promise<void> {
-  await page.addInitScript((storageKey: string) => {
-    if (window.localStorage.getItem(storageKey) === null) {
-      window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
-    }
-  }, DEVICE_SETTINGS_STORAGE_KEY);
+  await runNvimLua(page, 'require("webnvim").configure({ cursor_animation = true })');
+  await page.waitForFunction(
+    () => window.__webnvim?.animationState().cursorAnimationEnabled === true,
+  );
 }
 
 test('per-window smooth scrolling via keyboard and mouse wheel leaves neighboring splits stationary and stops rAF at rest', async ({
@@ -174,16 +172,9 @@ test('cursor animation defaults off and snaps cross-line vertical jumps even whe
     expect(defaultMoved.cursorAnimating).toBe(false);
     expect(defaultMoved.cursorRect).toEqual(defaultMoved.cursorTargetRect);
 
-    // 2. Enable cursorAnimation via device settings -> same-line horizontal moves animate,
+    // 2. Enable cursorAnimation via Lua settings -> same-line horizontal moves animate,
     //    while cross-line vertical jumps snap immediately without trailing vertically.
-    await page.evaluate((storageKey: string) => {
-      window.localStorage.setItem(storageKey, JSON.stringify({ cursorAnimation: true }));
-    }, DEVICE_SETTINGS_STORAGE_KEY);
-    await openEditor(page, daemon.url, {
-      width: 960,
-      height: 640,
-      expectedText: 'row_01',
-    });
+    await enableCursorAnimation(page);
 
     await page.keyboard.type('gg0', { delay: 5 });
     await page.waitForFunction(
@@ -229,12 +220,12 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
-    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
       expectedText: 'row_01',
     });
+    await enableCursorAnimation(page);
     // Configure Command mode (`c`) to use horizontal cursor shape so Block -> Vertical -> Horizontal
     // is exercised across Normal, Insert, and Command modes.
     await page.keyboard.type(':set guicursor=n-v-sm:block,i-ci-ve:ver25,r-cr-o-c:hor20', { delay: 5 });
@@ -539,12 +530,12 @@ test('disabling animations via prefers-reduced-motion or device settings switche
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
-    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
       expectedText: 'line_01',
     });
+    await enableCursorAnimation(page);
     await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
 
     // 1. OS prefers-reduced-motion: reduce -> immediate snap with zero active animation frames
@@ -572,17 +563,14 @@ test('disabling animations via prefers-reduced-motion or device settings switche
       return a !== undefined && a.smoothScrollEnabled && a.cursorAnimationEnabled;
     });
 
-    // 2. Disable both smoothScroll and cursorAnimation in device settings -> instant snapping
-    await page.evaluate((storageKey: string) => {
-      window.localStorage.setItem(
-        storageKey,
-        JSON.stringify({ smoothScroll: false, cursorAnimation: false }),
-      );
-    }, DEVICE_SETTINGS_STORAGE_KEY);
-    await openEditor(page, daemon.url, {
-      width: 960,
-      height: 640,
-      expectedText: 'line_01',
+    // 2. Disable both smoothScroll and cursorAnimation in Lua settings -> instant snapping
+    await runNvimLua(
+      page,
+      'require("webnvim").configure({ smooth_scroll = false, cursor_animation = false })',
+    );
+    await page.waitForFunction(() => {
+      const a = window.__webnvim?.animationState();
+      return a !== undefined && !a.smoothScrollEnabled && !a.cursorAnimationEnabled;
     });
 
     const disabledPrefs = await page.evaluate(() => window.__webnvim!.animationState());
@@ -614,12 +602,12 @@ test('stalled rAF frame gap (> 2.0s) settles active scroll and cursor springs cl
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
-    await enableCursorAnimation(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,
       expectedText: 'line_001',
     });
+    await enableCursorAnimation(page);
     await page.waitForFunction(() => window.__webnvim?.animationState().hasActiveAnimations === false);
     // Ensure no trailing rAF tick is still pending before installing the timestamp-jump hook.
     await page.waitForTimeout(50);

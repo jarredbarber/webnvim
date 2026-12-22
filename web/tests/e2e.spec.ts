@@ -32,11 +32,16 @@ import { WebGL2Renderer } from '../src/renderer/webgl2';
 import { InputLatencyTracker } from '../src/ui/App';
 import {
   DEFAULT_FONT_SIZE,
-  DEVICE_SETTINGS_STORAGE_KEY,
+  DEFAULT_LINE_HEIGHT,
   MAX_FONT_SIZE,
+  MAX_LINE_HEIGHT,
   MIN_FONT_SIZE,
+  MIN_LINE_HEIGHT,
   clampFontSize,
+  clampLineHeight,
   loadDeviceSettings,
+  parseLuaSettingsNotification,
+  resetDeviceSettings,
 } from '../src/ui/settingsStore';
 
 test('keyEncode unit expectations', () => {
@@ -172,8 +177,16 @@ test('InputLatencyTracker drains coalesced input timestamps on flush without ske
   expect(tracker.pendingCount()).toBe(0);
 });
 
-test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or out-of-range localStorage', () => {
+test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores localStorage', () => {
   const store = new Map<string, string>();
+  store.set(
+    'webnvim.device_settings.v1',
+    JSON.stringify({
+      fontSize: 30,
+      fontFamily: 'Ignored',
+      cursorAnimation: true,
+    }),
+  );
   const mockStorage: Storage = {
     get length() {
       return store.size;
@@ -193,70 +206,75 @@ test('settingsStore loadDeviceSettings recovers valid defaults from corrupted or
   (globalThis as { window: unknown }).window = { localStorage: mockStorage };
 
   try {
-    // Missing value -> defaults
+    resetDeviceSettings();
     expect(loadDeviceSettings()).toEqual({
       clipboardSync: true,
       fontFamily: 'JetBrains Mono',
       fontSize: DEFAULT_FONT_SIZE,
+      lineHeight: DEFAULT_LINE_HEIGHT,
       smoothScroll: true,
       cursorAnimation: false,
+      backdropBlur: true,
     });
 
-    // Malformed JSON and non-object JSON values -> defaults
-    for (const raw of ['{not-valid-json', '"string"', '123', 'null', '[]']) {
-      mockStorage.setItem(DEVICE_SETTINGS_STORAGE_KEY, raw);
-      expect(loadDeviceSettings()).toEqual({
-        clipboardSync: true,
-        fontFamily: 'JetBrains Mono',
-        fontSize: DEFAULT_FONT_SIZE,
-        smoothScroll: true,
-        cursorAnimation: false,
-      });
-    }
+    expect(parseLuaSettingsNotification([])).toBeNull();
+    expect(parseLuaSettingsNotification(['bad'])).toBeNull();
 
-    // Out-of-range fontSize, blank fontFamily, and non-boolean flags
-    mockStorage.setItem(
-      DEVICE_SETTINGS_STORAGE_KEY,
-      JSON.stringify({
-        clipboardSync: 'yes',
-        fontFamily: '   ',
-        fontSize: 4,
-        smoothScroll: 1,
-        cursorAnimation: null,
-      }),
-    );
-    expect(loadDeviceSettings()).toEqual({
-      clipboardSync: true,
-      fontFamily: 'JetBrains Mono',
-      fontSize: DEFAULT_FONT_SIZE,
-      smoothScroll: true,
-      cursorAnimation: false,
-    });
-
-    // Font size above max while valid fields are preserved
-    mockStorage.setItem(
-      DEVICE_SETTINGS_STORAGE_KEY,
-      JSON.stringify({
-        clipboardSync: false,
-        fontFamily: '  Fira Code  ',
-        fontSize: 999,
-        smoothScroll: false,
-        cursorAnimation: 'nope',
-      }),
-    );
-    expect(loadDeviceSettings()).toEqual({
+    expect(
+      parseLuaSettingsNotification([
+        {
+          clipboard_sync: false,
+          font_family: '  Fira Code  ',
+          font_size: 999,
+          line_height: 0.5,
+          smooth_scroll: false,
+          cursor_animation: true,
+          backdrop_blur: false,
+        },
+      ]),
+    ).toEqual({
       clipboardSync: false,
       fontFamily: 'Fira Code',
-      fontSize: DEFAULT_FONT_SIZE,
+      fontSize: MAX_FONT_SIZE,
+      lineHeight: MIN_LINE_HEIGHT,
       smoothScroll: false,
+      cursorAnimation: true,
+      backdropBlur: false,
+    });
+
+    expect(
+      parseLuaSettingsNotification([
+        {
+          clipboard_sync: 'yes',
+          font_family: '   ',
+          font_size: Number.NaN,
+          line_height: 10,
+          smooth_scroll: 1,
+          cursor_animation: null,
+          backdrop_blur: 'no',
+        },
+      ]),
+    ).toEqual({
+      clipboardSync: true,
+      fontFamily: 'JetBrains Mono',
+      fontSize: DEFAULT_FONT_SIZE,
+      lineHeight: MAX_LINE_HEIGHT,
+      smoothScroll: true,
       cursorAnimation: false,
+      backdropBlur: true,
     });
 
     expect(clampFontSize(MIN_FONT_SIZE - 5)).toBe(MIN_FONT_SIZE);
     expect(clampFontSize(MAX_FONT_SIZE + 10)).toBe(MAX_FONT_SIZE);
     expect(clampFontSize(18)).toBe(18);
     expect(clampFontSize(Number.NaN)).toBe(DEFAULT_FONT_SIZE);
+
+    expect(clampLineHeight(MIN_LINE_HEIGHT - 0.5)).toBe(MIN_LINE_HEIGHT);
+    expect(clampLineHeight(MAX_LINE_HEIGHT + 1)).toBe(MAX_LINE_HEIGHT);
+    expect(clampLineHeight(1.5)).toBe(1.5);
+    expect(clampLineHeight(Number.NaN)).toBe(DEFAULT_LINE_HEIGHT);
   } finally {
+    resetDeviceSettings();
     (globalThis as { window: unknown }).window = origWin;
   }
 });

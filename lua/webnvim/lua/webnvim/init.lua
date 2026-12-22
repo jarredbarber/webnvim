@@ -4,6 +4,7 @@ luajit_compat.setup()
 local clipboard = require("webnvim.clipboard")
 local exec = require("webnvim.exec")
 local rpc = require("webnvim.rpc")
+local settings = require("webnvim.settings")
 local vfs = require("webnvim.vfs")
 
 local M = {}
@@ -12,6 +13,7 @@ M.luajit_compat = luajit_compat
 M.rpc = rpc
 M.clipboard = clipboard
 M.exec = exec
+M.settings = settings
 M.vfs = vfs
 M._setup_done = false
 
@@ -44,6 +46,11 @@ local function setup_fallback_ux()
   })
 end
 
+--- Configures webnvim renderer and editor settings and applies them immediately.
+function M.configure(opts)
+  return settings.configure(opts)
+end
+
 --- Initializes built-in webnvim companion modules.
 function M.setup()
   if M._setup_done then
@@ -57,6 +64,7 @@ function M.setup()
   clipboard.setup()
   vfs.setup()
   exec.setup()
+  settings.setup()
   setup_fallback_ux()
 end
 

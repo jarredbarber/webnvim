@@ -37,6 +37,7 @@ export interface ClipboardSetPayload {
 export type ClipboardGetResult = [string[], string];
 
 export const EMPTY_CLIPBOARD_RESULT: ClipboardGetResult = [[], 'v'];
+export const NOTIFY_SETTINGS = 'webnvim_settings';
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {
   const first = params[0];

@@ -272,23 +272,32 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
       `:echo g:webnvim_env_at_init . '|' . g:colors_name . '|' . g:pack_plugin_ok . '|' . g:lazy_plugin_ok . '|' . g:host_config_version . '|' . getcwd()`,
     );
     await waitForCanvasText(page, `1|webtest|pack-ok|lazy-ok|v1|${daemon.workdir}`);
+    await runNvimCommand(page, `:pwd`);
+    await waitForCanvasText(page, daemon.workdir);
+    expect(daemon.workdir).not.toBe('/');
 
     // 1b. Verify LuaJIT compat shims (jit, ffi, bit) work on Lua 5.1 WASM.
     await runNvimLua(
       page,
       [
-        `local ffi = require('ffi')`,
+        `local has_ffi, ffi = pcall(require, 'ffi')`,
+        `local ver_ok = (has_ffi and jit and type(jit.version) == 'string' and jit.version_num == 20100 and jit.status() == false)`,
         `ffi.cdef('typedef struct { long tv_sec; long tv_nsec; } nanotime;')`,
         `local ts = ffi.new('nanotime[1]')`,
         `local rc = ffi.C.clock_gettime(0, ts)`,
         `local bit_ok = (bit.band(0xff, 0x0f) == 0x0f and bit.bor(0x10, 0x01) == 0x11 and bit.bxor(0xff, 0x0f) == 0xf0 and bit.lshift(1, 4) == 16 and bit.rshift(16, 2) == 4 and bit.arshift(-4, 1) == -2 and bit.tobit(0xffffffff) == -1 and bit.tohex(0xab, 4) == '00ab')`,
-        `local jit_ok = (type(jit) == 'table' and jit.version_num == 20100 and jit.status() == false)`,
         `local ffi_ok = (rc == 0 and ffi.sizeof('nanotime') == 8 and type(ts[0].tv_sec) == 'number' and ts[0].tv_sec == ts.tv_sec and (ts[0].tv_sec > 0 or ts[0].tv_nsec > 0))`,
-        `vim.g._luajit_compat = (jit_ok and ffi_ok and bit_ok) and 'compat-ok' or 'compat-bad'`,
+        `vim.g._luajit_compat = (ver_ok and ffi_ok and bit_ok) and 'compat-ok' or 'compat-bad'`,
       ].join('; '),
     );
     await runNvimCommand(page, `:echo g:_luajit_compat`);
     await waitForCanvasText(page, 'compat-ok');
+
+    // 1c. Verify :!echo bang-ok executes cleanly via Exec without sh error.
+    await runNvimCommand(page, `:!echo bang-ok`);
+    await waitForCanvasText(page, 'bang-ok');
+    await waitForCanvasText(page, '[exit 0]');
+    await runNvimCommand(page, `:close`);
 
     // Verify custom colorscheme background (#123456) rendered on the WebGL2 canvas.
     const bgPixel = await readCanvasPixel(page, 950, 20);
@@ -349,6 +358,117 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
       `:echo g:host_config_version . '|' . exists('g:v1_only_flag') . '|' . readfile(stdpath('state') .. '/marker.txt')[0]`,
     );
     await waitForCanvasText(page, 'v2-reloaded|0|state-survived');
+
+    expect(errors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: ~/.config/nvim/webnvim.lua, :WebnvimSettings, vim.g.webnvim, and configure() update renderer settings live', async ({
+  page,
+}) => {
+  const daemon = await startConfiguredDaemon();
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(`console.error: ${msg.text()}`);
+    }
+  });
+
+  const hostWebnvimLua = path.join(path.dirname(daemon.initLuaFile), 'webnvim.lua');
+
+  try {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+    await page.locator('#editor-canvas').click();
+
+    // 1. Default settings before any webnvim.lua or configure()
+    const defaults = await page.evaluate(() => ({
+      fontSize: window.__webnvim?.fontSize(),
+      lineHeight: window.__webnvim?.lineHeight(),
+      backdropBlur: window.__webnvim?.isBackdropBlurEnabled(),
+      cursorAnim: window.__webnvim?.animationState().cursorAnimationEnabled,
+      settings: window.__webnvim?.settings(),
+    }));
+    expect(defaults.fontSize).toBe(14);
+    expect(defaults.lineHeight).toBe(1.25);
+    expect(defaults.backdropBlur).toBe(true);
+    expect(defaults.cursorAnim).toBe(false);
+    expect(defaults.settings).toEqual({
+      fontSize: 14,
+      fontFamily: 'JetBrains Mono',
+      lineHeight: 1.25,
+      smoothScroll: true,
+      cursorAnimation: false,
+      clipboardSync: true,
+      backdropBlur: true,
+    });
+
+    // 2. :WebnvimSettings populates starter template with all 7 options and :w persists + live-reloads
+    await runNvimCommand(page, `:WebnvimSettings`);
+    await waitForCanvasText(page, 'clipboard_sync');
+    await runNvimLua(
+      page,
+      `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'return {', '  font_size = 18,', '  font_family = "Fira Code",', '  line_height = 1.5,', '  smooth_scroll = false,', '  cursor_animation = true,', '  clipboard_sync = false,', '  backdrop_blur = false,', '}'})`,
+    );
+    await runNvimCommand(page, `:w`);
+    await expect.poll(() => fs.existsSync(hostWebnvimLua)).toBe(true);
+    expect(fs.readFileSync(hostWebnvimLua, 'utf8')).toContain('font_size = 18');
+
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.fontSize() === 18 &&
+        window.__webnvim?.lineHeight() === 1.5 &&
+        window.__webnvim?.isBackdropBlurEnabled() === false &&
+        window.__webnvim?.animationState().cursorAnimationEnabled === true,
+    );
+    expect(await page.evaluate(() => window.__webnvim?.settings())).toEqual({
+      fontSize: 18,
+      fontFamily: 'Fira Code',
+      lineHeight: 1.5,
+      smoothScroll: false,
+      cursorAnimation: true,
+      clipboardSync: false,
+      backdropBlur: false,
+    });
+
+    // 3. Reload browser -> hydrated ~/.config/nvim/webnvim.lua applies settings on boot
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForSystemConnected(page);
+    await waitForAnimationsSettled(page);
+    await page.locator('#editor-canvas').click();
+
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.fontSize() === 18 &&
+        window.__webnvim?.lineHeight() === 1.5 &&
+        window.__webnvim?.isBackdropBlurEnabled() === false &&
+        window.__webnvim?.animationState().cursorAnimationEnabled === true,
+    );
+
+    // 4. vim.g.webnvim overrides webnvim.lua, and require("webnvim").configure({...}) overrides both live
+    await runNvimLua(
+      page,
+      `vim.g.webnvim = { font_size = 20 }; require('webnvim.settings').apply()`,
+    );
+    await page.waitForFunction(() => window.__webnvim?.fontSize() === 20);
+    expect(await page.evaluate(() => window.__webnvim?.lineHeight())).toBe(1.5);
+
+    await runNvimLua(
+      page,
+      `require('webnvim').configure({ font_size = 22, line_height = 1.75, backdrop_blur = true, cursor_animation = false })`,
+    );
+    await page.waitForFunction(
+      () =>
+        window.__webnvim?.fontSize() === 22 &&
+        window.__webnvim?.lineHeight() === 1.75 &&
+        window.__webnvim?.isBackdropBlurEnabled() === true &&
+        window.__webnvim?.animationState().cursorAnimationEnabled === false,
+    );
 
     expect(errors).toEqual([]);
   } finally {
