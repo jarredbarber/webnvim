@@ -105,6 +105,12 @@ async function startConfiguredDaemon(): Promise<ConfigDaemonHandle> {
   );
 
   fs.writeFileSync(
+    path.join(workdir, '.local', 'share', 'nvim', 'lazy', 'lazydemo', 'lazydemo-scm-1.rockspec'),
+    'package = "polluted"\n',
+    'utf8',
+  );
+
+  fs.writeFileSync(
     path.join(colorsDir, 'webtest.lua'),
     [
       "vim.cmd('hi clear')",
@@ -253,6 +259,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
     expect(Object.keys(cfgJson.files).sort()).toEqual([
       '.config/nvim/colors/webtest.lua',
       '.config/nvim/init.lua',
+      '.local/share/nvim/lazy/lazydemo/lazydemo-scm-1.rockspec',
       '.local/share/nvim/lazy/lazydemo/lua/lazydemo/init.lua',
       '.local/share/nvim/site/pack/webtest/start/hello/lua/hello/init.lua',
     ]);
@@ -276,7 +283,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
     await waitForCanvasText(page, daemon.workdir);
     expect(daemon.workdir).not.toBe('/');
 
-    // 1b. Verify LuaJIT compat shims (jit, ffi, bit) work on Lua 5.1 WASM.
+    // 1b. Verify LuaJIT compat shims (jit, ffi, bit, and Lua 5.2-style env loaders) work on Lua 5.1 WASM.
     await runNvimLua(
       page,
       [
@@ -287,7 +294,11 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
         `local rc = ffi.C.clock_gettime(0, ts)`,
         `local bit_ok = (bit.band(0xff, 0x0f) == 0x0f and bit.bor(0x10, 0x01) == 0x11 and bit.bxor(0xff, 0x0f) == 0xf0 and bit.lshift(1, 4) == 16 and bit.rshift(16, 2) == 4 and bit.arshift(-4, 1) == -2 and bit.tobit(0xffffffff) == -1 and bit.tohex(0xab, 4) == '00ab')`,
         `local ffi_ok = (rc == 0 and ffi.sizeof('nanotime') == 8 and type(ts[0].tv_sec) == 'number' and ts[0].tv_sec == ts.tv_sec and (ts[0].tv_sec > 0 or ts[0].tv_nsec > 0))`,
-        `vim.g._luajit_compat = (ver_ok and ffi_ok and bit_ok) and 'compat-ok' or 'compat-bad'`,
+        `local env1 = {}; assert(loadfile(vim.fn.stdpath('data') .. '/lazy/lazydemo/lazydemo-scm-1.rockspec', nil, env1))()`,
+        `local env2 = {}; assert(load("package = 'polluted2'", 't', 't', env2))()`,
+        `local env3 = {}; assert(loadstring("package = 'polluted3'", 'ts', env3))()`,
+        `local env_ok = (env1.package == 'polluted' and env2.package == 'polluted2' and env3.package == 'polluted3' and type(_G.package) == 'table' and type(_G.package.loaded) == 'table')`,
+        `vim.g._luajit_compat = (ver_ok and ffi_ok and bit_ok and env_ok) and 'compat-ok' or 'compat-bad'`,
       ].join('; '),
     );
     await runNvimCommand(page, `:echo g:_luajit_compat`);
