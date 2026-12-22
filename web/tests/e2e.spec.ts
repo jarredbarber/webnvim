@@ -21,6 +21,7 @@ import {
   encodeKeyboardEvent,
   encodeMouseModifiers,
   encodeTextForNvim,
+  KeyboardController,
   KeyboardLockController,
   mapPointerButton,
   MouseController,
@@ -127,6 +128,90 @@ test('keyEncode unit expectations', () => {
   expect(encodeTextForNvim('')).toBe('');
   expect(encodeTextForNvim('hello')).toBe('hello');
   expect(encodeTextForNvim('a<b\r\nc\nd')).toBe('a<lt>b<CR>c<CR>d');
+
+  const withAltGraph = (key: string, extra: Record<string, unknown> = {}) => ({
+    key,
+    ctrlKey: true,
+    altKey: true,
+    shiftKey: false,
+    metaKey: false,
+    getModifierState: (mod: string) => mod === 'AltGraph',
+    ...extra,
+  });
+
+  // AltGr printable characters (Windows/X11 often synthesize ctrlKey + altKey alongside AltGraph)
+  expect(encodeKeyboardEvent(withAltGraph('@'))).toBe('@');
+  expect(encodeKeyboardEvent(withAltGraph('{'))).toBe('{');
+  expect(encodeKeyboardEvent(withAltGraph('\\'))).toBe('\\');
+  expect(encodeKeyboardEvent(withAltGraph('<'))).toBe('<lt>');
+  expect(encodeKeyboardEvent(withAltGraph(' '))).toBe(' ');
+  expect(
+    encodeKeyboardEvent(withAltGraph('@', { ctrlKey: false, altKey: false })),
+  ).toBe('@');
+  expect(encodeKeyboardEvent(withAltGraph('AltGraph'))).toBeNull();
+  expect(encodeKeyboardEvent(withAltGraph('Dead'))).toBeNull();
+
+  // Real Ctrl+Alt (AltGraph false) and macOS Option (altKey only, AltGraph false) remain unchanged
+  expect(
+    encodeKeyboardEvent({
+      key: 'x',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<C-M-x>');
+  expect(
+    encodeKeyboardEvent({
+      key: '<',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<C-M-lt>');
+  expect(
+    encodeKeyboardEvent({
+      key: 'Enter',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<C-M-CR>');
+  expect(
+    encodeKeyboardEvent({
+      key: 'x',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<M-x>');
+  expect(
+    encodeKeyboardEvent({
+      key: 'X',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: true,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<M-X>');
+  expect(
+    encodeKeyboardEvent({
+      key: 'Enter',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    }),
+  ).toBe('<M-CR>');
 });
 
 test('InputLatencyTracker drains coalesced input timestamps on flush without skewing later samples', () => {
@@ -2314,6 +2399,225 @@ test('KeyboardLockController unlocks when dispose() or visibilitychange(hidden) 
     } else {
       delete (globalThis as { navigator?: unknown }).navigator;
     }
+  }
+});
+
+test('KeyboardController unit: AltGr inserts literal text without double insertion, dead keys compose, and Ctrl+Alt/Option chords encode', () => {
+  const createEmitter = () => {
+    const listeners = new Map<string, Set<(ev: unknown) => void>>();
+    return {
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: (ev: unknown) => void) {
+        listeners.get(type)?.delete(cb);
+      },
+      emit(type: string, event: Record<string, unknown>) {
+        let defaultPrevented = false;
+        let propagationStopped = false;
+        const ev = {
+          preventDefault() {
+            defaultPrevented = true;
+          },
+          stopPropagation() {
+            propagationStopped = true;
+          },
+          ...event,
+        };
+        for (const cb of [...(listeners.get(type) ?? [])]) {
+          cb(ev);
+        }
+        return { defaultPrevented, propagationStopped };
+      },
+    };
+  };
+
+  const target = createEmitter();
+  const inputEmitter = createEmitter();
+  const inputElement = {
+    value: '',
+    addEventListener: inputEmitter.addEventListener,
+    removeEventListener: inputEmitter.removeEventListener,
+    focus: () => {},
+  };
+
+  const sent: string[] = [];
+  const controller = new KeyboardController({
+    target: target as unknown as Window,
+    inputElement: inputElement as unknown as HTMLTextAreaElement,
+    onInput: (keys) => sent.push(keys),
+    keyboardLock: false,
+  });
+
+  try {
+    // 1. AltGr modifier press is ignored; AltGr printable char sends literal text once even if beforeinput/input fire
+    const modDown = target.emit('keydown', {
+      key: 'AltGraph',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: (m: string) => m === 'AltGraph',
+    });
+    expect(modDown.defaultPrevented).toBe(false);
+
+    for (const [key, expected] of [
+      ['@', '@'],
+      ['{', '{'],
+      ['\\', '\\'],
+      ['<', '<lt>'],
+    ] as const) {
+      const kd = target.emit('keydown', {
+        key,
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+        getModifierState: (m: string) => m === 'AltGraph',
+      });
+      expect(kd.defaultPrevented).toBe(true);
+      inputEmitter.emit('beforeinput', {
+        target: inputElement,
+        inputType: 'insertText',
+        data: key,
+      });
+      inputElement.value = key;
+      inputEmitter.emit('input', { target: inputElement });
+      target.emit('keyup', { key });
+      expect(sent[sent.length - 1]).toBe(expected);
+    }
+    expect(sent).toEqual(['@', '{', '\\', '<lt>']);
+
+    // 2. AltGr dead key lets composition complete without preventing default, and suppresses duplicate beforeinput
+    const deadDown = target.emit('keydown', {
+      key: 'Dead',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: (m: string) => m === 'AltGraph',
+    });
+    expect(deadDown.defaultPrevented).toBe(false);
+    inputEmitter.emit('compositionstart', { target: inputElement });
+    inputEmitter.emit('compositionend', { target: inputElement, data: 'ã' });
+    inputEmitter.emit('beforeinput', {
+      target: inputElement,
+      inputType: 'insertFromComposition',
+      data: 'ã',
+    });
+    expect(sent).toEqual(['@', '{', '\\', '<lt>', 'ã']);
+
+    // 3. Real Ctrl+Alt chord and macOS Option chord still encode as <C-M-...> and <M-...>
+    target.emit('keydown', {
+      key: 'x',
+      ctrlKey: true,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    });
+    target.emit('keydown', {
+      key: 'b',
+      ctrlKey: false,
+      altKey: true,
+      shiftKey: false,
+      metaKey: false,
+      getModifierState: () => false,
+    });
+    expect(sent).toEqual(['@', '{', '\\', '<lt>', 'ã', '<C-M-x>', '<M-b>']);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test('AltGr inserts literal characters into Neovim without double insertion while real Ctrl+Alt and Option mappings work', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: '' });
+  try {
+    await openEditor(page, daemon.url, {
+      width: 1024,
+      height: 700,
+    });
+
+    await page.locator('#editor-canvas').click();
+
+    // Configure Neovim insert-mode mappings for real Ctrl+Alt and Option
+    await runNvimLua(
+      page,
+      "vim.keymap.set('i', '<C-M-x>', 'CTRL_ALT_OK') vim.keymap.set('i', '<M-b>', 'OPTION_OK')",
+    );
+
+    await page.keyboard.press('i');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+
+    // Dispatch synthetic AltGr keydown + beforeinput events for @, {, \, <
+    await page.evaluate(() => {
+      const input = document.getElementById('editor-input') as HTMLTextAreaElement;
+      input.focus();
+      for (const ch of ['@', '{', '\\', '<']) {
+        const kd = new KeyboardEvent('keydown', {
+          key: ch,
+          ctrlKey: true,
+          altKey: true,
+          modifierAltGraph: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(kd);
+        const bi = new InputEvent('beforeinput', {
+          inputType: 'insertText',
+          data: ch,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(bi);
+        input.dispatchEvent(new KeyboardEvent('keyup', { key: ch, bubbles: true }));
+      }
+    });
+
+    await waitForCanvasText(page, '@{\\<', { row: 0 });
+
+    // Real Ctrl+Alt+x (AltGraph false) and macOS Option+b (altKey true, ctrlKey false, AltGraph false)
+    await page.evaluate(() => {
+      const input = document.getElementById('editor-input') as HTMLTextAreaElement;
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'x',
+          ctrlKey: true,
+          altKey: true,
+          modifierAltGraph: false,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'x', bubbles: true }));
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'b',
+          ctrlKey: false,
+          altKey: true,
+          modifierAltGraph: false,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'b', bubbles: true }));
+    });
+
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+
+    await waitForCanvasText(page, '@{\\<CTRL_ALT_OKOPTION_OK', { row: 0 });
+    const row0 = await page.evaluate(() => window.__webnvim?.getRowText(0) ?? '');
+    expect(row0.trim()).toBe('@{\\<CTRL_ALT_OKOPTION_OK');
+  } finally {
+    await daemon.stop();
   }
 });
 
