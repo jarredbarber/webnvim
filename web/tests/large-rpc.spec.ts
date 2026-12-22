@@ -13,7 +13,7 @@ import {
   waitForAnimationsSettled,
   waitForCanvasText,
 } from './helpers';
-import { RPC_RESPONSE, RpcClient, WorkerTransport, type RpcTransport } from '../src/net';
+import { RPC_RESPONSE, RpcClient, WorkerTransport } from '../src/net';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 
@@ -187,63 +187,8 @@ test('WorkerTransport.close() while large message is pending cancels drain timer
 });
 
 test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or handler fails', async () => {
-  const sent: Uint8Array[] = [];
+  const mockTransport = new MockRpcTransport();
   const errors: string[] = [];
-  let rejectNextSend = false;
-  let triggerAsyncFailure: ((err: Error) => void) | null = null;
-
-  const mockTransport: RpcTransport & {
-    emitReady: () => void;
-    emitBytes: (b: Uint8Array) => void;
-    emitExit: (code?: number) => void;
-  } = (() => {
-    let open = false;
-    const ready = new Set<() => void>();
-    const bytesH = new Set<(b: Uint8Array) => void>();
-    const exitH = new Set<(code: number) => void>();
-    return {
-      connect() {},
-      isOpen: () => open,
-      send(bytes: Uint8Array, onFailure?: (err: Error) => void) {
-        if (!open) return false;
-        if (rejectNextSend) {
-          rejectNextSend = false;
-          return false;
-        }
-        sent.push(bytes.slice());
-        if (onFailure) {
-          triggerAsyncFailure = onFailure;
-        }
-        return true;
-      },
-      close() {
-        open = false;
-      },
-      onReady(h) {
-        ready.add(h);
-        return () => ready.delete(h);
-      },
-      onBytes(h) {
-        bytesH.add(h);
-        return () => bytesH.delete(h);
-      },
-      onExit(h) {
-        exitH.add(h);
-        return () => exitH.delete(h);
-      },
-      emitReady() {
-        open = true;
-        ready.forEach((h) => h());
-      },
-      emitBytes(b: Uint8Array) {
-        bytesH.forEach((h) => h(b));
-      },
-      emitExit(code = 0) {
-        open = false;
-        exitH.forEach((h) => h(code));
-      },
-    };
-  })();
 
   const rpc = new RpcClient({
     transport: mockTransport,
@@ -257,7 +202,7 @@ test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or ha
         return;
       }
       if (method === 'oversized_reply') {
-        rejectNextSend = true;
+        mockTransport.rejectNextSend = true;
         reply(null, [['huge-payload'], 'v']);
         return;
       }
@@ -272,13 +217,13 @@ test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or ha
 
   // 1. Synchronous handler throw sends [1, msgid, error, null]
   mockTransport.emitBytes(encodeMsgpack([0, 10, 'sync_throw', []]));
-  expect(sent).toHaveLength(1);
-  expect(decodeMsgpack(sent[0])).toEqual([RPC_RESPONSE, 10, 'handler exploded', null]);
+  expect(mockTransport.sent).toHaveLength(1);
+  expect(decodeMsgpack(mockTransport.sent[0])).toEqual([RPC_RESPONSE, 10, 'handler exploded', null]);
 
   // 2. Unencodable reply sends small fallback [1, msgid, error, null]
   mockTransport.emitBytes(encodeMsgpack([0, 11, 'unencodable_reply', []]));
-  expect(sent).toHaveLength(2);
-  const resp11 = decodeMsgpack(sent[1]) as unknown[];
+  expect(mockTransport.sent).toHaveLength(2);
+  const resp11 = decodeMsgpack(mockTransport.sent[1]) as unknown[];
   expect(resp11[0]).toBe(RPC_RESPONSE);
   expect(resp11[1]).toBe(11);
   expect(typeof resp11[2]).toBe('string');
@@ -286,8 +231,8 @@ test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or ha
 
   // 3. Synchronous transport.send failure sends small fallback [1, msgid, error, null]
   mockTransport.emitBytes(encodeMsgpack([0, 12, 'oversized_reply', []]));
-  expect(sent).toHaveLength(3);
-  const resp12 = decodeMsgpack(sent[2]) as unknown[];
+  expect(mockTransport.sent).toHaveLength(3);
+  const resp12 = decodeMsgpack(mockTransport.sent[2]) as unknown[];
   expect(resp12[0]).toBe(RPC_RESPONSE);
   expect(resp12[1]).toBe(12);
   expect(String(resp12[2])).toContain('Failed to deliver RPC response');
@@ -295,35 +240,137 @@ test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or ha
 
   // 4. Asynchronous delivery failure while open sends fallback [1, msgid, error, null]
   mockTransport.emitBytes(encodeMsgpack([0, 13, 'async_fail_reply', []]));
-  expect(sent).toHaveLength(4);
-  expect(triggerAsyncFailure).not.toBeNull();
-  triggerAsyncFailure!(new Error('async drain failed'));
-  expect(sent).toHaveLength(5);
-  expect(decodeMsgpack(sent[4])).toEqual([RPC_RESPONSE, 13, 'async drain failed', null]);
+  expect(mockTransport.sent).toHaveLength(4);
+  expect(mockTransport.lastOnFailure).not.toBeNull();
+  mockTransport.lastOnFailure!(new Error('async drain failed'));
+  expect(mockTransport.sent).toHaveLength(5);
+  expect(decodeMsgpack(mockTransport.sent[4])).toEqual([RPC_RESPONSE, 13, 'async drain failed', null]);
 
   // 5. Stale generation async failure after reconnect does NOT send into new session
-  triggerAsyncFailure = null;
+  mockTransport.lastOnFailure = null;
   mockTransport.emitBytes(encodeMsgpack([0, 14, 'async_fail_reply', []]));
-  const staleFailure = triggerAsyncFailure!;
+  const staleFailure = mockTransport.lastOnFailure!;
   mockTransport.emitExit(0);
   mockTransport.emitReady();
-  const countAfterRestart = sent.length;
+  const countAfterRestart = mockTransport.sent.length;
   staleFailure(new Error('stale failure'));
-  expect(sent).toHaveLength(countAfterRestart);
+  expect(mockTransport.sent).toHaveLength(countAfterRestart);
 
   expect(errors.length).toBeGreaterThanOrEqual(3);
   rpc.close();
-
-  // Silence unused import lint on MockRpcTransport if needed
-  expect(typeof MockRpcTransport).toBe('function');
 });
 
-test('WorkerTransport worker exit and drain timeout cancel pending queue without leaked timers', async () => {
+test('WorkerTransport does not reset drainTimeoutMs stall clock on follow-up send() when outboundQueue is non-empty', async () => {
   const workers: MockWorker[] = [];
   const errors: string[] = [];
+  const followUpFailures: Error[] = [];
 
   const transport = new WorkerTransport({
     ringCapacity: 16,
+    maxQueuedBytes: 1024,
+    drainPollIntervalMs: 5,
+    drainTimeoutMs: 40,
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
+  });
+  transport.onError((msg) => errors.push(msg));
+
+  transport.connect();
+  workers[0].emitMessage({ type: 'ready' });
+
+  // Stalled oversized message populates outboundQueue (15 bytes written, 85 remaining)
+  expect(transport.send(new Uint8Array(100).fill(0x5a))).toBe(true);
+
+  // Send periodic small follow-up messages faster than drainTimeoutMs (every 10ms < 40ms)
+  const sender = setInterval(() => {
+    if (transport.isOpen()) {
+      transport.send(new Uint8Array([1, 2, 3, 4]), (err) => followUpFailures.push(err));
+    }
+  }, 10);
+
+  try {
+    await expect.poll(() => errors.length, { timeout: 250 }).toBe(1);
+    expect(errors[0]).toContain('drain timed out');
+    expect(transport.isOpen()).toBe(false);
+    expect(followUpFailures.length).toBeGreaterThanOrEqual(1);
+  } finally {
+    clearInterval(sender);
+    transport.close();
+  }
+});
+
+test('WorkerTransport partial-frame drain timeout (offset > 0) closes transport, stops writes, and fails queued entries', async () => {
+  const workers: MockWorker[] = [];
+  const errors: string[] = [];
+  const headFailures: Error[] = [];
+  const queuedFailures: Error[] = [];
+  const cap = 16;
+
+  const transport = new WorkerTransport({
+    ringCapacity: cap,
+    maxQueuedBytes: 1024,
+    drainPollIntervalMs: 2,
+    drainTimeoutMs: 25,
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
+  });
+  transport.onError((msg) => errors.push(msg));
+
+  const rpc = new RpcClient({ transport });
+  rpc.connect();
+  const w = workers[0];
+  const initMsg = w.posted[0] as { sab: SharedArrayBuffer };
+  w.emitMessage({ type: 'ready' });
+
+  const ringState = new Int32Array(initMsg.sab, 0, 3);
+  const ringData = new Uint8Array(initMsg.sab, 12, cap);
+
+  // Head entry writes 15 bytes (offset = 15 > 0) and stalls; second entry stays queued at offset = 0
+  expect(transport.send(new Uint8Array(100).fill(0x5a), (err) => headFailures.push(err))).toBe(true);
+  expect(transport.send(new Uint8Array(10).fill(0x6b), (err) => queuedFailures.push(err))).toBe(true);
+  expect(Atomics.load(ringState, 0)).toBe(15);
+
+  await expect.poll(() => errors.length, { timeout: 1000 }).toBe(1);
+  expect(errors[0]).toContain('drain timed out');
+  expect(transport.isOpen()).toBe(false);
+  expect(rpc.isOpen()).toBe(false);
+  expect(Atomics.load(ringState, 2)).toBe(1);
+  expect(w.terminated).toBe(true);
+  expect(w.posted).toContainEqual({ type: 'shutdown' });
+  expect(headFailures).toHaveLength(1);
+  expect(headFailures[0].message).toContain('drain timed out');
+  expect(queuedFailures).toHaveLength(1);
+  expect(queuedFailures[0].message).toContain('drain timed out');
+
+  // Subsequent writes are rejected so truncated framing cannot be appended
+  expect(transport.send(new Uint8Array([0x01, 0x02, 0x03]))).toBe(false);
+  await expect(rpc.sendRequest('nvim_eval', ['1'])).rejects.toThrow('Worker transport is not open');
+
+  // Even if consumer drains the partial bytes later, no further ring writes or worker posts happen
+  const postedAtTimeout = w.posted.length;
+  const drained = drainRingBytes(ringState, ringData, cap);
+  expect(drained).toHaveLength(15);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(Atomics.load(ringState, 0)).toBe(15);
+  expect(w.posted.length).toBe(postedAtTimeout);
+
+  rpc.close();
+});
+
+test('WorkerTransport zero-offset drain timeout (offset === 0) drops queued entries, invokes onFailure, and stays open', async () => {
+  const workers: MockWorker[] = [];
+  const errors: string[] = [];
+  const queuedFailures: Error[] = [];
+  const cap = 16;
+
+  const transport = new WorkerTransport({
+    ringCapacity: cap,
     maxQueuedBytes: 1024,
     drainPollIntervalMs: 2,
     drainTimeoutMs: 25,
@@ -337,22 +384,78 @@ test('WorkerTransport worker exit and drain timeout cancel pending queue without
 
   transport.connect();
   const w = workers[0];
+  const initMsg = w.posted[0] as { sab: SharedArrayBuffer };
   w.emitMessage({ type: 'ready' });
 
-  // Stalled consumer triggers drainTimeoutMs while open
-  expect(transport.send(new Uint8Array(100).fill(0x5a))).toBe(true);
+  const ringState = new Int32Array(initMsg.sab, 0, 3);
+  const ringData = new Uint8Array(initMsg.sab, 12, cap);
+
+  // Fill ring completely (free = 0) with a complete 15-byte frame
+  expect(transport.send(new Uint8Array(15).fill(0x11))).toBe(true);
+  expect(Atomics.load(ringState, 0)).toBe(15);
+
+  // Next frame cannot write any bytes, so it stays queued at offset === 0
+  expect(transport.send(new Uint8Array(8).fill(0x22), (err) => queuedFailures.push(err))).toBe(true);
+
   await expect.poll(() => errors.length, { timeout: 1000 }).toBe(1);
   expect(errors[0]).toContain('drain timed out');
+  expect(queuedFailures).toHaveLength(1);
+  expect(queuedFailures[0].message).toContain('drain timed out');
+  expect(transport.isOpen()).toBe(true);
+  expect(w.terminated).toBe(false);
+  expect(Atomics.load(ringState, 2)).toBe(0);
 
-  // Pending large message cleared cleanly on worker exit via RpcClient.close()
+  // Once consumer drains the ring, subsequent small frames still succeed cleanly
+  expect(drainRingBytes(ringState, ringData, cap)).toEqual(Array(15).fill(0x11));
+  expect(transport.send(new Uint8Array([0x33, 0x44, 0x55]))).toBe(true);
+  expect(drainRingBytes(ringState, ringData, cap)).toEqual([0x33, 0x44, 0x55]);
+
+  transport.close();
+});
+
+test('WorkerTransport worker exited event clears pending outbound queue without leaked timers', async () => {
+  const workers: MockWorker[] = [];
+  const cap = 16;
+
+  const transport = new WorkerTransport({
+    ringCapacity: cap,
+    maxQueuedBytes: 1024,
+    drainPollIntervalMs: 2,
+    drainTimeoutMs: 5000,
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
+  });
+
   const rpc = new RpcClient({ transport });
   rpc.connect();
+  const w = workers[0];
+  const initMsg = w.posted[0] as { sab: SharedArrayBuffer };
+  w.emitMessage({ type: 'ready' });
+
+  const ringState = new Int32Array(initMsg.sab, 0, 3);
+  const ringData = new Uint8Array(initMsg.sab, 12, cap);
+
   const pendingReq = rpc.sendRequest('nvim_eval', ['1']);
+  // Drain the small request first so the oversized message leaves a pending queue entry
+  drainRingBytes(ringState, ringData, cap);
   expect(transport.send(new Uint8Array(100).fill(0x7c))).toBe(true);
+  const headAtExit = Atomics.load(ringState, 0);
+  const postedAtExit = w.posted.length;
+
   const exitSeen = new Promise<number>((resolve) => transport.onExit(resolve));
   w.emitMessage({ type: 'exited', code: 0 });
   await expect(exitSeen).resolves.toBe(0);
   await expect(pendingReq).rejects.toThrow('exited with code 0');
+  expect(transport.isOpen()).toBe(false);
+
+  // Draining ring after exit must not trigger any further queue writes or worker posts
+  drainRingBytes(ringState, ringData, cap);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(Atomics.load(ringState, 0)).toBe(headAtExit);
+  expect(w.posted.length).toBe(postedAtExit);
 
   rpc.close();
 });

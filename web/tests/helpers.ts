@@ -593,6 +593,8 @@ import type { RpcTransport, WorkerLike } from '../src/net';
 
 export class MockRpcTransport implements RpcTransport {
   readonly sent: Uint8Array[] = [];
+  rejectNextSend = false;
+  lastOnFailure: ((err: Error) => void) | null = null;
   private open = false;
   private readyHandlers = new Set<() => void>();
   private bytesHandlers = new Set<(bytes: Uint8Array) => void>();
@@ -608,9 +610,16 @@ export class MockRpcTransport implements RpcTransport {
     return this.open;
   }
 
-  send(bytes: Uint8Array): boolean {
+  send(bytes: Uint8Array, onFailure?: (err: Error) => void): boolean {
     if (!this.open) return false;
+    if (this.rejectNextSend) {
+      this.rejectNextSend = false;
+      return false;
+    }
     this.sent.push(bytes.slice());
+    if (onFailure) {
+      this.lastOnFailure = onFailure;
+    }
     return true;
   }
 
