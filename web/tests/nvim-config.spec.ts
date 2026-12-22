@@ -266,12 +266,29 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, VFS, Exec RPC, 
     const canvas = page.locator('#editor-canvas');
     await canvas.click();
 
-    // 1. Verify init.lua, vim.env.WEBNVIM == "1", site/pack plugin, lazy plugin, and colorscheme.
+    // 1. Verify init.lua, vim.env.WEBNVIM == "1", site/pack plugin, lazy plugin, colorscheme, and :pwd == workspaceRoot.
     await runNvimCommand(
       page,
-      `:echo g:webnvim_env_at_init . '|' . g:colors_name . '|' . g:pack_plugin_ok . '|' . g:lazy_plugin_ok . '|' . g:host_config_version`,
+      `:echo g:webnvim_env_at_init . '|' . g:colors_name . '|' . g:pack_plugin_ok . '|' . g:lazy_plugin_ok . '|' . g:host_config_version . '|' . getcwd()`,
     );
-    await waitForCanvasText(page, '1|webtest|pack-ok|lazy-ok|v1');
+    await waitForCanvasText(page, `1|webtest|pack-ok|lazy-ok|v1|${daemon.workdir}`);
+
+    // 1b. Verify LuaJIT compat shims (jit, ffi, bit) work on Lua 5.1 WASM.
+    await runNvimLua(
+      page,
+      [
+        `local ffi = require('ffi')`,
+        `ffi.cdef('typedef struct { long tv_sec; long tv_nsec; } nanotime;')`,
+        `local ts = ffi.new('nanotime[1]')`,
+        `local rc = ffi.C.clock_gettime(0, ts)`,
+        `local bit_ok = (bit.band(0xff, 0x0f) == 0x0f and bit.bor(0x10, 0x01) == 0x11 and bit.bxor(0xff, 0x0f) == 0xf0 and bit.lshift(1, 4) == 16 and bit.rshift(16, 2) == 4 and bit.arshift(-4, 1) == -2 and bit.tobit(0xffffffff) == -1 and bit.tohex(0xab, 4) == '00ab')`,
+        `local jit_ok = (type(jit) == 'table' and jit.version_num == 20100 and jit.status() == false)`,
+        `local ffi_ok = (rc == 0 and ffi.sizeof('nanotime') == 8 and type(ts[0].tv_sec) == 'number' and ts[0].tv_sec == ts.tv_sec and (ts[0].tv_sec > 0 or ts[0].tv_nsec > 0))`,
+        `vim.g._luajit_compat = (jit_ok and ffi_ok and bit_ok) and 'compat-ok' or 'compat-bad'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, `:echo g:_luajit_compat`);
+    await waitForCanvasText(page, 'compat-ok');
 
     // Verify custom colorscheme background (#123456) rendered on the WebGL2 canvas.
     const bgPixel = await readCanvasPixel(page, 950, 20);

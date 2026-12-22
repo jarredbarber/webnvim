@@ -11,13 +11,26 @@ pub const MAX_CONFIG_FILE_BYTES: u64 = 512 * 1024;
 pub const MAX_CONFIG_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIG_WALK_DEPTH: usize = 64;
 
-const CONFIG_ROOTS: &[&str] = &[
-    ".config/nvim",
-    ".local/share/nvim/lazy",
-    ".local/share/nvim/site/pack",
+const SKIPPED_DIRS: &[&str] = &[".git", "node_modules"];
+const PLUGIN_SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "tests",
+    "test",
+    "spec",
+    ".github",
+    ".agents",
+    "scripts",
+    "assets",
+    "screenshots",
 ];
 
-const SKIPPED_DIRS: &[&str] = &[".git", "node_modules"];
+const CONFIG_ROOTS: &[(&str, &[&str])] = &[
+    (".config/nvim", SKIPPED_DIRS),
+    (".local/share/nvim/lazy", PLUGIN_SKIPPED_DIRS),
+    (".local/share/nvim/site/pack", PLUGIN_SKIPPED_DIRS),
+];
+
 const SKIPPED_EXTENSIONS: &[&str] = &["so", "dylib", "dll", "wasm", "exe"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +117,7 @@ impl WalkState {
         self.files.insert(logical_rel, content);
     }
 
-    fn walk_root(&mut self, canon_root: &Path, root_rel: &str) {
+    fn walk_root(&mut self, canon_root: &Path, root_rel: &str, skipped_dirs: &[&str]) {
         let Ok(canon_start) = resolve_within_canon_root(canon_root, Path::new(root_rel)) else {
             return;
         };
@@ -139,7 +152,7 @@ impl WalkState {
                 let Some(name_str) = name_os.to_str() else {
                     continue;
                 };
-                if SKIPPED_DIRS.contains(&name_str) {
+                if skipped_dirs.contains(&name_str) {
                     continue;
                 }
                 let Ok(lmeta) = std::fs::symlink_metadata(entry.path()) else {
@@ -184,11 +197,11 @@ pub fn collect_nvim_config_with_limits(
     max_total_bytes: usize,
 ) -> NvimConfigResponse {
     let mut walk = WalkState::new(max_file_bytes, max_total_bytes);
-    for &root_rel in CONFIG_ROOTS {
+    for &(root_rel, skipped_dirs) in CONFIG_ROOTS {
         if walk.truncated {
             break;
         }
-        walk.walk_root(canon_root, root_rel);
+        walk.walk_root(canon_root, root_rel, skipped_dirs);
     }
 
     NvimConfigResponse {
@@ -431,5 +444,109 @@ mod tests {
         assert_eq!(res.files.len(), 32);
         let total_bytes: usize = res.files.values().map(String::len).sum();
         assert_eq!(total_bytes, MAX_CONFIG_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn skips_non_runtime_bloat_in_lazy_and_site_pack_while_preserving_config_nvim() {
+        let (_dir, canon_root) = canon_tempdir();
+
+        // .config/nvim must be walked in full (except .git and node_modules).
+        write_bytes(&canon_root.join(".config/nvim/init.lua"), b"vim.g.ok = 1\n");
+        write_bytes(
+            &canon_root.join(".config/nvim/tests/custom_test.lua"),
+            b"return 'keep-in-config'\n",
+        );
+        write_bytes(
+            &canon_root.join(".config/nvim/scripts/helper.lua"),
+            b"return 'keep-script-in-config'\n",
+        );
+
+        // Runtime directories in lazy/ and site/pack/ must be preserved.
+        write_bytes(
+            &canon_root.join(".local/share/nvim/lazy/plug/lua/plug/init.lua"),
+            b"return {}\n",
+        );
+        write_bytes(
+            &canon_root.join(".local/share/nvim/lazy/plug/plugin/plug.lua"),
+            b"vim.g.plug = 1\n",
+        );
+        write_bytes(
+            &canon_root.join(".local/share/nvim/lazy/plug/colors/plug.lua"),
+            b"vim.g.colors_name = 'plug'\n",
+        );
+        write_bytes(
+            &canon_root.join(".local/share/nvim/lazy/plug/doc/plug.txt"),
+            b"*plug.txt*\n",
+        );
+        write_bytes(
+            &canon_root.join(".local/share/nvim/site/pack/p/start/m/lua/m.lua"),
+            b"return true\n",
+        );
+
+        // Non-runtime bloat directories in lazy/ and site/pack/ must be skipped.
+        for bloat_dir in [
+            "tests",
+            "test",
+            "spec",
+            ".github",
+            ".agents",
+            "scripts",
+            "assets",
+            "screenshots",
+        ] {
+            write_bytes(
+                &canon_root.join(format!(
+                    ".local/share/nvim/lazy/plug/{bloat_dir}/ignored.lua"
+                )),
+                b"return 'skipped'\n",
+            );
+            write_bytes(
+                &canon_root.join(format!(
+                    ".local/share/nvim/site/pack/p/start/m/{bloat_dir}/ignored.lua"
+                )),
+                b"return 'skipped'\n",
+            );
+        }
+
+        let res = collect_nvim_config(&canon_root);
+        assert_eq!(res.files.len(), 8);
+        assert!(res.files.contains_key(".config/nvim/init.lua"));
+        assert!(res.files.contains_key(".config/nvim/tests/custom_test.lua"));
+        assert!(res.files.contains_key(".config/nvim/scripts/helper.lua"));
+        assert!(
+            res.files
+                .contains_key(".local/share/nvim/lazy/plug/lua/plug/init.lua")
+        );
+        assert!(
+            res.files
+                .contains_key(".local/share/nvim/lazy/plug/plugin/plug.lua")
+        );
+        assert!(
+            res.files
+                .contains_key(".local/share/nvim/lazy/plug/colors/plug.lua")
+        );
+        assert!(
+            res.files
+                .contains_key(".local/share/nvim/lazy/plug/doc/plug.txt")
+        );
+        assert!(
+            res.files
+                .contains_key(".local/share/nvim/site/pack/p/start/m/lua/m.lua")
+        );
+        for key in res.files.keys() {
+            if key.starts_with(".local/share/nvim/") {
+                assert!(
+                    !key.contains("/tests/")
+                        && !key.contains("/test/")
+                        && !key.contains("/spec/")
+                        && !key.contains("/.github/")
+                        && !key.contains("/.agents/")
+                        && !key.contains("/scripts/")
+                        && !key.contains("/assets/")
+                        && !key.contains("/screenshots/"),
+                    "unexpected bloat path collected: {key}"
+                );
+            }
+        }
     }
 }

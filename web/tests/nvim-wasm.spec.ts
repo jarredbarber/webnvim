@@ -161,13 +161,26 @@ test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and
   });
 
   try {
-    // 1. Verify HTTP COOP/COEP headers across HTML, worker/WASM static assets, and /api/health
+    // 1. Verify HTTP COOP/COEP headers and Cache-Control policy across HTML, worker/WASM static assets, and /api/health
     for (const route of ['/', '/nvim-worker.js', '/nvim-wasm/nvim.wasm', '/api/health']) {
       const resp = await fetch(`${daemon.url}${route}`);
       expect(resp.ok, `GET ${route} should succeed (${resp.status})`).toBe(true);
       expect(resp.headers.get('cross-origin-opener-policy')).toBe('same-origin');
       expect(resp.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
+      if (route === '/nvim-wasm/nvim.wasm') {
+        expect(resp.headers.get('cache-control')).toBeNull();
+      } else {
+        expect(resp.headers.get('cache-control')).toBe('no-cache');
+      }
     }
+
+    // Track worker script requests to verify ?v=<buildId> cache-buster on defaultWorkerUrl()
+    const workerUrls: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/nvim-worker.js')) {
+        workerUrls.push(req.url());
+      }
+    });
 
     await page.setViewportSize({ width: 1024, height: 700 });
     const mainResp = await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
@@ -178,6 +191,7 @@ test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and
     expect(isolated).toBe(true);
 
     await waitForSystemConnected(page);
+    expect(workerUrls.some((u) => /\/nvim-worker\.js\?v=\d+/.test(u))).toBe(true);
     await waitForAnimationsSettled(page);
 
     await page.locator('#editor-canvas').click();

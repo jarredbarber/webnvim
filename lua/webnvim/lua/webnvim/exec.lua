@@ -724,6 +724,22 @@ function M.setup()
   vim.api.nvim_create_user_command("Run", function(opts)
     M.run(opts.args)
   end, { nargs = "+" })
+
+  local ctrl_u = vim.api.nvim_replace_termcodes("<C-u>", true, false, true)
+  local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
+  vim.keymap.set("c", "<CR>", function()
+    if vim.fn.getcmdtype() == ":" then
+      local line = vim.fn.getcmdline()
+      local cmd = line:match("^%s*!([^!].*)$")
+      if cmd then
+        local trimmed = vim.trim(cmd)
+        if trimmed ~= "" then
+          return ctrl_u .. "Run " .. trimmed .. cr
+        end
+      end
+    end
+    return cr
+  end, { expr = true, silent = true, desc = "Webnvim: rewrite :!<cmd> to :Run <cmd>" })
 end
 
 return M

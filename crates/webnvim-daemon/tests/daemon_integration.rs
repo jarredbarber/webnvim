@@ -881,6 +881,25 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
     std::fs::write(static_tmp.path().join("index.html"), index_html)
         .unwrap_or_else(|e| panic!("write index.html: {e}"));
     std::fs::write(
+        static_tmp.path().join("nvim-worker.js"),
+        "/* worker */\n",
+    )
+    .unwrap_or_else(|e| panic!("write nvim-worker.js: {e}"));
+    std::fs::create_dir_all(static_tmp.path().join("assets"))
+        .unwrap_or_else(|e| panic!("mkdir assets: {e}"));
+    std::fs::write(
+        static_tmp.path().join("assets/app-deadbeef.js"),
+        "console.log(1);\n",
+    )
+    .unwrap_or_else(|e| panic!("write assets js: {e}"));
+    std::fs::create_dir_all(static_tmp.path().join("nvim-wasm"))
+        .unwrap_or_else(|e| panic!("mkdir nvim-wasm: {e}"));
+    std::fs::write(
+        static_tmp.path().join("nvim-wasm/nvim.wasm"),
+        b"\0asm",
+    )
+    .unwrap_or_else(|e| panic!("write nvim.wasm: {e}"));
+    std::fs::write(
         static_tmp.path().join("manifest.webmanifest"),
         r#"{"name":"webnvim"}"#,
     )
@@ -897,8 +916,67 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
         .unwrap_or_else(|e| panic!("GET /: {e}"));
     assert_eq!(resp.status().as_u16(), 200);
     assert_coop_coep_headers(resp.headers());
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
     let body = resp.text().await.unwrap_or_else(|e| panic!("text: {e}"));
     assert_eq!(body, index_html);
+
+    let index_resp = reqwest::get(format!("http://{}/index.html", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /index.html: {e}"));
+    assert_eq!(index_resp.status().as_u16(), 200);
+    assert_coop_coep_headers(index_resp.headers());
+    assert_eq!(
+        index_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let worker_resp = reqwest::get(format!("http://{}/nvim-worker.js", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /nvim-worker.js: {e}"));
+    assert_eq!(worker_resp.status().as_u16(), 200);
+    assert_coop_coep_headers(worker_resp.headers());
+    assert_eq!(
+        worker_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let health_resp = reqwest::get(format!("http://{}{API_HEALTH_ROUTE}", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /api/health: {e}"));
+    assert_eq!(health_resp.status().as_u16(), 200);
+    assert_coop_coep_headers(health_resp.headers());
+    assert_eq!(
+        health_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let asset_resp = reqwest::get(format!("http://{}/assets/app-deadbeef.js", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /assets/app-deadbeef.js: {e}"));
+    assert_eq!(asset_resp.status().as_u16(), 200);
+    assert_coop_coep_headers(asset_resp.headers());
+    assert!(asset_resp.headers().get("cache-control").is_none());
+
+    let wasm_resp = reqwest::get(format!("http://{}/nvim-wasm/nvim.wasm", srv.addr))
+        .await
+        .unwrap_or_else(|e| panic!("GET /nvim-wasm/nvim.wasm: {e}"));
+    assert_eq!(wasm_resp.status().as_u16(), 200);
+    assert_coop_coep_headers(wasm_resp.headers());
+    assert!(wasm_resp.headers().get("cache-control").is_none());
 
     let fallback = reqwest::get(format!("http://{}/some/spa/route", srv.addr))
         .await
@@ -2178,6 +2256,13 @@ async fn nvim_config_endpoint_returns_json_with_coop_coep_and_filters_unsafe_fil
         .unwrap_or_else(|e| panic!("GET {url}: {e}"));
     assert_eq!(empty_resp.status(), 200);
     assert_coop_coep_headers(empty_resp.headers());
+    assert_eq!(
+        empty_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
     let empty_body: NvimConfigResponse = empty_resp
         .json()
         .await

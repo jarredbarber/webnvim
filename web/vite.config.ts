@@ -6,6 +6,9 @@ const coopCoepHeaders = {
 };
 
 export default defineConfig({
+  define: {
+    __WEBNVIM_BUILD_ID__: JSON.stringify(String(Date.now())),
+  },
   build: {
     target: 'esnext',
     outDir: 'dist',
@@ -24,6 +27,14 @@ export default defineConfig({
       },
       '/api': {
         target: 'http://127.0.0.1:3000',
+        configure: (proxy) => {
+          proxy.on('error', (_err, _req, res) => {
+            if (res && 'writeHead' in res && !res.headersSent) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ status: 'standalone' }));
+            }
+          });
+        },
       },
     },
   },
