@@ -2,11 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
+use std::collections::BTreeMap;
 use webnvim_protocol::{
     BaseRevision, ConflictInfo, ErrorCode, FileMetadata, LspStreamCancel, LspStreamChunk,
     LspStreamExit, LspStreamStart, ProtocolError, RequestId, SearchMatch, SearchSubmatch,
-    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri, UriScheme,
-    WatchEvent,
+    SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart, SpawnStdin, SystemRequest,
+    SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri, UriScheme, WatchEvent,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -128,6 +129,55 @@ fn lsp_payloads_roundtrip() {
 }
 
 #[test]
+fn spawn_payloads_roundtrip() {
+    let mut env = BTreeMap::new();
+    env.insert("FOO".to_owned(), "bar".to_owned());
+
+    let start = SpawnStart {
+        stream_id: 99,
+        command: "python3".to_owned(),
+        args: vec!["-u".to_owned(), "-c".to_owned(), "pass".to_owned()],
+        cwd: Some(Uri::file("/repo").unwrap_or_else(|e| panic!("uri: {e}"))),
+        env,
+        clear_env: true,
+        timeout_ms: Some(2500),
+        close_stdin: false,
+        stdin_b64: Some("aGVsbG8=".to_owned()),
+    };
+    let stdin = SpawnStdin {
+        stream_id: 99,
+        data_b64: "d29ybGQ=".to_owned(),
+        eof: true,
+    };
+    let kill_name = SpawnKill {
+        stream_id: 99,
+        signal: Some(SpawnSignal::Name("SIGTERM".to_owned())),
+    };
+    let kill_num = SpawnKill {
+        stream_id: 99,
+        signal: Some(SpawnSignal::Number(9)),
+    };
+    let output = SpawnOutput {
+        stream_id: 99,
+        is_stderr: true,
+        data_b64: "gP8A".to_owned(),
+    };
+    let exit = SpawnExit {
+        stream_id: 99,
+        exit_code: None,
+        signal: Some(15),
+        timed_out: true,
+    };
+
+    assert_json_roundtrip(&start);
+    assert_json_roundtrip(&stdin);
+    assert_json_roundtrip(&kill_name);
+    assert_json_roundtrip(&kill_num);
+    assert_json_roundtrip(&output);
+    assert_json_roundtrip(&exit);
+}
+
+#[test]
 fn system_request_and_response_envelopes_roundtrip() {
     let uri = Uri::file("/repo/lib.rs").unwrap_or_else(|e| panic!("uri: {e}"));
     let base = BaseRevision::new(10, "0123456789abcdef");
@@ -178,6 +228,26 @@ fn system_request_and_response_envelopes_roundtrip() {
             is_stderr: false,
         }),
         SystemRequest::LspStreamCancel(LspStreamCancel { stream_id: 1 }),
+        SystemRequest::SpawnStart(SpawnStart {
+            stream_id: 2,
+            command: "cat".to_owned(),
+            args: Vec::new(),
+            cwd: Some(uri.clone()),
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: false,
+            stdin_b64: None,
+        }),
+        SystemRequest::SpawnStdin(SpawnStdin {
+            stream_id: 2,
+            data_b64: "aGk=".to_owned(),
+            eof: true,
+        }),
+        SystemRequest::SpawnKill(SpawnKill {
+            stream_id: 2,
+            signal: Some(SpawnSignal::Number(15)),
+        }),
         SystemRequest::Cancel {
             target_id: RequestId::Number(9),
         },
@@ -257,6 +327,20 @@ fn system_request_and_response_envelopes_roundtrip() {
             stream_id: 1,
             exit_code: Some(0),
             reason: None,
+        }),
+        SystemResponse::SpawnStarted { stream_id: 2 },
+        SystemResponse::SpawnStdinAck { stream_id: 2 },
+        SystemResponse::SpawnOutput(SpawnOutput {
+            stream_id: 2,
+            is_stderr: false,
+            data_b64: "aGk=".to_owned(),
+        }),
+        SystemResponse::SpawnKillAck { stream_id: 2 },
+        SystemResponse::SpawnExit(SpawnExit {
+            stream_id: 2,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
         }),
         SystemResponse::Canceled {
             target_id: RequestId::Text("req-9".to_owned()),

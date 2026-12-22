@@ -7,8 +7,8 @@ pub mod uri;
 pub use messages::{
     BaseRevision, ConflictInfo, ErrorCode, FileMetadata, JSONRPC_VERSION, LspStreamCancel,
     LspStreamChunk, LspStreamExit, LspStreamStart, ProtocolError, RequestId, SearchMatch,
-    SearchSubmatch, SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope,
-    WatchEvent,
+    SearchSubmatch, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart, SpawnStdin,
+    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, WatchEvent,
 };
 pub use uri::{Uri, UriError, UriScheme};
 

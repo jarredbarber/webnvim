@@ -71,6 +71,44 @@ export interface LspStreamExit {
   reason: string | null;
 }
 
+export type SpawnSignal = number | string;
+
+export interface SpawnStart {
+  stream_id: number;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+  clear_env: boolean;
+  timeout_ms: number | null;
+  close_stdin: boolean;
+  stdin_b64: string | null;
+}
+
+export interface SpawnStdin {
+  stream_id: number;
+  data_b64: string;
+  eof: boolean;
+}
+
+export interface SpawnKill {
+  stream_id: number;
+  signal: SpawnSignal | null;
+}
+
+export interface SpawnOutput {
+  stream_id: number;
+  is_stderr: boolean;
+  data_b64: string;
+}
+
+export interface SpawnExit {
+  stream_id: number;
+  exit_code: number | null;
+  signal: number | null;
+  timed_out: boolean;
+}
+
 export type ErrorCode =
   | 'invalid_request'
   | 'not_found'
@@ -114,6 +152,9 @@ export type SystemRequest =
   | { method: 'lsp_stream_start'; params: LspStreamStart }
   | { method: 'lsp_stream_chunk'; params: LspStreamChunk }
   | { method: 'lsp_stream_cancel'; params: LspStreamCancel }
+  | { method: 'spawn_start'; params: SpawnStart }
+  | { method: 'spawn_stdin'; params: SpawnStdin }
+  | { method: 'spawn_kill'; params: SpawnKill }
   | { method: 'cancel'; params: { target_id: RequestId } };
 
 export type SystemRequestEnvelope = SystemRequest & {
@@ -209,6 +250,11 @@ export type SystemResponse =
   | { kind: 'lsp_stream_chunk'; result: LspStreamChunk }
   | { kind: 'lsp_stream_canceled'; result: { stream_id: number } }
   | { kind: 'lsp_stream_exit'; result: LspStreamExit }
+  | { kind: 'spawn_started'; result: { stream_id: number } }
+  | { kind: 'spawn_stdin_ack'; result: { stream_id: number } }
+  | { kind: 'spawn_output'; result: SpawnOutput }
+  | { kind: 'spawn_kill_ack'; result: { stream_id: number } }
+  | { kind: 'spawn_exit'; result: SpawnExit }
   | { kind: 'canceled'; result: CanceledResult }
   | { kind: 'error'; result: ProtocolError };
 
@@ -228,6 +274,18 @@ export interface ExecRequestParams {
   command: string;
   args?: string[];
   cwd?: string | null;
+}
+
+export interface SpawnRequestParams {
+  command: string;
+  args?: string[];
+  cwd?: string | null;
+  env?: Record<string, string>;
+  clearEnv?: boolean;
+  timeoutMs?: number | null;
+  closeStdin?: boolean;
+  stdin?: Uint8Array | string | null;
+  stdinB64?: string | null;
 }
 
 export interface DaemonHealthInfo {

@@ -17,7 +17,7 @@ use webnvim_protocol::{
 use webnvim_system::task_guard::{
     CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
 };
-use webnvim_system::{SystemEvent, ws_payload_limit};
+use webnvim_system::{SpawnEvent, SpawnManager, SystemEvent, ws_payload_limit};
 
 use crate::AppState;
 use crate::exec_service::{ExecParams, run_exec};
@@ -28,6 +28,7 @@ const OUTBOUND_CHANNEL_CAP: usize = 512;
 const WATCH_CHANNEL_CAP: usize = 256;
 const LSP_EVENT_CHANNEL_CAP: usize = 512;
 const LSP_STDIN_CHANNEL_CAP: usize = 512;
+const SPAWN_EVENT_CHANNEL_CAP: usize = 512;
 
 fn spawn_tracked_request<F, Fut>(
     active_requests: &Arc<Mutex<HashMap<RequestId, TrackedTask>>>,
@@ -152,18 +153,36 @@ fn parse_host_authority(raw_host: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-/// Validates the WebSocket upgrade `Origin` header.
+fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all("sec-fetch-site") {
+        let Ok(value) = raw.to_str() else {
+            return true;
+        };
+        if value.trim().eq_ignore_ascii_case("cross-site") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates the WebSocket upgrade `Origin` and `Sec-Fetch-Site` headers.
 ///
-/// Rejects opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
+/// Rejects `Sec-Fetch-Site: cross-site` (unless explicitly matched by `allowed_origins`),
+/// opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
 /// upgrades with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
 /// loopback hosts, same-origin `Host` matches, and explicitly configured `allowed_origins`.
 pub fn validate_ws_origin(
     headers: &HeaderMap,
     allowed_origins: &[String],
 ) -> Result<(), StatusCode> {
+    let cross_site = is_cross_site_fetch(headers);
     let mut origin_iter = headers.get_all(header::ORIGIN).iter();
     let Some(raw_origin) = origin_iter.next() else {
-        return Ok(());
+        return if cross_site {
+            Err(StatusCode::FORBIDDEN)
+        } else {
+            Ok(())
+        };
     };
     if origin_iter.next().is_some() {
         return Err(StatusCode::FORBIDDEN);
@@ -180,6 +199,16 @@ pub fn validate_ws_origin(
         return Err(StatusCode::FORBIDDEN);
     };
 
+    if allowed_origins.iter().any(|allowed| {
+        parse_origin(allowed).is_some_and(|allowed_parsed| origin_matches(&parsed, &allowed_parsed))
+    }) {
+        return Ok(());
+    }
+
+    if cross_site {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     if is_loopback_host(parsed.host) {
         return Ok(());
     }
@@ -193,12 +222,6 @@ pub fn validate_ws_origin(
                 return Ok(());
             }
         }
-    }
-
-    if allowed_origins.iter().any(|allowed| {
-        parse_origin(allowed).is_some_and(|allowed_parsed| origin_matches(&parsed, &allowed_parsed))
-    }) {
-        return Ok(());
     }
 
     Err(StatusCode::FORBIDDEN)
@@ -238,6 +261,12 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     );
     let (lsp_stdin_tx, mut lsp_stdin_rx) =
         mpsc::channel::<(RequestId, LspStreamChunk)>(LSP_STDIN_CHANNEL_CAP);
+    let (spawn_events_tx, mut spawn_events_rx) =
+        mpsc::channel::<SpawnEvent>(SPAWN_EVENT_CHANNEL_CAP);
+    let spawn_manager = SpawnManager::new(
+        state.file_service.canon_root().to_path_buf(),
+        spawn_events_tx,
+    );
 
     state.watch_manager.register_connection(conn_id, watch_tx);
 
@@ -274,6 +303,16 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let spawn_outbound = outbound_tx.clone();
+    let spawn_forwarder = tokio::spawn(async move {
+        while let Some(ev) = spawn_events_rx.recv().await {
+            let env = SystemResponseEnvelope::new(None, ev.into_response());
+            if spawn_outbound.send(env).await.is_err() {
+                break;
             }
         }
     });
@@ -442,6 +481,86 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                             },
                         );
                     }
+                    SystemRequest::SpawnStart(start) => {
+                        match spawn_manager.start_gated(start).await {
+                            Ok((stream_id, ready_tx)) => {
+                                let _ = outbound_tx
+                                    .send(SystemResponseEnvelope::new(
+                                        Some(req_id),
+                                        SystemResponse::SpawnStarted { stream_id },
+                                    ))
+                                    .await;
+                                let _ = ready_tx.send(());
+                            }
+                            Err(err) => {
+                                let _ = outbound_tx
+                                    .send(SystemResponseEnvelope::new(
+                                        Some(req_id),
+                                        SystemResponse::Error(err.to_protocol_error()),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    SystemRequest::SpawnStdin(stdin_req) => {
+                        match spawn_manager.enqueue_stdin(stdin_req) {
+                            Ok((stream_id, reply_rx)) => {
+                                let outbound_clone = outbound_tx.clone();
+                                spawn_tracked_request(
+                                    &active_requests,
+                                    &next_task_token,
+                                    req_id,
+                                    |id_for_task, _cancel_rx| async move {
+                                        let response = match reply_rx.await {
+                                            Ok(Ok(())) => SystemResponse::SpawnStdinAck { stream_id },
+                                            Ok(Err(err)) => {
+                                                SystemResponse::Error(err.to_protocol_error())
+                                            }
+                                            Err(_) => SystemResponse::Error(ProtocolError {
+                                                code: ErrorCode::IoError,
+                                                message: format!(
+                                                    "spawn stream {stream_id} stdin is closed"
+                                                ),
+                                                retryable: false,
+                                            }),
+                                        };
+                                        let _ = outbound_clone
+                                            .send(SystemResponseEnvelope::new(
+                                                Some(id_for_task),
+                                                response,
+                                            ))
+                                            .await;
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let _ = outbound_tx
+                                    .send(SystemResponseEnvelope::new(
+                                        Some(req_id),
+                                        SystemResponse::Error(err.to_protocol_error()),
+                                    ))
+                                    .await;
+                            }
+                        }
+                    }
+                    SystemRequest::SpawnKill(kill_req) => {
+                        let spawn_clone = spawn_manager.clone();
+                        let outbound_clone = outbound_tx.clone();
+                        spawn_tracked_request(
+                            &active_requests,
+                            &next_task_token,
+                            req_id,
+                            |id_for_task, _cancel_rx| async move {
+                                let response = match spawn_clone.kill(kill_req).await {
+                                    Ok(stream_id) => SystemResponse::SpawnKillAck { stream_id },
+                                    Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                                };
+                                let _ = outbound_clone
+                                    .send(SystemResponseEnvelope::new(Some(id_for_task), response))
+                                    .await;
+                            },
+                        );
+                    }
                     request => {
                         let state_clone = state.clone();
                         let outbound_clone = outbound_tx.clone();
@@ -473,7 +592,9 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     drop(lsp_stdin_tx);
     lsp_stdin_task.abort();
     lsp_manager.shutdown_all().await;
+    spawn_manager.shutdown_all().await;
     cancel_all_tracked_sync(&active_requests);
+    spawn_forwarder.abort();
     lsp_forwarder.abort();
     watch_forwarder.abort();
     writer_task.abort();
@@ -548,6 +669,9 @@ async fn dispatch_request(
             SystemRequest::LspStreamStart(_)
             | SystemRequest::LspStreamChunk(_)
             | SystemRequest::LspStreamCancel(_)
+            | SystemRequest::SpawnStart(_)
+            | SystemRequest::SpawnStdin(_)
+            | SystemRequest::SpawnKill(_)
             | SystemRequest::Search { .. }
             | SystemRequest::Exec { .. }
             | SystemRequest::Cancel { target_id: _ } => {
@@ -660,6 +784,33 @@ mod tests {
             validate_ws_origin(&dup_origin_hdr, &allowed),
             Err(StatusCode::FORBIDDEN)
         );
+
+        let mut cross_site_no_origin = HeaderMap::new();
+        cross_site_no_origin.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            validate_ws_origin(&cross_site_no_origin, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let mut cross_site_loopback = HeaderMap::new();
+        cross_site_loopback.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://localhost:5173"),
+        );
+        cross_site_loopback.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert_eq!(
+            validate_ws_origin(&cross_site_loopback, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
+
+        let mut same_origin_hdr = HeaderMap::new();
+        same_origin_hdr.insert(header::HOST, HeaderValue::from_static("editor.lan:3000"));
+        same_origin_hdr.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://editor.lan:3000"),
+        );
+        same_origin_hdr.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert_eq!(validate_ws_origin(&same_origin_hdr, &allowed), Ok(()));
     }
 
     #[test]

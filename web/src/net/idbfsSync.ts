@@ -1,3 +1,5 @@
+import { decodeBase64 } from './base64';
+
 const IDBFS_DB_VERSION = 21;
 const IDBFS_STORE_NAME = 'FILE_DATA';
 const MODE_DIR = 0o040755;
@@ -13,18 +15,6 @@ export interface IdbfsSnapshotEntry {
 export interface IdbfsMountSnapshot {
   mountpoint: string;
   entries: IdbfsSnapshotEntry[];
-}
-
-function decodeBase64(b64: string): Uint8Array {
-  if (!b64) {
-    return new Uint8Array(0);
-  }
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
 }
 
 function openIdbfsDb(mountpoint: string): Promise<IDBDatabase> {

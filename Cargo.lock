@@ -2192,6 +2192,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "reqwest",
@@ -2220,6 +2221,8 @@ dependencies = [
 name = "webnvim-system"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "libc",
  "notify",
  "serde",
  "serde_json",

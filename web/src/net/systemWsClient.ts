@@ -1,3 +1,4 @@
+import { decodeBase64, encodeBase64 } from './base64';
 import {
   JSONRPC_VERSION,
   resolveDefaultSystemWsUrl,
@@ -18,6 +19,9 @@ import {
   type SearchMatch,
   type SearchRequestParams,
   type SearchResult,
+  type SpawnExit,
+  type SpawnRequestParams,
+  type SpawnSignal,
   type SystemRequest,
   type SystemRequestEnvelope,
   type SystemResponseEnvelope,
@@ -84,6 +88,35 @@ export interface ExecHandle {
   readonly requestId: RequestId;
   readonly promise: Promise<ExecResult>;
   cancel: () => Promise<CanceledResult>;
+}
+
+export interface SpawnCallbacks {
+  onStdout?: (data: Uint8Array) => void;
+  onStderr?: (data: Uint8Array) => void;
+  onExit?: (result: SpawnExit) => void;
+  onError?: (err: Error) => void;
+}
+
+export interface SpawnHandle {
+  readonly streamId: number;
+  readonly started: Promise<void>;
+  readonly exit: Promise<SpawnExit>;
+  write: (data: Uint8Array | string, eof?: boolean) => Promise<void>;
+  closeStdin: () => Promise<void>;
+  kill: (signal?: SpawnSignal) => Promise<void>;
+}
+
+interface ActiveSpawnStream {
+  callbacks?: SpawnCallbacks;
+  resolveExit: (result: SpawnExit) => void;
+  rejectExit: (err: Error) => void;
+}
+
+const textEncoder = new TextEncoder();
+
+function encodeStdinToBase64(data: Uint8Array | string): string {
+  const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
+  return encodeBase64(bytes);
 }
 
 export class SystemProtocolError extends Error {
@@ -157,8 +190,10 @@ export class SystemWsClient {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private nextRequestId = 1;
+  private nextSpawnStreamId = 1;
 
   private readonly pending = new Map<RequestId, PendingRequest>();
+  private readonly spawnStreams = new Map<number, ActiveSpawnStream>();
   private readonly openWaiters = new Set<OpenWaiter>();
   private readonly watchEventHandlers = new Set<(event: WatchEvent) => void>();
   private readonly openHandlers = new Set<() => void>();
@@ -518,6 +553,121 @@ export class SystemWsClient {
     return this.startExec(params, onOutput ? { onOutput } : undefined).promise;
   }
 
+  spawn(params: SpawnRequestParams, callbacks?: SpawnCallbacks): SpawnHandle {
+    const streamId = this.nextSpawnStreamId++;
+    let resolveExit!: (result: SpawnExit) => void;
+    let rejectExit!: (err: Error) => void;
+    const exit = new Promise<SpawnExit>((resolve, reject) => {
+      resolveExit = resolve;
+      rejectExit = reject;
+    });
+
+    const entry: ActiveSpawnStream = {
+      callbacks,
+      resolveExit,
+      rejectExit,
+    };
+    this.spawnStreams.set(streamId, entry);
+
+    const stdinB64 =
+      params.stdinB64 !== undefined && params.stdinB64 !== null
+        ? params.stdinB64
+        : params.stdin !== undefined && params.stdin !== null
+          ? encodeStdinToBase64(params.stdin)
+          : null;
+
+    const started = this.unaryRequest<void>(
+      {
+        method: 'spawn_start',
+        params: {
+          stream_id: streamId,
+          command: params.command,
+          args: params.args ?? [],
+          cwd: params.cwd ?? null,
+          env: params.env ?? {},
+          clear_env: params.clearEnv ?? false,
+          timeout_ms: params.timeoutMs ?? null,
+          close_stdin: params.closeStdin ?? false,
+          stdin_b64: stdinB64,
+        },
+      },
+      (env) => {
+        if (env.kind === 'spawn_started') {
+          return;
+        }
+        throw new Error(`Unexpected response kind for spawn_start: ${env.kind}`);
+      },
+    ).catch((err: unknown) => {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (this.spawnStreams.get(streamId) === entry) {
+        this.spawnStreams.delete(streamId);
+        callbacks?.onError?.(error);
+        rejectExit(error);
+      }
+      throw error;
+    });
+
+    return {
+      streamId,
+      started,
+      exit,
+      write: async (data, eof = false) => {
+        const dataB64 = encodeStdinToBase64(data);
+        await this.unaryRequest<void>(
+          {
+            method: 'spawn_stdin',
+            params: {
+              stream_id: streamId,
+              data_b64: dataB64,
+              eof,
+            },
+          },
+          (env) => {
+            if (env.kind === 'spawn_stdin_ack') {
+              return;
+            }
+            throw new Error(`Unexpected response kind for spawn_stdin: ${env.kind}`);
+          },
+        );
+      },
+      closeStdin: async () => {
+        await this.unaryRequest<void>(
+          {
+            method: 'spawn_stdin',
+            params: {
+              stream_id: streamId,
+              data_b64: '',
+              eof: true,
+            },
+          },
+          (env) => {
+            if (env.kind === 'spawn_stdin_ack') {
+              return;
+            }
+            throw new Error(`Unexpected response kind for spawn_stdin: ${env.kind}`);
+          },
+        );
+      },
+      kill: async (signal) => {
+        await this.unaryRequest<void>(
+          {
+            method: 'spawn_kill',
+            params: {
+              stream_id: streamId,
+              signal: signal ?? null,
+            },
+          },
+          (env) => {
+            if (env.kind === 'spawn_kill_ack') {
+              return;
+            }
+            throw new Error(`Unexpected response kind for spawn_kill: ${env.kind}`);
+          },
+        );
+      },
+    };
+  }
+
   private unaryRequest<T>(
     req: SystemRequest,
     extract: (env: SystemResponseEnvelope) => T,
@@ -754,6 +904,29 @@ export class SystemWsClient {
       return;
     }
 
+    if (envelope.kind === 'spawn_output') {
+      const stream = this.spawnStreams.get(envelope.result.stream_id);
+      if (stream) {
+        const bytes = decodeBase64(envelope.result.data_b64);
+        if (envelope.result.is_stderr) {
+          stream.callbacks?.onStderr?.(bytes);
+        } else {
+          stream.callbacks?.onStdout?.(bytes);
+        }
+      }
+      return;
+    }
+
+    if (envelope.kind === 'spawn_exit') {
+      const stream = this.spawnStreams.get(envelope.result.stream_id);
+      if (stream) {
+        this.spawnStreams.delete(envelope.result.stream_id);
+        stream.callbacks?.onExit?.(envelope.result);
+        stream.resolveExit(envelope.result);
+      }
+      return;
+    }
+
     if (envelope.id !== null && envelope.id !== undefined) {
       const pending = this.pending.get(envelope.id);
       if (pending) {
@@ -810,6 +983,12 @@ export class SystemWsClient {
       entry.reject(err);
     }
     this.pending.clear();
+
+    for (const [, stream] of this.spawnStreams) {
+      stream.callbacks?.onError?.(err);
+      stream.rejectExit(err);
+    }
+    this.spawnStreams.clear();
   }
 
   private rejectAllOpenWaiters(err: Error): void {
