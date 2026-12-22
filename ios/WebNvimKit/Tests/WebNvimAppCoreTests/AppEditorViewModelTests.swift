@@ -9,11 +9,16 @@ private actor MockSystemClient: SystemClientProtocol {
     var files: [String: (content: String, revision: BaseRevision)] = [:]
     var searchResultsToReturn: [SearchMatch] = []
     var nextWriteConflict: ConflictInfo?
+    var nextWriteError: Error?
     private(set) var watchedURIs: [String] = []
     private var eventContinuation: AsyncStream<SystemClientEvent>.Continuation?
 
     func setFiles(_ entries: [String: (content: String, revision: BaseRevision)]) {
         self.files = entries
+    }
+
+    func fileContent(_ uri: String) -> String? {
+        files[uri]?.content
     }
 
     func setDirectory(_ uri: String, entries: [FileMetadata]) {
@@ -22,6 +27,10 @@ private actor MockSystemClient: SystemClientProtocol {
 
     func setNextWriteConflict(_ conflict: ConflictInfo?) {
         nextWriteConflict = conflict
+    }
+
+    func setNextWriteError(_ error: Error?) {
+        nextWriteError = error
     }
 
     func setSearchResults(_ matches: [SearchMatch]) {
@@ -70,6 +79,10 @@ private actor MockSystemClient: SystemClientProtocol {
     }
 
     func writeCas(uri: String, expectedBase: BaseRevision?, content: String) async throws -> WriteCasResult {
+        if let error = nextWriteError {
+            nextWriteError = nil
+            throw error
+        }
         if let conflict = nextWriteConflict {
             nextWriteConflict = nil
             return .conflict(conflict)
@@ -341,5 +354,459 @@ struct AppEditorViewModelTests {
 
         try? await Task.sleep(for: .milliseconds(50))
         #expect(await mock.watchedURIs == ["file:///repo", "file:///repo"])
+    }
+
+    @Test("Opening another file while dirty prompts and cancel keeps edits intact")
+    func guardOpenFileCancelKeepsEdits() async {
+        let mock = MockSystemClient()
+        let revA = BaseRevision(byteLen: 8, sha256: "rev-a")
+        let revB = BaseRevision(byteLen: 6, sha256: "rev-b")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("original", revA),
+            "file:///repo/b.txt": ("file b", revB),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+        vm.updateDocumentText("edited")
+
+        let openedImmediately = await vm.requestOpenFile(uri: "file:///repo/b.txt")
+        #expect(openedImmediately == false)
+        #expect(vm.pendingUnsavedAction == .openFile(uri: "file:///repo/b.txt", line: nil))
+        #expect(vm.openFileURI == "file:///repo/a.txt")
+        #expect(vm.documentText == "edited")
+        #expect(vm.savedText == "original")
+        #expect(vm.baseRevision == revA)
+        #expect(vm.isDirty == true)
+
+        vm.cancelPendingUnsavedAction()
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/a.txt")
+        #expect(vm.documentText == "edited")
+        #expect(vm.savedText == "original")
+        #expect(vm.baseRevision == revA)
+        #expect(vm.isDirty == true)
+    }
+
+    @Test("Discarding unsaved changes proceeds with pending open file")
+    func guardOpenFileDiscardProceeds() async {
+        let mock = MockSystemClient()
+        let revA = BaseRevision(byteLen: 8, sha256: "rev-a")
+        let revB = BaseRevision(byteLen: 6, sha256: "rev-b")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("original", revA),
+            "file:///repo/b.txt": ("file b", revB),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+        vm.updateDocumentText("edited")
+
+        _ = await vm.requestOpenFile(uri: "file:///repo/b.txt")
+        let proceeded = await vm.discardPendingUnsavedAction()
+
+        #expect(proceeded == true)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/b.txt")
+        #expect(vm.documentText == "file b")
+        #expect(vm.savedText == "file b")
+        #expect(vm.baseRevision == revB)
+        #expect(vm.isDirty == false)
+        #expect(await mock.fileContent("file:///repo/a.txt") == "original")
+    }
+
+    @Test("Saving before opening search result saves first and navigates to target line")
+    func guardSearchResultSaveSucceeds() async {
+        let mock = MockSystemClient()
+        let revA = BaseRevision(byteLen: 8, sha256: "rev-a")
+        let revB = BaseRevision(byteLen: 15, sha256: "rev-b")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("original", revA),
+            "file:///repo/b.txt": ("one\ntarget line\n", revB),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+        vm.updateDocumentText("edited a")
+
+        let openedImmediately = await vm.requestOpenFile(uri: "file:///repo/b.txt", line: 2)
+        #expect(openedImmediately == false)
+        #expect(vm.pendingUnsavedAction == .openFile(uri: "file:///repo/b.txt", line: 2))
+
+        let proceeded = await vm.saveAndContinuePendingUnsavedAction()
+        #expect(proceeded == true)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/b.txt")
+        #expect(vm.pendingLineJump == 2)
+        #expect(vm.isDirty == false)
+        #expect(await mock.fileContent("file:///repo/a.txt") == "edited a")
+    }
+
+    @Test("Save failure aborts pending open and keeps current file edits intact")
+    func guardOpenFileSaveFailsAbortsNavigation() async {
+        let mock = MockSystemClient()
+        let revA = BaseRevision(byteLen: 8, sha256: "rev-a")
+        let revB = BaseRevision(byteLen: 6, sha256: "rev-b")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("original", revA),
+            "file:///repo/b.txt": ("file b", revB),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+        vm.updateDocumentText("unsaved edits")
+
+        _ = await vm.requestOpenFile(uri: "file:///repo/b.txt")
+        await mock.setNextWriteError(
+            SystemClientError.protocolError(
+                ProtocolError(code: .ioError, message: "disk full", retryable: false)
+            )
+        )
+
+        let proceeded = await vm.saveAndContinuePendingUnsavedAction()
+        #expect(proceeded == false)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/a.txt")
+        #expect(vm.documentText == "unsaved edits")
+        #expect(vm.savedText == "original")
+        #expect(vm.baseRevision == revA)
+        #expect(vm.isDirty == true)
+        #expect(vm.errorBanner != nil)
+    }
+
+    @Test("CAS conflict during save aborts pending open and keeps current file edits intact")
+    func guardOpenFileSaveConflictAbortsNavigation() async {
+        let mock = MockSystemClient()
+        let revA = BaseRevision(byteLen: 8, sha256: "rev-a")
+        let revRemoteA = BaseRevision(byteLen: 12, sha256: "rev-a-remote")
+        let revB = BaseRevision(byteLen: 6, sha256: "rev-b")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("original", revA),
+            "file:///repo/b.txt": ("file b", revB),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+        vm.updateDocumentText("unsaved edits")
+
+        _ = await vm.requestOpenFile(uri: "file:///repo/b.txt")
+        await mock.setFiles([
+            "file:///repo/a.txt": ("remote edits", revRemoteA),
+            "file:///repo/b.txt": ("file b", revB),
+        ])
+
+        let proceeded = await vm.saveAndContinuePendingUnsavedAction()
+        #expect(proceeded == false)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/a.txt")
+        #expect(vm.documentText == "unsaved edits")
+        #expect(vm.savedText == "original")
+        #expect(vm.baseRevision == revA)
+        #expect(vm.isDirty == true)
+        #expect(vm.activeConflict?.currentBase == revRemoteA)
+    }
+
+    @Test("Requesting reload while dirty prompts and supports cancel, discard, and save conflict")
+    func guardReloadCurrentFile() async {
+        let mock = MockSystemClient()
+        let rev1 = BaseRevision(byteLen: 5, sha256: "rev-1")
+        let rev2 = BaseRevision(byteLen: 10, sha256: "rev-2")
+        await mock.setFiles([
+            "file:///repo/note.txt": ("first", rev1),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/note.txt")
+        vm.updateDocumentText("local draft")
+
+        await mock.setFiles([
+            "file:///repo/note.txt": ("from disk!", rev2),
+        ])
+
+        // Request reload while dirty -> prompts
+        await vm.requestReloadCurrentFile()
+        #expect(vm.pendingUnsavedAction == .reloadCurrentFile)
+        #expect(vm.documentText == "local draft")
+        #expect(vm.isDirty == true)
+
+        // Cancel preserves local draft
+        vm.cancelPendingUnsavedAction()
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.documentText == "local draft")
+        #expect(vm.isDirty == true)
+
+        // Request reload -> Save hits CAS conflict and aborts reload
+        await vm.requestReloadCurrentFile()
+        let saveProceeded = await vm.saveAndContinuePendingUnsavedAction()
+        #expect(saveProceeded == false)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.activeConflict?.currentBase == rev2)
+        #expect(vm.documentText == "local draft")
+        #expect(vm.isDirty == true)
+
+        // Dismiss conflict, request reload -> Discard loads remote content
+        vm.dismissConflict()
+        await vm.requestReloadCurrentFile()
+        let discardProceeded = await vm.discardPendingUnsavedAction()
+        #expect(discardProceeded == true)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.documentText == "from disk!")
+        #expect(vm.baseRevision == rev2)
+        #expect(vm.isDirty == false)
+    }
+
+    @Test("Opening search match in same dirty file jumps to line without losing edits")
+    func sameFileSearchMatchPreservesEdits() async {
+        let mock = MockSystemClient()
+        let rev1 = BaseRevision(byteLen: 18, sha256: "rev-1")
+        await mock.setFiles([
+            "file:///repo/lib.rs": ("line1\nline2\nline3\n", rev1),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/lib.rs")
+        vm.updateDocumentText("line1\nedited line2\nline3\n")
+
+        let opened = await vm.requestOpenFile(uri: "file:///repo/lib.rs", line: 2)
+        #expect(opened == true)
+        #expect(vm.pendingUnsavedAction == nil)
+        #expect(vm.openFileURI == "file:///repo/lib.rs")
+        #expect(vm.documentText == "line1\nedited line2\nline3\n")
+        #expect(vm.savedText == "line1\nline2\nline3\n")
+        #expect(vm.isDirty == true)
+        #expect(vm.pendingLineJump == 2)
+    }
+}
+
+@Suite("ConnectionProfile Credential Storage and Migration")
+@MainActor
+struct ConnectionProfileTests {
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suiteName = "com.jarredbarber.webnvim.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName)
+    }
+
+    @Test("Saves non-secret fields in UserDefaults and tokens in CredentialStore")
+    func separatesSecretsFromUserDefaults() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        let profile = ConnectionProfile(
+            serverURLString: "wss://nvim.example.com/ws",
+            workspaceRootURI: "file:///Users/dev/repo",
+            bearerToken: "secret-bearer",
+            cfAuthorizationCookie: "secret-cf-cookie",
+            serviceTokenClientId: "secret-client-id",
+            serviceTokenClientSecret: "secret-client-secret"
+        )
+        profile.save(to: defaults, credentialStore: store)
+
+        let rawData = try #require(defaults.data(forKey: ConnectionProfile.userDefaultsKey))
+        let jsonObject = try #require(
+            JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+        )
+        #expect(jsonObject["serverURLString"] as? String == "wss://nvim.example.com/ws")
+        #expect(jsonObject["workspaceRootURI"] as? String == "file:///Users/dev/repo")
+        #expect(jsonObject["bearerToken"] == nil)
+        #expect(jsonObject["cfAuthorizationCookie"] == nil)
+        #expect(jsonObject["serviceTokenClientId"] == nil)
+        #expect(jsonObject["serviceTokenClientSecret"] == nil)
+
+        let loaded = ConnectionProfile.load(from: defaults, credentialStore: store)
+        #expect(loaded == profile)
+    }
+
+    @Test("Saving empty or whitespace credentials removes them from CredentialStore")
+    func clearingSecretsDeletesFromCredentialStore() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        let initial = ConnectionProfile(
+            serverURLString: "wss://nvim.example.com/ws",
+            bearerToken: "bearer-1",
+            cfAuthorizationCookie: "cookie-1",
+            serviceTokenClientId: "id-1",
+            serviceTokenClientSecret: "secret-1"
+        )
+        initial.save(to: defaults, credentialStore: store)
+        #expect(store.count == 4)
+
+        let cleared = ConnectionProfile(
+            serverURLString: "wss://nvim.example.com/ws",
+            bearerToken: "",
+            cfAuthorizationCookie: "   ",
+            serviceTokenClientId: "id-1",
+            serviceTokenClientSecret: ""
+        )
+        cleared.save(to: defaults, credentialStore: store)
+        #expect(store.count == 1)
+
+        let loaded = ConnectionProfile.load(from: defaults, credentialStore: store)
+        #expect(loaded.bearerToken == "")
+        #expect(loaded.cfAuthorizationCookie == "")
+        #expect(loaded.serviceTokenClientId == "id-1")
+        #expect(loaded.serviceTokenClientSecret == "")
+    }
+
+    @Test("Migrates legacy UserDefaults secrets into CredentialStore and strips UserDefaults")
+    func migratesLegacyV2Payload() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        let legacyJSON: [String: Any] = [
+            "serverURLString": "wss://legacy.example.com/ws",
+            "workspaceRootURI": "file:///legacy/repo",
+            "bearerToken": "legacy-bearer",
+            "cfAuthorizationCookie": "legacy-cookie",
+            "serviceTokenClientId": "legacy-id",
+            "serviceTokenClientSecret": "legacy-secret",
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        defaults.set(legacyData, forKey: ConnectionProfile.userDefaultsKey)
+
+        let loaded = ConnectionProfile.load(from: defaults, credentialStore: store)
+        #expect(loaded.serverURLString == "wss://legacy.example.com/ws")
+        #expect(loaded.workspaceRootURI == "file:///legacy/repo")
+        #expect(loaded.bearerToken == "legacy-bearer")
+        #expect(loaded.cfAuthorizationCookie == "legacy-cookie")
+        #expect(loaded.serviceTokenClientId == "legacy-id")
+        #expect(loaded.serviceTokenClientSecret == "legacy-secret")
+
+        let rewrittenData = try #require(defaults.data(forKey: ConnectionProfile.userDefaultsKey))
+        let rewrittenJSON = try #require(
+            JSONSerialization.jsonObject(with: rewrittenData) as? [String: Any]
+        )
+        #expect(rewrittenJSON["serverURLString"] as? String == "wss://legacy.example.com/ws")
+        #expect(rewrittenJSON["workspaceRootURI"] as? String == "file:///legacy/repo")
+        #expect(rewrittenJSON["bearerToken"] == nil)
+        #expect(rewrittenJSON["cfAuthorizationCookie"] == nil)
+        #expect(rewrittenJSON["serviceTokenClientId"] == nil)
+        #expect(rewrittenJSON["serviceTokenClientSecret"] == nil)
+    }
+
+    @Test("Legacy migration preserves existing CredentialStore values")
+    func migrationDoesNotOverwriteExistingSecrets() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        ConnectionProfile(
+            serverURLString: "wss://existing.example.com/ws",
+            bearerToken: "newer-bearer",
+            serviceTokenClientSecret: "newer-secret"
+        ).save(to: defaults, credentialStore: store)
+
+        let legacyJSON: [String: Any] = [
+            "serverURLString": "wss://legacy.example.com/ws",
+            "workspaceRootURI": "",
+            "bearerToken": "older-bearer",
+            "cfAuthorizationCookie": "migrated-cookie",
+            "serviceTokenClientId": "migrated-id",
+            "serviceTokenClientSecret": "older-secret",
+        ]
+        defaults.set(
+            try JSONSerialization.data(withJSONObject: legacyJSON),
+            forKey: ConnectionProfile.userDefaultsKey
+        )
+
+        let loaded = ConnectionProfile.load(from: defaults, credentialStore: store)
+        #expect(loaded.bearerToken == "newer-bearer")
+        #expect(loaded.cfAuthorizationCookie == "migrated-cookie")
+        #expect(loaded.serviceTokenClientId == "migrated-id")
+        #expect(loaded.serviceTokenClientSecret == "newer-secret")
+
+        let rewrittenData = try #require(defaults.data(forKey: ConnectionProfile.userDefaultsKey))
+        let rewrittenJSON = try #require(
+            JSONSerialization.jsonObject(with: rewrittenData) as? [String: Any]
+        )
+        #expect(rewrittenJSON["bearerToken"] == nil)
+        #expect(rewrittenJSON["cfAuthorizationCookie"] == nil)
+    }
+
+    @Test("Migrates legacy v1 UserDefaults entry and removes v1 key")
+    func migratesLegacyV1Payload() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        let v1JSON: [String: Any] = [
+            "serverURLString": "https://v1.example.com",
+            "cfAuthorizationCookie": "v1-cookie",
+            "serviceTokenClientId": "v1-id",
+            "serviceTokenClientSecret": "v1-secret",
+        ]
+        defaults.set(
+            try JSONSerialization.data(withJSONObject: v1JSON),
+            forKey: ConnectionProfile.legacyV1UserDefaultsKey
+        )
+
+        let loaded = ConnectionProfile.load(from: defaults, credentialStore: store)
+        #expect(loaded.serverURLString == "https://v1.example.com")
+        #expect(loaded.cfAuthorizationCookie == "v1-cookie")
+        #expect(loaded.serviceTokenClientId == "v1-id")
+        #expect(loaded.serviceTokenClientSecret == "v1-secret")
+        #expect(defaults.data(forKey: ConnectionProfile.legacyV1UserDefaultsKey) == nil)
+
+        let v2Data = try #require(defaults.data(forKey: ConnectionProfile.userDefaultsKey))
+        let v2JSON = try #require(JSONSerialization.jsonObject(with: v2Data) as? [String: Any])
+        #expect(v2JSON["serverURLString"] as? String == "https://v1.example.com")
+        #expect(v2JSON["cfAuthorizationCookie"] == nil)
+    }
+
+    @Test("AppEditorViewModel saveProfile persists secrets in CredentialStore only")
+    func viewModelSaveProfileSeparatesCredentials() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = InMemoryCredentialStore()
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(
+                serverURLString: "wss://vm.example.com/ws",
+                bearerToken: "vm-token"
+            ),
+            userDefaults: defaults,
+            credentialStore: store
+        )
+        vm.saveProfile()
+
+        let rawData = try #require(defaults.data(forKey: ConnectionProfile.userDefaultsKey))
+        let jsonObject = try #require(
+            JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+        )
+        #expect(jsonObject["bearerToken"] == nil)
+        #expect(ConnectionProfile.load(from: defaults, credentialStore: store).bearerToken == "vm-token")
     }
 }
