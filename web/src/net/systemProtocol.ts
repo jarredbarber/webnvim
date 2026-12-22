@@ -291,6 +291,7 @@ export interface SpawnRequestParams {
 export interface DaemonHealthInfo {
   status: string;
   workspace_root: string;
+  fs_roots?: string[];
   max_file_bytes: number;
 }
 

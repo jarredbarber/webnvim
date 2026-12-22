@@ -23,6 +23,9 @@ struct Cli {
     #[arg(long, env = "WEBNVIM_WORKSPACE", default_value = ".")]
     workspace: PathBuf,
 
+    #[arg(long = "fs-root", env = "WEBNVIM_FS_ROOTS", value_delimiter = ',')]
+    fs_roots: Vec<PathBuf>,
+
     #[arg(long, env = "WEBNVIM_STATIC_DIR")]
     static_dir: Option<PathBuf>,
 
@@ -44,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     let mut config = DaemonConfig::new(cli.workspace);
+    config.extra_roots = cli.fs_roots;
     config.static_dir = cli.static_dir;
     config.allowed_origins = cli.origins;
     config.max_file_bytes = cli.max_file_bytes;
@@ -113,11 +117,16 @@ mod tests {
         assert_eq!(defaults.workspace, PathBuf::from("."));
         assert_eq!(defaults.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
         assert!(defaults.origins.is_empty());
+        assert!(defaults.fs_roots.is_empty());
 
         let custom = Cli::try_parse_from([
             "webnvim-daemon",
             "--workspace",
             "/tmp/repo",
+            "--fs-root",
+            "/tmp/ext1",
+            "--fs-root",
+            "/tmp/ext2",
             "--static-dir",
             "/tmp/dist",
             "--origin",
@@ -129,6 +138,10 @@ mod tests {
         ])
         .unwrap_or_else(|e| panic!("custom cli parse: {e}"));
         assert_eq!(custom.workspace, PathBuf::from("/tmp/repo"));
+        assert_eq!(
+            custom.fs_roots,
+            vec![PathBuf::from("/tmp/ext1"), PathBuf::from("/tmp/ext2")]
+        );
         assert_eq!(custom.static_dir, Some(PathBuf::from("/tmp/dist")));
         assert_eq!(
             custom.origins,

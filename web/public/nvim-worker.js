@@ -9,6 +9,7 @@ let stderrBuffer = [];
 let idbfsMounted = false;
 let persistTimer = null;
 let activeSyncPromise = null;
+let exitHandled = false;
 
 const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 const DEFAULT_HOME_DIR = '/home/user';
@@ -558,6 +559,19 @@ function createHostFs(m) {
   return HOSTFS;
 }
 
+function normalizeMountPath(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/')) return '';
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') || '/' : trimmed;
+}
+
+function pathsOverlap(a, b) {
+  if (!a || !b) return false;
+  if (a === b || a === '/' || b === '/') return true;
+  return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
 function joinPath(base, rel) {
   const cleanRel = String(rel).replace(/^\/+/, '');
   if (!base || base === '/') {
@@ -890,18 +904,79 @@ function stopPeriodicPersist() {
   }
 }
 
-self.onerror = (e) => {
-  postMessage({ type: 'error', message: e.message || 'Worker error' });
-};
+function parseExitStatusCode(err) {
+  if (typeof err === 'string') {
+    const match = err.match(/Program terminated with exit\((-?\d+)\)/);
+    return match ? Number(match[1]) : null;
+  }
+  if (!err || typeof err !== 'object') {
+    return null;
+  }
+  const candidate = err.error && typeof err.error === 'object' ? err.error : err;
+  if (candidate.name === 'ExitStatus' || typeof candidate.status === 'number') {
+    return typeof candidate.status === 'number' ? candidate.status : 0;
+  }
+  if (typeof candidate.message === 'string') {
+    const match = candidate.message.match(/Program terminated with exit\((-?\d+)\)/);
+    if (match) {
+      return Number(match[1]);
+    }
+  }
+  if (typeof err.message === 'string') {
+    const match = err.message.match(/Program terminated with exit\((-?\d+)\)/);
+    if (match) {
+      return Number(match[1]);
+    }
+  }
+  return null;
+}
 
-self.onunhandledrejection = (e) => {
+async function handleNvimExit(exitCode) {
+  if (exitHandled) {
+    return;
+  }
+  exitHandled = true;
+  stopPeriodicPersist();
+  if (moduleRef && idbfsMounted) {
+    try {
+      await runSyncFs(moduleRef, false);
+    } catch {
+      // Ignore flush error on exit
+    }
+  }
+  flushStderr();
+  postMessage({ type: 'exited', code: exitCode });
+  try {
+    moduleRef?.ccall('emscripten_force_exit', null, ['number'], [exitCode]);
+  } catch {
+    // Ignore if runtime already exited
+  }
+}
+
+self.addEventListener('error', (e) => {
+  const exitCode = parseExitStatusCode(e);
+  if (exitCode !== null) {
+    e.preventDefault?.();
+    void handleNvimExit(exitCode);
+    return;
+  }
+  postMessage({ type: 'error', message: e.message || 'Worker error' });
+});
+
+self.addEventListener('unhandledrejection', (e) => {
+  const exitCode = parseExitStatusCode(e.reason);
+  if (exitCode !== null) {
+    e.preventDefault?.();
+    void handleNvimExit(exitCode);
+    return;
+  }
   const reason = e.reason;
   const info =
     reason && typeof reason === 'object'
       ? `${reason.name || 'Error'}: ${reason.message || String(reason)}`
       : String(reason);
   postMessage({ type: 'error', message: info });
-};
+});
 
 self.onmessage = async (ev) => {
   const msg = ev.data;
@@ -977,9 +1052,9 @@ self.onmessage = async (ev) => {
       installNvimConfig(m, homeDir, msg.nvimConfigFiles);
       patchFsStat(m);
       if (hostFsEnabled) {
+        const hostFs = createHostFs(m);
         try {
           m.FS.mkdirTree(workspaceRoot);
-          const hostFs = createHostFs(m);
           m.FS.mount(hostFs, { root: workspaceRoot }, workspaceRoot);
         } catch (err) {
           postMessage({
@@ -987,6 +1062,32 @@ self.onmessage = async (ev) => {
             message: `[hostfs] mount ${workspaceRoot} failed: ${err && err.message ? err.message : err}`,
           });
           throw err;
+        }
+
+        const mountedRoots = [normalizeMountPath(workspaceRoot)];
+        const reservedRoots = ['/runtime', '/webnvim', normalizeMountPath(homeDir), '/dev', '/proc'];
+        const extraCandidates = (Array.isArray(msg.fsRoots) ? msg.fsRoots : [])
+          .map(normalizeMountPath)
+          .filter((r) => r.length > 0)
+          .sort((a, b) => a.length - b.length);
+
+        for (const extraRoot of extraCandidates) {
+          if (
+            mountedRoots.some((existing) => pathsOverlap(extraRoot, existing)) ||
+            reservedRoots.some((reserved) => pathsOverlap(extraRoot, reserved))
+          ) {
+            continue;
+          }
+          try {
+            m.FS.mkdirTree(extraRoot);
+            m.FS.mount(hostFs, { root: extraRoot }, extraRoot);
+            mountedRoots.push(extraRoot);
+          } catch (err) {
+            postMessage({
+              type: 'status',
+              text: `[hostfs] mount extra root ${extraRoot} skipped: ${err && err.message ? err.message : err}`,
+            });
+          }
         }
       }
       if (workspaceRoot.length > 0) {
@@ -1038,8 +1139,9 @@ self.onmessage = async (ev) => {
         exitCode = await m._nvim_main(argc, argv);
       } catch (e) {
         flushStderr();
-        if (e && (e.name === 'ExitStatus' || typeof e.status === 'number')) {
-          exitCode = typeof e.status === 'number' ? e.status : 0;
+        const parsedCode = parseExitStatusCode(e);
+        if (parsedCode !== null) {
+          exitCode = parsedCode;
         } else {
           postMessage({
             type: 'error',
@@ -1049,22 +1151,7 @@ self.onmessage = async (ev) => {
         }
       }
 
-      stopPeriodicPersist();
-      if (idbfsMounted) {
-        try {
-          await runSyncFs(m, false);
-        } catch {
-          // Ignore flush error on exit
-        }
-      }
-
-      flushStderr();
-      postMessage({ type: 'exited', code: exitCode });
-      try {
-        moduleRef.ccall('emscripten_force_exit', null, ['number'], [exitCode]);
-      } catch {
-        // Ignore if runtime already exited
-      }
+      await handleNvimExit(exitCode);
     } catch (e) {
       stopPeriodicPersist();
       flushStderr();

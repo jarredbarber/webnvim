@@ -526,6 +526,45 @@ test('SystemWsClient.spawn and SystemBridge handle multi-write stdin, EOF, binar
     args: [{ job_id: 99, kind: 'exit', exit_code: null, signal: 15, timed_out: false }],
   });
 
+  // 3. SystemBridge.shutdownAll() sends SIGTERM and escalates to SIGKILL if process stays alive
+  expect(
+    await bridge.handleNotification('webnvim_sys_spawn_start', [
+      { job_id: 100, command: 'sleep', args: ['30'], close_stdin: false },
+    ]),
+  ).toBe(true);
+  await expect.poll(() => sockets[0].sent.length).toBe(7);
+  const start100 = JSON.parse(sockets[0].sent[6]) as {
+    id: number;
+    method: string;
+    params: { stream_id: number };
+  };
+  sockets[0].emitMessage({
+    jsonrpc: '2.0',
+    id: start100.id,
+    kind: 'spawn_started',
+    result: { stream_id: start100.params.stream_id },
+  });
+
+  bridge.shutdownAll(50);
+  await expect.poll(() => sockets[0].sent.length, { timeout: 2_000 }).toBe(9);
+  const termKill = JSON.parse(sockets[0].sent[7]) as {
+    id: number;
+    method: string;
+    params: { stream_id: number; signal: number | string | null };
+  };
+  expect(termKill.method).toBe('spawn_kill');
+  expect(termKill.params.stream_id).toBe(start100.params.stream_id);
+  expect(termKill.params.signal).toBe(15);
+
+  const sigkill = JSON.parse(sockets[0].sent[8]) as {
+    id: number;
+    method: string;
+    params: { stream_id: number; signal: number | string | null };
+  };
+  expect(sigkill.method).toBe('spawn_kill');
+  expect(sigkill.params.stream_id).toBe(start100.params.stream_id);
+  expect(sigkill.params.signal).toBe(9);
+
   client.dispose();
 });
 

@@ -88,6 +88,8 @@ interface ActiveExecEntry {
 
 interface ActiveSpawnEntry {
   exited: boolean;
+  shutdownInitiated: boolean;
+  killTimer: ReturnType<typeof setTimeout> | null;
   handle: SpawnHandle | null;
   readyPromise: Promise<SpawnHandle>;
   stdinChain: Promise<void>;
@@ -601,11 +603,19 @@ export class SystemBridge {
       );
   }
 
+  private clearSpawnTimer(entry: ActiveSpawnEntry): void {
+    if (entry.killTimer !== null) {
+      clearTimeout(entry.killTimer);
+      entry.killTimer = null;
+    }
+  }
+
   private emitSpawnError(jobId: ExecJobId, entry: ActiveSpawnEntry, err: unknown): void {
     if (entry.exited) {
       return;
     }
     entry.exited = true;
+    this.clearSpawnTimer(entry);
     if (this.activeSpawns.get(jobId) === entry) {
       this.activeSpawns.delete(jobId);
     }
@@ -615,6 +625,35 @@ export class SystemBridge {
       code: err instanceof SystemProtocolError ? err.code : 'internal',
       error: formatBridgeError(err),
     });
+  }
+
+  /** Terminates all active spawned processes and exec jobs (e.g. when Neovim exits). */
+  shutdownAll(graceMs = 300): void {
+    for (const jobId of [...this.activeExecs.keys()]) {
+      this.cancelStreamingExec({ job_id: jobId });
+    }
+
+    for (const entry of this.activeSpawns.values()) {
+      if (entry.exited || entry.shutdownInitiated) {
+        continue;
+      }
+      entry.shutdownInitiated = true;
+      void entry.readyPromise
+        .then((handle) => {
+          if (entry.exited || !this.client.isOpen()) {
+            return;
+          }
+          void handle.kill(15).catch(() => {});
+          this.clearSpawnTimer(entry);
+          entry.killTimer = setTimeout(() => {
+            entry.killTimer = null;
+            if (!entry.exited && this.client.isOpen()) {
+              void handle.kill(9).catch(() => {});
+            }
+          }, graceMs);
+        })
+        .catch(() => {});
+    }
   }
 
   private startSpawn(rec: Record<string, unknown>): ExecJobId | null {
@@ -635,6 +674,8 @@ export class SystemBridge {
 
     const entry: ActiveSpawnEntry = {
       exited: false,
+      shutdownInitiated: false,
+      killTimer: null,
       handle: null,
       readyPromise,
       stdinChain: readyPromise.then(
@@ -703,6 +744,7 @@ export class SystemBridge {
             onExit: (res) => {
               if (entry.exited) return;
               entry.exited = true;
+              this.clearSpawnTimer(entry);
               if (this.activeSpawns.get(jobId) === entry) {
                 this.activeSpawns.delete(jobId);
               }

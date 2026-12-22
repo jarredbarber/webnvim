@@ -14,7 +14,7 @@ import {
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport defaults hostFs to false and forwards hostFs=true when enabled', () => {
+test('WorkerTransport defaults hostFs to false and forwards hostFs=true and fsRoots when enabled', () => {
   const defaultWorker = new MockWorker();
   const defaultTransport = new WorkerTransport({
     createWorker: () => defaultWorker,
@@ -22,16 +22,22 @@ test('WorkerTransport defaults hostFs to false and forwards hostFs=true when ena
   });
   defaultTransport.connect();
   expect((defaultWorker.posted[0] as { hostFs?: boolean }).hostFs).toBe(false);
+  expect((defaultWorker.posted[0] as { fsRoots?: string[] }).fsRoots).toEqual([]);
   defaultTransport.close();
 
   const enabledWorker = new MockWorker();
   const enabledTransport = new WorkerTransport({
     createWorker: () => enabledWorker,
     workspaceRoot: '/tmp/ws',
+    fsRoots: ['/tmp/ws', '/tmp/ext'],
     hostFs: true,
   });
   enabledTransport.connect();
   expect((enabledWorker.posted[0] as { hostFs?: boolean }).hostFs).toBe(true);
+  expect((enabledWorker.posted[0] as { fsRoots?: string[] }).fsRoots).toEqual([
+    '/tmp/ws',
+    '/tmp/ext',
+  ]);
   enabledTransport.close();
 });
 

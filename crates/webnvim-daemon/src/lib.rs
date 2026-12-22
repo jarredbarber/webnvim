@@ -30,6 +30,7 @@ pub const DEFAULT_RG_BIN: &str = "rg";
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub workspace_root: PathBuf,
+    pub extra_roots: Vec<PathBuf>,
     pub static_dir: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub max_file_bytes: u64,
@@ -41,6 +42,7 @@ impl DaemonConfig {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             workspace_root,
+            extra_roots: Vec::new(),
             static_dir: None,
             allowed_origins: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
@@ -66,7 +68,26 @@ impl AppState {
                     err.to_protocol_error().message
                 )
             })?;
-        let host_fs = HostFsService::from_file_service(&file_service, Vec::new());
+        let mut canon_extra_roots = Vec::with_capacity(config.extra_roots.len());
+        for root in &config.extra_roots {
+            if root.as_os_str().is_empty() {
+                continue;
+            }
+            let canon = path_guard::canonicalize_root(root).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to canonicalize extra fs root {}: {err}",
+                    root.display()
+                )
+            })?;
+            let meta = std::fs::metadata(&canon).map_err(|err| {
+                anyhow::anyhow!("failed to stat extra fs root {}: {err}", root.display())
+            })?;
+            if !meta.is_dir() {
+                anyhow::bail!("extra fs root {} is not a directory", root.display());
+            }
+            canon_extra_roots.push(canon);
+        }
+        let host_fs = HostFsService::from_file_service(&file_service, canon_extra_roots);
         let watch_manager = WatchManager::new(file_service.clone())?;
         Ok(Self {
             config,
@@ -161,9 +182,16 @@ pub(crate) fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let fs_roots: Vec<String> = state
+        .host_fs
+        .canon_roots()
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     Json(json!({
         "status": "ok",
         "workspace_root": state.file_service.canon_root().to_string_lossy(),
+        "fs_roots": fs_roots,
         "max_file_bytes": state.file_service.max_file_bytes(),
     }))
 }
@@ -197,4 +225,36 @@ async fn missing_static_handler() -> impl IntoResponse {
         StatusCode::NOT_FOUND,
         "webnvim frontend assets not found; pass --static-dir <path> or build web/dist",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn app_state_validates_and_deduplicates_extra_roots() {
+        let ws = TempDir::new().unwrap_or_else(|e| panic!("ws tempdir: {e}"));
+        let ext = TempDir::new().unwrap_or_else(|e| panic!("ext tempdir: {e}"));
+        let file_path = ws.path().join("not_a_dir.txt");
+        std::fs::write(&file_path, b"hi").unwrap_or_else(|e| panic!("write file: {e}"));
+
+        let mut bad_missing = DaemonConfig::new(ws.path().to_path_buf());
+        bad_missing.extra_roots = vec![ws.path().join("does_not_exist")];
+        assert!(AppState::new(bad_missing).is_err());
+
+        let mut bad_file = DaemonConfig::new(ws.path().to_path_buf());
+        bad_file.extra_roots = vec![file_path];
+        assert!(AppState::new(bad_file).is_err());
+
+        let mut dup_cfg = DaemonConfig::new(ws.path().to_path_buf());
+        dup_cfg.extra_roots = vec![
+            PathBuf::new(),
+            ws.path().to_path_buf(),
+            ext.path().to_path_buf(),
+            ext.path().to_path_buf(),
+        ];
+        let state = AppState::new(dup_cfg).unwrap_or_else(|e| panic!("app state: {e}"));
+        assert_eq!(state.host_fs.canon_roots().len(), 2);
+    }
 }

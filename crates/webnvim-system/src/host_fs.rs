@@ -286,6 +286,11 @@ impl HostFsService {
         self.max_file_bytes
     }
 
+    #[must_use]
+    pub fn canon_roots(&self) -> &[PathBuf] {
+        &self.canon_roots
+    }
+
     fn is_root(&self, path: &Path) -> bool {
         self.canon_roots.iter().any(|root| root == path)
     }

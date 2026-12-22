@@ -212,6 +212,7 @@ export interface SessionRuntime {
 
 export interface SessionHostProbes {
   workspaceRoot: string | null;
+  fsRoots: string[];
   nvimConfigFiles: Record<string, string>;
 }
 
@@ -262,6 +263,7 @@ export class SessionLifecycle {
   private periodicSyncTimer: ReturnType<typeof setInterval> | null = null;
 
   private cachedWorkspaceRoot: string | null = null;
+  private cachedFsRoots: string[] = [];
   private workspaceRootPromise: Promise<string | null> | null = null;
   private initialProbesPromise: Promise<SessionHostProbes> | null = null;
   private initialProbesResult: SessionHostProbes | null = null;
@@ -347,6 +349,7 @@ export class SessionLifecycle {
     if (this.disposed) {
       return Promise.resolve({
         workspaceRoot: this.cachedWorkspaceRoot,
+        fsRoots: this.cachedFsRoots,
         nvimConfigFiles: {},
       });
     }
@@ -358,7 +361,11 @@ export class SessionLifecycle {
         this.fetchWorkspaceRoot(),
         this.fetchNvimConfig(),
       ]).then(([workspaceRoot, nvimConfigFiles]) => {
-        const result: SessionHostProbes = { workspaceRoot, nvimConfigFiles };
+        const result: SessionHostProbes = {
+          workspaceRoot,
+          fsRoots: this.cachedFsRoots,
+          nvimConfigFiles,
+        };
         if (!this.disposed) {
           this.initialProbesResult = result;
         }
@@ -387,6 +394,7 @@ export class SessionLifecycle {
       workerUrl: this.options.workerUrl,
       wasmBaseUrl: this.options.wasmBaseUrl,
       workspaceRoot: probes.workspaceRoot,
+      fsRoots: probes.fsRoots,
       hostFs: this.hostFs,
       nvimConfigFiles: probes.nvimConfigFiles,
       onOpen: () => {
@@ -535,6 +543,7 @@ export class SessionLifecycle {
         })();
       },
       onExit: (code) => {
+        this.systemBridge?.shutdownAll();
         if (this.disposed) return;
         this.connected = false;
         this.exitCode = code;
@@ -693,6 +702,7 @@ export class SessionLifecycle {
     }
     this.unbindSystemWs = [];
 
+    this.systemBridge?.shutdownAll();
     this.systemWs?.dispose();
     this.fallbackSystemWs?.dispose();
     this.fallbackSystemWs = null;
@@ -712,6 +722,7 @@ export class SessionLifecycle {
   }
 
   private finalizeRpcClose(runtime: SessionRuntime): void {
+    this.systemBridge?.shutdownAll();
     if (this.rpcClosed) {
       return;
     }
@@ -823,6 +834,9 @@ export class SessionLifecycle {
           data.workspace_root.length > 0
         ) {
           this.cachedWorkspaceRoot = data.workspace_root;
+          this.cachedFsRoots = Array.isArray(data.fs_roots)
+            ? data.fs_roots.filter((r): r is string => typeof r === 'string' && r.length > 0)
+            : [data.workspace_root];
           this.pushWorkspaceRootToLua(this.cachedWorkspaceRoot);
           return this.cachedWorkspaceRoot;
         }
