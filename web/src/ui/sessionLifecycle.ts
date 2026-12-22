@@ -514,7 +514,7 @@ export class SessionLifecycle {
               }
               return;
             }
-            const result = await this.clipboardBridge.handleRequest(method);
+            const result = await this.clipboardBridge.handleRequest(method, params);
             if (this.disposed) return;
             if (result !== null) {
               reply(null, result);
@@ -623,6 +623,18 @@ export class SessionLifecycle {
       this.runtime?.onInputRecorded?.(performance.now());
     }
     this.rpc.sendInput(keys);
+  }
+
+  paste(text: string): void {
+    if (this.disposed || !this.rpc) {
+      return;
+    }
+    if (this.rpc.isOpen()) {
+      this.runtime?.onInputRecorded?.(performance.now());
+    }
+    void this.rpc.paste(text).catch((err) => {
+      console.warn('[webnvim] paste failed:', err);
+    });
   }
 
   sendMouseInput(

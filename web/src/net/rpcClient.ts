@@ -1,12 +1,46 @@
 import { decode, encode } from '@msgpack/msgpack';
 import {
   NVIM_INPUT_MOUSE,
+  NVIM_PASTE,
   REDRAW_METHOD,
   RPC_NOTIFICATION,
   RPC_REQUEST,
   RPC_RESPONSE,
 } from './protocol';
 import { WorkerTransport, type RpcTransport } from './workerTransport';
+
+export const DEFAULT_PASTE_CHUNK_CHARS = 64 * 1024;
+
+/**
+ * Splits paste text into bounded chunks without breaking UTF-16 surrogate pairs or `\r\n` pairs.
+ */
+export function splitPasteChunks(text: string, maxChunkChars = DEFAULT_PASTE_CHUNK_CHARS): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const limit = Math.max(4, Math.floor(maxChunkChars));
+  if (text.length <= limit) {
+    return [text];
+  }
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + limit);
+    if (end < text.length) {
+      const lastCode = text.charCodeAt(end - 1);
+      const nextCode = text.charCodeAt(end);
+      const splitsSurrogate =
+        lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff;
+      const splitsCrlf = lastCode === 0x0d && nextCode === 0x0a;
+      if (splitsSurrogate || splitsCrlf) {
+        end -= 1;
+      }
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
 
 const REDRAW_PREFIX = [0x93, RPC_NOTIFICATION, 0xa6, 0x72, 0x65, 0x64, 0x72, 0x61, 0x77];
 
@@ -203,6 +237,7 @@ export class RpcClient {
   private streamBuffer = new Uint8Array(0);
   private unbindFns: Array<() => void> = [];
   private listenersBound = false;
+  private pasteQueue: Promise<void> = Promise.resolve();
 
   constructor(options: RpcClientOptions = {}) {
     this.options = options;
@@ -266,6 +301,40 @@ export class RpcClient {
 
   sendInput(keys: string): void {
     this.sendNotification('nvim_input', [keys]);
+  }
+
+  paste(text: string): Promise<void> {
+    if (text.length === 0) {
+      return Promise.resolve();
+    }
+    if (!this.transport.isOpen()) {
+      return Promise.reject(new Error('Worker transport is not open'));
+    }
+    const expectedGeneration = this.sessionGeneration;
+    const run = this.pasteQueue.then(() => this.executePaste(text, expectedGeneration));
+    this.pasteQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async executePaste(text: string, expectedGeneration: number): Promise<void> {
+    if (expectedGeneration !== this.sessionGeneration || !this.transport.isOpen()) {
+      throw new Error('Worker transport is not open');
+    }
+    const chunks = splitPasteChunks(text);
+    if (chunks.length === 1) {
+      await this.sendRequest(NVIM_PASTE, [chunks[0], true, -1]);
+      return;
+    }
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (expectedGeneration !== this.sessionGeneration || !this.transport.isOpen()) {
+        throw new Error('Worker transport closed');
+      }
+      const phase = i === 0 ? 1 : i === chunks.length - 1 ? 3 : 2;
+      const shouldContinue = await this.sendRequest(NVIM_PASTE, [chunks[i], true, phase]);
+      if (shouldContinue === false) {
+        return;
+      }
+    }
   }
 
   sendResponse(

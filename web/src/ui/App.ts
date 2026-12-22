@@ -434,6 +434,9 @@ export async function mountEditorView(
     onInput: (keys) => {
       session.sendInput(keys);
     },
+    onPaste: (text) => {
+      session.paste(text);
+    },
   });
 
   const mouse = new MouseController({
