@@ -782,7 +782,7 @@ function M._on_watch_event(event)
     for bufnr, _ in pairs(set) do
       if vim.api.nvim_buf_is_valid(bufnr) then
         local state = M._buffers[bufnr]
-        if event.kind == "modified" then
+        if event.kind == "modified" or event.kind == "created" then
           local ev_rev = type(event.metadata) == "table" and event.metadata.base_revision or nil
           if state and ev_rev and revisions_equal(state.base_revision, ev_rev) then
             -- Self-write echo from daemon watcher; ignore.

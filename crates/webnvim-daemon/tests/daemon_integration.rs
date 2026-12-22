@@ -2738,3 +2738,103 @@ async fn spawn_ws_disconnect_terminates_and_reaps_children() {
     }
     assert!(!alive, "spawned child pid {pid} still alive after WS close");
 }
+
+#[tokio::test]
+async fn single_file_watch_survives_write_cas_atomic_replace_and_filters_siblings() {
+    let srv = spawn_daemon(|_| {}).await;
+    let note_file = srv.canon_root.join("note.txt");
+    let sibling_file = srv.canon_root.join("sibling.txt");
+    std::fs::write(&note_file, "initial\n").unwrap_or_else(|e| panic!("write note: {e}"));
+    std::fs::write(&sibling_file, "sibling-init\n")
+        .unwrap_or_else(|e| panic!("write sibling: {e}"));
+    let note_uri = file_uri(&note_file);
+    let sibling_uri = file_uri(&sibling_file);
+
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let base_rev = match rpc_call(&mut ws, 1, SystemRequest::Read { uri: note_uri.clone() }).await {
+        SystemResponse::Read { base_revision, .. } => base_revision,
+        other => panic!("expected Read, got {other:?}"),
+    };
+
+    match rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::Watch {
+            uri: note_uri.clone(),
+            recursive: false,
+        },
+    )
+    .await
+    {
+        SystemResponse::WatchAck { uri } => assert_eq!(uri, note_uri),
+        other => panic!("expected WatchAck, got {other:?}"),
+    }
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Atomic replace via write_cas
+    match rpc_call(
+        &mut ws,
+        3,
+        SystemRequest::WriteCas {
+            uri: note_uri.clone(),
+            expected_base: Some(base_rev),
+            content: "after write_cas\n".to_owned(),
+        },
+    )
+    .await
+    {
+        SystemResponse::WriteCasOk { .. } => {}
+        other => panic!("expected WriteCasOk, got {other:?}"),
+    }
+
+    // Sibling modification must not be delivered to single-file watcher.
+    std::fs::write(&sibling_file, "sibling-updated\n")
+        .unwrap_or_else(|e| panic!("modify sibling: {e}"));
+
+    let mut spurious = Vec::new();
+    while let Some(ev) = recv_watch_event(&mut ws, Duration::from_millis(350), |ev| match ev {
+        WatchEvent::Removed { uri } => uri == &note_uri || uri == &sibling_uri,
+        WatchEvent::Created { uri, .. } | WatchEvent::Modified { uri, .. } => uri == &sibling_uri,
+    })
+    .await
+    {
+        spurious.push(ev);
+    }
+    assert!(
+        spurious.is_empty(),
+        "expected no Removed for replaced file or events for sibling, got: {spurious:?}"
+    );
+
+    // Subsequent external in-place modification must still emit WatchEvent::Modified.
+    std::fs::write(&note_file, "external modify\n")
+        .unwrap_or_else(|e| panic!("external modify: {e}"));
+    let ev_modified = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Modified { uri, .. } if uri == &note_uri)
+    })
+    .await;
+    assert!(
+        ev_modified.is_some(),
+        "expected WatchEvent::Modified after write_cas atomic replace"
+    );
+
+    // Genuinely deleting the file must emit WatchEvent::Removed.
+    std::fs::remove_file(&note_file).unwrap_or_else(|e| panic!("remove note: {e}"));
+    let ev_removed = recv_watch_event(&mut ws, Duration::from_secs(3), |ev| {
+        matches!(ev, WatchEvent::Removed { uri } if uri == &note_uri)
+    })
+    .await;
+    assert!(
+        ev_removed.is_some(),
+        "expected WatchEvent::Removed when file is deleted"
+    );
+
+    match rpc_call(&mut ws, 4, SystemRequest::Unwatch { uri: note_uri }).await {
+        SystemResponse::UnwatchAck { .. } => {}
+        other => panic!("expected UnwatchAck, got {other:?}"),
+    }
+    assert_eq!(srv.state.watch_manager.watched_path_count(), 0);
+}

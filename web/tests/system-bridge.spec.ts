@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   DAEMON_BIN,
   STATIC_DIR,
+  hasCanvasText,
   runNvimCommand,
   runNvimLua,
   waitForAnimationsSettled,
@@ -341,6 +342,28 @@ test('SystemBridge bridges Lua sys_* and sync_fs calls', async () => {
     args: [{ kind: 'removed', uri: 'file:///tmp/demo/a.txt' }],
   });
 
+  // Watch/unwatch notifications serialize cleanly and flushWatches awaits completion
+  await bridge.handleNotification('webnvim_sys_watch', [{ uri: 'file:///tmp/demo/a.txt', recursive: false }]);
+  await bridge.handleNotification('webnvim_sys_unwatch', [{ uri: 'file:///tmp/demo/a.txt' }]);
+  const watchReq = JSON.parse(sockets[0].sent[0]) as { id: number; method: string };
+  expect(watchReq.method).toBe('watch');
+  sockets[0].emitMessage({
+    jsonrpc: '2.0',
+    id: watchReq.id,
+    kind: 'watch_ack',
+    result: { uri: 'file:///tmp/demo/a.txt' },
+  });
+  await expect.poll(() => sockets[0].sent.length).toBe(2);
+  const unwatchReq = JSON.parse(sockets[0].sent[1]) as { id: number; method: string };
+  expect(unwatchReq.method).toBe('unwatch');
+  sockets[0].emitMessage({
+    jsonrpc: '2.0',
+    id: unwatchReq.id,
+    kind: 'unwatch_ack',
+    result: { uri: 'file:///tmp/demo/a.txt' },
+  });
+  await bridge.flushWatches();
+
   client.dispose();
 });
 
@@ -428,9 +451,17 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
     await waitForCanvasText(page, 'reload from disk');
 
     // 4. External edit -> watch_event alert
+    await page.evaluate(() => window.__webnvim?.flushWatches());
     fs.writeFileSync(daemon.noteFile, 'watched change\n', 'utf8');
-    await runNvimCommand(page, `:messages`);
-    await waitForCanvasText(page, 'external change detected', { timeout: 10_000 });
+    await expect
+      .poll(
+        async () => {
+          await runNvimCommand(page, ':messages');
+          return hasCanvasText(page, 'external change detected');
+        },
+        { timeout: 10_000, intervals: [100, 200, 300] },
+      )
+      .toBe(true);
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
 

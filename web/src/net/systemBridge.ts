@@ -146,6 +146,7 @@ export class SystemBridge {
   private readonly syncFs: (mounts?: IdbfsMountSnapshot[]) => Promise<void>;
   private readonly activeExecs = new Map<ExecJobId, ActiveExecEntry>();
   private readonly activeSpawns = new Map<ExecJobId, ActiveSpawnEntry>();
+  private watchChain: Promise<void> = Promise.resolve();
 
   constructor(options: SystemBridgeOptions) {
     this.client = options.client;
@@ -153,6 +154,14 @@ export class SystemBridge {
     this.getWorkspaceRoot = options.getWorkspaceRoot;
     this.execLua = options.execLua;
     this.syncFs = options.syncFs;
+  }
+
+  private enqueueWatchOp(op: () => Promise<void>): void {
+    this.watchChain = this.watchChain.then(op).catch(() => {});
+  }
+
+  flushWatches(): Promise<void> {
+    return this.watchChain;
   }
 
   handleWatchEvent(event: WatchEvent): void {
@@ -172,9 +181,10 @@ export class SystemBridge {
       const uri = asString(rec.uri);
       if (!uri) return true;
       const recursive = rec.recursive === true;
-      void this.ensureConnected()
-        .then(() => this.client.watch(uri, recursive))
-        .catch(() => {});
+      this.enqueueWatchOp(async () => {
+        await this.ensureConnected();
+        await this.client.watch(uri, recursive);
+      });
       return true;
     }
 
@@ -182,7 +192,11 @@ export class SystemBridge {
       const rec = payloadRecord(params);
       const uri = asString(rec.uri);
       if (!uri || !this.client.isOpen()) return true;
-      void this.client.unwatch(uri).catch(() => {});
+      this.enqueueWatchOp(async () => {
+        if (this.client.isOpen()) {
+          await this.client.unwatch(uri);
+        }
+      });
       return true;
     }
 
