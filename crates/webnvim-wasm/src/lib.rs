@@ -293,6 +293,14 @@ impl WebNvimCore {
         self.atlas.cell_height
     }
 
+    pub fn font_size_px(&self) -> f32 {
+        self.atlas.font_size_px
+    }
+
+    pub fn baseline(&self) -> f32 {
+        self.atlas.baseline
+    }
+
     pub fn cols(&self) -> u32 {
         self.state.root_grid().cols as u32
     }
@@ -538,11 +546,92 @@ impl WebNvimCore {
     }
 
     pub fn atlas_ptr(&self) -> *const u8 {
-        self.atlas.pixels.as_ptr()
+        self.atlas.page_ptr(0)
     }
 
     pub fn atlas_len(&self) -> usize {
-        self.atlas.pixels.len()
+        self.atlas.page_len(0)
+    }
+
+    pub fn atlas_page_count(&self) -> u32 {
+        self.atlas.page_count() as u32
+    }
+
+    pub fn atlas_page_dirty(&self, page: u32) -> bool {
+        self.atlas.page_dirty(page as usize)
+    }
+
+    pub fn atlas_page_needs_full_upload(&self, page: u32) -> bool {
+        self.atlas.page_needs_full_upload(page as usize)
+    }
+
+    pub fn atlas_page_dirty_y_min(&self, page: u32) -> u32 {
+        self.atlas.page_dirty_y_min(page as usize)
+    }
+
+    pub fn atlas_page_dirty_y_max(&self, page: u32) -> u32 {
+        self.atlas.page_dirty_y_max(page as usize)
+    }
+
+    pub fn atlas_page_ptr(&self, page: u32) -> *const u8 {
+        self.atlas.page_ptr(page as usize)
+    }
+
+    pub fn atlas_page_len(&self, page: u32) -> usize {
+        self.atlas.page_len(page as usize)
+    }
+
+    pub fn pending_fallback_count(&self) -> u32 {
+        self.atlas.pending_fallback_count() as u32
+    }
+
+    pub fn pending_fallback_glyph_id(&self, idx: u32) -> u32 {
+        self.atlas
+            .pending_fallback(idx as usize)
+            .map_or(0, |p| p.glyph_id)
+    }
+
+    pub fn pending_fallback_text(&self, idx: u32) -> String {
+        self.atlas
+            .pending_fallback(idx as usize)
+            .map_or_else(String::new, |p| p.text.to_string())
+    }
+
+    pub fn pending_fallback_span_cols(&self, idx: u32) -> u8 {
+        self.atlas
+            .pending_fallback(idx as usize)
+            .map_or(1, |p| p.span_cols)
+    }
+
+    pub fn pending_fallback_bold(&self, idx: u32) -> bool {
+        self.atlas
+            .pending_fallback(idx as usize)
+            .is_some_and(|p| p.bold)
+    }
+
+    pub fn pending_fallback_italic(&self, idx: u32) -> bool {
+        self.atlas
+            .pending_fallback(idx as usize)
+            .is_some_and(|p| p.italic)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_fallback_glyph(
+        &mut self,
+        glyph_id: u32,
+        bold: bool,
+        italic: bool,
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        is_color: bool,
+        rgba: &[u8],
+    ) {
+        self.atlas.upload_fallback_glyph(
+            glyph_id, bold, italic, width, height, left, top, is_color, rgba,
+        );
+        self.buffers_dirty = true;
     }
 
     pub fn bg_ptr(&self) -> *const f32 {
@@ -1000,7 +1089,7 @@ mod tests {
         ]);
         assert!(process_and_rebuild(&mut core, &cursor_split_frame));
         let split_glyphs = core.buffers.last_shaped_glyphs_for_test();
-        let col0_1_ids: Vec<u16> = split_glyphs
+        let col0_1_ids: Vec<u32> = split_glyphs
             .iter()
             .filter(|g| g.col <= 1)
             .map(|g| g.glyph_id)
@@ -1038,7 +1127,7 @@ mod tests {
         ]);
         assert!(process_and_rebuild(&mut core, &hl_split_frame));
         let hl_split_glyphs = core.buffers.last_shaped_glyphs_for_test();
-        let hl_col0_1_ids: Vec<u16> = hl_split_glyphs
+        let hl_col0_1_ids: Vec<u32> = hl_split_glyphs
             .iter()
             .filter(|g| g.col <= 1)
             .map(|g| g.glyph_id)
@@ -3361,5 +3450,74 @@ mod tests {
 
         core.clear_rpc_stream();
         assert_eq!(core.pending_non_redraw_count(), 0);
+    }
+
+    #[test]
+    fn queues_pending_fallback_requests_and_resolves_after_upload_and_rebuild() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(10), Value::from(2)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![
+                        Value::Array(vec![Value::from("漢"), Value::from(0)]),
+                        Value::Array(vec![Value::from("")]),
+                        Value::Array(vec![Value::from("👋🏽")]),
+                        Value::Array(vec![Value::from("")]),
+                        Value::Array(vec![Value::from("x\u{20DD}")]),
+                        Value::Array(vec![Value::from("\u{10FFFD}")]),
+                        Value::Array(vec![Value::from("A")]),
+                    ]),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+
+        assert!(process_and_rebuild(&mut core, &frame));
+        assert_eq!(core.pending_fallback_count(), 4);
+
+        let mut requests = Vec::new();
+        for i in 0..core.pending_fallback_count() {
+            requests.push((
+                core.pending_fallback_glyph_id(i),
+                core.pending_fallback_text(i),
+                core.pending_fallback_span_cols(i),
+                core.pending_fallback_bold(i),
+                core.pending_fallback_italic(i),
+            ));
+        }
+        assert_eq!(requests[0].1, "漢");
+        assert_eq!(requests[0].2, 2);
+        assert_eq!(requests[1].1, "👋🏽");
+        assert_eq!(requests[1].2, 2);
+        assert_eq!(requests[2].1, "x\u{20DD}");
+        assert_eq!(requests[2].2, 1);
+        assert_eq!(requests[3].1, "\u{10FFFD}");
+        assert_eq!(requests[3].2, 1);
+
+        // Upload fallback glyphs: monochrome CJK, color emoji, monochrome combining, empty tofu
+        let mono_px = vec![255_u8; 16 * 16 * 4];
+        let color_px = [200, 100, 50, 255].repeat(16 * 16);
+        core.upload_fallback_glyph(requests[0].0, false, false, 16, 16, 0, 12, false, &mono_px);
+        core.upload_fallback_glyph(requests[1].0, false, false, 16, 16, 0, 12, true, &color_px);
+        core.upload_fallback_glyph(requests[2].0, false, false, 8, 14, 0, 12, false, &mono_px[..8 * 14 * 4]);
+        core.upload_fallback_glyph(requests[3].0, false, false, 0, 0, 0, 0, false, &[]);
+
+        assert_eq!(core.pending_fallback_count(), 0);
+        assert!(core.buffers_dirty());
+        assert!(core.rebuild_if_dirty());
+        // All 5 visible cells (4 fallbacks including tofu + ASCII 'A') must have glyph instances!
+        assert_eq!(core.glyph_count(), 5);
+
+        // Emoji instance (index 1) must have is_color flag encoded in alpha (page + 0.5)
+        let emoji_alpha = core.buffers.glyph_instances[GLYPH_STRIDE_FLOATS + 11];
+        assert!((emoji_alpha - 0.5).abs() < 1e-5, "expected 0.5, got {emoji_alpha}");
     }
 }

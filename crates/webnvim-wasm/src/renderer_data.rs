@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rustybuzz::UnicodeBuffer;
 
 use crate::animation::AnimationState;
-use crate::atlas::{GlyphAtlas, GlyphKey};
+use crate::atlas::{GlyphAtlas, GlyphKey, FONT_FALLBACK};
 use crate::grid::{CursorShape, EditorState, LayerKind, ResolvedStyle, UnderlineStyle};
 use crate::primitives::{
     emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
@@ -547,6 +547,7 @@ impl InstanceBuffers {
         #[cfg(test)]
         self.shaped_glyphs.extend_from_slice(&cached.placements);
 
+        let mut row_has_pending_fallback = false;
         for p in cached.placements.iter() {
             if p.col >= ctx.col_limit {
                 continue;
@@ -560,12 +561,21 @@ impl InstanceBuffers {
             if atlas.generation != ctx.start_gen {
                 return false;
             }
+            if p.font_id == FONT_FALLBACK && glyph.width == 0 {
+                row_has_pending_fallback = true;
+            }
             if glyph.width > 0 && glyph.height > 0 {
                 let gx = ctx.origin_x + p.x_px + glyph.left as f32;
                 let gy = y + baseline - glyph.top as f32 - p.y_offset_px;
                 let gw = glyph.width as f32;
                 let gh = glyph.height as f32;
-                let fc = rgb_to_rgba_f32(p.fg);
+                let fc = if glyph.is_color {
+                    [1.0_f32, 1.0, 1.0, glyph.page as f32 + 0.5]
+                } else {
+                    let mut rgba = rgb_to_rgba_f32(p.fg);
+                    rgba[3] = glyph.page as f32;
+                    rgba
+                };
                 self.glyph_instances.extend_from_slice(&[
                     gx, gy, gw, gh, glyph.u0, glyph.v0, glyph.u1, glyph.v1, fc[0], fc[1], fc[2],
                     fc[3],
@@ -589,7 +599,11 @@ impl InstanceBuffers {
         cached
             .glyphs
             .extend_from_slice(&self.glyph_instances[glyph_start..]);
-        cached.geom_key = Some(geom_key);
+        cached.geom_key = if row_has_pending_fallback {
+            None
+        } else {
+            Some(geom_key)
+        };
         cached.has_blend = row_has_blend;
         scratch.has_blend |= row_has_blend;
         self.row_cache.insert((ctx.layer_grid_id, row), cached);
