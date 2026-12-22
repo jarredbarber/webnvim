@@ -555,127 +555,90 @@ export async function installMockVisualViewport(
   }, initial);
 }
 
-export class MockRpcWebSocket {
-  static readonly CONNECTING = 0;
-  static readonly OPEN = 1;
-  static readonly CLOSING = 2;
-  static readonly CLOSED = 3;
-  static instances: MockRpcWebSocket[] = [];
+import type { RpcTransport, WorkerLike } from '../src/net';
 
-  readonly url: string;
-  binaryType = 'blob';
-  readyState = MockRpcWebSocket.CONNECTING;
+export class MockRpcTransport implements RpcTransport {
   readonly sent: Uint8Array[] = [];
-  private listeners = new Map<string, Array<(ev: unknown) => void>>();
+  private open = false;
+  private readyHandlers = new Set<() => void>();
+  private bytesHandlers = new Set<(bytes: Uint8Array) => void>();
+  private exitHandlers = new Set<(code: number) => void>();
+  private statusHandlers = new Set<(text: string) => void>();
+  private errorHandlers = new Set<(message: string) => void>();
 
-  constructor(url: string) {
-    this.url = url;
-    MockRpcWebSocket.instances.push(this);
+  connect(): void {
+    // Callers drive open/exit explicitly via emitReady() / emitExit()
   }
 
-  addEventListener(type: string, cb: (ev: unknown) => void): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(cb);
-    this.listeners.set(type, list);
+  isOpen(): boolean {
+    return this.open;
   }
 
-  emit(type: string, ev: unknown = {}): void {
-    for (const cb of this.listeners.get(type) ?? []) {
-      cb(ev);
-    }
-  }
-
-  emitBinary(bytes: Uint8Array): void {
-    const buf = bytes.slice().buffer;
-    this.emit('message', { data: buf });
-  }
-
-  open(): void {
-    this.readyState = MockRpcWebSocket.OPEN;
-    this.emit('open', {});
-  }
-
-  drop(): void {
-    this.readyState = MockRpcWebSocket.CLOSED;
-    this.emit('close', { code: 1006, reason: 'drop' });
-  }
-
-  send(data: unknown): void {
-    if (data instanceof Uint8Array) {
-      this.sent.push(data.slice());
-    } else if (data instanceof ArrayBuffer) {
-      this.sent.push(new Uint8Array(data.slice(0)));
-    }
+  send(bytes: Uint8Array): boolean {
+    if (!this.open) return false;
+    this.sent.push(bytes.slice());
+    return true;
   }
 
   close(): void {
-    this.readyState = MockRpcWebSocket.CLOSED;
-    this.emit('close', { code: 1000, reason: 'normal' });
+    this.open = false;
+  }
+
+  emitReady(): void {
+    this.open = true;
+    for (const h of this.readyHandlers) h();
+  }
+
+  emitBytes(bytes: Uint8Array): void {
+    for (const h of this.bytesHandlers) h(bytes);
+  }
+
+  emitExit(code = 0): void {
+    this.open = false;
+    for (const h of this.exitHandlers) h(code);
+  }
+
+  onReady(handler: () => void): () => void {
+    this.readyHandlers.add(handler);
+    return () => this.readyHandlers.delete(handler);
+  }
+
+  onBytes(handler: (bytes: Uint8Array) => void): () => void {
+    this.bytesHandlers.add(handler);
+    return () => this.bytesHandlers.delete(handler);
+  }
+
+  onExit(handler: (code: number) => void): () => void {
+    this.exitHandlers.add(handler);
+    return () => this.exitHandlers.delete(handler);
+  }
+
+  onStatus(handler: (text: string) => void): () => void {
+    this.statusHandlers.add(handler);
+    return () => this.statusHandlers.delete(handler);
+  }
+
+  onError(handler: (message: string) => void): () => void {
+    this.errorHandlers.add(handler);
+    return () => this.errorHandlers.delete(handler);
   }
 }
 
-export interface MockRpcEnv {
-  setVisibility: (next: 'visible' | 'hidden') => void;
-  dispatchVisibilityChange: () => void;
-  dispatchOnline: () => void;
-}
+export class MockWorker implements WorkerLike {
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: ErrorEvent) => void) | null = null;
+  readonly posted: unknown[] = [];
+  terminated = false;
 
-export async function withMockRpcEnv(fn: (env: MockRpcEnv) => Promise<void>): Promise<void> {
-  MockRpcWebSocket.instances = [];
-  const docListeners = new Map<string, Array<() => void>>();
-  const winListeners = new Map<string, Array<() => void>>();
-  let visibilityState: 'visible' | 'hidden' = 'visible';
+  postMessage(message: unknown): void {
+    this.posted.push(message);
+  }
 
-  const origWs = globalThis.WebSocket;
-  const origDoc = (globalThis as { document?: unknown }).document;
-  const origWin = (globalThis as { window?: unknown }).window;
+  emitMessage(data: unknown): void {
+    this.onmessage?.({ data } as MessageEvent);
+  }
 
-  (globalThis as { WebSocket: unknown }).WebSocket = MockRpcWebSocket;
-  (globalThis as { document: unknown }).document = {
-    get visibilityState() {
-      return visibilityState;
-    },
-    addEventListener: (type: string, cb: () => void) => {
-      const list = docListeners.get(type) ?? [];
-      list.push(cb);
-      docListeners.set(type, list);
-    },
-    removeEventListener: (type: string, cb: () => void) => {
-      docListeners.set(
-        type,
-        (docListeners.get(type) ?? []).filter((fnItem) => fnItem !== cb),
-      );
-    },
-  };
-  (globalThis as { window: unknown }).window = {
-    addEventListener: (type: string, cb: () => void) => {
-      const list = winListeners.get(type) ?? [];
-      list.push(cb);
-      winListeners.set(type, list);
-    },
-    removeEventListener: (type: string, cb: () => void) => {
-      winListeners.set(
-        type,
-        (winListeners.get(type) ?? []).filter((fnItem) => fnItem !== cb),
-      );
-    },
-  };
-
-  try {
-    await fn({
-      setVisibility: (next) => {
-        visibilityState = next;
-      },
-      dispatchVisibilityChange: () => {
-        for (const cb of docListeners.get('visibilitychange') ?? []) cb();
-      },
-      dispatchOnline: () => {
-        for (const cb of winListeners.get('online') ?? []) cb();
-      },
-    });
-  } finally {
-    (globalThis as { WebSocket: unknown }).WebSocket = origWs;
-    (globalThis as { document: unknown }).document = origDoc;
-    (globalThis as { window: unknown }).window = origWin;
+  terminate(): void {
+    this.terminated = true;
   }
 }

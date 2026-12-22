@@ -1,5 +1,10 @@
 import { defineConfig } from 'vite';
 
+const coopCoepHeaders = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+};
+
 export default defineConfig({
   build: {
     target: 'esnext',
@@ -8,6 +13,7 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    headers: coopCoepHeaders,
     proxy: {
       '/ws': {
         target: 'ws://127.0.0.1:3000',
@@ -17,5 +23,8 @@ export default defineConfig({
         target: 'http://127.0.0.1:3000',
       },
     },
+  },
+  preview: {
+    headers: coopCoepHeaders,
   },
 });

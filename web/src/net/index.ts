@@ -6,6 +6,13 @@ export {
   type MouseAction,
 } from './rpcClient';
 export {
+  DEFAULT_RING_CAPACITY,
+  WorkerTransport,
+  type RpcTransport,
+  type WorkerLike,
+  type WorkerTransportOptions,
+} from './workerTransport';
+export {
   ClipboardBridge,
   type ClipboardApiLike,
   type ClipboardBridgeOptions,

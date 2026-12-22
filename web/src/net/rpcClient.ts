@@ -6,6 +6,7 @@ import {
   RPC_REQUEST,
   RPC_RESPONSE,
 } from './protocol';
+import { WorkerTransport, type RpcTransport } from './workerTransport';
 
 const REDRAW_PREFIX = [0x93, RPC_NOTIFICATION, 0xa6, 0x72, 0x65, 0x64, 0x72, 0x61, 0x77];
 
@@ -21,13 +22,146 @@ function isRedrawNotificationFrame(bytes: Uint8Array): boolean {
   return true;
 }
 
+/**
+ * Iterative Msgpack frame-boundary scanner used only when `RpcClient` runs without
+ * WASM-side `onStreamBytes` slicing (e.g. unit tests).
+ */
+function scanMsgpackFrameLen(buf: Uint8Array, start = 0): number | null {
+  let pos = start;
+  let remaining = 1;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+  while (remaining > 0) {
+    if (pos >= buf.length) return null;
+    const marker = buf[pos];
+    pos += 1;
+    remaining -= 1;
+
+    if (marker <= 0x7f || marker >= 0xe0 || marker === 0xc0 || marker === 0xc2 || marker === 0xc3) {
+      continue;
+    }
+    if (marker === 0xc1) {
+      throw new Error('invalid msgpack marker 0xc1');
+    }
+    if (marker === 0xcc || marker === 0xd0) {
+      if (pos + 1 > buf.length) return null;
+      pos += 1;
+      continue;
+    }
+    if (marker === 0xcd || marker === 0xd1) {
+      if (pos + 2 > buf.length) return null;
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xca || marker === 0xce || marker === 0xd2) {
+      if (pos + 4 > buf.length) return null;
+      pos += 4;
+      continue;
+    }
+    if (marker === 0xcb || marker === 0xcf || marker === 0xd3) {
+      if (pos + 8 > buf.length) return null;
+      pos += 8;
+      continue;
+    }
+    if (marker >= 0xa0 && marker <= 0xbf) {
+      const len = marker & 0x1f;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker === 0xc4 || marker === 0xd9) {
+      if (pos + 1 > buf.length) return null;
+      const len = buf[pos];
+      pos += 1;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker === 0xc5 || marker === 0xda) {
+      if (pos + 2 > buf.length) return null;
+      const len = view.getUint16(pos, false);
+      pos += 2;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker === 0xc6 || marker === 0xdb) {
+      if (pos + 4 > buf.length) return null;
+      const len = view.getUint32(pos, false);
+      pos += 4;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker >= 0xd4 && marker <= 0xd8) {
+      const payloadLen = 1 << (marker - 0xd4);
+      if (pos + 1 + payloadLen > buf.length) return null;
+      pos += 1 + payloadLen;
+      continue;
+    }
+    if (marker === 0xc7) {
+      if (pos + 2 > buf.length) return null;
+      const len = buf[pos];
+      pos += 2;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker === 0xc8) {
+      if (pos + 3 > buf.length) return null;
+      const len = view.getUint16(pos, false);
+      pos += 3;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker === 0xc9) {
+      if (pos + 5 > buf.length) return null;
+      const len = view.getUint32(pos, false);
+      pos += 5;
+      if (pos + len > buf.length) return null;
+      pos += len;
+      continue;
+    }
+    if (marker >= 0x90 && marker <= 0x9f) {
+      remaining += marker & 0x0f;
+      continue;
+    }
+    if (marker === 0xdc) {
+      if (pos + 2 > buf.length) return null;
+      remaining += view.getUint16(pos, false);
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xdd) {
+      if (pos + 4 > buf.length) return null;
+      remaining += view.getUint32(pos, false);
+      pos += 4;
+      continue;
+    }
+    if (marker >= 0x80 && marker <= 0x8f) {
+      remaining += (marker & 0x0f) * 2;
+      continue;
+    }
+    if (marker === 0xde) {
+      if (pos + 2 > buf.length) return null;
+      remaining += view.getUint16(pos, false) * 2;
+      pos += 2;
+      continue;
+    }
+    if (marker === 0xdf) {
+      if (pos + 4 > buf.length) return null;
+      remaining += view.getUint32(pos, false) * 2;
+      pos += 4;
+      continue;
+    }
+  }
+
+  return pos - start;
+}
+
 export type MouseButton = 'left' | 'right' | 'middle' | 'wheel' | 'move' | 'x1' | 'x2';
 export type MouseAction = 'press' | 'drag' | 'release' | 'up' | 'down' | 'left' | 'right';
-
-const DEFAULT_INITIAL_BACKOFF_MS = 250;
-const DEFAULT_MAX_BACKOFF_MS = 15_000;
-const DEFAULT_JITTER_RATIO = 0.25;
-const DEFAULT_STALE_CONNECTING_MS = 2_000;
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -37,108 +171,79 @@ interface PendingRequest {
 export type RpcReplyFn = (error: unknown, result: unknown) => void;
 
 export interface RpcClientOptions {
-  url: string;
-  onBinaryFrame: (bytes: Uint8Array) => void;
+  transport?: RpcTransport;
+  workerUrl?: string;
+  wasmBaseUrl?: string;
+  /**
+   * Fast-path stream receiver. When provided, raw worker `stdout` byte chunks are handed
+   * straight to `onStreamBytes` (e.g. `WebNvimCore.process_rpc_stream`) with zero JS heap
+   * churn on `redraw`, and non-`redraw` frames are fed back via `dispatchControlFrame`.
+   */
+  onStreamBytes?: (chunk: Uint8Array) => void;
+  /** Fallback binary frame handler used when `onStreamBytes` is omitted. */
+  onBinaryFrame?: (bytes: Uint8Array) => void;
   onNotification?: (method: string, params: unknown[]) => void;
   onRequest?: (msgid: number, method: string, params: unknown[], reply: RpcReplyFn) => void;
   onOpen?: () => void;
-  onClose?: (event: CloseEvent) => void;
-  onError?: (event: Event) => void;
-  autoReconnect?: boolean;
-  initialBackoffMs?: number;
-  maxBackoffMs?: number;
-  jitterRatio?: number;
-  staleConnectingMs?: number;
+  onClose?: () => void;
+  onExit?: (code: number) => void;
+  onStatus?: (text: string) => void;
+  onError?: (message: string) => void;
 }
 
 export class RpcClient {
-  private ws: WebSocket | null = null;
-  private connectionId = 0;
-  private connectStartedAt = 0;
+  private readonly transport: RpcTransport;
+  private readonly options: RpcClientOptions;
+  private sessionGeneration = 0;
   private nextMsgId = 1;
   private pending = new Map<number, PendingRequest>();
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconnectAttempt = 0;
-  private intentionalClose = false;
-  private lifecycleBound = false;
-  private readonly options: RpcClientOptions;
+  private streamBuffer = new Uint8Array(0);
+  private unbindFns: Array<() => void> = [];
+  private listenersBound = false;
 
-  private readonly handleVisibilityChange = (): void => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-      this.reconnectNow();
-    }
-  };
-
-  private readonly handleOnline = (): void => {
-    this.reconnectNow();
-  };
-
-  constructor(options: RpcClientOptions) {
+  constructor(options: RpcClientOptions = {}) {
     this.options = options;
+    this.transport =
+      options.transport ??
+      new WorkerTransport({
+        workerUrl: options.workerUrl,
+        wasmBaseUrl: options.wasmBaseUrl,
+      });
   }
 
   connect(): void {
-    this.intentionalClose = false;
-    this.clearReconnectTimer();
-    this.bindLifecycleListeners();
-
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
-    this.openSocket();
-  }
-
-  reconnectNow(): void {
-    if (this.intentionalClose || !this.autoReconnectEnabled()) {
-      return;
-    }
-    if (this.ws) {
-      if (this.ws.readyState === WebSocket.OPEN) {
-        return;
-      }
-      if (this.ws.readyState === WebSocket.CONNECTING) {
-        const staleMs = this.options.staleConnectingMs ?? DEFAULT_STALE_CONNECTING_MS;
-        if (Date.now() - this.connectStartedAt < staleMs) {
-          return;
-        }
-      }
-    }
-
-    this.clearReconnectTimer();
-    this.reconnectAttempt = 0;
-    this.openSocket();
-  }
-
-  getReconnectAttempt(): number {
-    return this.reconnectAttempt;
+    this.bindTransportListeners();
+    this.transport.connect();
   }
 
   isOpen(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.transport.isOpen();
+  }
+
+  getTransport(): RpcTransport {
+    return this.transport;
   }
 
   sendRequest(method: string, params: unknown[]): Promise<unknown> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error('WebSocket is not open'));
+    if (!this.transport.isOpen()) {
+      return Promise.reject(new Error('Worker transport is not open'));
     }
     const msgid = this.nextMsgId++;
     const payload = encode([RPC_REQUEST, msgid, method, params]);
-    this.ws.send(payload);
+    if (!this.transport.send(payload)) {
+      return Promise.reject(new Error('Failed to write RPC request to worker ring buffer'));
+    }
     return new Promise((resolve, reject) => {
       this.pending.set(msgid, { resolve, reject });
     });
   }
 
   sendNotification(method: string, params: unknown[]): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.transport.isOpen()) {
       return;
     }
     const payload = encode([RPC_NOTIFICATION, method, params]);
-    this.ws.send(payload);
+    this.transport.send(payload);
   }
 
   attachUi(cols: number, rows: number): Promise<unknown> {
@@ -161,16 +266,16 @@ export class RpcClient {
     msgid: number,
     error: unknown,
     result: unknown,
-    expectedConnectionId?: number,
+    expectedGeneration?: number,
   ): void {
-    if (expectedConnectionId !== undefined && expectedConnectionId !== this.connectionId) {
+    if (expectedGeneration !== undefined && expectedGeneration !== this.sessionGeneration) {
       return;
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this.transport.isOpen()) {
       return;
     }
     const payload = encode([RPC_RESPONSE, msgid, error ?? null, result ?? null]);
-    this.ws.send(payload);
+    this.transport.send(payload);
   }
 
   sendMouseInput(
@@ -181,178 +286,166 @@ export class RpcClient {
     row: number,
     col: number,
   ): void {
-    this.sendNotification(NVIM_INPUT_MOUSE, [
-      button,
-      action,
-      modifier,
-      grid,
-      row,
-      col,
-    ]);
+    this.sendNotification(NVIM_INPUT_MOUSE, [button, action, modifier, grid, row, col]);
+  }
+
+  /**
+   * Decodes and dispatches a single complete Msgpack-RPC frame (response, request, or
+   * non-`redraw` notification). Used both by the standalone fallback slicer and by `App.ts`
+   * for control frames popped from `WebNvimCore.pop_non_redraw_frame()`.
+   */
+  dispatchControlFrame(bytes: Uint8Array, generation = this.sessionGeneration): void {
+    if (isRedrawNotificationFrame(bytes)) {
+      this.options.onBinaryFrame?.(bytes);
+      return;
+    }
+
+    if (
+      bytes.length >= 3 &&
+      ((bytes[0] === 0x94 && (bytes[1] === RPC_RESPONSE || bytes[1] === RPC_REQUEST)) ||
+        (bytes[0] === 0x93 && bytes[1] === RPC_NOTIFICATION))
+    ) {
+      try {
+        const decoded = decode(bytes);
+        if (Array.isArray(decoded) && decoded.length >= 3) {
+          if (decoded[0] === RPC_RESPONSE && decoded.length >= 4) {
+            const msgid = Number(decoded[1]);
+            const pending = this.pending.get(msgid);
+            if (pending) {
+              this.pending.delete(msgid);
+              if (decoded[2] != null) {
+                pending.reject(decoded[2]);
+              } else {
+                pending.resolve(decoded[3]);
+              }
+            }
+            return;
+          }
+          if (decoded[0] === RPC_NOTIFICATION && typeof decoded[1] === 'string') {
+            if (decoded[1] === REDRAW_METHOD) {
+              this.options.onBinaryFrame?.(bytes);
+              return;
+            }
+            const params = Array.isArray(decoded[2]) ? decoded[2] : [];
+            this.options.onNotification?.(decoded[1], params);
+            return;
+          }
+          if (decoded[0] === RPC_REQUEST && decoded.length >= 4) {
+            const msgid = Number(decoded[1]);
+            const method = String(decoded[2]);
+            const params = Array.isArray(decoded[3]) ? decoded[3] : [];
+            const reply: RpcReplyFn = (error, result) => {
+              this.sendResponse(msgid, error, result, generation);
+            };
+            if (this.options.onRequest) {
+              this.options.onRequest(msgid, method, params, reply);
+            } else {
+              reply(`unhandled rpc request: ${method}`, null);
+            }
+            return;
+          }
+        }
+      } catch {
+        // Fall through to raw binary frame handler if present
+      }
+    }
+    this.options.onBinaryFrame?.(bytes);
   }
 
   close(): void {
-    this.intentionalClose = true;
-    this.connectionId += 1;
-    this.reconnectAttempt = 0;
-    this.clearReconnectTimer();
-    this.unbindLifecycleListeners();
-    this.rejectAllPending('WebSocket closed');
-    const prev = this.ws;
-    this.ws = null;
-    if (
-      prev &&
-      (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)
-    ) {
-      prev.close();
-    }
+    this.sessionGeneration += 1;
+    this.streamBuffer = new Uint8Array(0);
+    this.rejectAllPending('Worker transport closed');
+    this.transport.close();
+    this.unbindTransportListeners();
+    this.options.onClose?.();
   }
 
-  private openSocket(): void {
-    if (this.ws) {
-      const stale = this.ws;
-      this.ws = null;
-      this.rejectAllPending('WebSocket replaced');
-      if (
-        stale.readyState === WebSocket.OPEN ||
-        stale.readyState === WebSocket.CONNECTING
-      ) {
-        stale.close();
-      }
-    }
+  private bindTransportListeners(): void {
+    if (this.listenersBound) return;
+    this.listenersBound = true;
 
-    const ws = new WebSocket(this.options.url);
-    ws.binaryType = 'arraybuffer';
-    this.ws = ws;
-    const socketConnectionId = ++this.connectionId;
-    this.connectStartedAt = Date.now();
+    this.unbindFns.push(
+      this.transport.onReady(() => {
+        this.sessionGeneration += 1;
+        this.streamBuffer = new Uint8Array(0);
+        this.options.onOpen?.();
+      }),
+    );
 
-    ws.addEventListener('open', () => {
-      if (this.ws !== ws) return;
-      this.reconnectAttempt = 0;
-      this.clearReconnectTimer();
-      this.options.onOpen?.();
-    });
-
-    ws.addEventListener('message', (event: MessageEvent) => {
-      if (this.ws !== ws) return;
-      if (!(event.data instanceof ArrayBuffer)) {
-        return;
-      }
-      const bytes = new Uint8Array(event.data);
-      if (isRedrawNotificationFrame(bytes)) {
-        this.options.onBinaryFrame(bytes);
-        return;
-      }
-
-      if (
-        bytes.length >= 3 &&
-        ((bytes[0] === 0x94 && (bytes[1] === RPC_RESPONSE || bytes[1] === RPC_REQUEST)) ||
-          (bytes[0] === 0x93 && bytes[1] === RPC_NOTIFICATION))
-      ) {
-        try {
-          const decoded = decode(bytes);
-          if (Array.isArray(decoded) && decoded.length >= 3) {
-            if (decoded[0] === RPC_RESPONSE && decoded.length >= 4) {
-              const msgid = Number(decoded[1]);
-              const pending = this.pending.get(msgid);
-              if (pending) {
-                this.pending.delete(msgid);
-                if (decoded[2] != null) {
-                  pending.reject(decoded[2]);
-                } else {
-                  pending.resolve(decoded[3]);
-                }
-              }
-              return;
-            }
-            if (decoded[0] === RPC_NOTIFICATION && typeof decoded[1] === 'string') {
-              if (decoded[1] === REDRAW_METHOD) {
-                this.options.onBinaryFrame(bytes);
-                return;
-              }
-              const params = Array.isArray(decoded[2]) ? decoded[2] : [];
-              this.options.onNotification?.(decoded[1], params);
-              return;
-            }
-            if (decoded[0] === RPC_REQUEST && decoded.length >= 4) {
-              const msgid = Number(decoded[1]);
-              const method = String(decoded[2]);
-              const params = Array.isArray(decoded[3]) ? decoded[3] : [];
-              const reply: RpcReplyFn = (error, result) => {
-                if (this.ws !== ws) return;
-                this.sendResponse(msgid, error, result, socketConnectionId);
-              };
-              if (this.options.onRequest) {
-                this.options.onRequest(msgid, method, params, reply);
-              } else {
-                reply(`unhandled rpc request: ${method}`, null);
-              }
-              return;
-            }
-          }
-        } catch {
-          // Fall through to frame handler
+    this.unbindFns.push(
+      this.transport.onBytes((chunk) => {
+        if (this.options.onStreamBytes) {
+          this.options.onStreamBytes(chunk);
+          return;
         }
-      }
-      this.options.onBinaryFrame(bytes);
-    });
+        this.handleFallbackStreamChunk(chunk);
+      }),
+    );
 
-    ws.addEventListener('close', (event) => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      this.rejectAllPending('WebSocket closed');
-      this.options.onClose?.(event);
-      if (!this.intentionalClose && this.autoReconnectEnabled()) {
-        this.scheduleReconnect();
-      }
-    });
+    this.unbindFns.push(
+      this.transport.onExit((code) => {
+        this.sessionGeneration += 1;
+        this.streamBuffer = new Uint8Array(0);
+        this.rejectAllPending(`nvim-wasm exited with code ${code}`);
+        this.options.onExit?.(code);
+        this.options.onClose?.();
+      }),
+    );
 
-    ws.addEventListener('error', (event) => {
-      if (this.ws !== ws) return;
-      this.options.onError?.(event);
-    });
+    if (this.transport.onStatus) {
+      this.unbindFns.push(
+        this.transport.onStatus((text) => {
+          this.options.onStatus?.(text);
+        }),
+      );
+    }
+
+    if (this.transport.onError) {
+      this.unbindFns.push(
+        this.transport.onError((message) => {
+          this.options.onError?.(message);
+        }),
+      );
+    }
   }
 
-  private autoReconnectEnabled(): boolean {
-    return this.options.autoReconnect ?? true;
+  private unbindTransportListeners(): void {
+    for (const unbind of this.unbindFns) {
+      unbind();
+    }
+    this.unbindFns = [];
+    this.listenersBound = false;
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer !== null || this.intentionalClose) {
+  private handleFallbackStreamChunk(chunk: Uint8Array): void {
+    let data: Uint8Array;
+    if (this.streamBuffer.length === 0) {
+      data = chunk;
+    } else {
+      data = new Uint8Array(this.streamBuffer.length + chunk.length);
+      data.set(this.streamBuffer, 0);
+      data.set(chunk, this.streamBuffer.length);
+    }
+
+    let pos = 0;
+    try {
+      while (pos < data.length) {
+        const len = scanMsgpackFrameLen(data, pos);
+        if (len === null || len <= 0) {
+          break;
+        }
+        const frame = data.subarray(pos, pos + len);
+        this.dispatchControlFrame(frame, this.sessionGeneration);
+        pos += len;
+      }
+    } catch (err) {
+      this.streamBuffer = new Uint8Array(0);
+      this.options.onError?.(err instanceof Error ? err.message : String(err));
       return;
     }
-    const attempt = this.reconnectAttempt;
-    this.reconnectAttempt += 1;
 
-    const initial = Math.max(1, this.options.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS);
-    const max = Math.max(initial, this.options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
-    const base = Math.min(max, initial * 2 ** attempt);
-    const jitterRatio = Math.max(
-      0,
-      Math.min(1, this.options.jitterRatio ?? DEFAULT_JITTER_RATIO),
-    );
-    const jitter = jitterRatio === 0 ? 0 : (Math.random() * 2 - 1) * jitterRatio * base;
-    const delayMs = Math.max(0, Math.min(max, Math.round(base + jitter)));
-
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.intentionalClose) return;
-      if (
-        this.ws &&
-        (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-      ) {
-        return;
-      }
-      this.openSocket();
-    }, delayMs);
-  }
-
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.streamBuffer = pos < data.length ? data.slice(pos) : new Uint8Array(0);
   }
 
   private rejectAllPending(message: string): void {
@@ -360,31 +453,5 @@ export class RpcClient {
       req.reject(new Error(message));
     }
     this.pending.clear();
-  }
-
-  private bindLifecycleListeners(): void {
-    if (this.lifecycleBound || !this.autoReconnectEnabled()) {
-      return;
-    }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', this.handleVisibilityChange);
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('online', this.handleOnline);
-    }
-    this.lifecycleBound = true;
-  }
-
-  private unbindLifecycleListeners(): void {
-    if (!this.lifecycleBound) {
-      return;
-    }
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
-    }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('online', this.handleOnline);
-    }
-    this.lifecycleBound = false;
   }
 }

@@ -5,7 +5,7 @@ import {
   MouseController,
   createEditorInputElement,
 } from '../input';
-import { ClipboardBridge, RpcClient } from '../net';
+import { ClipboardBridge, RpcClient, type RpcTransport } from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
   DEFAULT_LINE_HEIGHT,
@@ -360,17 +360,15 @@ export class MultigridResyncController {
 }
 
 export interface MountEditorOptions {
-  wsUrl?: string;
+  transport?: RpcTransport;
+  workerUrl?: string;
+  wasmBaseUrl?: string;
   onModeChange?: (mode: string) => void;
+  onNotification?: (method: string, params: unknown[]) => void;
 }
 
 export interface EditorHandle {
   dispose: () => void;
-}
-
-function defaultWsUrl(): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
 }
 
 export async function mountEditorView(
@@ -523,7 +521,9 @@ export async function mountEditorView(
   syncAnimationPrefs();
 
   const rpc = new RpcClient({
-    url: options?.wsUrl ?? defaultWsUrl(),
+    transport: options?.transport,
+    workerUrl: options?.workerUrl,
+    wasmBaseUrl: options?.wasmBaseUrl,
     onOpen: () => {
       if (disposed) return;
       latencyTracker.clearPending();
@@ -536,6 +536,7 @@ export async function mountEditorView(
       canvasMetrics.update(currentDims.rect);
       lastCols = currentDims.cols;
       lastRows = currentDims.rows;
+      core.clear_rpc_stream();
       core.prepare_reattach();
       void rpc
         .attachUi(lastCols, lastRows)
@@ -550,11 +551,22 @@ export async function mountEditorView(
           }
         });
     },
-    onBinaryFrame: (bytes) => {
-      if (disposed || resync.isResyncInFlight()) return;
+    onStreamBytes: (chunk) => {
+      if (disposed) return;
+      const resyncing = resync.isResyncInFlight();
       const wasmStartMs = performance.now();
-      const flushed = core.process_rpc_frame(bytes);
+      const flushed = core.process_rpc_stream(chunk, !resyncing);
       const wasmEndMs = performance.now();
+
+      while (!disposed && core.pending_non_redraw_count() > 0) {
+        const frame = core.pop_non_redraw_frame();
+        if (frame.length > 0) {
+          rpc.dispatchControlFrame(frame);
+        }
+      }
+
+      if (disposed || resyncing) return;
+
       const nextModeId = core.mode_id();
       if (nextModeId !== lastModeId) {
         lastModeId = nextModeId;
@@ -577,7 +589,8 @@ export async function mountEditorView(
             if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
             await rpc.sendRequest('nvim_ui_detach', []);
             if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-            core.prepare_reattach();
+            core.clear_rpc_stream();
+      core.prepare_reattach();
             resync.clearInFlightForReattach(gen);
             await rpc.attachUi(lastCols, lastRows);
           },
@@ -595,7 +608,11 @@ export async function mountEditorView(
       if (imageManager.handleNotification(method, params)) {
         return;
       }
-      void clipboardBridge.handleNotification(method, params);
+      void clipboardBridge.handleNotification(method, params).then((handled) => {
+        if (!handled && !disposed) {
+          options?.onNotification?.(method, params);
+        }
+      });
     },
     onRequest: (_msgid, method, _params, reply) => {
       if (disposed) {
@@ -612,9 +629,15 @@ export async function mountEditorView(
       });
     },
     onClose: () => {
+      if (!disposed) {
+        core.clear_rpc_stream();
+      }
       resync.onClose();
       latencyTracker.clearPending();
       connected = false;
+    },
+    onError: (message) => {
+      console.error('[webnvim] worker rpc error:', message);
     },
   });
 
