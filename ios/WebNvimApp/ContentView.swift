@@ -19,8 +19,9 @@ struct ContentView: View {
                 viewModel: viewModel,
                 onSelectFile: { uri in
                     Task {
-                        await viewModel.openFile(uri: uri)
-                        preferredCompactColumn = .detail
+                        if await viewModel.requestOpenFile(uri: uri) {
+                            preferredCompactColumn = .detail
+                        }
                     }
                 },
                 onOpenSettings: {
@@ -33,8 +34,9 @@ struct ContentView: View {
         .sheet(isPresented: $showSearchSheet) {
             SearchSheetView(viewModel: viewModel) { match in
                 Task {
-                    await viewModel.openFile(uri: match.uri, line: Int(match.lineNumber))
-                    preferredCompactColumn = .detail
+                    if await viewModel.requestOpenFile(uri: match.uri, line: Int(match.lineNumber)) {
+                        preferredCompactColumn = .detail
+                    }
                 }
             }
         }
@@ -62,6 +64,38 @@ struct ContentView: View {
             }
         } message: { conflict in
             Text(conflictMessage(for: conflict))
+        }
+        .alert(
+            "Unsaved Changes",
+            isPresented: Binding(
+                get: { viewModel.pendingUnsavedAction != nil },
+                set: { if !$0 { viewModel.cancelPendingUnsavedAction() } }
+            ),
+            presenting: viewModel.pendingUnsavedAction
+        ) { action in
+            if !(viewModel.openFileMetadata?.readonly ?? false) {
+                Button("Save") {
+                    Task {
+                        let shouldFocusDetail = isOpenFileAction(action)
+                        if await viewModel.saveAndContinuePendingUnsavedAction(), shouldFocusDetail {
+                            preferredCompactColumn = .detail
+                        }
+                    }
+                }
+            }
+            Button("Discard", role: .destructive) {
+                Task {
+                    let shouldFocusDetail = isOpenFileAction(action)
+                    if await viewModel.discardPendingUnsavedAction(), shouldFocusDetail {
+                        preferredCompactColumn = .detail
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                viewModel.cancelPendingUnsavedAction()
+            }
+        } message: { action in
+            Text(unsavedChangesMessage(for: action))
         }
     }
 
@@ -249,7 +283,7 @@ struct ContentView: View {
             Spacer()
             if notice.canReload {
                 Button("Reload") {
-                    Task { await viewModel.reloadCurrentFile() }
+                    Task { await viewModel.requestReloadCurrentFile() }
                 }
                 .font(.caption.bold())
             }
@@ -268,6 +302,22 @@ struct ContentView: View {
             return "\(conflict.message). Reload the remote file to discard local edits, or force overwrite the file on disk."
         }
         return "\(conflict.message). The file no longer exists on disk. Force overwrite will recreate it."
+    }
+
+    private func isOpenFileAction(_ action: PendingUnsavedAction) -> Bool {
+        if case .openFile = action {
+            return true
+        }
+        return false
+    }
+
+    private func unsavedChangesMessage(for action: PendingUnsavedAction) -> String {
+        switch action {
+        case .openFile(let uri, _):
+            return "Save changes to \(viewModel.openFileName) before opening \(SystemURI.fileName(for: uri))?"
+        case .reloadCurrentFile:
+            return "Save changes to \(viewModel.openFileName) before reloading from disk?"
+        }
     }
 }
 #endif

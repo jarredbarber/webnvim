@@ -96,6 +96,11 @@ public enum ExternalChangeNotice: Sendable, Equatable {
     }
 }
 
+public enum PendingUnsavedAction: Sendable, Equatable {
+    case openFile(uri: String, line: Int?)
+    case reloadCurrentFile
+}
+
 /// Cross-platform view model managing `webnvim-daemon` `/ws` connection, file browsing,
 /// native buffer editing, CAS saves, ripgrep search, and filesystem watch notifications.
 @MainActor
@@ -123,6 +128,7 @@ public final class AppEditorViewModel {
 
     public private(set) var activeConflict: ConflictInfo?
     public private(set) var externalChangeNotice: ExternalChangeNotice?
+    public private(set) var pendingUnsavedAction: PendingUnsavedAction?
 
     public var searchQuery: String = ""
     public var searchCaseSensitive: Bool = false
@@ -137,6 +143,7 @@ public final class AppEditorViewModel {
 
     private let clientFactory: ClientFactory
     private let userDefaults: UserDefaults?
+    private let credentialStore: any CredentialStore
     private var client: (any SystemClientProtocol)?
     private var eventsTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
@@ -146,10 +153,12 @@ public final class AppEditorViewModel {
     public init(
         profile: ConnectionProfile = ConnectionProfile(),
         userDefaults: UserDefaults? = nil,
+        credentialStore: any CredentialStore = KeychainCredentialStore(),
         clientFactory: ClientFactory? = nil
     ) {
         self.profile = profile
         self.userDefaults = userDefaults
+        self.credentialStore = credentialStore
         self.clientFactory = clientFactory ?? Self.liveClientFactory
     }
 
@@ -187,7 +196,7 @@ public final class AppEditorViewModel {
 
     public func saveProfile() {
         if let userDefaults {
-            profile.save(to: userDefaults)
+            profile.save(to: userDefaults, credentialStore: credentialStore)
         }
     }
 
@@ -279,6 +288,7 @@ public final class AppEditorViewModel {
 
     private func teardownClient() async {
         clientGeneration &+= 1
+        pendingUnsavedAction = nil
         eventsTask?.cancel()
         eventsTask = nil
         searchTask?.cancel()
@@ -324,10 +334,77 @@ public final class AppEditorViewModel {
 
     // MARK: - Editor Operations
 
-    public func openFile(uri: String, line: Int? = nil) async {
+    @discardableResult
+    public func openFile(uri: String, line: Int? = nil) async -> Bool {
+        await requestOpenFile(uri: uri, line: line)
+    }
+
+    @discardableResult
+    public func requestOpenFile(uri: String, line: Int? = nil) async -> Bool {
+        if isDirty {
+            if uri == openFileURI {
+                if let line {
+                    pendingLineJump = max(1, line)
+                    pendingJumpToken &+= 1
+                }
+                return true
+            }
+            pendingUnsavedAction = .openFile(uri: uri, line: line)
+            return false
+        }
+        return await performOpenFile(uri: uri, line: line)
+    }
+
+    public func requestReloadCurrentFile() async {
+        guard openFileURI != nil else { return }
+        if isDirty {
+            pendingUnsavedAction = .reloadCurrentFile
+            return
+        }
+        _ = await performReloadCurrentFile()
+    }
+
+    public func cancelPendingUnsavedAction() {
+        pendingUnsavedAction = nil
+    }
+
+    @discardableResult
+    public func discardPendingUnsavedAction() async -> Bool {
+        guard let action = pendingUnsavedAction else { return false }
+        pendingUnsavedAction = nil
+        return await executeUnsavedAction(action)
+    }
+
+    @discardableResult
+    public func saveAndContinuePendingUnsavedAction() async -> Bool {
+        guard let action = pendingUnsavedAction else { return false }
+        guard canSave else {
+            pendingUnsavedAction = nil
+            return false
+        }
+        await save()
+        guard errorBanner == nil, activeConflict == nil, !isDirty else {
+            pendingUnsavedAction = nil
+            return false
+        }
+        pendingUnsavedAction = nil
+        return await executeUnsavedAction(action)
+    }
+
+    private func executeUnsavedAction(_ action: PendingUnsavedAction) async -> Bool {
+        switch action {
+        case .openFile(let uri, let line):
+            return await performOpenFile(uri: uri, line: line)
+        case .reloadCurrentFile:
+            return await performReloadCurrentFile()
+        }
+    }
+
+    @discardableResult
+    private func performOpenFile(uri: String, line: Int? = nil) async -> Bool {
         guard let client else {
             errorBanner = "Not connected to daemon"
-            return
+            return false
         }
         isBusy = true
         defer { isBusy = false }
@@ -349,8 +426,10 @@ public final class AppEditorViewModel {
             } else {
                 pendingLineJump = nil
             }
+            return true
         } catch {
             errorBanner = error.localizedDescription
+            return false
         }
     }
 
@@ -368,11 +447,17 @@ public final class AppEditorViewModel {
     }
 
     public func reloadCurrentFile() async {
-        guard let uri = openFileURI else { return }
-        await openFile(uri: uri)
-        if errorBanner == nil {
+        _ = await performReloadCurrentFile()
+    }
+
+    @discardableResult
+    private func performReloadCurrentFile() async -> Bool {
+        guard let uri = openFileURI else { return false }
+        let reloaded = await performOpenFile(uri: uri)
+        if reloaded {
             statusMessage = "Reloaded"
         }
+        return reloaded
     }
 
     public func forceOverwriteSave() async {

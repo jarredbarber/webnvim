@@ -4,10 +4,20 @@ import WebNvimAppCore
 
 @main
 struct WebNvimApp: App {
-    @State private var viewModel = AppEditorViewModel(
-        profile: ConnectionProfile.load(),
-        userDefaults: .standard
-    )
+    @State private var viewModel = WebNvimApp.makeViewModel()
+
+    private static func makeViewModel() -> AppEditorViewModel {
+        let credentialStore = KeychainCredentialStore()
+        let profile = ConnectionProfile.load(
+            from: .standard,
+            credentialStore: credentialStore
+        )
+        return AppEditorViewModel(
+            profile: profile,
+            userDefaults: .standard,
+            credentialStore: credentialStore
+        )
+    }
 
     var body: some Scene {
         WindowGroup {
