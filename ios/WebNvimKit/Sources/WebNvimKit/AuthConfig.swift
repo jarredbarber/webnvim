@@ -57,5 +57,3 @@ public struct AuthConfig: Sendable, Equatable {
         }
     }
 }
-
-public typealias CloudflareAccessAuth = AuthConfig
