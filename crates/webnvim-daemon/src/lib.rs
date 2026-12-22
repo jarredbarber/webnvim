@@ -22,7 +22,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use crate::file_service::FileService;
 use crate::nvim_config::{API_NVIM_CONFIG_ROUTE, collect_nvim_config};
 use crate::watch_service::WatchManager;
-use crate::ws::ws_upgrade_handler;
+use crate::ws::{validate_host, ws_upgrade_handler};
 
 pub const DEFAULT_RG_BIN: &str = "rg";
 
@@ -97,12 +97,25 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
+        .layer(middleware::from_fn_with_state(state.clone(), require_allowed_host))
         .layer(middleware::from_fn(coop_coep_headers))
         .with_state(state)
 }
 
 fn should_disable_cache(path: &str) -> bool {
     matches!(path, "/" | "/index.html" | "/nvim-worker.js") || path.starts_with("/api/")
+}
+
+/// Rejects untrusted `Host` values on every route, so new endpoints are covered by default.
+async fn require_allowed_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    match validate_host(req.headers(), req.uri(), &state.config.allowed_origins) {
+        Ok(()) => next.run(req).await,
+        Err(status) => (
+            status,
+            Json(json!({ "error": "host not allowed; add it with --origin" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn coop_coep_headers(req: Request, next: Next) -> Response {

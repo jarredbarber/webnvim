@@ -317,6 +317,42 @@ async fn ws_origin_guard_rejects_null_and_evil_and_allows_localhost_and_configur
 }
 
 #[tokio::test]
+async fn host_guard_rejects_unknown_domains_on_every_route() {
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let status = |route: &'static str, host: &'static str, upgrade: bool| {
+        let mut req = client
+            .get(format!("http://{}{route}", srv.addr))
+            .header("Host", host);
+        if upgrade {
+            req = req
+                .header("Origin", format!("http://{host}"))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+        }
+        async move {
+            req.send()
+                .await
+                .unwrap_or_else(|e| panic!("GET {route}: {e}"))
+                .status()
+                .as_u16()
+        }
+    };
+
+    for route in [HEALTH_ROUTE, API_HEALTH_ROUTE, "/api/nvim-config", "/"] {
+        assert_eq!(status(route, "evil.example:3000", false).await, 403, "{route}");
+    }
+    assert_eq!(status(WS_ROUTE, "evil.example:3000", true).await, 403);
+    assert_eq!(status(HEALTH_ROUTE, "webnvim.example", false).await, 200);
+    assert_eq!(status(WS_ROUTE, "webnvim.example", true).await, 101);
+}
+
+#[tokio::test]
 async fn path_guard_and_file_crud_enforce_workspace_containment() {
     let srv = spawn_daemon(|_| {}).await;
     let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
@@ -1017,7 +1053,11 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
 
 #[tokio::test]
 async fn ws_origin_guard_normalizes_default_ports_against_host_header() {
-    let srv = spawn_daemon(|_| {}).await;
+    // Trusts the host name only; port 9999 keeps the allowlist from matching these origins.
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["https://editor.example:9999".to_owned()];
+    })
+    .await;
 
     assert!(
         connect_ws_with_headers(srv.addr, Some("https://editor.example"), Some("editor.example:443"))
@@ -2284,7 +2324,11 @@ async fn recv_next_ws_envelope(ws: &mut WsStream, timeout: Duration) -> SystemRe
 
 #[tokio::test]
 async fn ws_origin_guard_rejects_sec_fetch_site_cross_site() {
-    let srv = spawn_daemon(|_| {}).await;
+    // Trusts the host name only; port 9999 keeps the allowlist from matching these origins.
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["http://editor.lan:9999".to_owned()];
+    })
+    .await;
 
     // Missing Origin + Sec-Fetch-Site: cross-site -> 403
     assert_eq!(
