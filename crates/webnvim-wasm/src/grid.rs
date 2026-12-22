@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
 use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
 /// Default foreground color (Catppuccin Mocha text-like light gray).
@@ -603,6 +603,15 @@ impl Default for EditorState {
     }
 }
 
+static EMPTY_GRID: Grid = Grid {
+    cols: 0,
+    rows: 0,
+    cells: Vec::new(),
+    row_gens: Vec::new(),
+    epoch: 0,
+    next_row_gen: 1,
+};
+
 impl EditorState {
     fn alloc_grid_epoch(&mut self) -> u64 {
         let epoch = self.next_grid_epoch;
@@ -611,52 +620,57 @@ impl EditorState {
     }
 
     pub fn root_grid(&self) -> &Grid {
-        &self
-            .grids
-            .get(&1)
-            .expect("root grid 1 always exists")
-            .grid
+        self.grids.get(&1).map_or(&EMPTY_GRID, |e| &e.grid)
     }
 
     pub fn grid(&self, grid_id: u64) -> Option<&Grid> {
         self.grids.get(&grid_id).map(|e| &e.grid)
     }
 
-    /// Ensures a grid exists, initializing any newly seen grid to root dimensions.
-    pub fn ensure_grid(&mut self, grid_id: u64) -> &mut Grid {
-        if !self.grids.contains_key(&grid_id) {
-            let root_cols = self.root_grid().cols;
-            let root_rows = self.root_grid().rows;
-            let mut grid = Grid::new(root_cols, root_rows);
-            grid.epoch = self.alloc_grid_epoch();
-            self.grids.insert(
-                grid_id,
-                GridEntry {
+    /// Ensures a grid entry exists, initializing any newly seen grid to root dimensions.
+    pub fn ensure_grid_entry(&mut self, grid_id: u64) -> &mut GridEntry {
+        let root_cols = self.root_grid().cols;
+        let root_rows = self.root_grid().rows;
+        let next_epoch = self.next_grid_epoch;
+        match self.grids.entry(grid_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                self.next_grid_epoch = self.next_grid_epoch.wrapping_add(1);
+                let mut grid = Grid::new(root_cols, root_rows);
+                grid.epoch = next_epoch;
+                entry.insert(GridEntry {
                     grid,
                     explicitly_resized: false,
                     has_received_lines: grid_id == 1,
-                },
-            );
+                })
+            }
         }
-        &mut self.grids.get_mut(&grid_id).expect("grid exists").grid
+    }
+
+    /// Ensures a grid exists, initializing any newly seen grid to root dimensions.
+    pub fn ensure_grid(&mut self, grid_id: u64) -> &mut Grid {
+        &mut self.ensure_grid_entry(grid_id).grid
     }
 
     pub fn resize_grid(&mut self, grid_id: u64, cols: usize, rows: usize) {
-        if !self.grids.contains_key(&grid_id) {
-            let mut grid = Grid::new(cols, rows);
-            grid.epoch = self.alloc_grid_epoch();
-            self.grids.insert(
-                grid_id,
-                GridEntry {
+        let next_epoch = self.next_grid_epoch;
+        match self.grids.entry(grid_id) {
+            Entry::Occupied(entry) => {
+                let entry = entry.into_mut();
+                entry.grid.resize(cols, rows);
+                entry.explicitly_resized = true;
+            }
+            Entry::Vacant(entry) => {
+                self.next_grid_epoch = self.next_grid_epoch.wrapping_add(1);
+                let mut grid = Grid::new(cols, rows);
+                grid.epoch = next_epoch;
+                entry.insert(GridEntry {
                     grid,
                     explicitly_resized: true,
                     has_received_lines: grid_id == 1,
-                },
-            );
+                });
+            }
         }
-        let entry = self.grids.get_mut(&grid_id).expect("grid exists");
-        entry.grid.resize(cols, rows);
-        entry.explicitly_resized = true;
         self.batch_scroll.entry(grid_id).or_default().had_resize = true;
 
         if grid_id > 1 && !self.placements.contains_key(&grid_id) {
@@ -1322,5 +1336,36 @@ mod tests {
         grid.clear();
         assert_eq!(grid.row_text(1), "      ");
         assert!(grid.cell(1, 4).unwrap().text.is_inline());
+    }
+
+    #[test]
+    fn root_grid_ensure_grid_and_resize_grid_handle_edge_cases() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 42, 12);
+        assert_eq!(state.root_grid().cols, 42);
+        assert_eq!(state.root_grid().rows, 12);
+
+        // ensure_grid creates missing subgrid with root dimensions and preserves existing cells
+        {
+            let sub = state.ensure_grid(7);
+            assert_eq!(sub.cols, 42);
+            assert_eq!(sub.rows, 12);
+            sub.set_cell(0, 0, "X", 3);
+        }
+        let sub_again = state.ensure_grid(7);
+        assert_eq!(sub_again.cell(0, 0).unwrap().as_str(), "X");
+        assert!(!state.grids.get(&7).unwrap().explicitly_resized);
+
+        // resize_grid creates a new grid if absent and updates existing grids
+        state.resize_grid(8, 10, 4);
+        assert_eq!(state.grid(8).unwrap().cols, 10);
+        assert_eq!(state.grid(8).unwrap().rows, 4);
+        assert!(state.grids.get(&8).unwrap().explicitly_resized);
+
+        // Removing root grid 1 falls back to empty grid without panicking
+        state.grids.remove(&1);
+        let fallback = state.root_grid();
+        assert_eq!(fallback.cols, 0);
+        assert_eq!(fallback.rows, 0);
     }
 }
