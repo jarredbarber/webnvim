@@ -26,6 +26,7 @@ export {
 } from './idbfsSync';
 export {
   API_HEALTH_ROUTE,
+  API_NVIM_CONFIG_ROUTE,
   HEALTH_ROUTE,
   JSONRPC_VERSION,
   SYSTEM_WS_ROUTE,
@@ -41,6 +42,7 @@ export {
   type ExecResult,
   type FileMetadata,
   type ListResult,
+  type NvimConfigResponse,
   type ProtocolError,
   type ReadResult,
   type RemoveResult,

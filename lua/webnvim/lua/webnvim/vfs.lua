@@ -981,58 +981,24 @@ local function scan_persist_dir(mountpoint)
   return entries
 end
 
---- Collects persistent XDG directories (`config`, `data`, `state`) under `$HOME` for main-thread IDBFS sync.
+--- Collects persistent XDG state directory under `$HOME` for main-thread IDBFS sync.
 function M._collect_persist_snapshot()
-  local uv = vim.uv or vim.loop
-  local home = trim_trailing_slash(vim.env.HOME or "/home/user")
-  local dirs = {
-    trim_trailing_slash(vim.fn.stdpath("config")),
-    trim_trailing_slash(vim.fn.stdpath("data")),
-    trim_trailing_slash(vim.fn.stdpath("state")),
-  }
+  local state_dir = trim_trailing_slash(vim.fn.stdpath("state"))
+  if state_dir == "" then
+    return {}
+  end
   local entries = {}
   local seen_paths = {}
-
-  local function add_parent_dirs(target)
-    local parts = vim.split(target:sub(#home + 2), "/", { plain = true })
-    local cur = home
-    for i = 1, #parts do
-      if parts[i] ~= "" then
-        cur = cur .. "/" .. parts[i]
-        if not seen_paths[cur] then
-          local st = uv and uv.fs_stat(cur)
-          if st and st.type == "directory" then
-            seen_paths[cur] = true
-            local mtime_ms = 0
-            if type(st.mtime) == "table" then
-              mtime_ms = (st.mtime.sec or 0) * 1000 + math.floor((st.mtime.nsec or 0) / 1000000)
-            end
-            entries[#entries + 1] = {
-              path = cur,
-              is_dir = true,
-              mtime_ms = mtime_ms,
-            }
-          end
-        end
-      end
-    end
-  end
-
-  for _, dir in ipairs(dirs) do
-    if dir ~= "" and dir:sub(1, #home + 1) == home .. "/" then
-      add_parent_dirs(dir)
-      for _, entry in ipairs(scan_persist_dir(dir)) do
-        if not seen_paths[entry.path] then
-          seen_paths[entry.path] = true
-          entries[#entries + 1] = entry
-        end
-      end
+  for _, entry in ipairs(scan_persist_dir(state_dir)) do
+    if not seen_paths[entry.path] then
+      seen_paths[entry.path] = true
+      entries[#entries + 1] = entry
     end
   end
 
   return {
     {
-      mountpoint = home,
+      mountpoint = state_dir,
       entries = entries,
     },
   }

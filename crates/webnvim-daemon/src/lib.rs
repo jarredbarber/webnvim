@@ -5,6 +5,7 @@ pub use webnvim_system::{
     DEFAULT_MAX_FILE_BYTES, exec_service, file_service, lsp_service, path_guard, search_service,
     watch_service,
 };
+pub mod nvim_config;
 pub mod ws;
 
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::file_service::FileService;
+use crate::nvim_config::{API_NVIM_CONFIG_ROUTE, collect_nvim_config};
 use crate::watch_service::WatchManager;
 use crate::ws::ws_upgrade_handler;
 
@@ -75,7 +77,8 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route(WS_ROUTE, get(ws_upgrade_handler))
         .route(HEALTH_ROUTE, get(health_handler))
-        .route(API_HEALTH_ROUTE, get(health_handler));
+        .route(API_HEALTH_ROUTE, get(health_handler))
+        .route(API_NVIM_CONFIG_ROUTE, get(nvim_config_handler));
 
     if let Some(dir) = resolve_static_dir(state.config.static_dir.as_ref()) {
         let manifest_path = dir.join("manifest.webmanifest");
@@ -137,6 +140,18 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "workspace_root": state.file_service.canon_root().to_string_lossy(),
         "max_file_bytes": state.file_service.max_file_bytes(),
     }))
+}
+
+async fn nvim_config_handler(State(state): State<AppState>) -> Response {
+    let canon_root = state.file_service.canon_root().to_path_buf();
+    match tokio::task::spawn_blocking(move || collect_nvim_config(&canon_root)).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to collect nvim config: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn serve_manifest_file(path: PathBuf) -> Response {

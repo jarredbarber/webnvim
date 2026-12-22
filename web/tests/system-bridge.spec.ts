@@ -461,13 +461,13 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
     await runNvimCommand(page, `:echo g:_pasted`);
     await waitForCanvasText(page, 'pasted from browser');
 
-    // 8. IDBFS persistence across page reload
+    // 8. IDBFS persistence across page reload (scoped to stdpath('state'))
     await runNvimLua(
       page,
-      `local cfg = vim.fn.stdpath('config'); vim.fn.mkdir(cfg, 'p'); vim.fn.writefile({"vim.g.idbfs_persisted = 'yes-persisted'"}, cfg .. '/init.lua'); vim.g._cfg_dir = cfg`,
+      `local st = vim.fn.stdpath('state'); vim.fn.mkdir(st, 'p'); vim.fn.writefile({'yes-persisted'}, st .. '/persisted.txt'); vim.g._st_dir = st`,
     );
-    await runNvimCommand(page, `:echo g:_cfg_dir . ' ' . filereadable(g:_cfg_dir . '/init.lua')`);
-    await waitForCanvasText(page, `${daemon.workdir}/.config/nvim 1`);
+    await runNvimCommand(page, `:echo g:_st_dir . ' ' . filereadable(g:_st_dir . '/persisted.txt')`);
+    await waitForCanvasText(page, `${daemon.workdir}/.local/state/nvim 1`);
     await runNvimCommand(page, `:WebnvimSyncFs`);
     await waitForCanvasText(page, 'synced persistent filesystem');
 
@@ -475,7 +475,7 @@ test('E2E: nvim-wasm + webnvim-daemon remote VFS, CAS conflict, rg search, picke
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
     await page.locator('#editor-canvas').click();
-    await runNvimCommand(page, `:echo g:idbfs_persisted`);
+    await runNvimCommand(page, `:echo readfile(stdpath('state') .. '/persisted.txt')[0]`);
     await waitForCanvasText(page, 'yes-persisted');
   } finally {
     await daemon.stop();
@@ -580,12 +580,18 @@ test('E2E: transparent workspace paths (:e, :w, :enew + :w, :e ., :Ex), MEMFS by
     await runNvimCommand(page, `:cclose`);
 
     // 8. User init.lua mappings are NOT clobbered by fallback keymaps after reload
-    await runNvimLua(
-      page,
-      `local cfg = vim.fn.stdpath('config'); vim.fn.mkdir(cfg, 'p'); vim.fn.writefile({[[vim.g.mapleader = ' ']], [[vim.keymap.set('n', '<leader>e', ":echo 'user-custom-e'<CR>")]], [[vim.g.user_init_ok = 'user-init-loaded']]}, cfg .. '/init.lua')`,
+    const hostInitDir = path.join(daemon.workdir, '.config', 'nvim');
+    fs.mkdirSync(hostInitDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hostInitDir, 'init.lua'),
+      [
+        `vim.g.mapleader = ' '`,
+        `vim.keymap.set('n', '<leader>e', ":echo 'user-custom-e'<CR>")`,
+        `vim.g.user_init_ok = 'user-init-loaded'`,
+        '',
+      ].join('\n'),
+      'utf8',
     );
-    await runNvimCommand(page, `:WebnvimSyncFs`);
-    await waitForCanvasText(page, 'synced persistent filesystem');
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
