@@ -8,6 +8,7 @@ M.methods = {
   preview = "webnvim_preview",
   mode = "webnvim_mode",
   split_zoom = "webnvim_split_zoom",
+  settings = "webnvim_settings",
   sys_workspace = "webnvim_sys_workspace",
   sys_stat = "webnvim_sys_stat",
   sys_read = "webnvim_sys_read",

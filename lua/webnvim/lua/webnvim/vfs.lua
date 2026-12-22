@@ -92,6 +92,51 @@ local function local_path_to_uri(local_path)
   return "file://" .. normalize_path(local_path)
 end
 
+local function is_webnvim_settings_path(local_path)
+  local norm = normalize_path(local_path)
+  if norm == "" then
+    return false
+  end
+  if type(M.workspace_root) == "string" and M.workspace_root ~= "" then
+    local root = normalize_path(M.workspace_root)
+    if norm == root .. "/.config/nvim/webnvim.lua" then
+      return true
+    end
+    local cfg_dir = normalize_path(vim.fn.stdpath("config"))
+    if cfg_dir ~= "" and norm == cfg_dir .. "/webnvim.lua" and is_under_dir(norm, root) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_webnvim_settings_uri(uri)
+  return type(uri) == "string" and uri:match("%.config/nvim/webnvim%.lua$") ~= nil
+end
+
+local function sync_webnvim_settings_memfs(uri, raw_name, content)
+  local local_from_raw = (not is_remote_uri(raw_name)) and resolve_local_path(raw_name) or ""
+  if not is_webnvim_settings_uri(uri) and not is_webnvim_settings_path(local_from_raw) then
+    return
+  end
+  local targets = {}
+  local cfg_dir = normalize_path(vim.fn.stdpath("config"))
+  if cfg_dir ~= "" then
+    targets[cfg_dir .. "/webnvim.lua"] = true
+  end
+  if type(M.workspace_root) == "string" and M.workspace_root ~= "" then
+    targets[normalize_path(M.workspace_root) .. "/.config/nvim/webnvim.lua"] = true
+  end
+  for path, _ in pairs(targets) do
+    pcall(vim.fn.mkdir, vim.fn.fnamemodify(path, ":h"), "p")
+    local f = io.open(path, "wb")
+    if f then
+      f:write(content)
+      f:close()
+    end
+  end
+end
+
 local function is_bypassed_local_path(local_path)
   local norm = normalize_path(local_path)
   if norm == "" then
@@ -102,6 +147,9 @@ local function is_bypassed_local_path(local_path)
   end
   if type(M.workspace_root) ~= "string" or M.workspace_root == "" then
     return true
+  end
+  if is_webnvim_settings_path(norm) then
+    return false
   end
   local root = normalize_path(M.workspace_root)
   if
@@ -510,7 +558,9 @@ local function on_buf_read_cmd(ev)
         vim.bo[bufnr].filetype = ft
       end
       register_buffer_uri(bufnr, uri, nil)
-      vim.notify("New remote file: " .. uri, vim.log.levels.INFO)
+      if not is_webnvim_settings_uri(uri) then
+        vim.notify("New remote file: " .. uri, vim.log.levels.INFO)
+      end
       return
     end
     vim.notify("webnvim read failed (" .. uri .. "): " .. msg, vim.log.levels.ERROR)
@@ -557,6 +607,7 @@ local function handle_write_conflict(bufnr, uri, content, conflict)
       return
     end
     if res.status == "ok" then
+      sync_webnvim_settings_memfs(res.uri, uri, content)
       apply_written_buffer_state(bufnr, res.uri, res.base_revision)
       vim.notify("Force-saved " .. res.uri, vim.log.levels.INFO)
       return
@@ -596,14 +647,35 @@ local function on_buf_write_cmd(ev)
     expected_base = expected_base,
     content = content,
   })
+  if
+    not ok
+    and tostring(res or ""):match("^not_found:")
+    and is_webnvim_settings_uri(uri)
+    and type(M.workspace_root) == "string"
+    and M.workspace_root ~= ""
+  then
+    local mk_ok = rpc.request(rpc.methods.sys_exec, {
+      command = "mkdir",
+      args = { "-p", normalize_path(M.workspace_root) .. "/.config/nvim" },
+    })
+    if mk_ok then
+      ok, res = rpc.request(rpc.methods.sys_write_cas, {
+        uri = uri,
+        expected_base = expected_base,
+        content = content,
+      })
+    end
+  end
   if not ok or type(res) ~= "table" then
     vim.notify("webnvim write failed (" .. uri .. "): " .. tostring(res), vim.log.levels.ERROR)
     return
   end
 
   if res.status == "ok" then
+    sync_webnvim_settings_memfs(res.uri, raw_name, content)
     apply_written_buffer_state(bufnr, res.uri, res.base_revision)
-    vim.notify("Saved " .. res.uri, vim.log.levels.INFO)
+    local label = is_webnvim_settings_uri(res.uri) and ".config/nvim/webnvim.lua" or res.uri
+    vim.notify("Saved " .. label, vim.log.levels.INFO)
     return
   end
 

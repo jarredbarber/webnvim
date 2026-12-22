@@ -9,6 +9,7 @@ import {
   API_HEALTH_ROUTE,
   API_NVIM_CONFIG_ROUTE,
   ClipboardBridge,
+  NOTIFY_SETTINGS,
   RpcClient,
   SystemBridge,
   SystemWsClient,
@@ -22,9 +23,11 @@ import {
 } from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
-  DEFAULT_LINE_HEIGHT,
-  getDeviceSettings,
+  createDefaultDeviceSettings,
+  parseLuaSettingsNotification,
+  saveDeviceSettings,
   subscribeDeviceSettings,
+  type DeviceSettings,
 } from './settingsStore';
 
 export interface WebNvimLayerInfo {
@@ -125,6 +128,8 @@ export interface WebNvimDebugApi {
   bgCount: () => number;
   primitiveCount: () => number;
   fontSize: () => number;
+  lineHeight: () => number;
+  settings: () => DeviceSettings;
   cellWidth: () => number;
   cellHeight: () => number;
   setBackdropBlur: (enabled: boolean) => void;
@@ -410,8 +415,9 @@ export async function mountEditorView(
   shell.append(editorInput, canvas);
   root.replaceChildren(shell);
 
-  let activeSettings = getDeviceSettings();
+  let activeSettings = createDefaultDeviceSettings();
   let activeFontSize = activeSettings.fontSize;
+  let activeLineHeight = activeSettings.lineHeight;
 
   const clipboardBridge = new ClipboardBridge({
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
@@ -547,7 +553,7 @@ export async function mountEditorView(
   }
 
   const dpr = normalizeDpr(window.devicePixelRatio);
-  const core = new WebNvimCore(activeFontSize, DEFAULT_LINE_HEIGHT, dpr);
+  const core = new WebNvimCore(activeFontSize, activeLineHeight, dpr);
   let renderer: WebGL2Renderer;
   try {
     renderer = new WebGL2Renderer(canvas, wasmExports.memory);
@@ -638,7 +644,7 @@ export async function mountEditorView(
 
   const applyCanvasMetrics = (notifyResize: boolean): void => {
     if (disposed) return;
-    const next = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
+    const next = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
     canvasMetrics.update(next.rect);
     scheduleRender();
     if (next.cols !== lastCols || next.rows !== lastRows) {
@@ -650,7 +656,7 @@ export async function mountEditorView(
     }
   };
 
-  const dims = renderer.measureAndResizeCanvas(core, activeFontSize, DEFAULT_LINE_HEIGHT);
+  const dims = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
   canvasMetrics.update(dims.rect);
   lastCols = dims.cols;
   lastRows = dims.rows;
@@ -669,7 +675,7 @@ export async function mountEditorView(
       const currentDims = renderer.measureAndResizeCanvas(
         core,
         activeFontSize,
-        DEFAULT_LINE_HEIGHT,
+        activeLineHeight,
       );
       canvasMetrics.update(currentDims.rect);
       lastCols = currentDims.cols;
@@ -744,6 +750,13 @@ export async function mountEditorView(
     },
     onNotification: (method, params) => {
       if (disposed) return;
+      if (method === NOTIFY_SETTINGS) {
+        const parsed = parseLuaSettingsNotification(params);
+        if (parsed) {
+          saveDeviceSettings(parsed);
+        }
+        return;
+      }
       if (imageManager.handleNotification(method, params)) {
         return;
       }
@@ -913,9 +926,12 @@ export async function mountEditorView(
 
   const unsubscribeDevice = subscribeDeviceSettings((next) => {
     const prevFontSize = activeFontSize;
+    const prevLineHeight = activeLineHeight;
     activeSettings = next;
-    if (next.fontSize !== prevFontSize) {
-      activeFontSize = next.fontSize;
+    activeFontSize = next.fontSize;
+    activeLineHeight = next.lineHeight;
+    renderer.setBackdropBlur(next.backdropBlur);
+    if (next.fontSize !== prevFontSize || next.lineHeight !== prevLineHeight) {
       applyCanvasMetrics(true);
     }
     syncAnimationPrefs();
@@ -1040,6 +1056,12 @@ export async function mountEditorView(
       return core.primitive_count();
     },
     fontSize: () => activeFontSize,
+    lineHeight: () => activeLineHeight,
+    settings: () => ({
+      ...activeSettings,
+      lineHeight: activeLineHeight,
+      backdropBlur: renderer.isBackdropBlurEnabled(),
+    }),
     cellWidth: () => core.cell_width(),
     cellHeight: () => core.cell_height(),
     setBackdropBlur: (enabled: boolean) => {

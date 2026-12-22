@@ -1,15 +1,18 @@
-export const DEVICE_SETTINGS_STORAGE_KEY = 'webnvim.device_settings.v1';
 export const MIN_FONT_SIZE = 8;
 export const MAX_FONT_SIZE = 72;
 export const DEFAULT_FONT_SIZE = 14;
+export const MIN_LINE_HEIGHT = 1.0;
+export const MAX_LINE_HEIGHT = 2.5;
 export const DEFAULT_LINE_HEIGHT = 1.25;
 
 export interface DeviceSettings {
   clipboardSync: boolean;
   fontFamily: string;
   fontSize: number;
+  lineHeight: number;
   smoothScroll: boolean;
   cursorAnimation: boolean;
+  backdropBlur: boolean;
 }
 
 export function createDefaultDeviceSettings(): DeviceSettings {
@@ -17,8 +20,10 @@ export function createDefaultDeviceSettings(): DeviceSettings {
     clipboardSync: true,
     fontFamily: 'JetBrains Mono',
     fontSize: DEFAULT_FONT_SIZE,
+    lineHeight: DEFAULT_LINE_HEIGHT,
     smoothScroll: true,
     cursorAnimation: false,
+    backdropBlur: true,
   };
 }
 
@@ -29,12 +34,23 @@ export function clampFontSize(size: number): number {
   return Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, size));
 }
 
+export function clampLineHeight(lineHeight: number): number {
+  if (!Number.isFinite(lineHeight)) {
+    return DEFAULT_LINE_HEIGHT;
+  }
+  return Math.max(MIN_LINE_HEIGHT, Math.min(MAX_LINE_HEIGHT, lineHeight));
+}
+
 function isNonEmptyString(value: string): boolean {
   return value.trim().length > 0;
 }
 
 function isValidFontSize(size: number): boolean {
   return Number.isFinite(size) && size >= MIN_FONT_SIZE && size <= MAX_FONT_SIZE;
+}
+
+function isValidLineHeight(lineHeight: number): boolean {
+  return Number.isFinite(lineHeight) && lineHeight >= MIN_LINE_HEIGHT && lineHeight <= MAX_LINE_HEIGHT;
 }
 
 export class DeviceSettingsValidationError extends Error {
@@ -52,8 +68,10 @@ export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSetting
     clipboardSync: Boolean(settings.clipboardSync),
     fontFamily: settings.fontFamily.trim(),
     fontSize: Number(settings.fontSize),
+    lineHeight: Number(settings.lineHeight),
     smoothScroll: Boolean(settings.smoothScroll),
     cursorAnimation: Boolean(settings.cursorAnimation),
+    backdropBlur: Boolean(settings.backdropBlur),
   };
 }
 
@@ -68,74 +86,86 @@ export function validateDeviceSettings(settings: DeviceSettings): string[] {
     errors.push(`Font size must be between ${MIN_FONT_SIZE} and ${MAX_FONT_SIZE} px.`);
   }
 
+  if (!isValidLineHeight(settings.lineHeight)) {
+    errors.push(`Line height must be between ${MIN_LINE_HEIGHT} and ${MAX_LINE_HEIGHT}.`);
+  }
+
   return errors;
 }
 
-function getStorage(): Storage | null {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage : null;
-  } catch {
+export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings | null {
+  const raw = params[0];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
-  }
-}
-
-function coerceStoredDeviceSettings(raw: unknown): DeviceSettings {
-  const defaults = createDefaultDeviceSettings();
-  if (!raw || typeof raw !== 'object') {
-    return defaults;
   }
 
   const record = raw as Record<string, unknown>;
+  const defaults = createDefaultDeviceSettings();
+
+  const rawFontFamily = record.font_family ?? record.fontFamily;
   const fontFamily =
-    typeof record.fontFamily === 'string' && isNonEmptyString(record.fontFamily)
-      ? record.fontFamily.trim()
+    typeof rawFontFamily === 'string' && isNonEmptyString(rawFontFamily)
+      ? rawFontFamily.trim()
       : defaults.fontFamily;
 
+  const rawFontSize = record.font_size ?? record.fontSize;
   const fontSize =
-    typeof record.fontSize === 'number' && isValidFontSize(record.fontSize)
-      ? record.fontSize
+    typeof rawFontSize === 'number' && Number.isFinite(rawFontSize)
+      ? clampFontSize(rawFontSize)
       : defaults.fontSize;
 
+  const rawLineHeight = record.line_height ?? record.lineHeight;
+  const lineHeight =
+    typeof rawLineHeight === 'number' && Number.isFinite(rawLineHeight)
+      ? clampLineHeight(rawLineHeight)
+      : defaults.lineHeight;
+
+  const rawSmoothScroll = record.smooth_scroll ?? record.smoothScroll;
+  const smoothScroll =
+    typeof rawSmoothScroll === 'boolean' ? rawSmoothScroll : defaults.smoothScroll;
+
+  const rawCursorAnimation = record.cursor_animation ?? record.cursorAnimation;
+  const cursorAnimation =
+    typeof rawCursorAnimation === 'boolean' ? rawCursorAnimation : defaults.cursorAnimation;
+
+  const rawClipboardSync = record.clipboard_sync ?? record.clipboardSync;
+  const clipboardSync =
+    typeof rawClipboardSync === 'boolean' ? rawClipboardSync : defaults.clipboardSync;
+
+  const rawBackdropBlur = record.backdrop_blur ?? record.backdropBlur;
+  const backdropBlur =
+    typeof rawBackdropBlur === 'boolean' ? rawBackdropBlur : defaults.backdropBlur;
+
   return {
-    clipboardSync:
-      typeof record.clipboardSync === 'boolean' ? record.clipboardSync : defaults.clipboardSync,
+    clipboardSync,
     fontFamily,
     fontSize,
-    smoothScroll:
-      typeof record.smoothScroll === 'boolean' ? record.smoothScroll : defaults.smoothScroll,
-    cursorAnimation:
-      typeof record.cursorAnimation === 'boolean'
-        ? record.cursorAnimation
-        : defaults.cursorAnimation,
+    lineHeight,
+    smoothScroll,
+    cursorAnimation,
+    backdropBlur,
   };
 }
 
-let cachedDeviceSettings: DeviceSettings | null = null;
+let cachedDeviceSettings: DeviceSettings = createDefaultDeviceSettings();
 const deviceListeners = new Set<(settings: DeviceSettings) => void>();
 
 export function loadDeviceSettings(): DeviceSettings {
-  const storage = getStorage();
-  if (!storage) {
-    cachedDeviceSettings = createDefaultDeviceSettings();
-    return cachedDeviceSettings;
-  }
-
-  try {
-    const raw = storage.getItem(DEVICE_SETTINGS_STORAGE_KEY);
-    if (!raw) {
-      cachedDeviceSettings = createDefaultDeviceSettings();
-      return cachedDeviceSettings;
-    }
-    cachedDeviceSettings = coerceStoredDeviceSettings(JSON.parse(raw));
-    return cachedDeviceSettings;
-  } catch {
-    cachedDeviceSettings = createDefaultDeviceSettings();
-    return cachedDeviceSettings;
-  }
+  cachedDeviceSettings = { ...cachedDeviceSettings };
+  return { ...cachedDeviceSettings };
 }
 
 export function getDeviceSettings(): DeviceSettings {
-  return cachedDeviceSettings ?? loadDeviceSettings();
+  return { ...cachedDeviceSettings };
+}
+
+export function resetDeviceSettings(): DeviceSettings {
+  cachedDeviceSettings = createDefaultDeviceSettings();
+  const snapshot = { ...cachedDeviceSettings };
+  for (const listener of deviceListeners) {
+    listener(snapshot);
+  }
+  return snapshot;
 }
 
 export function saveDeviceSettings(next: DeviceSettings): DeviceSettings {
@@ -145,15 +175,12 @@ export function saveDeviceSettings(next: DeviceSettings): DeviceSettings {
     throw new DeviceSettingsValidationError(errors);
   }
 
-  const storage = getStorage();
-  if (storage) {
-    storage.setItem(DEVICE_SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
-  }
-  cachedDeviceSettings = normalized;
+  cachedDeviceSettings = { ...normalized };
+  const snapshot = { ...cachedDeviceSettings };
   for (const listener of deviceListeners) {
-    listener(normalized);
+    listener(snapshot);
   }
-  return normalized;
+  return snapshot;
 }
 
 export function subscribeDeviceSettings(

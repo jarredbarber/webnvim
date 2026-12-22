@@ -1,4 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'vite';
+
+function fsAllowPaths(): string[] {
+  const dirs = new Set<string>([path.resolve('..')]);
+  for (const rel of ['src/wasm-pkg', 'public/nvim-wasm', 'node_modules']) {
+    try {
+      dirs.add(fs.realpathSync(path.resolve(rel)));
+    } catch {
+      // Ignore missing optional symlinked directories
+    }
+  }
+  return [...dirs];
+}
 
 const coopCoepHeaders = {
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -18,7 +32,7 @@ export default defineConfig({
     port: 5173,
     headers: coopCoepHeaders,
     fs: {
-      allow: ['..'],
+      allow: fsAllowPaths(),
     },
     proxy: {
       '/ws': {
