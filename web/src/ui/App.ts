@@ -531,7 +531,10 @@ export async function mountEditorView(
   const core = new WebNvimCore(activeFontSize, activeLineHeight, dpr);
   let renderer: WebGL2Renderer;
   try {
-    renderer = new WebGL2Renderer(canvas, wasmExports.memory);
+    renderer = new WebGL2Renderer(canvas, wasmExports.memory, {
+      onContextRestored: () => scheduleRender(),
+      onDprChange: () => applyCanvasMetrics(true),
+    });
   } catch (err) {
     core.free();
     throw err;

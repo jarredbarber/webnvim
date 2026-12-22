@@ -317,12 +317,23 @@ export interface GridDimensions {
 export interface WebGL2RendererOptions {
   backdropBlur?: boolean;
   floatingOpacity?: number;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
+  onDprChange?: (dpr: number) => void;
 }
 
 export const MIN_DPR = 0.25;
 
 export function normalizeDpr(rawDpr: number): number {
   return Number.isFinite(rawDpr) && rawDpr > 0 ? Math.max(MIN_DPR, rawDpr) : 1;
+}
+
+function readRawDpr(): number {
+  return typeof window !== 'undefined' &&
+    Number.isFinite(window.devicePixelRatio) &&
+    window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1;
 }
 
 const LAYER_KIND_SPLIT = 1;
@@ -334,42 +345,48 @@ export class WebGL2Renderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly memory: WebAssembly.Memory;
 
-  private readonly quadProgram: WebGLProgram;
-  private readonly quadResolutionLoc: WebGLUniformLocation | null;
-  private readonly quadAlphaScaleLoc: WebGLUniformLocation | null;
-  private readonly quadVao: WebGLVertexArrayObject;
-  private readonly quadInstanceVbo: WebGLBuffer;
+  private quadProgram: WebGLProgram | null = null;
+  private quadResolutionLoc: WebGLUniformLocation | null = null;
+  private quadAlphaScaleLoc: WebGLUniformLocation | null = null;
+  private quadVao: WebGLVertexArrayObject | null = null;
+  private quadInstanceVbo: WebGLBuffer | null = null;
   private quadVboCapacityBytes = 0;
 
-  private readonly glyphProgram: WebGLProgram;
-  private readonly glyphResolutionLoc: WebGLUniformLocation | null;
-  private readonly glyphAtlasLoc: WebGLUniformLocation | null;
-  private readonly glyphVao: WebGLVertexArrayObject;
-  private readonly glyphInstanceVbo: WebGLBuffer;
+  private glyphProgram: WebGLProgram | null = null;
+  private glyphResolutionLoc: WebGLUniformLocation | null = null;
+  private glyphAtlasLoc: WebGLUniformLocation | null = null;
+  private glyphVao: WebGLVertexArrayObject | null = null;
+  private glyphInstanceVbo: WebGLBuffer | null = null;
   private glyphVboCapacityBytes = 0;
 
-  private readonly primitiveProgram: WebGLProgram;
-  private readonly primitiveResolutionLoc: WebGLUniformLocation | null;
-  private readonly primitiveVao: WebGLVertexArrayObject;
-  private readonly primitiveInstanceVbo: WebGLBuffer;
+  private primitiveProgram: WebGLProgram | null = null;
+  private primitiveResolutionLoc: WebGLUniformLocation | null = null;
+  private primitiveVao: WebGLVertexArrayObject | null = null;
+  private primitiveInstanceVbo: WebGLBuffer | null = null;
   private primitiveVboCapacityBytes = 0;
 
-  private readonly blurProgram: WebGLProgram;
-  private readonly blurTexLoc: WebGLUniformLocation | null;
-  private readonly blurTexelDirLoc: WebGLUniformLocation | null;
+  private blurProgram: WebGLProgram | null = null;
+  private blurTexLoc: WebGLUniformLocation | null = null;
+  private blurTexelDirLoc: WebGLUniformLocation | null = null;
 
-  private readonly blitProgram: WebGLProgram;
-  private readonly blitTexLoc: WebGLUniformLocation | null;
+  private blitProgram: WebGLProgram | null = null;
+  private blitTexLoc: WebGLUniformLocation | null = null;
 
-  private readonly screenQuadVao: WebGLVertexArrayObject;
-  private readonly unitQuadVbo: WebGLBuffer;
-  private readonly atlasTexture: WebGLTexture;
+  private screenQuadVao: WebGLVertexArrayObject | null = null;
+  private unitQuadVbo: WebGLBuffer | null = null;
+  private atlasTexture: WebGLTexture | null = null;
   private atlasTexWidth = 0;
   private atlasTexHeight = 0;
+  private contextLost = false;
+  private forceAtlasUpload = false;
   private disposed = false;
 
   private readonly emptyFloat32 = new Float32Array(0);
   private readonly chromeQuadScratch = new Float32Array(2 * 8);
+
+  private readonly onContextLostCallback?: () => void;
+  private readonly onContextRestoredCallback?: () => void;
+  private readonly onDprChangeCallback?: (dpr: number) => void;
 
   private backdropBlurExplicit: boolean | undefined;
   private reducedTransparencyMql: MediaQueryList | null = null;
@@ -380,6 +397,9 @@ export class WebGL2Renderer {
       this.reducedTransparencyMql?.matches || this.reducedMotionMql?.matches,
     );
   };
+  private dprMql: MediaQueryList | null = null;
+  private observedRawDpr = 1;
+  private dprResizeListening = false;
   private floatingOpacity: number;
   private currentDpr = 1;
 
@@ -403,6 +423,9 @@ export class WebGL2Renderer {
     this.memory = memory;
     this.backdropBlurExplicit = options.backdropBlur;
     this.floatingOpacity = options.floatingOpacity ?? 1.0;
+    this.onContextLostCallback = options.onContextLost;
+    this.onContextRestoredCallback = options.onContextRestored;
+    this.onDprChangeCallback = options.onDprChange;
 
     const gl = canvas.getContext('webgl2', {
       alpha: false,
@@ -413,6 +436,35 @@ export class WebGL2Renderer {
       throw new Error('WebGL2 context unavailable');
     }
     this.gl = gl;
+    this.contextLost = Boolean(gl.isContextLost?.());
+    if (!this.contextLost) {
+      this.initGlResources();
+    }
+
+    this.canvas.addEventListener?.('webglcontextlost', this.handleContextLost);
+    this.canvas.addEventListener?.('webglcontextrestored', this.handleContextRestored);
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.reducedTransparencyMql = window.matchMedia('(prefers-reduced-transparency: reduce)');
+      this.reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.onReducedPrefChange();
+      this.reducedTransparencyMql?.addEventListener?.('change', this.onReducedPrefChange);
+      this.reducedMotionMql?.addEventListener?.('change', this.onReducedPrefChange);
+    }
+
+    if (this.onDprChangeCallback) {
+      this.observedRawDpr = readRawDpr();
+      this.currentDpr = normalizeDpr(this.observedRawDpr);
+      this.rearmDprMediaQuery(this.observedRawDpr);
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', this.handleWindowResize, { passive: true });
+        this.dprResizeListening = true;
+      }
+    }
+  }
+
+  private initGlResources(): void {
+    const gl = this.gl;
 
     this.quadProgram = createProgram(gl, QUAD_VS, QUAD_FS);
     this.quadResolutionLoc = gl.getUniformLocation(this.quadProgram, 'u_resolution');
@@ -447,14 +499,17 @@ export class WebGL2Renderer {
     // Quad VAO (bg + overlay instances: 8 floats = 2 vec4)
     this.quadInstanceVbo = gl.createBuffer()!;
     this.quadVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.quadInstanceVbo, 2);
+    this.quadVboCapacityBytes = 0;
 
     // Glyph VAO (glyph instances: 12 floats = 3 vec4)
     this.glyphInstanceVbo = gl.createBuffer()!;
     this.glyphVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.glyphInstanceVbo, 3);
+    this.glyphVboCapacityBytes = 0;
 
     // Primitive VAO (box-drawing, block elements, text decorations: 12 floats = 3 vec4)
     this.primitiveInstanceVbo = gl.createBuffer()!;
     this.primitiveVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.primitiveInstanceVbo, 3);
+    this.primitiveVboCapacityBytes = 0;
 
     gl.bindVertexArray(null);
 
@@ -464,16 +519,113 @@ export class WebGL2Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.atlasTexWidth = 0;
+    this.atlasTexHeight = 0;
+
+    this.resetBlurTargetState();
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
 
+  private resetBlurTargetState(): void {
+    this.sceneFbo = null;
+    this.sceneTex = null;
+    this.blurTempFbo = null;
+    this.blurTempTex = null;
+    this.blurOutFbo = null;
+    this.blurOutTex = null;
+    this.fboWidth = 0;
+    this.fboHeight = 0;
+    this.blurWidth = 0;
+    this.blurHeight = 0;
+  }
+
+  private resetGpuStateAfterContextLoss(): void {
+    this.quadProgram = null;
+    this.quadResolutionLoc = null;
+    this.quadAlphaScaleLoc = null;
+    this.quadVao = null;
+    this.quadInstanceVbo = null;
+    this.quadVboCapacityBytes = 0;
+
+    this.glyphProgram = null;
+    this.glyphResolutionLoc = null;
+    this.glyphAtlasLoc = null;
+    this.glyphVao = null;
+    this.glyphInstanceVbo = null;
+    this.glyphVboCapacityBytes = 0;
+
+    this.primitiveProgram = null;
+    this.primitiveResolutionLoc = null;
+    this.primitiveVao = null;
+    this.primitiveInstanceVbo = null;
+    this.primitiveVboCapacityBytes = 0;
+
+    this.blurProgram = null;
+    this.blurTexLoc = null;
+    this.blurTexelDirLoc = null;
+
+    this.blitProgram = null;
+    this.blitTexLoc = null;
+
+    this.screenQuadVao = null;
+    this.unitQuadVbo = null;
+    this.atlasTexture = null;
+    this.atlasTexWidth = 0;
+    this.atlasTexHeight = 0;
+    this.resetBlurTargetState();
+  }
+
+  private readonly handleContextLost = (event: Event): void => {
+    if (this.disposed) return;
+    event.preventDefault?.();
+    this.contextLost = true;
+    this.resetGpuStateAfterContextLoss();
+    this.onContextLostCallback?.();
+  };
+
+  private readonly handleContextRestored = (): void => {
+    if (this.disposed) return;
+    if (this.gl.isContextLost?.()) return;
+    this.contextLost = false;
+    try {
+      this.initGlResources();
+    } catch (err) {
+      if (this.gl.isContextLost?.()) {
+        this.contextLost = true;
+        this.resetGpuStateAfterContextLoss();
+        return;
+      }
+      throw err;
+    }
+    this.forceAtlasUpload = true;
+    this.onContextRestoredCallback?.();
+  };
+
+  private readonly handleDprMediaChange = (): void => {
+    if (this.disposed) return;
+    const rawDpr = readRawDpr();
+    this.observedRawDpr = rawDpr;
+    this.rearmDprMediaQuery(rawDpr);
+    this.onDprChangeCallback?.(normalizeDpr(rawDpr));
+  };
+
+  private readonly handleWindowResize = (): void => {
+    if (this.disposed) return;
+    const rawDpr = readRawDpr();
+    if (rawDpr === this.observedRawDpr) return;
+    this.observedRawDpr = rawDpr;
+    this.rearmDprMediaQuery(rawDpr);
+    this.onDprChangeCallback?.(normalizeDpr(rawDpr));
+  };
+
+  private rearmDprMediaQuery(rawDpr: number): void {
+    this.dprMql?.removeEventListener?.('change', this.handleDprMediaChange);
+    this.dprMql = null;
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      this.reducedTransparencyMql = window.matchMedia('(prefers-reduced-transparency: reduce)');
-      this.reducedMotionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
-      this.onReducedPrefChange();
-      this.reducedTransparencyMql?.addEventListener?.('change', this.onReducedPrefChange);
-      this.reducedMotionMql?.addEventListener?.('change', this.onReducedPrefChange);
+      this.dprMql = window.matchMedia(`(resolution: ${rawDpr}dppx)`);
+      this.dprMql?.addEventListener?.('change', this.handleDprMediaChange);
     }
   }
 
@@ -489,8 +641,13 @@ export class WebGL2Renderer {
   }
 
   measureAndResizeCanvas(core: WebNvimCore, fontSizeCss: number, lineHeight: number): GridDimensions {
-    const dpr = normalizeDpr(window.devicePixelRatio);
+    const rawDpr = readRawDpr();
+    const dpr = normalizeDpr(rawDpr);
     this.currentDpr = dpr;
+    if (this.onDprChangeCallback && rawDpr !== this.observedRawDpr) {
+      this.observedRawDpr = rawDpr;
+      this.rearmDprMediaQuery(rawDpr);
+    }
     const rect = this.canvas.getBoundingClientRect();
     const widthPx = Math.max(1, Math.floor(rect.width * dpr));
     const heightPx = Math.max(1, Math.floor(rect.height * dpr));
@@ -551,28 +708,28 @@ export class WebGL2Renderer {
     if (this.blurTempTex) gl.deleteTexture(this.blurTempTex);
     if (this.blurOutFbo) gl.deleteFramebuffer(this.blurOutFbo);
     if (this.blurOutTex) gl.deleteTexture(this.blurOutTex);
-    this.sceneFbo = null;
-    this.sceneTex = null;
-    this.blurTempFbo = null;
-    this.blurTempTex = null;
-    this.blurOutFbo = null;
-    this.blurOutTex = null;
-    this.fboWidth = 0;
-    this.fboHeight = 0;
-    this.blurWidth = 0;
-    this.blurHeight = 0;
+    this.resetBlurTargetState();
   }
 
   private uploadAtlasIfDirty(core: WebNvimCore): void {
-    if (!core.atlas_dirty()) return;
+    if (!this.forceAtlasUpload && !core.atlas_dirty()) return;
+    if (!this.atlasTexture) return;
     const gl = this.gl;
     const w = core.atlas_width();
     const h = core.atlas_height();
+    if (w <= 0 || h <= 0) {
+      this.forceAtlasUpload = false;
+      if (core.atlas_dirty()) {
+        core.clear_atlas_dirty();
+      }
+      return;
+    }
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     const needsFull =
+      this.forceAtlasUpload ||
       this.atlasTexWidth !== w ||
       this.atlasTexHeight !== h ||
       core.atlas_needs_full_upload();
@@ -615,7 +772,10 @@ export class WebGL2Renderer {
         );
       }
     }
-    core.clear_atlas_dirty();
+    this.forceAtlasUpload = false;
+    if (core.atlas_dirty()) {
+      core.clear_atlas_dirty();
+    }
   }
 
   private setScissorTopLeft(x: number, y: number, w: number, h: number, canvasW: number, canvasH: number): void {
@@ -662,6 +822,7 @@ export class WebGL2Renderer {
   }
 
   private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
+    if (!this.quadProgram || !this.quadVao || !this.quadInstanceVbo) return;
     this.quadVboCapacityBytes = this.drawInstancedPass(
       this.quadProgram,
       this.quadResolutionLoc,
@@ -679,6 +840,8 @@ export class WebGL2Renderer {
   }
 
   private drawGlyphs(data: Float32Array, w: number, h: number, count: number): void {
+    if (!this.glyphProgram || !this.glyphVao || !this.glyphInstanceVbo || !this.atlasTexture) return;
+    const atlasTexture = this.atlasTexture;
     this.glyphVboCapacityBytes = this.drawInstancedPass(
       this.glyphProgram,
       this.glyphResolutionLoc,
@@ -692,12 +855,13 @@ export class WebGL2Renderer {
       (gl) => {
         gl.uniform1i(this.glyphAtlasLoc, 0);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+        gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
       },
     );
   }
 
   private drawPrimitives(data: Float32Array, w: number, h: number, count: number): void {
+    if (!this.primitiveProgram || !this.primitiveVao || !this.primitiveInstanceVbo) return;
     this.primitiveVboCapacityBytes = this.drawInstancedPass(
       this.primitiveProgram,
       this.primitiveResolutionLoc,
@@ -880,6 +1044,8 @@ export class WebGL2Renderer {
   ): void {
     const gl = this.gl;
     if (
+      !this.blurProgram ||
+      !this.screenQuadVao ||
       !this.sceneFbo ||
       !this.sceneTex ||
       !this.blurTempFbo ||
@@ -925,6 +1091,7 @@ export class WebGL2Renderer {
   }
 
   private drawFullscreenBlit(tex: WebGLTexture): void {
+    if (!this.blitProgram || !this.screenQuadVao) return;
     const gl = this.gl;
     gl.useProgram(this.blitProgram);
     gl.uniform1i(this.blitTexLoc, 0);
@@ -956,7 +1123,7 @@ export class WebGL2Renderer {
   }
 
   render(core: WebNvimCore): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost || this.gl.isContextLost?.()) return;
     const gl = this.gl;
     const w = this.canvas.width;
     const h = this.canvas.height;
@@ -1057,45 +1224,63 @@ export class WebGL2Renderer {
     if (this.disposed) return;
     this.disposed = true;
 
+    this.canvas.removeEventListener?.('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener?.('webglcontextrestored', this.handleContextRestored);
+
     this.reducedTransparencyMql?.removeEventListener?.('change', this.onReducedPrefChange);
     this.reducedMotionMql?.removeEventListener?.('change', this.onReducedPrefChange);
     this.reducedTransparencyMql = null;
     this.reducedMotionMql = null;
 
-    const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.useProgram(null);
+    this.dprMql?.removeEventListener?.('change', this.handleDprMediaChange);
+    this.dprMql = null;
+    if (
+      this.dprResizeListening &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('resize', this.handleWindowResize);
+      this.dprResizeListening = false;
+    }
 
-    this.disposeBlurTargets();
+    const canDeleteGl = !this.contextLost && !this.gl.isContextLost?.();
+    if (canDeleteGl) {
+      const gl = this.gl;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.useProgram(null);
 
-    for (const vao of [
-      this.quadVao,
-      this.glyphVao,
-      this.primitiveVao,
-      this.screenQuadVao,
-    ]) {
-      gl.deleteVertexArray(vao);
+      this.disposeBlurTargets();
+
+      for (const vao of [
+        this.quadVao,
+        this.glyphVao,
+        this.primitiveVao,
+        this.screenQuadVao,
+      ]) {
+        if (vao) gl.deleteVertexArray(vao);
+      }
+      for (const buffer of [
+        this.unitQuadVbo,
+        this.quadInstanceVbo,
+        this.glyphInstanceVbo,
+        this.primitiveInstanceVbo,
+      ]) {
+        if (buffer) gl.deleteBuffer(buffer);
+      }
+      if (this.atlasTexture) gl.deleteTexture(this.atlasTexture);
+      for (const program of [
+        this.quadProgram,
+        this.glyphProgram,
+        this.primitiveProgram,
+        this.blurProgram,
+        this.blitProgram,
+      ]) {
+        if (program) gl.deleteProgram(program);
+      }
     }
-    for (const buffer of [
-      this.unitQuadVbo,
-      this.quadInstanceVbo,
-      this.glyphInstanceVbo,
-      this.primitiveInstanceVbo,
-    ]) {
-      gl.deleteBuffer(buffer);
-    }
-    gl.deleteTexture(this.atlasTexture);
-    for (const program of [
-      this.quadProgram,
-      this.glyphProgram,
-      this.primitiveProgram,
-      this.blurProgram,
-      this.blitProgram,
-    ]) {
-      gl.deleteProgram(program);
-    }
+    this.resetGpuStateAfterContextLoss();
   }
 }
