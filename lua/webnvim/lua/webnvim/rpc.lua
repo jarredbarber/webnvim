@@ -18,6 +18,9 @@ M.methods = {
   sys_watch = "webnvim_sys_watch",
   sys_unwatch = "webnvim_sys_unwatch",
   sys_search = "webnvim_sys_search",
+  sys_exec = "webnvim_sys_exec",
+  sys_exec_start = "webnvim_sys_exec_start",
+  sys_exec_cancel = "webnvim_sys_exec_cancel",
   sync_fs = "webnvim_sync_fs",
 }
 

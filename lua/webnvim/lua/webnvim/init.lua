@@ -1,4 +1,5 @@
 local clipboard = require("webnvim.clipboard")
+local exec = require("webnvim.exec")
 local rpc = require("webnvim.rpc")
 local vfs = require("webnvim.vfs")
 
@@ -6,6 +7,7 @@ local M = {}
 
 M.rpc = rpc
 M.clipboard = clipboard
+M.exec = exec
 M.vfs = vfs
 M._setup_done = false
 
@@ -46,6 +48,7 @@ function M.setup()
   M._setup_done = true
   clipboard.setup()
   vfs.setup()
+  exec.setup()
   setup_fallback_ux()
 end
 

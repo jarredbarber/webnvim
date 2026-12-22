@@ -4,6 +4,8 @@ import {
   type BaseRevision,
   type CanceledResult,
   type ErrorCode,
+  type ExecDoneResult,
+  type ExecOutputResult,
   type ExecRequestParams,
   type ExecResult,
   type FileMetadata,
@@ -63,6 +65,25 @@ export interface SystemWsClientOptions {
   requestTimeoutMs?: number;
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
   random?: () => number;
+}
+
+export interface ExecStreamCallbacks {
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  onOutput?: (chunk: ExecOutputResult) => void;
+  onDone?: (result: ExecDoneResult) => void;
+  onError?: (err: Error) => void;
+  onCanceled?: () => void;
+}
+
+export interface ExecStreamOptions {
+  timeoutMs?: number;
+}
+
+export interface ExecHandle {
+  readonly requestId: RequestId;
+  readonly promise: Promise<ExecResult>;
+  cancel: () => Promise<CanceledResult>;
 }
 
 export class SystemProtocolError extends Error {
@@ -348,11 +369,24 @@ export class SystemWsClient {
     });
   }
 
-  cancel(targetId: RequestId): Promise<CanceledResult> {
-    return this.unaryRequest({ method: 'cancel', params: { target_id: targetId } }, (env) => {
-      if (env.kind === 'canceled') return env.result;
-      throw new Error(`Unexpected response kind for cancel: ${env.kind}`);
-    });
+  async cancel(targetId: RequestId): Promise<CanceledResult> {
+    const res = await this.unaryRequest(
+      { method: 'cancel', params: { target_id: targetId } },
+      (env) => {
+        if (env.kind === 'canceled') return env.result;
+        throw new Error(`Unexpected response kind for cancel: ${env.kind}`);
+      },
+    );
+    const pending = this.pending.get(res.target_id);
+    if (pending) {
+      pending.onEnvelope({
+        jsonrpc: JSONRPC_VERSION,
+        id: res.target_id,
+        kind: 'canceled',
+        result: res,
+      });
+    }
+    return res;
   }
 
   search(
@@ -394,13 +428,19 @@ export class SystemWsClient {
     );
   }
 
-  exec(
+  startExec(
     params: ExecRequestParams,
-    onOutput?: (chunk: { stdout: string; stderr: string }) => void,
-  ): Promise<ExecResult> {
+    callbacks?: ExecStreamCallbacks,
+    options?: ExecStreamOptions,
+  ): ExecHandle {
     let stdout = '';
     let stderr = '';
-    return this.streamRequest(
+    let settled = false;
+    let cancelPromise: Promise<CanceledResult> | null = null;
+    const timeoutMs =
+      options?.timeoutMs ?? (this.options.requestTimeoutMs !== undefined ? this.requestTimeoutMs : 65_000);
+
+    const { id, promise } = this.startStreamRequest<ExecResult>(
       {
         method: 'exec',
         params: {
@@ -413,21 +453,69 @@ export class SystemWsClient {
         if (env.kind === 'exec_output') {
           stdout += env.result.stdout;
           stderr += env.result.stderr;
-          onOutput?.(env.result);
+          if (env.result.stdout.length > 0) {
+            callbacks?.onStdout?.(env.result.stdout);
+          }
+          if (env.result.stderr.length > 0) {
+            callbacks?.onStderr?.(env.result.stderr);
+          }
+          callbacks?.onOutput?.(env.result);
           return false;
         }
         if (env.kind === 'exec_done') {
+          settled = true;
+          callbacks?.onDone?.(env.result);
           resolve({ stdout, stderr, exit_code: env.result.exit_code });
           return true;
         }
         if (env.kind === 'canceled') {
-          reject(new Error('Exec canceled'));
+          settled = true;
+          callbacks?.onCanceled?.();
+          reject(
+            new SystemProtocolError({
+              code: 'canceled',
+              message: 'Exec canceled',
+              retryable: false,
+            }),
+          );
           return true;
         }
-        reject(new Error(`Unexpected response kind for exec: ${env.kind}`));
+        const unexpected = new Error(`Unexpected response kind for exec: ${env.kind}`);
+        settled = true;
+        callbacks?.onError?.(unexpected);
+        reject(unexpected);
         return true;
       },
+      timeoutMs,
     );
+
+    void promise.catch((err: unknown) => {
+      if (!settled) {
+        settled = true;
+        callbacks?.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+
+    return {
+      requestId: id,
+      promise,
+      cancel: () => {
+        if (settled || id === -1) {
+          return Promise.resolve({ target_id: id });
+        }
+        if (!cancelPromise) {
+          cancelPromise = this.cancel(id);
+        }
+        return cancelPromise;
+      },
+    };
+  }
+
+  exec(
+    params: ExecRequestParams,
+    onOutput?: (chunk: ExecOutputResult) => void,
+  ): Promise<ExecResult> {
+    return this.startExec(params, onOutput ? { onOutput } : undefined).promise;
   }
 
   private unaryRequest<T>(
@@ -451,12 +539,25 @@ export class SystemWsClient {
       resolve: (value: T) => void,
       reject: (reason: Error) => void,
     ) => boolean,
+    timeoutMs = this.requestTimeoutMs,
   ): Promise<T> {
+    return this.startStreamRequest(req, handler, timeoutMs).promise;
+  }
+
+  private startStreamRequest<T>(
+    req: SystemRequest,
+    handler: (
+      env: SystemResponseEnvelope,
+      resolve: (value: T) => void,
+      reject: (reason: Error) => void,
+    ) => boolean,
+    timeoutMs = this.requestTimeoutMs,
+  ): { id: RequestId; promise: Promise<T> } {
     if (this.disposed) {
-      return Promise.reject(new Error('SystemWsClient disposed'));
+      return { id: -1, promise: Promise.reject(new Error('SystemWsClient disposed')) };
     }
     if (!this.isOpen() || !this.ws) {
-      return Promise.reject(new Error('System WebSocket is not connected'));
+      return { id: -1, promise: Promise.reject(new Error('System WebSocket is not connected')) };
     }
 
     const id = this.nextRequestId++;
@@ -470,10 +571,10 @@ export class SystemWsClient {
     try {
       serialized = JSON.stringify(envelope);
     } catch (err) {
-      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+      return { id: -1, promise: Promise.reject(err instanceof Error ? err : new Error(String(err))) };
     }
 
-    return new Promise<T>((resolve, reject) => {
+    const promise = new Promise<T>((resolve, reject) => {
       const cleanup = () => {
         const entry = this.pending.get(id);
         if (entry?.timer !== null && entry?.timer !== undefined) {
@@ -493,10 +594,10 @@ export class SystemWsClient {
       };
 
       const timer =
-        this.requestTimeoutMs > 0
+        timeoutMs > 0
           ? setTimeout(() => {
               finishReject(new Error(`System request ${req.method} (${id}) timed out`));
-            }, this.requestTimeoutMs)
+            }, timeoutMs)
           : null;
 
       this.pending.set(id, {
@@ -517,6 +618,8 @@ export class SystemWsClient {
         finishReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+
+    return { id, promise };
   }
 
   private async openSocketForGeneration(generation: number): Promise<void> {
