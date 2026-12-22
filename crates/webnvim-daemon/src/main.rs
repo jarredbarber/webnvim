@@ -1,3 +1,5 @@
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -5,11 +7,12 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-use webnvim_daemon::{AppState, build_router};
-use webnvim_protocol::{DEFAULT_HOST, DEFAULT_PORT};
+use webnvim_daemon::{
+    AppState, DEFAULT_HOST, DEFAULT_MAX_FILE_BYTES, DEFAULT_PORT, DaemonConfig, build_router,
+};
 
 #[derive(Debug, Parser)]
-#[command(name = "webnvim-daemon", about = "WebSocket + HTTP daemon for webnvim")]
+#[command(name = "webnvim-daemon", about = "WebSocket + HTTP system daemon for webnvim")]
 struct Cli {
     #[arg(long, env = "WEBNVIM_HOST", default_value = DEFAULT_HOST)]
     host: String,
@@ -17,8 +20,17 @@ struct Cli {
     #[arg(long, env = "WEBNVIM_PORT", default_value_t = DEFAULT_PORT)]
     port: u16,
 
+    #[arg(long, env = "WEBNVIM_WORKSPACE", default_value = ".")]
+    workspace: PathBuf,
+
     #[arg(long, env = "WEBNVIM_STATIC_DIR")]
     static_dir: Option<PathBuf>,
+
+    #[arg(long = "origin", env = "WEBNVIM_ORIGINS", value_delimiter = ',')]
+    origins: Vec<String>,
+
+    #[arg(long, env = "WEBNVIM_MAX_FILE_BYTES", default_value_t = DEFAULT_MAX_FILE_BYTES)]
+    max_file_bytes: u64,
 }
 
 #[tokio::main]
@@ -30,13 +42,19 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let state = AppState::new(cli.static_dir);
+
+    let mut config = DaemonConfig::new(cli.workspace);
+    config.static_dir = cli.static_dir;
+    config.allowed_origins = cli.origins;
+    config.max_file_bytes = cli.max_file_bytes;
+
+    let state = AppState::new(config)?;
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
-    info!("webnvim-daemon listening on http://{}", local_addr);
+    info!("webnvim-daemon listening on http://{local_addr}");
 
     axum::serve(with_tcp_nodelay(listener), app)
         .with_graceful_shutdown(shutdown_signal())
@@ -87,28 +105,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_accepts_static_dir_flag() {
-        let cli = Cli::try_parse_from(["webnvim-daemon", "--static-dir", "/tmp/web-dist"])
-            .expect("parse --static-dir");
-        assert_eq!(cli.static_dir, Some(PathBuf::from("/tmp/web-dist")));
+    fn cli_parses_defaults_and_flags() {
+        let defaults = Cli::try_parse_from(["webnvim-daemon"])
+            .unwrap_or_else(|e| panic!("default cli parse: {e}"));
+        assert_eq!(defaults.host, DEFAULT_HOST);
+        assert_eq!(defaults.port, DEFAULT_PORT);
+        assert_eq!(defaults.workspace, PathBuf::from("."));
+        assert_eq!(defaults.max_file_bytes, DEFAULT_MAX_FILE_BYTES);
+        assert!(defaults.origins.is_empty());
+
+        let custom = Cli::try_parse_from([
+            "webnvim-daemon",
+            "--workspace",
+            "/tmp/repo",
+            "--static-dir",
+            "/tmp/dist",
+            "--origin",
+            "https://webnvim.jbarb.io",
+            "--origin",
+            "https://staging.jbarb.io",
+            "--port",
+            "9000",
+        ])
+        .unwrap_or_else(|e| panic!("custom cli parse: {e}"));
+        assert_eq!(custom.workspace, PathBuf::from("/tmp/repo"));
+        assert_eq!(custom.static_dir, Some(PathBuf::from("/tmp/dist")));
+        assert_eq!(
+            custom.origins,
+            vec![
+                "https://webnvim.jbarb.io".to_owned(),
+                "https://staging.jbarb.io".to_owned()
+            ]
+        );
+        assert_eq!(custom.port, 9000);
     }
 
     #[tokio::test]
     async fn nodelay_listener_enables_tcp_nodelay_on_accepted_streams() {
         use axum::serve::Listener as _;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        let addr = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("local_addr: {e}"));
         let mut listener = with_tcp_nodelay(listener);
 
-        let client_task =
-            tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+        let client_task = tokio::spawn(async move {
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("connect: {e}"))
+        });
 
         let (accepted_stream, _peer_addr) = listener.accept().await;
         assert!(
-            accepted_stream.nodelay().unwrap(),
+            accepted_stream
+                .nodelay()
+                .unwrap_or_else(|e| panic!("nodelay: {e}")),
             "accepted TCP stream must enable TCP_NODELAY"
         );
-        let _client = client_task.await.unwrap();
+        let _client = client_task
+            .await
+            .unwrap_or_else(|e| panic!("client_task: {e}"));
     }
 }

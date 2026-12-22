@@ -1,6 +1,4 @@
 export {
-  FILES_ROUTE,
-  FILES_SEARCH_ROUTE,
   IMAGE_ACTION_CLEAR,
   IMAGE_ACTION_PLACE,
   IMAGE_ACTION_SYNC,
@@ -8,37 +6,16 @@ export {
   IMAGES_ROUTE,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
-  NOTIFY_PREVIEW,
-  NOTIFY_SPLIT_ZOOM,
   NVIM_INPUT_MOUSE,
-  PREVIEW_ASSET_ROUTE,
-  PREVIEW_CONTENT_ROUTE,
-  PREVIEW_EVENT_CHANGE,
-  PREVIEW_EVENT_SAVE,
-  PREVIEW_EVENTS_ROUTE,
-  PREVIEW_PAGE_PREFIX,
   REDRAW_METHOD,
   REQUEST_CLIPBOARD_GET,
   RPC_NOTIFICATION,
   RPC_REQUEST,
   RPC_RESPONSE,
-  SESSIONS_ROUTE,
-  SETTINGS_ROUTE,
-  type FileBreadcrumb,
-  type FileEntry,
-  type FileEntryKind,
-  type FileListResponse,
-  type FileSearchHit,
-  type FileSearchResponse,
   type ImageAction,
   type ImageAnchor,
   type ImageFit,
   type ImageNotificationPayload,
-  type OpenInSessionRequest,
-  type PreviewEventKind,
-  type SessionBufferInfo,
-  type SessionBuffersResponse,
-  type SplitZoomNotificationPayload,
 } from './protocol.generated';
 import {
   IMAGE_ACTION_CLEAR,
@@ -49,7 +26,6 @@ import {
   type ImageAnchor,
   type ImageFit,
   type ImageNotificationPayload,
-  type SplitZoomNotificationPayload,
 } from './protocol.generated';
 
 export interface ClipboardSetPayload {
@@ -173,22 +149,4 @@ export function parseImageNotificationPayload(params: unknown[]): ImageNotificat
       : [];
   }
   return payload;
-}
-
-export function parseSplitZoomPayload(params: unknown[]): SplitZoomNotificationPayload | null {
-  const first = params[0];
-  if (!first || typeof first !== 'object') {
-    return null;
-  }
-  const record = first as Record<string, unknown>;
-  if (typeof record.zoomed !== 'boolean') {
-    return null;
-  }
-  const tabpage = asFiniteNumber(record.tabpage) ?? 0;
-  const win_id = asFiniteNumber(record.win_id) ?? 0;
-  return {
-    zoomed: record.zoomed,
-    tabpage,
-    win_id,
-  };
 }
