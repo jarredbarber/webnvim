@@ -4,6 +4,7 @@ import WebNvimAppCore
 
 @main
 struct WebNvimApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var viewModel = WebNvimApp.makeViewModel()
 
     private static func makeViewModel() -> AppEditorViewModel {
@@ -25,6 +26,13 @@ struct WebNvimApp: App {
                 .task {
                     if viewModel.connectionStatus == .disconnected {
                         await viewModel.connect()
+                    }
+                }
+                .onChange(of: scenePhase) { oldPhase, newPhase in
+                    if newPhase == .active && oldPhase != .active {
+                        Task {
+                            await viewModel.handleAppDidBecomeActive()
+                        }
                     }
                 }
         }
