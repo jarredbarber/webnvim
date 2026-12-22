@@ -324,3 +324,156 @@ fn emit_lsp_pipe_read(
         is_stderr,
     }));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use tokio::sync::broadcast;
+    use webnvim_protocol::LspStreamStart;
+
+    use super::LspStreamManager;
+    use crate::provider::SystemEvent;
+
+    async fn recv_lsp_exit(
+        rx: &mut broadcast::Receiver<SystemEvent>,
+        stream_id: u64,
+        timeout: Duration,
+    ) -> Option<webnvim_protocol::LspStreamExit> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(SystemEvent::LspStreamExit(exit))) if exit.stream_id == stream_id => {
+                    return Some(exit);
+                }
+                Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                _ => return None,
+            }
+        }
+    }
+
+    async fn wait_for_pid(pid_file: &Path) -> String {
+        for _ in 0..40 {
+            if let Ok(content) = std::fs::read_to_string(pid_file) {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("child never wrote pid file {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
+    fn is_pid_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lsp_manager_fast_exiting_streams_reset_active_count_and_allow_reuse() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon_root = std::fs::canonicalize(dir.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let (events_tx, mut events_rx) = broadcast::channel(64);
+        let mgr = LspStreamManager::new(canon_root, events_tx);
+
+        for _ in 0..20 {
+            let started_id = mgr
+                .start(LspStreamStart {
+                    stream_id: 42,
+                    language_id: "rust".to_owned(),
+                    command: "sh".to_owned(),
+                    args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                    root_uri: None,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("start fast-exit stream: {e}"));
+            assert_eq!(started_id, 42);
+
+            let exit = recv_lsp_exit(&mut events_rx, 42, Duration::from_secs(5)).await;
+            assert!(exit.is_some(), "expected LspStreamExit for stream 42");
+
+            for _ in 0..40 {
+                if mgr.active_count() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                mgr.active_count(),
+                0,
+                "fast-exiting LSP stream must not leak active_count"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lsp_manager_cancel_all_sync_and_shutdown_all_cleanup_active_streams() {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon_root = std::fs::canonicalize(dir.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let (events_tx, _events_rx) = broadcast::channel(64);
+        let mgr = LspStreamManager::new(canon_root.clone(), events_tx);
+
+        let pid_file_sync = canon_root.join("sync_drop.pid");
+        let script_sync = format!("echo $$ > \"{}\"; exec sleep 30", pid_file_sync.display());
+        mgr.start(LspStreamStart {
+            stream_id: 10,
+            language_id: "rust".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script_sync],
+            root_uri: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("start stream 10: {e}"));
+        assert_eq!(mgr.active_count(), 1);
+        let pid_sync = wait_for_pid(&pid_file_sync).await;
+
+        mgr.cancel_all_sync();
+        assert_eq!(mgr.active_count(), 0);
+        for _ in 0..40 {
+            if !is_pid_alive(&pid_sync) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !is_pid_alive(&pid_sync),
+            "pid {pid_sync} must be reaped after cancel_all_sync"
+        );
+
+        let pid_file_shutdown = canon_root.join("shutdown.pid");
+        let script_shutdown = format!(
+            "echo $$ > \"{}\"; exec sleep 30",
+            pid_file_shutdown.display()
+        );
+        mgr.start(LspStreamStart {
+            stream_id: 11,
+            language_id: "rust".to_owned(),
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script_shutdown],
+            root_uri: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("start stream 11: {e}"));
+        assert_eq!(mgr.active_count(), 1);
+        let pid_shutdown = wait_for_pid(&pid_file_shutdown).await;
+
+        mgr.shutdown_all().await;
+        assert_eq!(mgr.active_count(), 0);
+        assert!(
+            !is_pid_alive(&pid_shutdown),
+            "pid {pid_shutdown} must be reaped after shutdown_all"
+        );
+    }
+}
