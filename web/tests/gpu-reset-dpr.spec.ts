@@ -49,6 +49,7 @@ function createGpuResetMockHarness(options: MockGpuHarnessOptions = {}) {
     DYNAMIC_DRAW: 0x88e8,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
+    TEXTURE_2D_ARRAY: 0x8c1a,
     FRAMEBUFFER: 0x8d40,
     COLOR_ATTACHMENT0: 0x8ce0,
     TEXTURE0: 0x84c0,
@@ -140,6 +141,16 @@ function createGpuResetMockHarness(options: MockGpuHarnessOptions = {}) {
       texImageCalls.push({ w: texW, h: texH });
     },
     texSubImage2D: () => {},
+    texImage3D: (
+      _target: number,
+      _level: number,
+      _internalFormat: number,
+      texW: number,
+      texH: number,
+    ) => {
+      texImageCalls.push({ w: texW, h: texH });
+    },
+    texSubImage3D: () => {},
     deleteTexture: (t: { id: number } | null) => {
       if (t) deletedTextures.push(t);
     },
@@ -257,7 +268,14 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
     atlas_width: () => atlasW,
     atlas_height: () => atlasH,
     atlas_ptr: () => atlasOffsetBytes,
-    atlas_len: () => atlasW * atlasH,
+    atlas_len: () => atlasW * atlasH * 4,
+    atlas_page_count: () => 1,
+    atlas_page_dirty: () => atlasDirty,
+    atlas_page_needs_full_upload: () => atlasNeedsFull,
+    atlas_page_dirty_y_min: () => 0,
+    atlas_page_dirty_y_max: () => atlasH,
+    atlas_page_ptr: () => atlasOffsetBytes,
+    atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
       atlasDirty = false;
       atlasNeedsFull = false;
@@ -382,7 +400,14 @@ test('WebGL2Renderer rebuilds blur FBOs after context loss and skips gl.delete* 
     atlas_width: () => atlasW,
     atlas_height: () => atlasH,
     atlas_ptr: () => atlasOffsetBytes,
-    atlas_len: () => atlasW * atlasH,
+    atlas_len: () => atlasW * atlasH * 4,
+    atlas_page_count: () => 1,
+    atlas_page_dirty: () => atlasDirty,
+    atlas_page_needs_full_upload: () => true,
+    atlas_page_dirty_y_min: () => 0,
+    atlas_page_dirty_y_max: () => atlasH,
+    atlas_page_ptr: () => atlasOffsetBytes,
+    atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
       atlasDirty = false;
     },

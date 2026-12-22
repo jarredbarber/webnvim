@@ -104,6 +104,7 @@ export interface WebNvimDebugApi {
   glyphCount: () => number;
   bgCount: () => number;
   primitiveCount: () => number;
+  atlasPageCount?: () => number;
   fontSize: () => number;
   lineHeight: () => number;
   settings: () => DeviceSettings;
@@ -654,6 +655,7 @@ export async function mountEditorView(
         core.rebuild_if_dirty();
         return core.primitive_count();
       },
+      atlasPageCount: () => core.atlas_page_count(),
       fontSize: () => activeFontSize,
       lineHeight: () => activeLineHeight,
       settings: () => ({

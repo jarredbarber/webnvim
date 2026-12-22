@@ -1,4 +1,5 @@
 import type { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
+import { FallbackRasterizer } from './fallbackRasterizer';
 
 const QUAD_VS = `#version 300 es
 layout(location = 0) in vec2 a_pos;
@@ -36,26 +37,34 @@ layout(location = 3) in vec4 a_color;
 uniform vec2 u_resolution;
 out vec2 v_uv;
 out vec4 v_color;
+flat out float v_page;
+flat out float v_is_color;
 
 void main() {
   vec2 px = a_rect.xy + a_pos * a_rect.zw;
   vec2 clip = (px / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   v_uv = mix(a_uv.xy, a_uv.zw, a_pos);
-  v_color = a_color;
+  v_page = floor(a_color.a + 0.25);
+  v_is_color = fract(a_color.a) > 0.25 ? 1.0 : 0.0;
+  v_color = vec4(a_color.rgb, 1.0);
 }
 `;
 
 const GLYPH_FS = `#version 300 es
 precision mediump float;
-uniform sampler2D u_atlas;
+precision mediump sampler2DArray;
+uniform sampler2DArray u_atlas;
 in vec2 v_uv;
 in vec4 v_color;
+flat in float v_page;
+flat in float v_is_color;
 out vec4 outColor;
 
 void main() {
-  float alpha = texture(u_atlas, v_uv).r;
-  outColor = vec4(v_color.rgb, v_color.a * alpha);
+  vec4 tex = texture(u_atlas, vec3(v_uv, floor(v_page + 0.5)));
+  vec3 rgb = mix(v_color.rgb, tex.rgb, v_is_color);
+  outColor = vec4(rgb, v_color.a * tex.a);
 }
 `;
 
@@ -377,6 +386,8 @@ export class WebGL2Renderer {
   private atlasTexture: WebGLTexture | null = null;
   private atlasTexWidth = 0;
   private atlasTexHeight = 0;
+  private atlasTexDepth = 0;
+  private fallbackRasterizer: FallbackRasterizer | null = null;
   private contextLost = false;
   private forceAtlasUpload = false;
   private disposed = false;
@@ -514,13 +525,14 @@ export class WebGL2Renderer {
     gl.bindVertexArray(null);
 
     this.atlasTexture = gl.createTexture()!;
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTexture);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.atlasTexWidth = 0;
     this.atlasTexHeight = 0;
+    this.atlasTexDepth = 0;
 
     this.resetBlurTargetState();
 
@@ -574,6 +586,7 @@ export class WebGL2Renderer {
     this.atlasTexture = null;
     this.atlasTexWidth = 0;
     this.atlasTexHeight = 0;
+    this.atlasTexDepth = 0;
     this.resetBlurTargetState();
   }
 
@@ -711,13 +724,77 @@ export class WebGL2Renderer {
     this.resetBlurTargetState();
   }
 
+  private resolvePendingFallbackGlyphs(core: WebNvimCore): void {
+    if (typeof core.pending_fallback_count !== 'function') return;
+    if (core.pending_fallback_count() === 0) return;
+
+    if (!this.fallbackRasterizer) {
+      if (!FallbackRasterizer.isSupported()) return;
+      this.fallbackRasterizer = new FallbackRasterizer();
+    }
+
+    for (let pass = 0; pass < 4; pass += 1) {
+      const count = core.pending_fallback_count();
+      if (count === 0) break;
+
+      const fontSizePx = core.font_size_px();
+      const cellW = core.cell_width();
+      const cellH = core.cell_height();
+      const baseline = core.baseline();
+
+      const pending: Array<{
+        glyphId: number;
+        text: string;
+        spanCols: number;
+        bold: boolean;
+        italic: boolean;
+      }> = [];
+      for (let i = 0; i < count; i += 1) {
+        pending.push({
+          glyphId: core.pending_fallback_glyph_id(i),
+          text: core.pending_fallback_text(i),
+          spanCols: core.pending_fallback_span_cols(i),
+          bold: core.pending_fallback_bold(i),
+          italic: core.pending_fallback_italic(i),
+        });
+      }
+
+      for (const req of pending) {
+        const glyph = this.fallbackRasterizer.rasterize(
+          req.text,
+          fontSizePx,
+          cellW,
+          cellH,
+          baseline,
+          req.spanCols,
+          req.bold,
+          req.italic,
+        );
+        core.upload_fallback_glyph(
+          req.glyphId,
+          req.bold,
+          req.italic,
+          glyph.width,
+          glyph.height,
+          glyph.left,
+          glyph.top,
+          glyph.isColor,
+          glyph.rgba,
+        );
+      }
+
+      core.rebuild_if_dirty();
+    }
+  }
+
   private uploadAtlasIfDirty(core: WebNvimCore): void {
     if (!this.forceAtlasUpload && !core.atlas_dirty()) return;
     if (!this.atlasTexture) return;
     const gl = this.gl;
     const w = core.atlas_width();
     const h = core.atlas_height();
-    if (w <= 0 || h <= 0) {
+    const pages = core.atlas_page_count();
+    if (w <= 0 || h <= 0 || pages <= 0) {
       this.forceAtlasUpload = false;
       if (core.atlas_dirty()) {
         core.clear_atlas_dirty();
@@ -725,53 +802,81 @@ export class WebGL2Renderer {
       return;
     }
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTexture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
-    const needsFull =
+    const needsRealloc =
       this.forceAtlasUpload ||
       this.atlasTexWidth !== w ||
       this.atlasTexHeight !== h ||
-      core.atlas_needs_full_upload();
+      this.atlasTexDepth !== pages;
 
-    if (needsFull) {
-      const atlasBytes = new Uint8Array(this.memory.buffer, core.atlas_ptr(), core.atlas_len());
-      gl.texImage2D(
-        gl.TEXTURE_2D,
+    if (needsRealloc) {
+      gl.texImage3D(
+        gl.TEXTURE_2D_ARRAY,
         0,
-        gl.R8,
+        gl.RGBA8,
         w,
         h,
+        pages,
         0,
-        gl.RED,
+        gl.RGBA,
         gl.UNSIGNED_BYTE,
-        atlasBytes,
+        null,
       );
       this.atlasTexWidth = w;
       this.atlasTexHeight = h;
-    } else {
-      const yMin = core.atlas_dirty_y_min();
-      const yMax = Math.min(h, core.atlas_dirty_y_max());
-      if (yMax > yMin) {
-        const rowCount = yMax - yMin;
-        const subBytes = new Uint8Array(
-          this.memory.buffer,
-          core.atlas_ptr() + yMin * w,
-          rowCount * w,
-        );
-        gl.texSubImage2D(
-          gl.TEXTURE_2D,
+      this.atlasTexDepth = pages;
+    }
+
+    const rowStrideBytes = w * 4;
+    for (let p = 0; p < pages; p += 1) {
+      if (!needsRealloc && !core.atlas_page_dirty(p)) continue;
+      const fullPage = needsRealloc || core.atlas_page_needs_full_upload(p);
+      const ptr = core.atlas_page_ptr(p);
+      const len = core.atlas_page_len(p);
+      if (fullPage) {
+        const pageBytes = new Uint8Array(this.memory.buffer, ptr, len);
+        gl.texSubImage3D(
+          gl.TEXTURE_2D_ARRAY,
           0,
           0,
-          yMin,
+          0,
+          p,
           w,
-          rowCount,
-          gl.RED,
+          h,
+          1,
+          gl.RGBA,
           gl.UNSIGNED_BYTE,
-          subBytes,
+          pageBytes,
         );
+      } else {
+        const yMin = core.atlas_page_dirty_y_min(p);
+        const yMax = Math.min(h, core.atlas_page_dirty_y_max(p));
+        if (yMax > yMin) {
+          const rowCount = yMax - yMin;
+          const subBytes = new Uint8Array(
+            this.memory.buffer,
+            ptr + yMin * rowStrideBytes,
+            rowCount * rowStrideBytes,
+          );
+          gl.texSubImage3D(
+            gl.TEXTURE_2D_ARRAY,
+            0,
+            0,
+            yMin,
+            p,
+            w,
+            rowCount,
+            1,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            subBytes,
+          );
+        }
       }
     }
+
     this.forceAtlasUpload = false;
     if (core.atlas_dirty()) {
       core.clear_atlas_dirty();
@@ -855,7 +960,7 @@ export class WebGL2Renderer {
       (gl) => {
         gl.uniform1i(this.glyphAtlasLoc, 0);
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlasTexture);
       },
     );
   }
@@ -1127,6 +1232,7 @@ export class WebGL2Renderer {
     const gl = this.gl;
     const w = this.canvas.width;
     const h = this.canvas.height;
+    this.resolvePendingFallbackGlyphs(core);
     this.uploadAtlasIfDirty(core);
 
     const layerCount = core.layer_count();
@@ -1250,6 +1356,7 @@ export class WebGL2Renderer {
       gl.bindVertexArray(null);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
       gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       gl.useProgram(null);
 
       this.disposeBlurTargets();

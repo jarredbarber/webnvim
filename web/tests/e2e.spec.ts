@@ -1644,6 +1644,7 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
     DYNAMIC_DRAW: 0x88e8,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
+    TEXTURE_2D_ARRAY: 0x8c1a,
     FRAMEBUFFER: 0x8d40,
     TEXTURE0: 0x84c0,
     bindFramebuffer: () => {},
@@ -1713,6 +1714,8 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
     texParameteri: () => {},
     pixelStorei: () => {},
     texImage2D: () => {},
+    texImage3D: () => {},
+    texSubImage3D: () => {},
     deleteTexture: (tex: { id: number } | null) => {
       if (tex) deletedTextures.push(tex);
     },

@@ -59,6 +59,7 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     DYNAMIC_DRAW: 0x88e8,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
+    TEXTURE_2D_ARRAY: 0x8c1a,
     FRAMEBUFFER: 0x8d40,
     COLOR_ATTACHMENT0: 0x8ce0,
     TEXTURE0: 0x84c0,
@@ -164,6 +165,39 @@ function createMockWebGL2Harness(width = 800, height = 600) {
       yoffset: number,
       subW: number,
       subH: number,
+      _format: number,
+      _type: number,
+      pixels: ArrayBufferView,
+    ) => {
+      uploads.texSubImageCalls.push({
+        x: xoffset,
+        y: yoffset,
+        w: subW,
+        h: subH,
+        byteLen: pixels.byteLength,
+      });
+    },
+    texImage3D: (
+      _target: number,
+      _level: number,
+      _internalFormat: number,
+      texW: number,
+      texH: number,
+    ) => {
+      if (activeTexId > 0) {
+        texDims.set(activeTexId, { w: texW, h: texH });
+      }
+      uploads.texImageCalls.push({ w: texW, h: texH });
+    },
+    texSubImage3D: (
+      _target: number,
+      _level: number,
+      xoffset: number,
+      yoffset: number,
+      _zoffset: number,
+      subW: number,
+      subH: number,
+      _depth: number,
       _format: number,
       _type: number,
       pixels: ArrayBufferView,
@@ -1063,7 +1097,14 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     atlas_width: () => atlasW,
     atlas_height: () => atlasH,
     atlas_ptr: () => atlasOffsetBytes,
-    atlas_len: () => atlasW * atlasH,
+    atlas_len: () => atlasW * atlasH * 4,
+    atlas_page_count: () => 1,
+    atlas_page_dirty: () => dirty,
+    atlas_page_needs_full_upload: () => needsFull,
+    atlas_page_dirty_y_min: () => yMin,
+    atlas_page_dirty_y_max: () => yMax,
+    atlas_page_ptr: () => atlasOffsetBytes,
+    atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
       dirty = false;
       needsFull = false;
@@ -1136,11 +1177,13 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     uploads.bufferSubDataBytes.length = 0;
     renderer.render(fakeCore);
     expect(uploads.texImageCalls).toEqual([{ w: 64, h: 64 }]);
-    expect(uploads.texSubImageCalls).toHaveLength(0);
+    expect(uploads.texSubImageCalls).toEqual([
+      { x: 0, y: 0, w: 64, h: 64, byteLen: 64 * 64 * 4 },
+    ]);
     expect(uploads.bufferDataSizes).toEqual([1024]);
     expect(uploads.bufferSubDataBytes).toEqual([32]);
 
-    // Frame 2: partial dirty-row atlas update [12..28) -> texSubImage2D only, VBO reused via bufferSubData
+    // Frame 2: partial dirty-row atlas update [12..28) -> texSubImage3D only, VBO reused via bufferSubData
     dirty = true;
     needsFull = false;
     yMin = 12;
@@ -1149,7 +1192,8 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     renderer.render(fakeCore);
     expect(uploads.texImageCalls).toHaveLength(1);
     expect(uploads.texSubImageCalls).toEqual([
-      { x: 0, y: 12, w: 64, h: 16, byteLen: 64 * 16 },
+      { x: 0, y: 0, w: 64, h: 64, byteLen: 64 * 64 * 4 },
+      { x: 0, y: 12, w: 64, h: 16, byteLen: 64 * 16 * 4 },
     ]);
     expect(uploads.bufferDataSizes).toEqual([1024]);
     expect(uploads.bufferSubDataBytes).toEqual([32, 64]);
