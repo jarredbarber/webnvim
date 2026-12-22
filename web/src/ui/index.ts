@@ -1,7 +1,5 @@
 export {
-  DEFAULT_RESYNC_SETTLE_DELAY_MS,
   InputLatencyTracker,
-  MultigridResyncController,
   STALLED_FRAME_SETTLE_DT_SECS,
   STALLED_FRAME_THRESHOLD_SECS,
   computeAnimationStepDt,
@@ -16,6 +14,19 @@ export {
   type WebNvimLatencyStats,
   type WebNvimLayerInfo,
 } from './App';
+export {
+  DEFAULT_IDBFS_SYNC_INTERVAL_MS,
+  DEFAULT_RESYNC_SETTLE_DELAY_MS,
+  MultigridResyncController,
+  SessionLifecycle,
+  resolveHostFsFlag,
+  type MultigridResyncOptions,
+  type SessionCoreTarget,
+  type SessionHostProbes,
+  type SessionLifecycleOptions,
+  type SessionRuntime,
+  type SessionStatus,
+} from './sessionLifecycle';
 export {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,

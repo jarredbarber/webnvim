@@ -6,29 +6,30 @@ import {
   createEditorInputElement,
 } from '../input';
 import {
-  API_HEALTH_ROUTE,
-  API_NVIM_CONFIG_ROUTE,
-  ClipboardBridge,
-  NOTIFY_SETTINGS,
-  RpcClient,
-  SystemBridge,
   SystemWsClient,
-  parseIdbfsMountSnapshots,
-  persistIdbfsSnapshots,
-  type DaemonHealthInfo,
-  type IdbfsMountSnapshot,
-  type NvimConfigResponse,
   type RpcTransport,
   type SystemWsAuthConfig,
 } from '../net';
 import { normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
   createDefaultDeviceSettings,
-  parseLuaSettingsNotification,
-  saveDeviceSettings,
   subscribeDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
+import {
+  DEFAULT_RESYNC_SETTLE_DELAY_MS,
+  MultigridResyncController,
+  SessionLifecycle,
+  resolveHostFsFlag,
+  type MultigridResyncOptions,
+} from './sessionLifecycle';
+
+export {
+  DEFAULT_RESYNC_SETTLE_DELAY_MS,
+  MultigridResyncController,
+  resolveHostFsFlag,
+  type MultigridResyncOptions,
+};
 
 export interface WebNvimLayerInfo {
   gridId: number;
@@ -119,7 +120,6 @@ declare global {
   }
 }
 
-export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
 
@@ -209,152 +209,6 @@ export class InputLatencyTracker {
   }
 }
 
-export interface MultigridResyncOptions {
-  settleDelayMs?: number;
-}
-
-export class MultigridResyncController {
-  private attachGeneration = 0;
-  private settledGeneration = 0;
-  private resyncedGeneration = 0;
-  private resyncInFlight = false;
-  private settleTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly settleDelayMs: number;
-
-  constructor(options: MultigridResyncOptions = {}) {
-    this.settleDelayMs = options.settleDelayMs ?? DEFAULT_RESYNC_SETTLE_DELAY_MS;
-  }
-
-  private clearSettleTimer(): void {
-    if (this.settleTimer !== null) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = null;
-    }
-  }
-
-  onOpen(): number {
-    this.clearSettleTimer();
-    const gen = ++this.attachGeneration;
-    this.resyncInFlight = false;
-    return gen;
-  }
-
-  onClose(): void {
-    this.clearSettleTimer();
-    this.attachGeneration += 1;
-    this.resyncInFlight = false;
-  }
-
-  dispose(): void {
-    this.onClose();
-  }
-
-  isCurrentGeneration(gen: number): boolean {
-    return gen === this.attachGeneration;
-  }
-
-  isResyncInFlight(): boolean {
-    return this.resyncInFlight;
-  }
-
-  isSettled(): boolean {
-    return this.settledGeneration === this.attachGeneration;
-  }
-
-  hasPendingSettle(): boolean {
-    return this.settleTimer !== null;
-  }
-
-  private markSettled(): void {
-    this.clearSettleTimer();
-    this.settledGeneration = this.attachGeneration;
-  }
-
-  private isResyncBlocked(isOpen: boolean): boolean {
-    return (
-      !isOpen ||
-      this.settledGeneration === this.attachGeneration ||
-      this.resyncedGeneration === this.attachGeneration
-    );
-  }
-
-  clearInFlightForReattach(gen: number): boolean {
-    if (gen !== this.attachGeneration) {
-      return false;
-    }
-    this.resyncInFlight = false;
-    return true;
-  }
-
-  startIfNeeded(
-    needsResync: boolean,
-    isOpen: boolean,
-    run: (gen: number) => Promise<void>,
-  ): boolean {
-    if (this.isResyncBlocked(isOpen)) {
-      return false;
-    }
-    if (!needsResync) {
-      this.markSettled();
-      return false;
-    }
-    this.clearSettleTimer();
-    const gen = this.attachGeneration;
-    this.resyncedGeneration = gen;
-    this.resyncInFlight = true;
-    void (async () => {
-      try {
-        await run(gen);
-      } catch {
-        // Socket closed or request failed while resync was in flight
-      } finally {
-        if (gen === this.attachGeneration) {
-          this.resyncInFlight = false;
-        }
-      }
-    })();
-    return true;
-  }
-
-  onRedrawFlush(
-    needsResync: boolean,
-    isOpen: boolean,
-    run: (gen: number) => Promise<void>,
-    recheckNeedsResync?: () => boolean,
-    recheckIsOpen?: () => boolean,
-  ): boolean {
-    if (this.isResyncBlocked(isOpen)) {
-      this.clearSettleTimer();
-      return false;
-    }
-    if (!needsResync) {
-      this.markSettled();
-      return false;
-    }
-    if (this.settleDelayMs <= 0) {
-      return this.startIfNeeded(true, isOpen, run);
-    }
-    if (this.settleTimer === null) {
-      const gen = this.attachGeneration;
-      this.settleTimer = setTimeout(() => {
-        this.settleTimer = null;
-        if (
-          gen !== this.attachGeneration ||
-          this.settledGeneration === gen ||
-          this.resyncedGeneration === gen ||
-          this.resyncInFlight
-        ) {
-          return;
-        }
-        const stillOpen = recheckIsOpen ? recheckIsOpen() : true;
-        const stillNeedsResync = recheckNeedsResync ? recheckNeedsResync() : true;
-        this.startIfNeeded(stillNeedsResync, stillOpen, run);
-      }, this.settleDelayMs);
-    }
-    return false;
-  }
-}
-
 export interface MountEditorOptions {
   transport?: RpcTransport;
   workerUrl?: string;
@@ -371,17 +225,6 @@ export interface MountEditorOptions {
 
 export interface EditorHandle {
   dispose: () => void;
-}
-
-export function resolveHostFsFlag(options?: MountEditorOptions): boolean {
-  if (options?.hostFs !== undefined) {
-    return Boolean(options.hostFs);
-  }
-  if (typeof window === 'undefined' || !window.location?.search) {
-    return false;
-  }
-  const value = new URLSearchParams(window.location.search).get('host_fs');
-  return value === '1' || value === 'true';
 }
 
 export async function mountEditorView(
@@ -407,120 +250,31 @@ export async function mountEditorView(
   let activeFontSize = activeSettings.fontSize;
   let activeLineHeight = activeSettings.lineHeight;
 
-  const clipboardBridge = new ClipboardBridge({
+  const session = new SessionLifecycle({
+    transport: options?.transport,
+    workerUrl: options?.workerUrl,
+    wasmBaseUrl: options?.wasmBaseUrl,
+    hostFs,
+    systemWsUrl: options?.systemWsUrl,
+    systemWsAuth: options?.systemWsAuth,
+    systemWsClient: options?.systemWsClient,
+    onModeChange: options?.onModeChange,
+    onNotification: options?.onNotification,
     isClipboardSyncEnabled: () => activeSettings.clipboardSync,
   });
 
-  const systemWsEnabled = options?.systemWsUrl !== false;
-  const authOption = options?.systemWsAuth;
-  const systemWs =
-    options?.systemWsClient ??
-    (systemWsEnabled
-      ? new SystemWsClient({
-          url: typeof options?.systemWsUrl === 'string' ? options.systemWsUrl : undefined,
-          auth: typeof authOption === 'function' ? undefined : authOption,
-          getAuth: typeof authOption === 'function' ? authOption : undefined,
-        })
-      : null);
-
-  let cachedWorkspaceRoot: string | null = null;
-  let workspaceRootPromise: Promise<string | null> | null = null;
-  let connected = false;
-  let rpcRef: RpcClient | null = null;
-
-  const pushWorkspaceRootToLua = (rootPath: string | null): void => {
-    if (disposed || !rootPath || !connected || !rpcRef || !rpcRef.isOpen()) {
-      return;
-    }
-    void rpcRef
-      .sendRequest('nvim_exec_lua', ['require("webnvim.vfs")._set_workspace_root(...)', [rootPath]])
-      .catch(() => {});
+  let cleanupUi: (() => void) | null = null;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    window.removeEventListener('beforeunload', dispose);
+    cleanupUi?.();
+    cleanupUi = null;
+    session.dispose();
   };
+  window.addEventListener('beforeunload', dispose);
 
-  const fetchWorkspaceRoot = async (): Promise<string | null> => {
-    if (cachedWorkspaceRoot) {
-      return cachedWorkspaceRoot;
-    }
-    if (!systemWsEnabled || typeof window === 'undefined' || typeof fetch !== 'function') {
-      return null;
-    }
-    if (workspaceRootPromise) {
-      return workspaceRootPromise;
-    }
-    workspaceRootPromise = (async () => {
-      try {
-        const resp = await fetch(API_HEALTH_ROUTE, { cache: 'no-store' });
-        if (!resp.ok) {
-          return null;
-        }
-        const contentType = resp.headers.get('content-type') ?? '';
-        if (!contentType.toLowerCase().includes('application/json')) {
-          return null;
-        }
-        const data = (await resp.json()) as Partial<DaemonHealthInfo> | null;
-        if (
-          data &&
-          typeof data === 'object' &&
-          data.status === 'ok' &&
-          typeof data.workspace_root === 'string' &&
-          data.workspace_root.length > 0
-        ) {
-          cachedWorkspaceRoot = data.workspace_root;
-          pushWorkspaceRootToLua(cachedWorkspaceRoot);
-          return cachedWorkspaceRoot;
-        }
-      } catch {
-        // Health probe optional when running standalone without daemon
-      } finally {
-        workspaceRootPromise = null;
-      }
-      return cachedWorkspaceRoot;
-    })();
-    return workspaceRootPromise;
-  };
-
-  const fetchNvimConfig = async (): Promise<Record<string, string>> => {
-    if (!systemWsEnabled || typeof window === 'undefined' || typeof fetch !== 'function') {
-      return {};
-    }
-    try {
-      const resp = await fetch(API_NVIM_CONFIG_ROUTE, { cache: 'no-store' });
-      if (!resp.ok) {
-        return {};
-      }
-      const contentType = resp.headers.get('content-type') ?? '';
-      if (!contentType.toLowerCase().includes('application/json')) {
-        return {};
-      }
-      const data = (await resp.json()) as Partial<NvimConfigResponse> | null;
-      if (!data || typeof data !== 'object' || !data.files || typeof data.files !== 'object') {
-        return {};
-      }
-      const files: Record<string, string> = {};
-      for (const [relPath, content] of Object.entries(data.files)) {
-        if (typeof content === 'string') {
-          files[relPath] = content;
-        }
-      }
-      return files;
-    } catch {
-      // Config hydration optional when running standalone without daemon
-      return {};
-    }
-  };
-
-  const ensureSystemWsConnected = async (): Promise<void> => {
-    if (!systemWs || disposed) {
-      throw new Error('System WebSocket is disabled');
-    }
-    await systemWs.waitUntilOpen();
-    if (!cachedWorkspaceRoot) {
-      await fetchWorkspaceRoot();
-    }
-  };
-
-  const initialWorkspaceRootPromise = fetchWorkspaceRoot();
-  const initialNvimConfigPromise = fetchNvimConfig();
+  const probesPromise = session.probeHost();
 
   const wasmExports =
     cachedWasmExports ??
@@ -531,13 +285,11 @@ export async function mountEditorView(
       return out;
     })());
 
-  const [initialWorkspaceRoot, initialNvimConfigFiles] = await Promise.all([
-    initialWorkspaceRootPromise,
-    initialNvimConfigPromise,
-  ]);
+  await probesPromise;
 
-  if (disposed || !shell.isConnected) {
-    return { dispose: () => {} };
+  if (disposed || session.isDisposed() || !shell.isConnected) {
+    dispose();
+    return { dispose };
   }
 
   const dpr = normalizeDpr(window.devicePixelRatio);
@@ -546,20 +298,19 @@ export async function mountEditorView(
   try {
     renderer = new WebGL2Renderer(canvas, wasmExports.memory);
   } catch (err) {
+    dispose();
     core.free();
     throw err;
   }
 
   let lastCols = 0;
   let lastRows = 0;
-  let lastModeId = core.mode_id();
   let rafId: number | null = null;
   let needsRender = false;
   let lastFrameTimeMs: number | null = null;
   let pendingAnimStartMs: number | null = null;
   const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
-  const resync = new MultigridResyncController();
   const canvasMetrics = new CanvasMetricsCache(canvas);
 
   const tickFrame = (nowMs: number): void => {
@@ -633,8 +384,8 @@ export async function mountEditorView(
     if (next.cols !== lastCols || next.rows !== lastRows) {
       lastCols = next.cols;
       lastRows = next.rows;
-      if (notifyResize && rpc.isOpen()) {
-        void rpc.tryResize(next.cols, next.rows).catch(() => {});
+      if (notifyResize) {
+        session.tryResize(next.cols, next.rows);
       }
     }
   };
@@ -644,208 +395,6 @@ export async function mountEditorView(
   lastCols = dims.cols;
   lastRows = dims.rows;
   syncAnimationPrefs();
-
-  const rpc = new RpcClient({
-    transport: options?.transport,
-    workerUrl: options?.workerUrl,
-    wasmBaseUrl: options?.wasmBaseUrl,
-    workspaceRoot: initialWorkspaceRoot,
-    hostFs,
-    nvimConfigFiles: initialNvimConfigFiles,
-    onOpen: () => {
-      if (disposed) return;
-      latencyTracker.clearPending();
-      const gen = resync.onOpen();
-      const currentDims = renderer.measureAndResizeCanvas(
-        core,
-        activeFontSize,
-        activeLineHeight,
-      );
-      canvasMetrics.update(currentDims.rect);
-      lastCols = currentDims.cols;
-      lastRows = currentDims.rows;
-      core.clear_rpc_stream();
-      core.prepare_reattach();
-      void rpc
-        .attachUi(lastCols, lastRows)
-        .then(() => {
-          if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
-            connected = true;
-            pushWorkspaceRootToLua(cachedWorkspaceRoot);
-          }
-        })
-        .catch(() => {
-          if (resync.isCurrentGeneration(gen)) {
-            connected = false;
-          }
-        });
-    },
-    onStreamBytes: (chunk) => {
-      if (disposed) return;
-      const resyncing = resync.isResyncInFlight();
-      const wasmStartMs = performance.now();
-      const flushed = core.process_rpc_stream(chunk, !resyncing);
-      const wasmEndMs = performance.now();
-
-      while (!disposed && core.pending_non_redraw_count() > 0) {
-        const frame = core.pop_non_redraw_frame();
-        if (frame.length > 0) {
-          rpc.dispatchControlFrame(frame);
-        }
-      }
-
-      if (disposed || resyncing) return;
-
-      const nextModeId = core.mode_id();
-      if (nextModeId !== lastModeId) {
-        lastModeId = nextModeId;
-        options?.onModeChange?.(core.mode_name());
-      }
-      if (flushed) {
-        latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
-        const started = resync.onRedrawFlush(
-          core.needs_multigrid_resync(),
-          rpc.isOpen(),
-          async (gen) => {
-            const tmpCols = lastCols > 11 ? lastCols - 1 : lastCols + 1;
-            await rpc.sendRequest('nvim_ui_detach', []);
-            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-            await rpc.sendRequest('nvim_ui_attach', [
-              tmpCols,
-              lastRows,
-              { ext_linegrid: true, ext_multigrid: false, rgb: true },
-            ]);
-            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-            await rpc.sendRequest('nvim_ui_detach', []);
-            if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-            core.clear_rpc_stream();
-      core.prepare_reattach();
-            resync.clearInFlightForReattach(gen);
-            await rpc.attachUi(lastCols, lastRows);
-          },
-          () => core.needs_multigrid_resync(),
-          () => !disposed && rpc.isOpen(),
-        );
-        if (started) {
-          return;
-        }
-        scheduleRender(wasmEndMs);
-      }
-    },
-    onNotification: (method, params) => {
-      if (disposed) return;
-      if (method === NOTIFY_SETTINGS) {
-        const parsed = parseLuaSettingsNotification(params);
-        if (parsed) {
-          saveDeviceSettings(parsed);
-        }
-        return;
-      }
-      void systemBridge.handleNotification(method, params).then((sysHandled) => {
-        if (sysHandled || disposed) return;
-        void clipboardBridge.handleNotification(method, params).then((handled) => {
-          if (!handled && !disposed) {
-            options?.onNotification?.(method, params);
-          }
-        });
-      });
-    },
-    onRequest: (_msgid, method, params, reply) => {
-      if (disposed) {
-        reply('editor disposed', null);
-        return;
-      }
-      void (async () => {
-        try {
-          const sysResult = await systemBridge.handleRequest(method, params);
-          if (disposed) return;
-          if (sysResult.handled) {
-            if (sysResult.error !== undefined) {
-              reply(sysResult.error, null);
-            } else {
-              reply(null, sysResult.result ?? null);
-            }
-            return;
-          }
-          const result = await clipboardBridge.handleRequest(method);
-          if (disposed) return;
-          if (result !== null) {
-            reply(null, result);
-          } else {
-            reply(`unhandled rpc request: ${method}`, null);
-          }
-        } catch (err) {
-          if (disposed) return;
-          reply(err instanceof Error ? err.message : String(err), null);
-        }
-      })();
-    },
-    onClose: () => {
-      if (!disposed) {
-        core.clear_rpc_stream();
-      }
-      resync.onClose();
-      latencyTracker.clearPending();
-      connected = false;
-    },
-    onError: (message) => {
-      console.error('[webnvim] worker rpc error:', message);
-    },
-  });
-  rpcRef = rpc;
-
-  const syncIdbfs = async (explicitMounts?: IdbfsMountSnapshot[]): Promise<void> => {
-    let mounts = explicitMounts;
-    if (!mounts && !disposed && connected && rpc.isOpen()) {
-      const raw = await rpc
-        .sendRequest('nvim_exec_lua', ['return require("webnvim.vfs")._collect_persist_snapshot()', []])
-        .catch(() => null);
-      mounts = parseIdbfsMountSnapshots(raw);
-    }
-    if (mounts && mounts.length > 0) {
-      await persistIdbfsSnapshots(mounts);
-    }
-  };
-
-  const systemBridge = new SystemBridge({
-    client: systemWs ?? new SystemWsClient({ autoReconnect: false }),
-    ensureConnected: ensureSystemWsConnected,
-    getWorkspaceRoot: fetchWorkspaceRoot,
-    execLua: (code, args) => {
-      if (disposed || !rpc.isOpen()) {
-        return Promise.resolve(null);
-      }
-      return rpc.sendRequest('nvim_exec_lua', [code, args]);
-    },
-    syncFs: syncIdbfs,
-  });
-
-  const periodicSyncTimer = setInterval(() => {
-    if (!disposed && connected && rpc.isOpen()) {
-      void syncIdbfs().catch(() => {});
-    }
-  }, 30_000);
-
-  const unbindSystemWs: Array<() => void> = [];
-  if (systemWs) {
-    unbindSystemWs.push(
-      systemWs.onOpen(() => {
-        void fetchWorkspaceRoot();
-      }),
-    );
-    unbindSystemWs.push(
-      systemWs.onWatchEvent((ev) => {
-        if (!disposed) {
-          systemBridge.handleWatchEvent(ev);
-        }
-      }),
-    );
-    unbindSystemWs.push(
-      systemWs.onError((err) => {
-        console.warn('[webnvim] system ws warning:', err.message);
-      }),
-    );
-  }
 
   const hitTestCoords = (xPx: number, yPx: number) => {
     core.rebuild_if_dirty();
@@ -880,10 +429,7 @@ export async function mountEditorView(
     target: window,
     inputElement: editorInput,
     onInput: (keys) => {
-      if (rpc.isOpen()) {
-        latencyTracker.recordInput(performance.now());
-      }
-      rpc.sendInput(keys);
+      session.sendInput(keys);
     },
   });
 
@@ -896,7 +442,7 @@ export async function mountEditorView(
       keyboard.focus();
     },
     onMouseInput: (button, action, modifier, grid, row, col) => {
-      rpc.sendMouseInput(button, action, modifier, grid, row, col);
+      session.sendMouseInput(button, action, modifier, grid, row, col);
     },
   });
 
@@ -923,43 +469,27 @@ export async function mountEditorView(
     syncAnimationPrefs();
   });
 
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
-    clearInterval(periodicSyncTimer);
+  cleanupUi = (): void => {
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
     reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
     unsubscribeDevice();
-    window.removeEventListener('beforeunload', dispose);
-    for (const unbind of unbindSystemWs) {
-      unbind();
-    }
-    systemWs?.dispose();
     resizeObserver.disconnect();
     mouse.dispose();
     canvasMetrics.dispose();
     keyboard.dispose();
-    const transport = rpc.getTransport();
-    if (transport.persist) {
-      void Promise.resolve(transport.persist()).catch(() => {});
-    }
-    rpc.close();
-    resync.dispose();
     delete window.__webnvim;
     renderer.dispose();
     core.free();
   };
 
-  window.addEventListener('beforeunload', dispose);
-
   window.__webnvim = {
-    isConnected: () => connected && rpc.isOpen(),
-    isSystemConnected: () => Boolean(systemWs?.isOpen()),
-    workspaceRoot: () => cachedWorkspaceRoot,
-    flushWatches: () => systemBridge.flushWatches(),
+    isConnected: () => session.isConnected(),
+    isSystemConnected: () => session.isSystemConnected(),
+    workspaceRoot: () => session.getWorkspaceRoot(),
+    flushWatches: () => session.flushWatches(),
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorGrid: () => core.cursor_grid(),
@@ -1062,18 +592,34 @@ export async function mountEditorView(
   };
 
   keyboard.focus();
-  rpc.connect();
-  if (systemWs) {
-    if (options?.systemWsClient) {
-      if (!systemWs.isOpen()) {
-        systemWs.connect();
-      } else {
-        void fetchWorkspaceRoot();
-      }
-    } else if (typeof options?.systemWsUrl === 'string' || initialWorkspaceRoot) {
-      systemWs.connect();
-    }
-  }
+  await session.start({
+    core,
+    prepareAttach: () => {
+      const currentDims = renderer.measureAndResizeCanvas(
+        core,
+        activeFontSize,
+        activeLineHeight,
+      );
+      canvasMetrics.update(currentDims.rect);
+      lastCols = currentDims.cols;
+      lastRows = currentDims.rows;
+      return { cols: lastCols, rows: lastRows };
+    },
+    getGridSize: () => ({ cols: lastCols, rows: lastRows }),
+    scheduleRender,
+    onBeforeOpen: () => {
+      latencyTracker.clearPending();
+    },
+    onRedrawFlush: (wasmStartMs, wasmEndMs) => {
+      latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
+    },
+    onInputRecorded: (sentAtMs) => {
+      latencyTracker.recordInput(sentAtMs);
+    },
+    onClose: () => {
+      latencyTracker.clearPending();
+    },
+  });
   scheduleRender();
 
   return { dispose };
