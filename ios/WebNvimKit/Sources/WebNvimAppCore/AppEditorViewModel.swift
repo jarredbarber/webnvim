@@ -13,7 +13,6 @@ public protocol SystemClientProtocol: Sendable {
     func writeCas(
         uri: String,
         expectedBase: BaseRevision?,
-        expectedMtimeMs: UInt64?,
         content: String
     ) async throws -> WriteCasResult
     func search(
@@ -149,7 +148,9 @@ public final class AppEditorViewModel {
     private var client: (any SystemClientProtocol)?
     private var eventsTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
     private var clientGeneration: UInt64 = 0
+    private var documentEpoch: UInt64 = 0
     private var lastNotifiedExternalRevision: BaseRevision?
     private var notifiedExternalRemoval = false
 
@@ -289,6 +290,9 @@ public final class AppEditorViewModel {
 
     private func teardownClient() async {
         clientGeneration &+= 1
+        documentEpoch &+= 1
+        searchGeneration &+= 1
+        isSearching = false
         pendingUnsavedAction = nil
         eventsTask?.cancel()
         eventsTask = nil
@@ -417,6 +421,7 @@ public final class AppEditorViewModel {
             baseRevision = result.baseRevision
             savedText = result.content
             documentText = result.content
+            documentEpoch &+= 1
             activeConflict = nil
             externalChangeNotice = nil
             lastNotifiedExternalRevision = nil
@@ -444,11 +449,7 @@ public final class AppEditorViewModel {
 
     public func save() async {
         guard let uri = openFileURI, canSave else { return }
-        await performWriteCas(
-            uri: uri,
-            expectedBase: baseRevision,
-            expectedMtimeMs: openFileMetadata?.modifiedUnixMs
-        )
+        await performWriteCas(uri: uri, expectedBase: baseRevision)
     }
 
     public func reloadCurrentFile() async {
@@ -468,13 +469,12 @@ public final class AppEditorViewModel {
     public func forceOverwriteSave() async {
         guard let uri = openFileURI, let conflict = activeConflict else { return }
         let expected = conflict.exists ? conflict.currentBase : nil
-        await performWriteCas(uri: uri, expectedBase: expected, expectedMtimeMs: nil)
+        await performWriteCas(uri: uri, expectedBase: expected)
     }
 
     private func performWriteCas(
         uri: String,
-        expectedBase: BaseRevision?,
-        expectedMtimeMs: UInt64?
+        expectedBase: BaseRevision?
     ) async {
         guard let client else {
             errorBanner = "Not connected to daemon"
@@ -489,7 +489,6 @@ public final class AppEditorViewModel {
             let result = try await client.writeCas(
                 uri: uri,
                 expectedBase: expectedBase,
-                expectedMtimeMs: expectedMtimeMs,
                 content: contentSnapshot
             )
             switch result {
@@ -498,6 +497,7 @@ public final class AppEditorViewModel {
                 openFileMetadata = metadata
                 baseRevision = newBase
                 savedText = contentSnapshot
+                documentEpoch &+= 1
                 activeConflict = nil
                 externalChangeNotice = nil
                 lastNotifiedExternalRevision = nil
@@ -527,6 +527,8 @@ public final class AppEditorViewModel {
         }
 
         searchTask?.cancel()
+        searchGeneration &+= 1
+        let generation = searchGeneration
         isSearching = true
         errorBanner = nil
 
@@ -540,16 +542,16 @@ public final class AppEditorViewModel {
                     caseSensitive: caseSensitive,
                     maxResults: 250
                 )
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
                 self.searchResults = response.matches
                 self.searchTotalMatches = response.totalMatches
                 self.searchTruncated = response.truncated
                 self.isSearching = false
             } catch is CancellationError {
-                guard let self else { return }
+                guard let self, self.searchGeneration == generation else { return }
                 self.isSearching = false
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
                 self.isSearching = false
                 self.errorBanner = error.localizedDescription
             }
@@ -561,6 +563,7 @@ public final class AppEditorViewModel {
     public func cancelSearch() {
         searchTask?.cancel()
         searchTask = nil
+        searchGeneration &+= 1
         isSearching = false
     }
 
@@ -583,23 +586,44 @@ public final class AppEditorViewModel {
             return
         }
 
+        let capturedRevision = baseRevision
+        let capturedMetadata = openFileMetadata
+        let capturedGeneration = clientGeneration
+        let capturedEpoch = documentEpoch
+
         do {
             let remoteStat = try await client.stat(uri: openURI)
+            guard isStillCurrentExternalCheck(
+                uri: openURI,
+                revision: capturedRevision,
+                generation: capturedGeneration,
+                epoch: capturedEpoch
+            ) else {
+                return
+            }
             guard !remoteStat.isDir else {
                 recordExternalRemoval(uri: openURI)
                 return
             }
 
-            if let localMtime = openFileMetadata?.modifiedUnixMs,
+            if let localMtime = capturedMetadata?.modifiedUnixMs,
                let remoteMtime = remoteStat.modifiedUnixMs,
                localMtime == remoteMtime,
-               remoteStat.byteLen == (baseRevision?.byteLen ?? openFileMetadata?.byteLen)
+               remoteStat.byteLen == (capturedRevision?.byteLen ?? capturedMetadata?.byteLen)
             {
                 return
             }
 
             let remoteRead = try await client.read(uri: openURI)
-            if remoteRead.baseRevision == baseRevision {
+            guard isStillCurrentExternalCheck(
+                uri: openURI,
+                revision: capturedRevision,
+                generation: capturedGeneration,
+                epoch: capturedEpoch
+            ) else {
+                return
+            }
+            if remoteRead.baseRevision == capturedRevision {
                 openFileMetadata = remoteRead.metadata
                 return
             }
@@ -610,6 +634,14 @@ public final class AppEditorViewModel {
                 externalChangeNotice = .modified(uri: openURI, remoteRevision: remoteRead.baseRevision)
             }
         } catch let error as SystemClientError {
+            guard isStillCurrentExternalCheck(
+                uri: openURI,
+                revision: capturedRevision,
+                generation: capturedGeneration,
+                epoch: capturedEpoch
+            ) else {
+                return
+            }
             if case .protocolError(let proto) = error {
                 switch proto.code {
                 case .notFound:
@@ -625,6 +657,20 @@ public final class AppEditorViewModel {
         } catch {
             // Ignore transient network errors when waking from background.
         }
+    }
+
+    private func isStillCurrentExternalCheck(
+        uri: String,
+        revision: BaseRevision?,
+        generation: UInt64,
+        epoch: UInt64
+    ) -> Bool {
+        connectionStatus.isConnected
+            && !isBusy
+            && clientGeneration == generation
+            && documentEpoch == epoch
+            && openFileURI == uri
+            && baseRevision == revision
     }
 
     private func recordExternalRemoval(uri: String) {

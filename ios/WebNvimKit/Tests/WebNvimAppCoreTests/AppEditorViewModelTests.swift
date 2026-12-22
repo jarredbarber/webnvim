@@ -12,6 +12,12 @@ private actor MockSystemClient: SystemClientProtocol {
     var nextWriteError: Error?
     private(set) var readCalls: [String] = []
     private(set) var statCalls: [String] = []
+    private var statContinuation: CheckedContinuation<Void, Never>?
+    private var holdNextStat = false
+    private var readContinuation: CheckedContinuation<Void, Never>?
+    private var holdNextRead = false
+    private var searchContinuations: [CheckedContinuation<Void, Never>] = []
+    private var holdNextSearchCount = 0
     private var eventContinuation: AsyncStream<SystemClientEvent>.Continuation?
 
     func setFiles(_ entries: [String: (content: String, revision: BaseRevision)]) {
@@ -47,6 +53,34 @@ private actor MockSystemClient: SystemClientProtocol {
         statCalls.removeAll()
     }
 
+    func setHoldNextStat(_ hold: Bool) {
+        holdNextStat = hold
+    }
+
+    func resumeHeldStat() {
+        statContinuation?.resume()
+        statContinuation = nil
+    }
+
+    func setHoldNextRead(_ hold: Bool) {
+        holdNextRead = hold
+    }
+
+    func resumeHeldRead() {
+        readContinuation?.resume()
+        readContinuation = nil
+    }
+
+    func setHoldNextSearch(count: Int) {
+        holdNextSearchCount = count
+    }
+
+    func resumeNextHeldSearch() {
+        guard !searchContinuations.isEmpty else { return }
+        let cont = searchContinuations.removeFirst()
+        cont.resume()
+    }
+
     func emitEvent(_ event: SystemClientEvent) {
         eventContinuation?.yield(event)
     }
@@ -75,6 +109,12 @@ private actor MockSystemClient: SystemClientProtocol {
 
     func stat(uri: String) async throws -> FileMetadata {
         statCalls.append(uri)
+        if holdNextStat {
+            holdNextStat = false
+            await withCheckedContinuation { cont in
+                statContinuation = cont
+            }
+        }
         guard let item = files[uri] else {
             throw SystemClientError.protocolError(
                 ProtocolError(code: .notFound, message: "not found", retryable: false)
@@ -91,6 +131,12 @@ private actor MockSystemClient: SystemClientProtocol {
 
     func read(uri: String) async throws -> ReadResult {
         readCalls.append(uri)
+        if holdNextRead {
+            holdNextRead = false
+            await withCheckedContinuation { cont in
+                readContinuation = cont
+            }
+        }
         guard let item = files[uri] else {
             throw SystemClientError.protocolError(
                 ProtocolError(code: .notFound, message: "not found", retryable: false)
@@ -109,7 +155,6 @@ private actor MockSystemClient: SystemClientProtocol {
     func writeCas(
         uri: String,
         expectedBase: BaseRevision?,
-        expectedMtimeMs: UInt64?,
         content: String
     ) async throws -> WriteCasResult {
         if let error = nextWriteError {
@@ -154,7 +199,18 @@ private actor MockSystemClient: SystemClientProtocol {
         caseSensitive: Bool,
         maxResults: UInt32?
     ) async throws -> SearchResponse {
-        SearchResponse(
+        if holdNextSearchCount > 0 {
+            holdNextSearchCount -= 1
+            try await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    searchContinuations.append(cont)
+                }
+                try Task.checkCancellation()
+            } onCancel: {
+                Task { await self.resumeNextHeldSearch() }
+            }
+        }
+        return SearchResponse(
             matches: searchResultsToReturn,
             totalMatches: UInt64(searchResultsToReturn.count),
             truncated: false
@@ -651,6 +707,129 @@ struct AppEditorViewModelTests {
         #expect(vm.savedText == "line1\nline2\nline3\n")
         #expect(vm.isDirty == true)
         #expect(vm.pendingLineJump == 2)
+    }
+
+    @Test("Foreground external-change check ignores stale results after switching files, saving, or disconnecting")
+    func foregroundCheckIgnoresStaleResponses() async {
+        let mock = MockSystemClient()
+        let revA1 = BaseRevision(byteLen: 5, sha256: "rev-a1")
+        let revAExt = BaseRevision(byteLen: 8, sha256: "rev-a-ext")
+        let revB1 = BaseRevision(byteLen: 5, sha256: "rev-b1")
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("alpha", revA1, 1_700_000_001_000),
+            "file:///repo/b.txt": ("bravo", revB1, 1_700_000_001_000),
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+        await vm.openFile(uri: "file:///repo/a.txt")
+
+        // 1. Race with switching to file b.txt while stat is in flight
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("alphaext", revAExt, 1_700_000_002_000),
+            "file:///repo/b.txt": ("bravo", revB1, 1_700_000_001_000),
+        ])
+        await mock.setHoldNextStat(true)
+        let checkSwitchTask = Task { await vm.checkOpenFileForExternalChanges() }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        _ = await vm.openFile(uri: "file:///repo/b.txt")
+        await mock.resumeHeldStat()
+        await checkSwitchTask.value
+
+        #expect(vm.openFileURI == "file:///repo/b.txt")
+        #expect(vm.externalChangeNotice == nil)
+
+        // 2. Race with saving while read is in flight
+        await vm.openFile(uri: "file:///repo/a.txt")
+        await mock.setHoldNextRead(true)
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("alphaext", revAExt, 1_700_000_003_000),
+        ])
+        let checkSaveTask = Task { await vm.checkOpenFileForExternalChanges() }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        // Local save succeeds (suppose disk matched revAExt before save)
+        vm.updateDocumentText("local saved")
+        await mock.setFilesWithMtime([
+            "file:///repo/a.txt": ("alphaext", revAExt, 1_700_000_003_000),
+        ])
+        // Directly test with matching remote base so save succeeds
+        await vm.openFile(uri: "file:///repo/b.txt")
+        await mock.setHoldNextRead(true)
+        await mock.setFilesWithMtime([
+            "file:///repo/b.txt": ("bravo", revB1, 1_700_000_004_000), // touched mtime triggers read
+        ])
+        let checkSaveTask2 = Task { await vm.checkOpenFileForExternalChanges() }
+        try? await Task.sleep(for: .milliseconds(20))
+        vm.updateDocumentText("saved b")
+        await vm.save()
+        let savedRevAfterSave = vm.baseRevision
+        let savedMetaAfterSave = vm.openFileMetadata
+
+        await mock.resumeHeldRead()
+        await checkSaveTask.value
+        await checkSaveTask2.value
+
+        #expect(vm.baseRevision == savedRevAfterSave)
+        #expect(vm.openFileMetadata == savedMetaAfterSave)
+        #expect(vm.externalChangeNotice == nil)
+
+        // 3. Race with disconnect while stat is in flight (simulate deletion after disconnect)
+        await mock.setHoldNextStat(true)
+        let checkDisconnectTask = Task { await vm.checkOpenFileForExternalChanges() }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        await mock.setFilesWithMtime([:])
+        vm.handleClientEvent(.disconnected("offline"))
+        await mock.resumeHeldStat()
+        await checkDisconnectTask.value
+
+        #expect(vm.externalChangeNotice == nil)
+    }
+
+    @Test("Superseded runSearch does not clear isSearching for the active newer search")
+    func supersededRunSearchPreservesIsSearching() async {
+        let mock = MockSystemClient()
+        await mock.setHoldNextSearch(count: 2)
+        await mock.setSearchResults([
+            SearchMatch(
+                uri: "file:///repo/a.swift",
+                lineNumber: 1,
+                column: 0,
+                byteOffset: 0,
+                lineText: "match",
+                submatches: [SearchSubmatch(start: 0, end: 5)]
+            )
+        ])
+
+        let vm = AppEditorViewModel(
+            profile: ConnectionProfile(serverURLString: "ws://127.0.0.1:3000/ws"),
+            clientFactory: { _, _ in mock }
+        )
+        await vm.connect()
+
+        vm.searchQuery = "first"
+        let firstTask = Task { await vm.runSearch() }
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(vm.isSearching == true)
+
+        vm.searchQuery = "second"
+        let secondTask = Task { await vm.runSearch() }
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // First search was cancelled by second search, but second search is still running -> isSearching MUST remain true!
+        #expect(vm.isSearching == true)
+
+        await mock.resumeNextHeldSearch()
+        await firstTask.value
+        await secondTask.value
+
+        #expect(vm.isSearching == false)
+        #expect(vm.searchResults.count == 1)
     }
 }
 

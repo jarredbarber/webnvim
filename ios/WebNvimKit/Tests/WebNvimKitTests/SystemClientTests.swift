@@ -12,6 +12,8 @@ private actor MockWebSocketTransport: SystemWebSocketTransport {
     private var isClosed = false
     private let connectError: Error?
     private let onSent: (@Sendable (String, MockWebSocketTransport) async -> Void)?
+    private var holdNextSend = false
+    private var sendContinuation: CheckedContinuation<Void, Never>?
 
     init(
         connectError: Error? = nil,
@@ -21,6 +23,15 @@ private actor MockWebSocketTransport: SystemWebSocketTransport {
         self.onSent = onSent
     }
 
+    func setHoldNextSend(_ hold: Bool) {
+        holdNextSend = hold
+    }
+
+    func resumeHeldSend() {
+        sendContinuation?.resume()
+        sendContinuation = nil
+    }
+
     func connect() async throws {
         if let connectError {
             throw connectError
@@ -28,6 +39,12 @@ private actor MockWebSocketTransport: SystemWebSocketTransport {
     }
 
     func send(text: String) async throws {
+        if holdNextSend {
+            holdNextSend = false
+            await withCheckedContinuation { cont in
+                sendContinuation = cont
+            }
+        }
         sentMessages.append(text)
         if let onSent {
             await onSent(text, self)
@@ -167,7 +184,7 @@ private final class MockHTTPURLProtocol: URLProtocol, @unchecked Sendable {
 
 private final class RecordedHTTPRequests: @unchecked Sendable {
     private let lock = NSLock()
-    private(set) var requests: [(method: String, path: String, queryItems: [String: String], headers: [String: String], body: Data?)] = []
+    private(set) var requests: [(method: String, path: String, urlString: String, queryItems: [String: String], headers: [String: String], body: Data?)] = []
 
     func record(_ request: URLRequest, body: Data?) {
         let comps = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
@@ -178,6 +195,7 @@ private final class RecordedHTTPRequests: @unchecked Sendable {
         let entry = (
             method: request.httpMethod ?? "",
             path: comps?.path ?? "",
+            urlString: request.url?.absoluteString ?? "",
             queryItems: queryMap,
             headers: request.allHTTPHeaderFields ?? [:],
             body: body
@@ -230,9 +248,9 @@ struct SystemClientTests {
         let fsRead = try SystemClient.buildFsURL(
             from: URL(string: "wss://editor.example.com/ws")!,
             route: SystemProtocolConstants.fsReadRoute,
-            queryItems: [URLQueryItem(name: "path", value: "/repo/a b.txt")]
+            queryItems: [URLQueryItem(name: "path", value: "/repo/a b+c.txt")]
         )
-        #expect(fsRead.absoluteString == "https://editor.example.com/api/fs/read?path=/repo/a%20b.txt")
+        #expect(fsRead.absoluteString == "https://editor.example.com/api/fs/read?path=/repo/a%20b%2Bc.txt")
     }
 
     @Test("AuthConfig applies Bearer token, Cloudflare Access cookie, and service headers")
@@ -402,7 +420,6 @@ struct SystemClientTests {
         let writeOk = try await client.writeCas(
             uri: "file:///repo/main.swift",
             expectedBase: readRes.baseRevision,
-            expectedMtimeMs: readRes.metadata.modifiedUnixMs,
             content: "hello world"
         )
         guard case .ok(_, let savedRev, let savedMeta) = writeOk else {
@@ -418,7 +435,6 @@ struct SystemClientTests {
         let conflictRes = try await client.writeCas(
             uri: "file:///repo/main.swift",
             expectedBase: savedRev,
-            expectedMtimeMs: savedMeta.modifiedUnixMs,
             content: "local edit"
         )
         guard case .conflict(let conflict) = conflictRes else {
@@ -435,7 +451,6 @@ struct SystemClientTests {
         let deletedConflict = try await client.writeCas(
             uri: "file:///repo/main.swift",
             expectedBase: savedRev,
-            expectedMtimeMs: savedMeta.modifiedUnixMs,
             content: "recreate"
         )
         guard case .conflict(let delInfo) = deletedConflict else {
@@ -451,6 +466,49 @@ struct SystemClientTests {
             #expect(req.headers["Authorization"] == "Bearer tok-123")
         }
         #expect(await mockWS.sentMessages.isEmpty)
+    }
+
+    @Test("HTTP /api/fs/* encodes '+' in path query parameters as %2B")
+    func httpFsEncodesPlusAsPercent2B() async throws {
+        let recorder = RecordedHTTPRequests()
+        let (session, sessionID) = MockHTTPURLProtocol.makeSession { request, body in
+            recorder.record(request, body: body)
+            let url = request.url!
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+            if comps.path == "/api/fs/stat" {
+                return try jsonResponse(url: url, object: [
+                    "mode": 0o100_644,
+                    "size": 2,
+                    "ino": 1,
+                    "rdev": 0,
+                    "nlink": 1,
+                    "uid": 0,
+                    "gid": 0,
+                    "atime_ms": 0,
+                    "mtime_ms": 1_700_000_000_000,
+                    "ctime_ms": 0,
+                    "blksize": 4096,
+                    "blocks": 1,
+                ])
+            }
+            return bytesResponse(url: url, data: Data("ok".utf8))
+        }
+        defer { MockHTTPURLProtocol.unregister(sessionID: sessionID) }
+
+        let client = try SystemClient(
+            url: URL(string: "http://127.0.0.1:3000/ws")!,
+            autoReconnect: false,
+            urlSession: session,
+            transportFactory: { _, _ in MockWebSocketTransport() }
+        )
+
+        let res = try await client.read(uri: "file:///repo/c++/main+test.cpp")
+        #expect(res.content == "ok")
+        #expect(recorder.requests.count == 2)
+        for req in recorder.requests {
+            #expect(req.queryItems["path"] == "/repo/c++/main+test.cpp")
+            #expect(req.urlString.contains("c%2B%2B/main%2Btest.cpp"))
+        }
     }
 
     @Test("Search runs rg --json over spawn_start, streams chunked output, and sends zero legacy WS methods")
@@ -623,6 +681,81 @@ struct SystemClientTests {
         }
         #expect(sentMethods.contains("spawn_kill"))
 
+        await client.disconnect()
+    }
+
+    @Test("Pre-cancelled search does not send spawn_kill before spawn_start")
+    func preCancelledSearchDoesNotLeakSpawnOrSendOutOfOrderKill() async throws {
+        let mock = MockWebSocketTransport()
+        let client = try SystemClient(
+            url: URL(string: "ws://127.0.0.1:3000/ws")!,
+            heartbeatInterval: .seconds(60),
+            autoReconnect: false,
+            transportFactory: { _, _ in mock }
+        )
+        try await client.connect()
+
+        let task = Task {
+            try await client.search(query: "needle", root: "file:///repo")
+        }
+        // Cancel immediately before spawn_start is dispatched.
+        task.cancel()
+
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+
+        try? await Task.sleep(for: .milliseconds(30))
+        let sentMethods: [String] = try await mock.sentMessages.map { text in
+            let obj = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+            return obj?["method"] as? String ?? ""
+        }
+        // Either neither was sent (cancelled pre-dispatch) or spawn_start strictly preceded spawn_kill.
+        if let killIdx = sentMethods.firstIndex(of: "spawn_kill") {
+            let startIdx = try #require(sentMethods.firstIndex(of: "spawn_start"))
+            #expect(startIdx < killIdx)
+        } else {
+            #expect(!sentMethods.contains("spawn_start"))
+        }
+
+        // Also test cancelling while spawn_start is in flight inside transport.send():
+        // spawn_kill must be deferred until spawn_start finishes sending.
+        let sendingMock = MockWebSocketTransport()
+        let sendingClient = try SystemClient(
+            url: URL(string: "ws://127.0.0.1:3000/ws")!,
+            heartbeatInterval: .seconds(60),
+            autoReconnect: false,
+            transportFactory: { _, _ in sendingMock }
+        )
+        try await sendingClient.connect()
+        await sendingMock.setHoldNextSend(true)
+
+        let inFlightTask = Task {
+            try await sendingClient.search(query: "inflight", root: "file:///repo")
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        inFlightTask.cancel()
+        try? await Task.sleep(for: .milliseconds(20))
+        await sendingMock.resumeHeldSend()
+
+        do {
+            _ = try await inFlightTask.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+
+        try? await Task.sleep(for: .milliseconds(20))
+        let orderedMethods: [String] = try await sendingMock.sentMessages.map { text in
+            let obj = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+            return obj?["method"] as? String ?? ""
+        }
+        #expect(orderedMethods == ["spawn_start", "spawn_kill"])
+
+        await sendingClient.disconnect()
         await client.disconnect()
     }
 

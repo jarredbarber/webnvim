@@ -109,10 +109,11 @@ public actor SystemClient {
     private var connectionGeneration: UInt64 = 0
     private var nextRequestId: UInt64 = 1
     private var nextStreamId: UInt64 = 1
-    private var pendingRequests: [RequestId: PendingRequest] = [:]
+    private var pendingStartRequests: [RequestId: UInt64] = [:]
     private var activeSpawnSearches: [UInt64: SpawnSearchState] = [:]
-    private var timeoutTasks: [RequestId: Task<Void, Never>] = [:]
     private var spawnTimeoutTasks: [UInt64: Task<Void, Never>] = [:]
+    private var sendingSpawnStarts: Set<UInt64> = []
+    private var pendingKillsAfterSend: Set<UInt64> = []
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -123,23 +124,13 @@ public actor SystemClient {
     private var lastWorkspaceRootURI: String?
     private var lastMaxFileBytes: UInt64?
 
-    private enum PendingRequest {
-        case single(CheckedContinuation<SystemResponse, Error>)
-        case spawnStart(streamId: UInt64)
-
-        func fail(with error: Error) {
-            if case .single(let cont) = self {
-                cont.resume(throwing: error)
-            }
-        }
-    }
-
     private struct SpawnSearchState {
         let streamId: UInt64
         let startRequestId: RequestId
         let searchRootURI: String
         let maxResults: UInt64
         let continuation: CheckedContinuation<SearchResponse, Error>
+        var startSent = false
         var stdoutBuffer = Data()
         var stderrBuffer = Data()
         var matches: [SearchMatch] = []
@@ -255,12 +246,27 @@ public actor SystemClient {
             path += route
         }
         components.percentEncodedPath = path
-        components.queryItems = queryItems
+        components.percentEncodedQueryItems = queryItems?.map { item in
+            URLQueryItem(
+                name: encodeQueryComponent(item.name),
+                value: item.value.map(encodeQueryComponent)
+            )
+        }
 
         guard let built = components.url else {
             throw SystemClientError.invalidURL(inputURL.absoluteString)
         }
         return built
+    }
+
+    private static let queryComponentAllowedCharacters: CharacterSet = {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=;?#")
+        return allowed
+    }()
+
+    private static func encodeQueryComponent(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: queryComponentAllowedCharacters) ?? value
     }
 
     public var connected: Bool {
@@ -434,7 +440,6 @@ public actor SystemClient {
     public func writeCas(
         uri: String,
         expectedBase: BaseRevision?,
-        expectedMtimeMs: UInt64? = nil,
         content: String
     ) async throws -> WriteCasResult {
         let fsPath = SystemURI.filePath(from: uri)
@@ -688,14 +693,10 @@ public actor SystemClient {
                     maxResults: maxMatchCount,
                     continuation: continuation
                 )
-                pendingRequests[startReqId] = .spawnStart(streamId: streamId)
+                pendingStartRequests[startReqId] = streamId
 
                 Task {
-                    do {
-                        try await transport.send(text: jsonText)
-                    } catch {
-                        self.failSpawnSearch(streamId: streamId, error: error)
-                    }
+                    await self.dispatchSpawnStart(streamId: streamId, jsonText: jsonText, transport: transport)
                 }
 
                 spawnTimeoutTasks[streamId] = Task {
@@ -733,6 +734,36 @@ public actor SystemClient {
         return text
     }
 
+    private func dispatchSpawnStart(
+        streamId: UInt64,
+        jsonText: String,
+        transport: any SystemWebSocketTransport
+    ) async {
+        guard activeSpawnSearches[streamId] != nil else {
+            return
+        }
+        sendingSpawnStarts.insert(streamId)
+        defer { sendingSpawnStarts.remove(streamId) }
+
+        do {
+            try await transport.send(text: jsonText)
+        } catch {
+            pendingKillsAfterSend.remove(streamId)
+            failSpawnSearch(streamId: streamId, error: error)
+            return
+        }
+
+        if pendingKillsAfterSend.remove(streamId) != nil {
+            await sendSpawnKill(streamId: streamId)
+            return
+        }
+
+        if var state = activeSpawnSearches[streamId] {
+            state.startSent = true
+            activeSpawnSearches[streamId] = state
+        }
+    }
+
     private func sendSpawnKill(streamId: UInt64) async {
         guard isOpen, let transport else { return }
         let env = SystemRequestEnvelope(
@@ -745,17 +776,23 @@ public actor SystemClient {
     }
 
     private func cancelSpawnSearch(streamId: UInt64) async {
-        let existed = activeSpawnSearches[streamId] != nil
+        let state = activeSpawnSearches[streamId]
+        let isSending = sendingSpawnStarts.contains(streamId)
         failSpawnSearch(streamId: streamId, error: CancellationError())
-        if existed {
+        if isSending {
+            pendingKillsAfterSend.insert(streamId)
+        } else if state?.startSent == true {
             await sendSpawnKill(streamId: streamId)
         }
     }
 
     private func timeoutSpawnSearch(streamId: UInt64) async {
-        let existed = activeSpawnSearches[streamId] != nil
+        let state = activeSpawnSearches[streamId]
+        let isSending = sendingSpawnStarts.contains(streamId)
         failSpawnSearch(streamId: streamId, error: SystemClientError.timeout(method: "spawn_start"))
-        if existed {
+        if isSending {
+            pendingKillsAfterSend.insert(streamId)
+        } else if state?.startSent == true {
             await sendSpawnKill(streamId: streamId)
         }
     }
@@ -763,30 +800,20 @@ public actor SystemClient {
     private func failSpawnSearch(streamId: UInt64, error: Error) {
         spawnTimeoutTasks.removeValue(forKey: streamId)?.cancel()
         if let state = activeSpawnSearches.removeValue(forKey: streamId) {
-            timeoutTasks.removeValue(forKey: state.startRequestId)?.cancel()
-            pendingRequests.removeValue(forKey: state.startRequestId)
+            pendingStartRequests.removeValue(forKey: state.startRequestId)
             state.continuation.resume(throwing: error)
         }
     }
 
     private func failAllPending(error: Error) {
-        let timeouts = timeoutTasks
-        timeoutTasks.removeAll()
-        for (_, task) in timeouts {
-            task.cancel()
-        }
-
         let spawnTimeouts = spawnTimeoutTasks
         spawnTimeoutTasks.removeAll()
         for (_, task) in spawnTimeouts {
             task.cancel()
         }
 
-        let pending = pendingRequests
-        pendingRequests.removeAll()
-        for (_, item) in pending {
-            item.fail(with: error)
-        }
+        pendingStartRequests.removeAll()
+        pendingKillsAfterSend.removeAll()
 
         let searches = activeSpawnSearches
         activeSpawnSearches.removeAll()
@@ -903,32 +930,22 @@ public actor SystemClient {
     }
 
     private func handleCorrelatedResponse(id: RequestId, response: SystemResponse) {
-        guard let pending = pendingRequests.removeValue(forKey: id) else {
+        guard let streamId = pendingStartRequests.removeValue(forKey: id) else {
             return
         }
 
-        switch pending {
-        case .single(let cont):
-            timeoutTasks.removeValue(forKey: id)?.cancel()
-            if case .error(let err) = response {
-                cont.resume(throwing: SystemClientError.protocolError(err))
-            } else {
-                cont.resume(returning: response)
-            }
-        case .spawnStart(let streamId):
-            switch response {
-            case .spawnStarted:
-                break
-            case .error(let err):
-                failSpawnSearch(streamId: streamId, error: SystemClientError.protocolError(err))
-            case .canceled:
-                failSpawnSearch(streamId: streamId, error: CancellationError())
-            default:
-                failSpawnSearch(
-                    streamId: streamId,
-                    error: SystemClientError.unexpectedResponse("Unexpected spawn_start response: \(response)")
-                )
-            }
+        switch response {
+        case .spawnStarted:
+            break
+        case .error(let err):
+            failSpawnSearch(streamId: streamId, error: SystemClientError.protocolError(err))
+        case .canceled:
+            failSpawnSearch(streamId: streamId, error: CancellationError())
+        default:
+            failSpawnSearch(
+                streamId: streamId,
+                error: SystemClientError.unexpectedResponse("Unexpected spawn_start response: \(response)")
+            )
         }
     }
 
@@ -966,7 +983,7 @@ public actor SystemClient {
         guard var state = activeSpawnSearches.removeValue(forKey: exit.streamId) else {
             return
         }
-        pendingRequests.removeValue(forKey: state.startRequestId)
+        pendingStartRequests.removeValue(forKey: state.startRequestId)
 
         if !state.stdoutBuffer.isEmpty,
            let tailLine = String(data: state.stdoutBuffer, encoding: .utf8)
