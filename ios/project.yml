@@ -1,0 +1,41 @@
+name: WebNvim
+options:
+  bundleIdPrefix: com.jarredbarber.webnvim
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+packages:
+  WebNvimKit:
+    path: WebNvimKit
+
+targets:
+  WebNvimApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: WebNvimApp
+    dependencies:
+      - package: WebNvimKit
+        product: WebNvimKit
+      - package: WebNvimKit
+        product: WebNvimAppCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarredbarber.webnvim.app
+        PRODUCT_NAME: WebNvim
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "6.0"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_KEY_CFBundleDisplayName: WebNvim
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+        INFOPLIST_KEY_UILaunchScreen_Generation: true
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "WebNvim connects to local or tunneled webnvim-daemon instances on your network."
+        INFOPLIST_KEY_CFBundleURLTypes:
+          - CFBundleURLSchemes:
+              - webnvim
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"

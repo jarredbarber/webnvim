@@ -2,7 +2,6 @@ pub mod animation;
 pub mod atlas;
 pub mod decoder;
 pub mod grid;
-pub mod prediction;
 pub mod primitives;
 pub mod renderer_data;
 pub mod shaper;
@@ -12,8 +11,7 @@ use wasm_bindgen::prelude::*;
 use crate::animation::AnimationState;
 use crate::atlas::GlyphAtlas;
 use crate::decoder::{decode_rpc_frame, FrameKind};
-use crate::grid::{CursorShape, EditorState, Grid};
-use crate::prediction::PredictionEngine;
+use crate::grid::{CursorShape, EditorState};
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{
     rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
@@ -46,29 +44,13 @@ pub struct WebNvimCore {
     atlas: GlyphAtlas,
     buffers: InstanceBuffers,
     anim: AnimationState,
-    prediction: PredictionEngine,
     buffers_dirty: bool,
 }
 
 impl WebNvimCore {
-    fn effective_cursor(&self) -> (u64, usize, usize) {
-        self.prediction.effective_cursor(&self.state)
-    }
-
-    fn sync_prediction_cursor_and_dirty(&mut self) {
-        let cursor = self.effective_cursor();
-        self.anim.on_cursor_target_changed(
-            &self.state,
-            Some(cursor),
-            self.atlas.cell_width,
-            self.atlas.cell_height,
-        );
-        self.buffers_dirty = true;
-    }
-
     fn rebuild_buffers_now(&mut self) {
         self.buffers
-            .rebuild(&self.state, &mut self.atlas, &self.anim, Some(&self.prediction));
+            .rebuild(&self.state, &mut self.atlas, &self.anim);
         self.buffers_dirty = false;
     }
 }
@@ -82,28 +64,18 @@ impl WebNvimCore {
             atlas: GlyphAtlas::new(font_size_css, line_height, dpr),
             buffers: InstanceBuffers::default(),
             anim: AnimationState::default(),
-            prediction: PredictionEngine::default(),
             buffers_dirty: false,
         };
-        core.anim.snap_all(
-            &core.state,
-            Some(core.effective_cursor()),
-            core.atlas.cell_width,
-            core.atlas.cell_height,
-        );
+        core.anim
+            .snap_all(&core.state, core.atlas.cell_width, core.atlas.cell_height);
         core.rebuild_buffers_now();
         core
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
         if self.atlas.set_metrics(font_size_css, line_height, dpr) {
-            let cursor = self.effective_cursor();
-            self.anim.snap_all(
-                &self.state,
-                Some(cursor),
-                self.atlas.cell_width,
-                self.atlas.cell_height,
-            );
+            self.anim
+                .snap_all(&self.state, self.atlas.cell_width, self.atlas.cell_height);
             self.rebuild_buffers_now();
         }
     }
@@ -112,36 +84,22 @@ impl WebNvimCore {
     /// arrives after UI re-attach, avoiding a blank flash while reconnecting.
     pub fn prepare_reattach(&mut self) {
         self.state.pending_resync = true;
-        if self.prediction.reset() {
-            self.sync_prediction_cursor_and_dirty();
-        }
     }
 
-    /// Processes a single binary Msgpack-RPC frame using the last recorded prediction clock.
-    pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
-        let fallback_now = self.prediction.last_now_ms();
-        self.process_rpc_frame_at(data, fallback_now)
-    }
-
-    /// Processes a single binary Msgpack-RPC frame at monotonic timestamp `now_ms`.
+    /// Processes a single binary Msgpack-RPC frame.
     /// Returns `true` if a `redraw` flush occurred. Instance buffer rebuilds are deferred until
     /// `rebuild_if_dirty()` so multiple `redraw` frames within a single animation frame coalesce
     /// into one rebuild pass.
-    pub fn process_rpc_frame_at(&mut self, data: &[u8], now_ms: f64) -> bool {
+    pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
         match decode_rpc_frame(data, &mut self.state) {
             Ok(FrameKind::Redraw { flushed }) => {
                 if flushed {
-                    self.prediction.on_redraw_flush(&self.state, now_ms);
-                    let cursor = self.effective_cursor();
                     self.anim.on_redraw_flush(
                         &mut self.state,
-                        Some(cursor),
                         self.atlas.cell_width,
                         self.atlas.cell_height,
                     );
                     self.buffers_dirty = true;
-                } else {
-                    self.prediction.on_unflushed_redraw();
                 }
                 flushed
             }
@@ -163,60 +121,11 @@ impl WebNvimCore {
         true
     }
 
-    pub fn set_local_echo_prefs(&mut self, enabled: bool, underline: bool) {
-        if self.prediction.set_prefs(enabled, underline) {
-            let cursor = self.effective_cursor();
-            self.anim.on_cursor_target_changed(
-                &self.state,
-                Some(cursor),
-                self.atlas.cell_width,
-                self.atlas.cell_height,
-            );
-            self.rebuild_buffers_now();
-        }
-    }
-
-    pub fn local_echo_enabled(&self) -> bool {
-        self.prediction.config.enabled
-    }
-
-    pub fn local_echo_underline(&self) -> bool {
-        self.prediction.config.underline
-    }
-
-    pub fn predict_input(&mut self, keys: &str, now_ms: f64) -> bool {
-        if self.prediction.predict_input(&self.state, keys, now_ms) {
-            self.sync_prediction_cursor_and_dirty();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn expire_predictions(&mut self, now_ms: f64) -> bool {
-        if self.prediction.expire(now_ms) {
-            self.sync_prediction_cursor_and_dirty();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn pending_prediction_count(&self) -> u32 {
-        self.prediction.pending_count() as u32
-    }
-
-    pub fn next_prediction_expiry_ms(&self, now_ms: f64) -> f64 {
-        self.prediction.next_expiry_delay_ms(now_ms)
-    }
-
     pub fn set_animation_prefs(&mut self, smooth_scroll: bool, cursor_animation: bool) {
-        let cursor = self.effective_cursor();
         if self.anim.set_preferences(
             smooth_scroll,
             cursor_animation,
             &self.state,
-            Some(cursor),
             self.atlas.cell_width,
             self.atlas.cell_height,
         ) {
@@ -243,15 +152,16 @@ impl WebNvimCore {
     /// Advances scroll and cursor springs by `dt_secs` and updates instance buffers if any state changed.
     pub fn step_animations(&mut self, dt_secs: f32) -> bool {
         let rebuilt = self.rebuild_if_dirty();
-        let cursor = self.effective_cursor();
         if self.anim.step(
             &self.state,
-            Some(cursor),
             self.atlas.cell_width,
             self.atlas.cell_height,
             dt_secs,
         ) {
-            if !self.buffers.apply_animation_deltas(cursor.0, &self.anim) {
+            if !self
+                .buffers
+                .apply_animation_deltas(self.state.cursor_grid, &self.anim)
+            {
                 self.rebuild_buffers_now();
             }
             true
@@ -326,15 +236,15 @@ impl WebNvimCore {
     }
 
     pub fn cursor_grid(&self) -> u32 {
-        self.effective_cursor().0 as u32
+        self.state.cursor_grid as u32
     }
 
     pub fn cursor_row(&self) -> u32 {
-        self.effective_cursor().1 as u32
+        self.state.cursor_row as u32
     }
 
     pub fn cursor_col(&self) -> u32 {
-        self.effective_cursor().2 as u32
+        self.state.cursor_col as u32
     }
 
     pub fn mode_id(&self) -> u32 {
@@ -346,20 +256,10 @@ impl WebNvimCore {
     }
 
     pub fn row_text(&self, row: u32) -> String {
-        let overlay = self.prediction.overlay().and_then(|ov| {
-            ov.edited_row
-                .map(|r| (ov.grid_id, r, ov.row_cells.as_slice()))
-        });
-        self.state
-            .composited_row_text_with_overlay(row as usize, overlay)
+        self.state.composited_row_text(row as usize)
     }
 
     pub fn grid_row_text(&self, grid_id: u32, row: u32) -> String {
-        if let Some(ov) = self.prediction.overlay() {
-            if ov.grid_id == grid_id as u64 && ov.edited_row == Some(row as usize) {
-                return Grid::cells_text(&ov.row_cells);
-            }
-        }
         self.state
             .grid(grid_id as u64)
             .map_or_else(String::new, |g| g.row_text(row as usize))
@@ -3148,379 +3048,6 @@ mod tests {
         assert!(core.step_animations(0.016));
         assert!(!core.buffers_dirty());
         assert!(core.glyph_count() >= 8);
-    }
-
-    #[test]
-    fn local_echo_insert_overlay_dotted_underline_batch_confirm_and_row_cache() {
-        use crate::primitives::PRIM_UNDERDOTTED;
-
-        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
-        assert!(core.local_echo_enabled());
-        assert!(!core.local_echo_underline());
-
-        let setup = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("mode_info_set"),
-                Value::Array(vec![
-                    Value::from(true),
-                    Value::Array(vec![
-                        Value::Map(vec![
-                            (Value::from("name"), Value::from("normal")),
-                            (Value::from("cursor_shape"), Value::from("block")),
-                        ]),
-                        Value::Map(vec![
-                            (Value::from("name"), Value::from("insert")),
-                            (Value::from("cursor_shape"), Value::from("vertical")),
-                            (Value::from("cell_percentage"), Value::from(25)),
-                        ]),
-                    ]),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("mode_change"),
-                Value::Array(vec![Value::from("insert"), Value::from(1)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(2),
-                    Value::from(0),
-                    Value::Array(text_cells("hello")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(2), Value::from(5)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &setup));
-        assert_eq!(core.primitive_count(), 0);
-
-        // Predict two typed characters with dotted underline disabled -> 0 primitives, 1 row shaped.
-        assert!(core.predict_input("a", 100.0));
-        assert!(core.predict_input("b", 110.0));
-        assert_eq!(core.pending_prediction_count(), 2);
-        assert_eq!(core.cursor_row(), 2);
-        assert_eq!(core.cursor_col(), 7);
-        assert!(core.row_text(2).starts_with("helloab"));
-        assert!(core.grid_row_text(1, 2).starts_with("helloab"));
-        assert!(core.state.root_grid().row_text(2).starts_with("hello "));
-        assert_eq!(core.state.cursor_col, 5);
-
-        assert!(core.rebuild_if_dirty());
-        assert!(core.last_shaped_row_count() <= 2);
-        assert_eq!(core.primitive_count(), 0);
-
-        // Enable dotted underline -> emits PRIM_UNDERDOTTED for unconfirmed cols [5..7) without re-shaping.
-        core.set_local_echo_prefs(true, true);
-        assert!(core.local_echo_underline());
-        assert_eq!(core.last_shaped_row_count(), 0);
-        let (prims, rem) = core
-            .buffers
-            .primitive_instances
-            .as_chunks::<PRIMITIVE_STRIDE_FLOATS>();
-        assert!(rem.is_empty());
-        assert_eq!(prims.len(), 1);
-        assert!((prims[0][8] - PRIM_UNDERDOTTED).abs() < 1e-4);
-        assert!((prims[0][0] - 5.0 * core.cell_width()).abs() < 1e-4);
-        assert!((prims[0][2] - 2.0 * core.cell_width()).abs() < 1e-4);
-
-        // Partial confirmation ('a' confirmed, 'b' still pending) -> underline spans only col 6.
-        let partial = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(2),
-                    Value::from(5),
-                    Value::Array(text_cells("a")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(2), Value::from(6)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &partial));
-        assert!(core.last_shaped_row_count() <= 2);
-        assert_eq!(core.pending_prediction_count(), 1);
-        assert_eq!(core.cursor_col(), 7);
-        assert!(core.row_text(2).starts_with("helloab"));
-        let (prims2, _) = core
-            .buffers
-            .primitive_instances
-            .as_chunks::<PRIMITIVE_STRIDE_FLOATS>();
-        assert_eq!(prims2.len(), 1);
-        assert!((prims2[0][0] - 6.0 * core.cell_width()).abs() < 1e-4);
-        assert!((prims2[0][2] - core.cell_width()).abs() < 1e-4);
-
-        // Full confirmation ('b' confirmed) -> overlay and dotted underline clear cleanly.
-        let confirm = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(2),
-                    Value::from(6),
-                    Value::Array(text_cells("b")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(2), Value::from(7)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &confirm));
-        assert!(core.last_shaped_row_count() <= 2);
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert_eq!(core.primitive_count(), 0);
-        assert!(core.row_text(2).starts_with("helloab"));
-
-        // Timeout expiry and prepare_reattach clear predictions.
-        assert!(core.predict_input("c", 200.0));
-        assert_eq!(core.pending_prediction_count(), 1);
-        assert!(core.expire_predictions(1800.0));
-        assert_eq!(core.pending_prediction_count(), 0);
-
-        assert!(core.predict_input("d", 1900.0));
-        assert_eq!(core.pending_prediction_count(), 1);
-        core.prepare_reattach();
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert!(core.rebuild_if_dirty());
-    }
-
-    #[test]
-    fn local_echo_normal_hjkl_animates_once_and_keeps_shaped_rows_bounded() {
-        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
-        core.set_animation_prefs(true, true);
-
-        let setup = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(text_cells("abcdef")),
-                ]),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(1),
-                    Value::from(0),
-                    Value::Array(text_cells("123456")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(1)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &setup));
-        assert!(core.step_animations(1.0));
-
-        let cw = core.cell_width();
-        let ch = core.cell_height();
-
-        // Speculative 'l' moves cursor horizontally (0,1) -> (0,2) and starts cursor spring.
-        assert!(core.predict_input("l", 100.0));
-        assert_eq!(core.cursor_row(), 0);
-        assert_eq!(core.cursor_col(), 2);
-        assert!(core.is_cursor_animating());
-        assert!((core.cursor_target_x() - 2.0 * cw).abs() < 1e-4);
-        assert!(core.rebuild_if_dirty());
-        assert!(core.last_shaped_row_count() <= 2);
-
-        // Settle cursor spring at predicted target (0,2).
-        for _ in 0..30 {
-            core.step_animations(0.016);
-        }
-        assert!(!core.is_cursor_animating());
-        assert!((core.cursor_anim_x() - 2.0 * cw).abs() < 1e-4);
-
-        // Authoritative confirmation of (0,2) must NOT re-trigger cursor animation!
-        let confirm = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(2)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &confirm));
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert!(!core.is_cursor_animating());
-        assert!((core.cursor_anim_x() - 2.0 * cw).abs() < 1e-4);
-        assert!(core.last_shaped_row_count() <= 2);
-
-        // Speculative 'j' moves vertically (0,2) -> (1,2) and shapes at most 2 rows.
-        assert!(core.predict_input("j", 200.0));
-        assert_eq!(core.cursor_row(), 1);
-        assert_eq!(core.cursor_col(), 2);
-        assert!(core.rebuild_if_dirty());
-        assert!(core.last_shaped_row_count() <= 2);
-        assert!((core.cursor_target_y() - ch).abs() < 1e-4);
-    }
-
-    #[test]
-    fn process_rpc_frame_at_unflushed_sequence_and_flush_time_expiry() {
-        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
-        let setup = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("mode_change"),
-                Value::Array(vec![Value::from("insert"), Value::from(1)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(text_cells("hello")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(5)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(core.process_rpc_frame_at(&setup, 50.0));
-        assert!(core.rebuild_if_dirty());
-
-        // 1. Multi-frame confirmation: flushed=false (grid_line) -> flushed=true (cursor_goto + flush).
-        assert!(core.predict_input("a", 100.0));
-        assert_eq!(core.pending_prediction_count(), 1);
-        assert!((core.next_prediction_expiry_ms(100.0) - 1500.0).abs() < 1e-6);
-        assert!(core.row_text(0).starts_with("helloa"));
-
-        let part1_unflushed = encode_redraw(vec![Value::Array(vec![
-            Value::from("grid_line"),
-            Value::Array(vec![
-                Value::from(1),
-                Value::from(0),
-                Value::from(5),
-                Value::Array(text_cells("a")),
-            ]),
-        ])]);
-        assert!(!core.process_rpc_frame_at(&part1_unflushed, 110.0));
-        // Mid-batch rebuild must not composite stale overlay; cursor remains bounded to EditorState.
-        assert!(core.rebuild_if_dirty());
-        assert_eq!(core.cursor_col(), 5);
-
-        let part2_flushed = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(6)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(core.process_rpc_frame_at(&part2_flushed, 120.0));
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert!(core.rebuild_if_dirty());
-        assert!(core.row_text(0).starts_with("helloa"));
-        assert_eq!(core.cursor_col(), 6);
-
-        // 2. Unflushed grid_resize shrinking cols must not let rebuild/predict_input use stale overlay.
-        assert!(core.predict_input("b", 200.0));
-        assert_eq!(core.cursor_col(), 7);
-        let resize_unflushed = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(4), Value::from(2)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(2)]),
-            ]),
-        ]);
-        assert!(!core.process_rpc_frame_at(&resize_unflushed, 210.0));
-        assert!(core.rebuild_if_dirty());
-        assert_eq!(core.cols(), 4);
-        assert_eq!(core.cursor_col(), 2);
-        core.predict_input("c", 215.0);
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert_eq!(core.cursor_col(), 2);
-
-        let restore_flushed = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(20), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(text_cells("helloa")),
-                ]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(1), Value::from(0), Value::from(6)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(core.process_rpc_frame_at(&restore_flushed, 220.0));
-
-        // 3. Flush-time expiry with real now_ms on unrelated statusline redraws.
-        assert!(core.predict_input("x", 500.0));
-        assert_eq!(core.pending_prediction_count(), 1);
-        let status_flush = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(5),
-                    Value::from(0),
-                    Value::Array(text_cells("12:00")),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        // At 1900ms (1400ms elapsed), op remains pending.
-        assert!(core.process_rpc_frame_at(&status_flush, 1900.0));
-        assert_eq!(core.pending_prediction_count(), 1);
-        assert!((core.next_prediction_expiry_ms(1900.0) - 100.0).abs() < 1e-6);
-
-        // At 2050ms (1550ms elapsed), unrelated flush expires the aged op using now_ms!
-        assert!(core.process_rpc_frame_at(&status_flush, 2050.0));
-        assert_eq!(core.pending_prediction_count(), 0);
-        assert_eq!(core.next_prediction_expiry_ms(2050.0), 0.0);
-
-        // 4. Coalesced <Esc> + i in one flush transitions mode_version and lifts suppression.
-        assert!(!core.predict_input("<Esc>", 2100.0));
-        assert!(!core.predict_input("y", 2110.0)); // suppressed while in-flight
-        let esc_and_i = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("mode_change"),
-                Value::Array(vec![Value::from("normal"), Value::from(0)]),
-            ]),
-            Value::Array(vec![
-                Value::from("mode_change"),
-                Value::Array(vec![Value::from("insert"), Value::from(1)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(core.process_rpc_frame_at(&esc_and_i, 2150.0));
-        assert!(core.predict_input("z", 2160.0));
-        assert_eq!(core.pending_prediction_count(), 1);
     }
 
     #[test]

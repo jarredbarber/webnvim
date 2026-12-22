@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from '@playwright/test';
+import { type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -141,17 +141,6 @@ export async function waitForAnimationFrames(page: Page, count = 2): Promise<voi
 }
 
 /**
- * Wait for local-echo speculative predictions to reconcile (`pendingPredictionCount() === 0`)
- * and two `rAF` frames to render.
- */
-export async function waitForPredictionsReconciled(page: Page): Promise<void> {
-  await page.waitForFunction(
-    () => window.__webnvim?.isConnected() === true && window.__webnvim.pendingPredictionCount() === 0,
-  );
-  await waitForAnimationFrames(page);
-}
-
-/**
  * Wait for Neovim to settle in the expected mode (default `'normal'`), WASM scroll/cursor
  * springs to finish (`hasActiveAnimations === false`), and two `rAF` frames to render.
  */
@@ -248,19 +237,6 @@ export async function openEditor(
   }
   if (options.focusCanvas !== false) {
     await page.locator('#editor-canvas').click();
-  }
-}
-
-export async function assertMinTouchHeight(locator: Locator, minPx = 44): Promise<void> {
-  await expect(locator.first()).toBeVisible();
-  const count = await locator.count();
-  expect(count).toBeGreaterThan(0);
-  for (let i = 0; i < count; i += 1) {
-    const item = locator.nth(i);
-    await expect(item).toBeVisible();
-    const box = await item.boundingBox();
-    expect(box).not.toBeNull();
-    expect(box!.height).toBeGreaterThanOrEqual(minPx);
   }
 }
 

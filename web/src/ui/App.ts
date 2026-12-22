@@ -3,42 +3,13 @@ import {
   CanvasMetricsCache,
   KeyboardController,
   MouseController,
-  TouchController,
   createEditorInputElement,
 } from '../input';
-import {
-  ClipboardBridge,
-  NOTIFY_SPLIT_ZOOM,
-  RpcClient,
-  createSession,
-  listSessions,
-  openInSession,
-  parseSplitZoomPayload,
-  sessionWsUrl,
-} from '../net';
+import { ClipboardBridge, RpcClient } from '../net';
 import { ImageManager, normalizeDpr, WebGL2Renderer } from '../renderer';
-import { AccessoryBar } from './AccessoryBar';
-import { EditorSheetControls } from './EditorSheetControls';
-import { mountFileBrowserView } from './FileBrowserView';
-import { createFileNavigator, type FileNavigatorHandle } from './FileNavigator';
-import { mountLandingView } from './LandingView';
-import { TouchContextMenu, type TouchMenuAction } from './TouchContextMenu';
-import { DeviceModeController, type DeviceLayoutState, type DeviceMode } from './deviceMode';
-import {
-  AppRouter,
-  buildFilesRoute,
-  buildSettingsRoute,
-  isPlainPrimaryClick,
-  type ViewHandle,
-} from './router';
-import { mountSettingsForm, mountSettingsView } from './SettingsView';
 import {
   DEFAULT_LINE_HEIGHT,
-  MAX_FONT_SIZE,
-  MIN_FONT_SIZE,
-  clampFontSize,
   getDeviceSettings,
-  saveDeviceSettings,
   subscribeDeviceSettings,
 } from './settingsStore';
 
@@ -118,7 +89,6 @@ export interface WebNvimLatencyStats {
 
 export interface WebNvimDebugApi {
   isConnected: () => boolean;
-  sessionId: () => string;
   cols: () => number;
   rows: () => number;
   cursorGrid: () => number;
@@ -141,15 +111,10 @@ export interface WebNvimDebugApi {
   fontSize: () => number;
   cellWidth: () => number;
   cellHeight: () => number;
-  deviceMode: () => DeviceMode;
-  isSplitZoomed: () => boolean;
   setBackdropBlur: (enabled: boolean) => void;
   isBackdropBlurEnabled: () => boolean;
   animationState: () => WebNvimAnimationState;
   latencyStats: () => WebNvimLatencyStats;
-  localEchoEnabled: () => boolean;
-  localEchoUnderline: () => boolean;
-  pendingPredictionCount: () => number;
 }
 
 declare global {
@@ -159,90 +124,12 @@ declare global {
 }
 
 export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
-export const PREDICTION_EXPIRY_SLACK_MS = 20;
-export const PREDICTION_EXPIRY_MIN_DELAY_MS = 10;
 export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
-
-/**
- * Computes the timeout delay for the next prediction expiry check from the
- * remaining milliseconds until the oldest pending op expires.
- */
-export function computePredictionExpiryDelayMs(remainingMs: number): number {
-  return Math.max(PREDICTION_EXPIRY_MIN_DELAY_MS, Math.ceil(remainingMs)) + PREDICTION_EXPIRY_SLACK_MS;
-}
-
-/**
- * Schedules prediction expiry timers against the oldest pending prediction's
- * deadline without resetting the deadline when newer keystrokes arrive.
- */
-export class PredictionExpiryScheduler {
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private deadlineMs: number | null = null;
-
-  constructor(
-    private readonly hooks: {
-      isDisposed: () => boolean;
-      pendingCount: () => number;
-      nextExpiryMs: (nowMs: number) => number;
-      expire: (nowMs: number) => boolean;
-      onExpired: () => void;
-      now?: () => number;
-      scheduleTimer?: (fn: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
-      cancelTimer?: (handle: ReturnType<typeof setTimeout>) => void;
-    },
-  ) {}
-
-  clear(): void {
-    if (this.timer !== null) {
-      (this.hooks.cancelTimer ?? clearTimeout)(this.timer);
-      this.timer = null;
-    }
-    this.deadlineMs = null;
-  }
-
-  activeDeadlineMs(): number | null {
-    return this.deadlineMs;
-  }
-
-  schedule(nowMs = (this.hooks.now ?? (() => performance.now()))()): void {
-    if (this.hooks.isDisposed() || this.hooks.pendingCount() === 0) {
-      this.clear();
-      return;
-    }
-    const remainingMs = this.hooks.nextExpiryMs(nowMs);
-    const delayMs = computePredictionExpiryDelayMs(remainingMs);
-    const nextDeadlineMs = nowMs + delayMs;
-    if (this.timer !== null && this.deadlineMs !== null && this.deadlineMs <= nextDeadlineMs) {
-      return;
-    }
-    this.clear();
-    this.deadlineMs = nextDeadlineMs;
-    const scheduleTimer = this.hooks.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
-    this.timer = scheduleTimer(() => {
-      this.timer = null;
-      this.deadlineMs = null;
-      if (this.hooks.isDisposed()) return;
-      const fireNowMs = (this.hooks.now ?? (() => performance.now()))();
-      if (this.hooks.expire(fireNowMs)) {
-        this.hooks.onExpired();
-      }
-      if (this.hooks.pendingCount() > 0) {
-        this.schedule(fireNowMs);
-      }
-    }, delayMs);
-  }
-}
 
 const WASM_URL = new URL('../wasm-pkg/webnvim_wasm_bg.wasm', import.meta.url);
 let cachedWasmExports: InitOutput | null = null;
 
-/**
- * Computes the simulation step (in seconds) for an animation frame.
- * Normal frame intervals clamp to [0.0001, 0.10]s; stalled gaps > 2.0s
- * (backgrounded tab or saturated software renderer) pass 1.0s so active
- * springs settle instead of replaying in 0.05s slow motion.
- */
 export function computeAnimationStepDt(nowMs: number, lastFrameTimeMs: number): number {
   const rawDt = (nowMs - lastFrameTimeMs) / 1000;
   if (!Number.isFinite(rawDt)) return 0.0001;
@@ -250,10 +137,6 @@ export function computeAnimationStepDt(nowMs: number, lastFrameTimeMs: number): 
   return Math.min(0.10, Math.max(0.0001, rawDt));
 }
 
-/**
- * Computes the initial Frame 1 simulation step (in seconds) when a redraw
- * activates an animation from idle, clamped to [0.0001, 0.05]s.
- */
 export function computeInitialAnimationStepDt(nowMs: number, redrawReceivedMs: number): number {
   const rawDt = (nowMs - redrawReceivedMs) / 1000;
   if (!Number.isFinite(rawDt)) return 0.0001;
@@ -269,10 +152,6 @@ function computeLatencyPercentile(sortedSamples: number[], quantile: number): nu
   return sortedSamples[idx];
 }
 
-/**
- * Tracks input-to-redraw latency across Neovim redraw flushes, draining queued
- * timestamps on each flush so coalesced input bursts never leave stale timestamps.
- */
 export class InputLatencyTracker {
   private readonly pendingSentAtMs: number[] = [];
   private readonly samples: number[] = [];
@@ -481,442 +360,36 @@ export class MultigridResyncController {
 }
 
 export interface MountEditorOptions {
+  wsUrl?: string;
   onModeChange?: (mode: string) => void;
-  navigate?: (path: string) => void;
 }
 
-const FOCUSABLE_DIALOG_SELECTOR =
-  'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
-function getFocusableDialogElements(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_DIALOG_SELECTOR)).filter(
-    (el) => !el.hidden && el.closest('[hidden]') === null && el.getClientRects().length > 0,
-  );
+export interface EditorHandle {
+  dispose: () => void;
 }
 
-function trapDialogKeyDown(
-  event: KeyboardEvent,
-  dialog: HTMLElement,
-  onEscape: () => void,
-): void {
-  if (event.key === 'Escape') {
-    event.preventDefault();
-    event.stopPropagation();
-    onEscape();
-    return;
-  }
-  if (event.key === 'Tab') {
-    const focusables = getFocusableDialogElements(dialog);
-    if (focusables.length === 0) {
-      event.preventDefault();
-      dialog.focus();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement as HTMLElement | null;
-    if (event.shiftKey) {
-      if (!active || active === dialog || active === first || !dialog.contains(active)) {
-        event.preventDefault();
-        last.focus();
-      }
-    } else if (!active || active === last || !dialog.contains(active)) {
-      event.preventDefault();
-      first.focus();
-    }
-  }
+function defaultWsUrl(): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws`;
 }
 
 export async function mountEditorView(
   root: HTMLElement,
-  sessionId: string,
   options?: MountEditorOptions,
-): Promise<ViewHandle> {
-  const navigate =
-    options?.navigate ??
-    ((nextPath: string) => {
-      window.location.assign(nextPath);
-    });
+): Promise<EditorHandle> {
   let disposed = false;
-  let resourcesTornDown = false;
-  let drawerOpen = false;
-  let settingsModalOpen = false;
-  let missingSessionShown = false;
-  let fileNavigator: FileNavigatorHandle | null = null;
-  let settingsFormHandle: ViewHandle | null = null;
-  let editorInput: HTMLTextAreaElement | null = null;
-  let keyboard: KeyboardController | null = null;
-  let accessoryBar: AccessoryBar | null = null;
-  let touchMenu: TouchContextMenu | null = null;
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
-  const deviceModeController = new DeviceModeController();
-  const applyDeviceLayoutAttrs = (layout: DeviceLayoutState): void => {
-    shell.dataset.deviceMode = layout.mode;
-    shell.dataset.viewportSegments = String(layout.segmentCount);
-    shell.dataset.hinge = layout.hinge;
-  };
-  applyDeviceLayoutAttrs(deviceModeController.getState());
 
   const canvas = document.createElement('canvas');
   canvas.id = 'editor-canvas';
   canvas.tabIndex = 0;
   canvas.setAttribute('aria-label', 'Neovim editor canvas');
 
-  const navBar = document.createElement('nav');
-  navBar.className = 'editor-nav';
-  navBar.setAttribute('aria-label', 'Editor navigation');
-
-  const filesDrawerBtn = document.createElement('button');
-  filesDrawerBtn.type = 'button';
-  filesDrawerBtn.id = 'editor-files-drawer-btn';
-  filesDrawerBtn.className = 'editor-nav-link editor-nav-btn';
-  filesDrawerBtn.textContent = 'Files';
-  filesDrawerBtn.setAttribute('aria-expanded', 'false');
-  filesDrawerBtn.setAttribute('aria-controls', 'editor-file-drawer');
-
-  const sessionsLink = document.createElement('a');
-  sessionsLink.href = '/';
-  sessionsLink.dataset.link = 'true';
-  sessionsLink.id = 'nav-sessions-link';
-  sessionsLink.className = 'editor-nav-link';
-  sessionsLink.textContent = 'Sessions';
-
-  const settingsLink = document.createElement('a');
-  settingsLink.href = buildSettingsRoute(sessionId);
-  settingsLink.dataset.link = 'true';
-  settingsLink.id = 'nav-settings-link';
-  settingsLink.className = 'editor-nav-link';
-  settingsLink.textContent = 'Settings';
-
-  navBar.append(filesDrawerBtn, sessionsLink, settingsLink);
-
-  const sheetPill = document.createElement('button');
-  sheetPill.type = 'button';
-  sheetPill.id = 'editor-sheet-pill';
-  sheetPill.className = 'editor-sheet-pill';
-  sheetPill.setAttribute('aria-label', 'Open workspace menu');
-  sheetPill.setAttribute('aria-expanded', 'false');
-  sheetPill.setAttribute('aria-controls', 'editor-file-drawer');
-  sheetPill.hidden = true;
-
-  const sheetPillDot = document.createElement('span');
-  sheetPillDot.className = 'editor-sheet-pill-dot';
-  sheetPillDot.setAttribute('aria-hidden', 'true');
-
-  const sheetPillLabel = document.createElement('span');
-  sheetPillLabel.textContent = 'Menu';
-  sheetPill.append(sheetPillDot, sheetPillLabel);
-
-  const drawerBackdrop = document.createElement('div');
-  drawerBackdrop.id = 'editor-file-drawer-backdrop';
-  drawerBackdrop.className = 'editor-drawer-backdrop';
-  drawerBackdrop.hidden = true;
-
-  const drawerPanel = document.createElement('aside');
-  drawerPanel.id = 'editor-file-drawer';
-  drawerPanel.className = 'editor-drawer';
-  drawerPanel.setAttribute('role', 'dialog');
-  drawerPanel.setAttribute('aria-modal', 'true');
-  drawerPanel.setAttribute('aria-label', 'Workspace files, controls, and buffers');
-  drawerPanel.tabIndex = -1;
-  drawerPanel.hidden = true;
-
-  const drawerHandle = document.createElement('div');
-  drawerHandle.className = 'editor-drawer-handle';
-  drawerHandle.setAttribute('aria-hidden', 'true');
-
-  const drawerHeader = document.createElement('div');
-  drawerHeader.className = 'editor-drawer-header';
-
-  const drawerTitle = document.createElement('h2');
-  drawerTitle.className = 'editor-drawer-title';
-  drawerTitle.textContent = 'Workspace';
-
-  const drawerHeaderActions = document.createElement('div');
-  drawerHeaderActions.className = 'editor-drawer-header-actions';
-
-  const fullBrowserLink = document.createElement('a');
-  fullBrowserLink.id = 'drawer-full-files-link';
-  fullBrowserLink.href = buildFilesRoute('', sessionId);
-  fullBrowserLink.dataset.link = 'true';
-  fullBrowserLink.className = 'btn-secondary editor-drawer-link';
-  fullBrowserLink.textContent = 'Full View';
-
-  const drawerCloseBtn = document.createElement('button');
-  drawerCloseBtn.type = 'button';
-  drawerCloseBtn.id = 'editor-file-drawer-close';
-  drawerCloseBtn.className = 'btn-secondary editor-drawer-close';
-  drawerCloseBtn.setAttribute('aria-label', 'Close file drawer');
-  drawerCloseBtn.textContent = 'Close';
-
-  drawerHeaderActions.append(fullBrowserLink, drawerCloseBtn);
-  drawerHeader.append(drawerTitle, drawerHeaderActions);
-
-  const drawerBody = document.createElement('div');
-  drawerBody.className = 'editor-drawer-body';
-  drawerPanel.append(drawerHandle, drawerHeader, drawerBody);
-
-  const settingsModalBackdrop = document.createElement('div');
-  settingsModalBackdrop.id = 'editor-settings-modal-backdrop';
-  settingsModalBackdrop.className = 'editor-modal-backdrop';
-  settingsModalBackdrop.hidden = true;
-
-  const settingsModal = document.createElement('section');
-  settingsModal.id = 'editor-settings-modal';
-  settingsModal.className = 'editor-settings-modal';
-  settingsModal.setAttribute('role', 'dialog');
-  settingsModal.setAttribute('aria-modal', 'true');
-  settingsModal.setAttribute('aria-labelledby', 'editor-settings-modal-title');
-  settingsModal.tabIndex = -1;
-  settingsModal.hidden = true;
-  settingsModal.inert = true;
-
-  const settingsModalHeader = document.createElement('div');
-  settingsModalHeader.className = 'editor-modal-header';
-
-  const settingsModalTitle = document.createElement('h2');
-  settingsModalTitle.id = 'editor-settings-modal-title';
-  settingsModalTitle.className = 'editor-modal-title';
-  settingsModalTitle.textContent = 'Settings';
-
-  const settingsModalCloseBtn = document.createElement('button');
-  settingsModalCloseBtn.type = 'button';
-  settingsModalCloseBtn.id = 'editor-settings-modal-close';
-  settingsModalCloseBtn.className = 'btn-secondary editor-modal-close';
-  settingsModalCloseBtn.setAttribute('aria-label', 'Close settings');
-  settingsModalCloseBtn.textContent = 'Close';
-
-  settingsModalHeader.append(settingsModalTitle, settingsModalCloseBtn);
-
-  const settingsModalBody = document.createElement('div');
-  settingsModalBody.className = 'editor-modal-body settings-form-host';
-  settingsModal.append(settingsModalHeader, settingsModalBody);
-
-  const sessionErrorBox = document.createElement('div');
-  sessionErrorBox.id = 'session-error';
-  sessionErrorBox.className = 'session-error-overlay';
-  sessionErrorBox.setAttribute('role', 'alert');
-  sessionErrorBox.hidden = true;
-
-  const sessionErrorCard = document.createElement('div');
-  sessionErrorCard.className = 'session-error-card';
-
-  const sessionErrorTitle = document.createElement('h2');
-  sessionErrorTitle.textContent = 'Session Unavailable';
-
-  const sessionErrorMsg = document.createElement('p');
-  sessionErrorMsg.id = 'session-error-message';
-  sessionErrorMsg.textContent = `Session "${sessionId}" was not found or has expired.`;
-
-  const sessionErrorHomeLink = document.createElement('a');
-  sessionErrorHomeLink.id = 'session-error-home-link';
-  sessionErrorHomeLink.href = '/';
-  sessionErrorHomeLink.dataset.link = 'true';
-  sessionErrorHomeLink.className = 'btn-primary';
-  sessionErrorHomeLink.textContent = 'Back to Sessions';
-
-  sessionErrorCard.append(sessionErrorTitle, sessionErrorMsg, sessionErrorHomeLink);
-  sessionErrorBox.append(sessionErrorCard);
-
-  shell.append(
-    canvas,
-    navBar,
-    sheetPill,
-    drawerBackdrop,
-    drawerPanel,
-    settingsModalBackdrop,
-    settingsModal,
-    sessionErrorBox,
-  );
+  const editorInput = createEditorInputElement();
+  shell.append(editorInput, canvas);
   root.replaceChildren(shell);
-
-  const syncBackgroundInert = (): void => {
-    const shouldBeInert = drawerOpen || settingsModalOpen || missingSessionShown;
-    canvas.inert = shouldBeInert;
-    navBar.inert = shouldBeInert;
-    sheetPill.inert = shouldBeInert;
-    if (editorInput) {
-      editorInput.inert = shouldBeInert;
-    }
-  };
-
-  const syncSheetPillVisibility = (barVisible?: boolean): void => {
-    const keyboardVisible = barVisible ?? accessoryBar?.isVisible() ?? false;
-    const showPill =
-      !disposed &&
-      !missingSessionShown &&
-      !drawerOpen &&
-      !settingsModalOpen &&
-      deviceModeController.getMode() === 'phone' &&
-      !keyboardVisible;
-    sheetPill.hidden = !showPill;
-  };
-
-  const syncPhoneDrawerViewport = (): void => {
-    if (disposed || !drawerOpen || deviceModeController.getMode() !== 'phone') {
-      drawerPanel.style.top = '';
-      drawerPanel.style.bottom = '';
-      drawerPanel.style.left = '';
-      drawerPanel.style.right = '';
-      drawerPanel.style.width = '';
-      drawerPanel.style.height = '';
-      drawerPanel.style.maxHeight = '';
-      return;
-    }
-    const vv = window.visualViewport ?? null;
-    const vvLeft = vv ? vv.offsetLeft : 0;
-    const vvTop = vv ? vv.offsetTop : 0;
-    const vvWidth = vv ? vv.width : window.innerWidth;
-    const vvHeight = vv ? vv.height : window.innerHeight;
-    const sheetHeight = Math.max(0, Math.min(Math.round(vvHeight * 0.86), 720));
-    const sheetTop = vvTop + vvHeight - sheetHeight;
-    drawerPanel.style.top = `${sheetTop}px`;
-    drawerPanel.style.bottom = 'auto';
-    drawerPanel.style.left = `${vvLeft}px`;
-    drawerPanel.style.right = 'auto';
-    drawerPanel.style.width = `${vvWidth}px`;
-    drawerPanel.style.height = `${sheetHeight}px`;
-    drawerPanel.style.maxHeight = `${vvHeight}px`;
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && drawerBody.contains(active)) {
-      active.scrollIntoView({ block: 'nearest' });
-    }
-  };
-
-  const closeDrawer = (refocusEditor = true): void => {
-    if (!drawerOpen) return;
-    drawerOpen = false;
-    drawerPanel.hidden = true;
-    drawerBackdrop.hidden = true;
-    drawerPanel.style.transform = '';
-    syncPhoneDrawerViewport();
-    syncBackgroundInert();
-    filesDrawerBtn.setAttribute('aria-expanded', 'false');
-    sheetPill.setAttribute('aria-expanded', 'false');
-    syncSheetPillVisibility();
-    if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard?.focus();
-    }
-    accessoryBar?.syncViewport();
-  };
-
-  const onWindowModalKeyDown = (event: KeyboardEvent): void => {
-    if (!settingsModalOpen) return;
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeSettingsModal(true);
-    }
-  };
-
-  const closeSettingsModal = (refocusEditor = true): void => {
-    if (!settingsModalOpen) return;
-    settingsModalOpen = false;
-    window.removeEventListener('keydown', onWindowModalKeyDown);
-    settingsFormHandle?.dispose();
-    settingsFormHandle = null;
-    settingsModalBody.replaceChildren();
-    settingsModal.hidden = true;
-    settingsModal.inert = true;
-    settingsModalBackdrop.hidden = true;
-    syncBackgroundInert();
-    syncSheetPillVisibility();
-    if (refocusEditor && !disposed && !missingSessionShown) {
-      keyboard?.focus();
-    }
-    accessoryBar?.syncViewport();
-  };
-
-  const openSettingsModal = (): void => {
-    if (disposed || missingSessionShown || settingsModalOpen) return;
-    touchMenu?.hide();
-    if (drawerOpen) {
-      closeDrawer(false);
-    }
-    settingsModalOpen = true;
-    syncBackgroundInert();
-    settingsFormHandle?.dispose();
-    settingsFormHandle = mountSettingsForm(settingsModalBody);
-    settingsModal.inert = false;
-    settingsModalBackdrop.hidden = false;
-    settingsModal.hidden = false;
-    syncSheetPillVisibility();
-    accessoryBar?.syncViewport();
-    window.addEventListener('keydown', onWindowModalKeyDown);
-    settingsModal.focus();
-  };
-
-  const onSettingsModalKeyDown = (event: KeyboardEvent): void => {
-    if (!settingsModalOpen) return;
-    trapDialogKeyDown(event, settingsModal, () => {
-      closeSettingsModal(true);
-    });
-  };
-
-  settingsLink.addEventListener('click', (event) => {
-    if (!isPlainPrimaryClick(event)) {
-      return;
-    }
-    event.preventDefault();
-    openSettingsModal();
-  });
-  settingsModalCloseBtn.addEventListener('click', () => closeSettingsModal(true));
-  settingsModalBackdrop.addEventListener('click', () => closeSettingsModal(true));
-  settingsModal.addEventListener('keydown', onSettingsModalKeyDown);
-
-  const cleanupEarlyShell = (): void => {
-    disposed = true;
-    closeSettingsModal(false);
-    settingsModal.removeEventListener('keydown', onSettingsModalKeyDown);
-    window.removeEventListener('keydown', onWindowModalKeyDown);
-    deviceModeController.dispose();
-  };
-
-  const presentMissingSessionOverlay = (): void => {
-    missingSessionShown = true;
-    closeSettingsModal(false);
-    drawerOpen = false;
-    drawerPanel.hidden = true;
-    drawerPanel.inert = true;
-    drawerBackdrop.hidden = true;
-    sheetPill.hidden = true;
-    canvas.blur();
-    canvas.tabIndex = -1;
-    syncBackgroundInert();
-    sessionErrorBox.hidden = false;
-    sessionErrorHomeLink.focus();
-  };
-
-  const wasmFetchController = cachedWasmExports ? null : new AbortController();
-  const wasmResponsePromise = wasmFetchController
-    ? fetch(WASM_URL, { signal: wasmFetchController.signal }).catch(() => null)
-    : null;
-
-  const initialSessions = await listSessions().catch(() => null);
-  if (disposed || !shell.isConnected) {
-    wasmFetchController?.abort();
-    cleanupEarlyShell();
-    return { dispose: () => {} };
-  }
-
-  // Check session existence up front so missing/reaped sessions render an immediate error
-  // without instantiating WASM or allocating WebGL2, WebSocket, ResizeObserver, #editor-input, AccessoryBar, or input controllers.
-  const sessionExists =
-    initialSessions === null || initialSessions.some((s) => s.id === sessionId);
-  if (!sessionExists) {
-    wasmFetchController?.abort();
-    cleanupEarlyShell();
-    presentMissingSessionOverlay();
-    return {
-      dispose: cleanupEarlyShell,
-    };
-  }
-
-  editorInput = createEditorInputElement();
-  navBar.before(editorInput);
-  syncBackgroundInert();
 
   let activeSettings = getDeviceSettings();
   let activeFontSize = activeSettings.fontSize;
@@ -928,13 +401,13 @@ export async function mountEditorView(
   const wasmExports =
     cachedWasmExports ??
     (await (async () => {
-      const resp = wasmResponsePromise ? await wasmResponsePromise : null;
+      const resp = await fetch(WASM_URL).catch(() => null);
       const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
       cachedWasmExports = out;
       return out;
     })());
+
   if (disposed || !shell.isConnected) {
-    cleanupEarlyShell();
     return { dispose: () => {} };
   }
 
@@ -944,7 +417,6 @@ export async function mountEditorView(
   try {
     renderer = new WebGL2Renderer(canvas, wasmExports.memory);
   } catch (err) {
-    deviceModeController.dispose();
     core.free();
     throw err;
   }
@@ -959,20 +431,8 @@ export async function mountEditorView(
   const latencyTracker = new InputLatencyTracker();
   let renderCount = 0;
   let connected = false;
-  let splitZoomed = false;
-  let sheetControls: EditorSheetControls | null = null;
   const resync = new MultigridResyncController();
   const canvasMetrics = new CanvasMetricsCache(canvas);
-  const modeListeners = new Set<(mode: string) => void>();
-  if (options?.onModeChange) {
-    modeListeners.add(options.onModeChange);
-  }
-
-  const notifyModeChange = (mode: string): void => {
-    for (const listener of modeListeners) {
-      listener(mode);
-    }
-  };
 
   const tickFrame = (nowMs: number): void => {
     rafId = null;
@@ -1027,24 +487,6 @@ export async function mountEditorView(
       ? window.matchMedia('(prefers-reduced-motion: reduce)')
       : null;
 
-  const predictionExpiry = new PredictionExpiryScheduler({
-    isDisposed: () => disposed,
-    pendingCount: () => core.pending_prediction_count(),
-    nextExpiryMs: (nowMs) => core.next_prediction_expiry_ms(nowMs),
-    expire: (nowMs) => core.expire_predictions(nowMs),
-    onExpired: () => {
-      scheduleRender();
-    },
-  });
-
-  const clearPredictionExpiry = (): void => {
-    predictionExpiry.clear();
-  };
-
-  const schedulePredictionExpiry = (nowMs?: number): void => {
-    predictionExpiry.schedule(nowMs);
-  };
-
   const syncAnimationPrefs = (): void => {
     if (disposed) return;
     const reducedMotion = reducedMotionQuery?.matches ?? false;
@@ -1055,17 +497,7 @@ export async function mountEditorView(
     scheduleRender();
   };
 
-  const syncLocalEchoPrefs = (): void => {
-    if (disposed) return;
-    core.set_local_echo_prefs(activeSettings.localEcho, activeSettings.localEchoUnderline);
-    if (core.pending_prediction_count() === 0) {
-      clearPredictionExpiry();
-    }
-    scheduleRender();
-  };
-
   const imageManager = new ImageManager({
-    sessionId,
     onChange: scheduleRender,
     getTargetRasterScale: () => window.devicePixelRatio || 1,
   });
@@ -1079,9 +511,7 @@ export async function mountEditorView(
       lastCols = next.cols;
       lastRows = next.rows;
       if (notifyResize && rpc.isOpen()) {
-        void rpc.tryResize(next.cols, next.rows).catch(() => {
-          // Socket closed while resize was in flight
-        });
+        void rpc.tryResize(next.cols, next.rows).catch(() => {});
       }
     }
   };
@@ -1091,75 +521,12 @@ export async function mountEditorView(
   lastCols = dims.cols;
   lastRows = dims.rows;
   syncAnimationPrefs();
-  syncLocalEchoPrefs();
-
-  let verifyingSession = false;
-
-  const showMissingSessionError = (): void => {
-    if (disposed || missingSessionShown) return;
-    missingSessionShown = true;
-    connected = false;
-    teardownSessionResources();
-    editorInput?.blur();
-    if (editorInput) {
-      editorInput.tabIndex = -1;
-    }
-    presentMissingSessionOverlay();
-  };
-
-  const verifySessionExistsOrShowError = (): void => {
-    if (disposed || missingSessionShown || verifyingSession) return;
-    verifyingSession = true;
-    void listSessions()
-      .then((sessions) => {
-        if (disposed || missingSessionShown) return;
-        if (!sessions.some((s) => s.id === sessionId)) {
-          showMissingSessionError();
-        }
-      })
-      .catch(() => {
-        // Transient network outage; let RpcClient auto-reconnect silently.
-      })
-      .finally(() => {
-        verifyingSession = false;
-      });
-  };
-
-  const setConnectedState = (nextConnected: boolean): void => {
-    connected = nextConnected;
-    sheetPillDot.classList.toggle('is-connected', nextConnected);
-    sheetControls?.setConnected(nextConnected);
-  };
-
-  const setSplitZoomedState = (nextZoomed: boolean): void => {
-    splitZoomed = nextZoomed;
-    sheetControls?.setSplitZoomed(nextZoomed);
-  };
-
-  const updateFontSize = (nextSize: number, persist: boolean): void => {
-    const clamped = clampFontSize(Math.round(nextSize));
-    if (persist) {
-      try {
-        saveDeviceSettings({ ...activeSettings, fontSize: clamped });
-      } catch {
-        // Ignore validation error if bounds unexpectedly reject
-      }
-      return;
-    }
-    if (clamped !== activeFontSize) {
-      activeFontSize = clamped;
-      sheetControls?.setFontSize(clamped);
-      applyCanvasMetrics(true);
-    }
-  };
 
   const rpc = new RpcClient({
-    url: sessionWsUrl(sessionId),
+    url: options?.wsUrl ?? defaultWsUrl(),
     onOpen: () => {
-      if (disposed || missingSessionShown) return;
-      sessionErrorBox.hidden = true;
+      if (disposed) return;
       latencyTracker.clearPending();
-      clearPredictionExpiry();
       const gen = resync.onOpen();
       const currentDims = renderer.measureAndResizeCanvas(
         core,
@@ -1174,58 +541,27 @@ export async function mountEditorView(
         .attachUi(lastCols, lastRows)
         .then(() => {
           if (!disposed && resync.isCurrentGeneration(gen) && rpc.isOpen()) {
-            setConnectedState(true);
-            void rpc
-              .sendRequest('nvim_exec_lua', [
-                "return type(vim.g.mapleader) == 'string' and vim.g.mapleader ~= '' and vim.g.mapleader or nil",
-                [],
-              ])
-              .then((leader) => {
-                if (!disposed && typeof leader === 'string' && leader.length > 0) {
-                  accessoryBar?.setLeaderKeys(leader === ' ' ? '<Space>' : leader);
-                }
-              })
-              .catch(() => {
-                // Ignore if socket closes before leader query completes
-              });
-            void rpc
-              .sendRequest('nvim_exec_lua', [
-                "local ok, sz = pcall(require, 'webnvim.split_zoom'); return ok and sz.state() or nil",
-                [],
-              ])
-              .then((zoomState) => {
-                if (disposed || !zoomState || typeof zoomState !== 'object') return;
-                const parsed = parseSplitZoomPayload([zoomState]);
-                if (parsed) {
-                  setSplitZoomedState(parsed.zoomed);
-                }
-              })
-              .catch(() => {
-                // Ignore if socket closes before split_zoom state query completes
-              });
+            connected = true;
           }
         })
         .catch(() => {
           if (resync.isCurrentGeneration(gen)) {
-            setConnectedState(false);
+            connected = false;
           }
         });
     },
     onBinaryFrame: (bytes) => {
       if (disposed || resync.isResyncInFlight()) return;
       const wasmStartMs = performance.now();
-      const flushed = core.process_rpc_frame_at(bytes, wasmStartMs);
+      const flushed = core.process_rpc_frame(bytes);
       const wasmEndMs = performance.now();
       const nextModeId = core.mode_id();
       if (nextModeId !== lastModeId) {
         lastModeId = nextModeId;
-        notifyModeChange(core.mode_name());
+        options?.onModeChange?.(core.mode_name());
       }
       if (flushed) {
         latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
-        if (core.pending_prediction_count() === 0) {
-          clearPredictionExpiry();
-        }
         const started = resync.onRedrawFlush(
           core.needs_multigrid_resync(),
           rpc.isOpen(),
@@ -1244,22 +580,6 @@ export async function mountEditorView(
             core.prepare_reattach();
             resync.clearInFlightForReattach(gen);
             await rpc.attachUi(lastCols, lastRows);
-            if (
-              !disposed &&
-              resync.isCurrentGeneration(gen) &&
-              rpc.isOpen() &&
-              core.needs_multigrid_resync()
-            ) {
-              // Multi-UI fallback: another attached UI kept ext_multigrid active in Neovim.
-              await rpc.tryResize(tmpCols, lastRows);
-              if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-              await rpc.tryResize(lastCols, lastRows);
-              if (disposed || !resync.isCurrentGeneration(gen) || !rpc.isOpen()) return;
-              await rpc.sendRequest('nvim_exec_lua', [
-                'for _, w in ipairs(vim.api.nvim_list_wins()) do local o = vim.wo[w].number; vim.wo[w].number = not o; vim.cmd("redraw"); vim.wo[w].number = o end; vim.cmd("redraw")',
-                [],
-              ]);
-            }
           },
           () => core.needs_multigrid_resync(),
           () => !disposed && rpc.isOpen(),
@@ -1272,13 +592,6 @@ export async function mountEditorView(
     },
     onNotification: (method, params) => {
       if (disposed) return;
-      if (method === NOTIFY_SPLIT_ZOOM) {
-        const parsed = parseSplitZoomPayload(params);
-        if (parsed) {
-          setSplitZoomedState(parsed.zoomed);
-        }
-        return;
-      }
       if (imageManager.handleNotification(method, params)) {
         return;
       }
@@ -1301,281 +614,8 @@ export async function mountEditorView(
     onClose: () => {
       resync.onClose();
       latencyTracker.clearPending();
-      clearPredictionExpiry();
-      setConnectedState(false);
-      if (!disposed) {
-        verifySessionExistsOrShowError();
-      }
+      connected = false;
     },
-  });
-
-  const openDrawer = (): void => {
-    if (disposed || missingSessionShown) return;
-    touchMenu?.hide();
-    if (settingsModalOpen) {
-      closeSettingsModal(false);
-    }
-    if (!sheetControls) {
-      sheetControls = new EditorSheetControls({
-        sessionId,
-        initialFontSize: activeFontSize,
-        initialConnected: connected && rpc.isOpen(),
-        initialSplitZoomed: splitZoomed,
-        onFontSizeChange: (nextSize) => {
-          updateFontSize(nextSize, true);
-        },
-        onReconnect: () => {
-          rpc.reconnectNow();
-        },
-        onToggleSplitZoom: () => {
-          if (!rpc.isOpen()) return;
-          void rpc
-            .sendRequest('nvim_exec_lua', [
-              "return require('webnvim.split_zoom').toggle()",
-              [],
-            ])
-            .then((res) => {
-              if (disposed || !res || typeof res !== 'object') return;
-              const parsed = parseSplitZoomPayload([res]);
-              if (parsed) {
-                setSplitZoomedState(parsed.zoomed);
-              }
-            })
-            .catch(() => {
-              // Ignore if socket closes while split zoom toggles
-            });
-        },
-        onSelectSession: (nextId) => {
-          closeDrawer(false);
-          navigate(`/s/${encodeURIComponent(nextId)}`);
-        },
-        onOpenSettings: () => {
-          closeDrawer(false);
-          openSettingsModal();
-        },
-        onNavigate: () => {
-          closeDrawer(false);
-        },
-      });
-      drawerBody.append(sheetControls.element);
-    } else {
-      sheetControls.setConnected(connected && rpc.isOpen());
-      sheetControls.setSplitZoomed(splitZoomed);
-      sheetControls.setFontSize(activeFontSize);
-    }
-    sheetControls.refreshSessions();
-
-    if (!fileNavigator) {
-      fileNavigator = createFileNavigator({
-        mode: 'drawer',
-        targetSessionId: sessionId,
-        onPathChange: (nextPath) => {
-          fullBrowserLink.href = buildFilesRoute(nextPath, sessionId);
-        },
-        onOpenNewSession: async (relPath, workspaceRoot) => {
-          const created = await createSession({
-            file: relPath,
-            cwd: workspaceRoot || undefined,
-          });
-          closeDrawer(false);
-          navigate(`/s/${encodeURIComponent(created.id)}`);
-        },
-        onEditInSession: async (relPath) => {
-          await openInSession(sessionId, { path: relPath });
-          closeDrawer(true);
-        },
-        onSwitchBuffer: async (bufnr) => {
-          await openInSession(sessionId, { bufnr });
-          closeDrawer(true);
-        },
-      });
-      drawerBody.append(fileNavigator.element);
-    } else {
-      fileNavigator.refresh();
-    }
-    drawerOpen = true;
-    drawerPanel.style.transform = '';
-    drawerPanel.inert = false;
-    syncBackgroundInert();
-    drawerBackdrop.hidden = false;
-    drawerPanel.hidden = false;
-    syncPhoneDrawerViewport();
-    filesDrawerBtn.setAttribute('aria-expanded', 'true');
-    sheetPill.setAttribute('aria-expanded', 'true');
-    syncSheetPillVisibility();
-    accessoryBar?.syncViewport();
-    drawerPanel.focus();
-  };
-
-  filesDrawerBtn.addEventListener('click', () => {
-    if (drawerOpen) {
-      closeDrawer(true);
-    } else {
-      openDrawer();
-    }
-  });
-  sheetPill.addEventListener('click', () => {
-    if (drawerOpen) {
-      closeDrawer(true);
-    } else {
-      openDrawer();
-    }
-  });
-  drawerCloseBtn.addEventListener('click', () => closeDrawer(true));
-  drawerBackdrop.addEventListener('click', () => closeDrawer(true));
-
-  const onDrawerKeyDown = (event: KeyboardEvent): void => {
-    if (!drawerOpen) return;
-    trapDialogKeyDown(event, drawerPanel, () => {
-      closeDrawer(true);
-    });
-  };
-  drawerPanel.addEventListener('keydown', onDrawerKeyDown);
-  window.visualViewport?.addEventListener('resize', syncPhoneDrawerViewport);
-  window.visualViewport?.addEventListener('scroll', syncPhoneDrawerViewport);
-  window.addEventListener('resize', syncPhoneDrawerViewport);
-
-  let sheetSwipePointerId: number | null = null;
-  let sheetSwipeStartY = 0;
-  let sheetSwipeDeltaY = 0;
-  const onSheetSwipeDown = (event: PointerEvent): void => {
-    if (!drawerOpen || deviceModeController.getMode() !== 'phone') return;
-    if ((event.target as Element | null)?.closest('a, button, select, input')) return;
-    sheetSwipePointerId = event.pointerId;
-    sheetSwipeStartY = event.clientY;
-    sheetSwipeDeltaY = 0;
-  };
-  const onSheetSwipeMove = (event: PointerEvent): void => {
-    if (sheetSwipePointerId !== event.pointerId) return;
-    sheetSwipeDeltaY = Math.max(0, event.clientY - sheetSwipeStartY);
-    if (sheetSwipeDeltaY > 4) {
-      drawerPanel.style.transform = `translateY(${sheetSwipeDeltaY}px)`;
-    }
-  };
-  const onSheetSwipeEnd = (event: PointerEvent): void => {
-    if (sheetSwipePointerId !== event.pointerId) return;
-    const delta = sheetSwipeDeltaY;
-    sheetSwipePointerId = null;
-    sheetSwipeDeltaY = 0;
-    drawerPanel.style.transform = '';
-    if (delta > 64) {
-      closeDrawer(true);
-    }
-  };
-  drawerHandle.addEventListener('pointerdown', onSheetSwipeDown);
-  drawerHeader.addEventListener('pointerdown', onSheetSwipeDown);
-  window.addEventListener('pointermove', onSheetSwipeMove);
-  window.addEventListener('pointerup', onSheetSwipeEnd);
-  window.addEventListener('pointercancel', onSheetSwipeEnd);
-
-  const sendTrackedInput = (keys: string): void => {
-    const isOpen = rpc.isOpen();
-    if (isOpen) {
-      latencyTracker.recordInput(performance.now());
-    }
-    rpc.sendInput(keys);
-    const nowMs = performance.now();
-    if (isOpen && core.predict_input(keys, nowMs)) {
-      scheduleRender();
-      schedulePredictionExpiry(nowMs);
-    }
-  };
-
-  keyboard = new KeyboardController({
-    target: window,
-    inputElement: editorInput,
-    isPaused: () => drawerOpen || settingsModalOpen,
-    onInput: (keys) => {
-      sendTrackedInput(keys);
-    },
-  });
-
-  accessoryBar = new AccessoryBar({
-    shell,
-    keyboard,
-    initialMode: core.mode_name(),
-    initialSettings: activeSettings,
-    isSuppressed: () => drawerOpen || settingsModalOpen || missingSessionShown,
-    onOpenSheet: () => {
-      if (drawerOpen) {
-        closeDrawer(true);
-      } else {
-        openDrawer();
-      }
-    },
-    onVisibilityChange: (visible) => {
-      syncSheetPillVisibility(visible);
-    },
-    onViewportSync: () => {
-      canvasMetrics.invalidate();
-    },
-  });
-  syncSheetPillVisibility(accessoryBar.isVisible());
-  modeListeners.add((mode) => {
-    accessoryBar?.setMode(mode);
-  });
-
-  const enterVisualMode = (key: 'v' | 'V'): void => {
-    void rpc
-      .sendRequest('nvim_exec_lua', [
-        `local m = vim.fn.mode(); if m == '${key}' then return end; if m ~= 'n' and m ~= 'nt' and m ~= 'v' and m ~= 'V' and m ~= string.char(22) then vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-\\\\><C-n>', true, false, true), 'n', false) end; vim.api.nvim_feedkeys('${key}', 'n', false)`,
-        [],
-      ])
-      .catch(() => {});
-  };
-
-  const handleTouchMenuAction = (action: TouchMenuAction): void => {
-    if (disposed || !rpc.isOpen()) return;
-    const curMode = core.mode_name();
-    switch (action) {
-      case 'copy':
-        if (curMode === 'visual') {
-          sendTrackedInput('"+y');
-        } else if (curMode === 'normal') {
-          sendTrackedInput('"+yy');
-        } else {
-          sendTrackedInput('<C-\\><C-n>"+yy');
-        }
-        break;
-      case 'paste':
-        sendTrackedInput(curMode.startsWith('insert') ? '<C-r>+' : '"+p');
-        break;
-      case 'visual':
-        enterVisualMode('v');
-        break;
-      case 'line-visual':
-        enterVisualMode('V');
-        break;
-      case 'lsp-hover':
-        void rpc
-          .sendRequest('nvim_exec_lua', [
-            "if vim.fn.mode():match('[vV\\x16]') then vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'nx', false) end; pcall(vim.lsp.buf.hover)",
-            [],
-          ])
-          .catch(() => {});
-        break;
-      case 'lsp-definition':
-        void rpc
-          .sendRequest('nvim_exec_lua', [
-            "if vim.fn.mode():match('[vV\\x16]') then vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, false, true), 'nx', false) end; pcall(vim.lsp.buf.definition)",
-            [],
-          ])
-          .catch(() => {});
-        break;
-      case 'lsp-code-action':
-        void rpc
-          .sendRequest('nvim_exec_lua', ['pcall(vim.lsp.buf.code_action)', []])
-          .catch(() => {});
-        break;
-      case 'dismiss':
-        break;
-    }
-  };
-
-  touchMenu = new TouchContextMenu({
-    shell,
-    onAction: handleTouchMenuAction,
-    getBottomObstructionPx: () => accessoryBar?.getVisibleHeight() ?? 0,
   });
 
   const hitTestCoords = (xPx: number, yPx: number) => {
@@ -1607,38 +647,14 @@ export async function mountEditorView(
     }
   };
 
-  const touch = new TouchController({
-    canvas,
-    metricsCache: canvasMetrics,
-    hitTest: hitTestCoords,
-    hitTestGrid: hitTestGridCoords,
-    getFontSize: () => activeFontSize,
-    minFontSize: MIN_FONT_SIZE,
-    maxFontSize: MAX_FONT_SIZE,
-    onFontSizeChange: (nextSize, persist) => {
-      updateFontSize(nextSize, persist);
-    },
-    onFocusEditor: () => {
-      keyboard?.focus();
-    },
-    onMouseInput: (button, action, modifier, grid, row, col) => {
-      rpc.sendMouseInput(button, action, modifier, grid, row, col);
-    },
-    onTapDismissOverlays: () => {
-      if (touchMenu?.isOpen()) {
-        touchMenu.hide();
-        return true;
+  const keyboard = new KeyboardController({
+    target: window,
+    inputElement: editorInput,
+    onInput: (keys) => {
+      if (rpc.isOpen()) {
+        latencyTracker.recordInput(performance.now());
       }
-      return false;
-    },
-    onLongPress: ({ clientX, clientY, hit }) => {
-      if (disposed || missingSessionShown) return;
-      rpc.sendMouseInput('left', 'press', '', hit.gridId, hit.row, hit.col);
-      rpc.sendMouseInput('left', 'release', '', hit.gridId, hit.row, hit.col);
-      if (core.mode_name() === 'normal') {
-        sendTrackedInput('v');
-      }
-      touchMenu?.show(clientX, clientY);
+      rpc.sendInput(keys);
     },
   });
 
@@ -1647,21 +663,12 @@ export async function mountEditorView(
     metricsCache: canvasMetrics,
     hitTest: hitTestCoords,
     hitTestGrid: hitTestGridCoords,
-    shouldIgnoreClick: () => touch.wasRecentlyTouched(),
     onFocusEditor: () => {
-      keyboard?.focus();
+      keyboard.focus();
     },
     onMouseInput: (button, action, modifier, grid, row, col) => {
       rpc.sendMouseInput(button, action, modifier, grid, row, col);
     },
-  });
-
-  const unsubscribeDeviceMode = deviceModeController.subscribe((layout) => {
-    applyDeviceLayoutAttrs(layout);
-    syncPhoneDrawerViewport();
-    syncSheetPillVisibility();
-    accessoryBar?.syncViewport();
-    applyCanvasMetrics(true);
   });
 
   const resizeObserver = new ResizeObserver(() => {
@@ -1679,48 +686,25 @@ export async function mountEditorView(
     activeSettings = next;
     if (next.fontSize !== prevFontSize) {
       activeFontSize = next.fontSize;
-      sheetControls?.setFontSize(activeFontSize);
       applyCanvasMetrics(true);
     }
     syncAnimationPrefs();
-    syncLocalEchoPrefs();
   });
 
-  const teardownSessionResources = (): void => {
-    if (resourcesTornDown) return;
-    resourcesTornDown = true;
-    clearPredictionExpiry();
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
     reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
     unsubscribeDevice();
-    unsubscribeDeviceMode();
-    deviceModeController.dispose();
     window.removeEventListener('beforeunload', dispose);
-    window.removeEventListener('pointermove', onSheetSwipeMove);
-    window.removeEventListener('pointerup', onSheetSwipeEnd);
-    window.removeEventListener('pointercancel', onSheetSwipeEnd);
-    window.visualViewport?.removeEventListener('resize', syncPhoneDrawerViewport);
-    window.visualViewport?.removeEventListener('scroll', syncPhoneDrawerViewport);
-    window.removeEventListener('resize', syncPhoneDrawerViewport);
-    drawerHandle.removeEventListener('pointerdown', onSheetSwipeDown);
-    drawerHeader.removeEventListener('pointerdown', onSheetSwipeDown);
-    drawerPanel.removeEventListener('keydown', onDrawerKeyDown);
-    settingsModal.removeEventListener('keydown', onSettingsModalKeyDown);
-    window.removeEventListener('keydown', onWindowModalKeyDown);
-    closeSettingsModal(false);
-    fileNavigator?.dispose();
-    sheetControls?.dispose();
     resizeObserver.disconnect();
-    modeListeners.clear();
-    accessoryBar?.dispose();
-    touchMenu?.dispose();
-    touch.dispose();
     mouse.dispose();
     canvasMetrics.dispose();
-    keyboard?.dispose();
+    keyboard.dispose();
     rpc.close();
     resync.dispose();
     delete window.__webnvim;
@@ -1729,17 +713,10 @@ export async function mountEditorView(
     core.free();
   };
 
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
-    teardownSessionResources();
-  };
-
   window.addEventListener('beforeunload', dispose);
 
   window.__webnvim = {
     isConnected: () => connected && rpc.isOpen(),
-    sessionId: () => sessionId,
     cols: () => core.cols(),
     rows: () => core.rows(),
     cursorGrid: () => core.cursor_grid(),
@@ -1824,8 +801,6 @@ export async function mountEditorView(
     fontSize: () => activeFontSize,
     cellWidth: () => core.cell_width(),
     cellHeight: () => core.cell_height(),
-    deviceMode: () => deviceModeController.getMode(),
-    isSplitZoomed: () => splitZoomed,
     setBackdropBlur: (enabled: boolean) => {
       renderer.setBackdropBlur(enabled);
       scheduleRender();
@@ -1862,41 +837,15 @@ export async function mountEditorView(
       };
     },
     latencyStats: () => latencyTracker.stats(),
-    localEchoEnabled: () => core.local_echo_enabled(),
-    localEchoUnderline: () => core.local_echo_underline(),
-    pendingPredictionCount: () => core.pending_prediction_count(),
   };
 
-  if (!drawerOpen && !settingsModalOpen) {
-    keyboard.focus();
-  }
+  keyboard.focus();
   rpc.connect();
   scheduleRender();
 
   return { dispose };
 }
 
-export function mountWebNvim(root: HTMLElement): AppRouter {
-  const router = new AppRouter(root, async (route, mountRoot, navigate) => {
-    if (route.kind === 'settings') {
-      return mountSettingsView(mountRoot, { sessionId: route.sessionId });
-    }
-    if (route.kind === 'files') {
-      return mountFileBrowserView(mountRoot, {
-        initialPath: route.path,
-        targetSessionId: route.sessionId,
-        navigate,
-      });
-    }
-    if (route.kind === 'preview') {
-      const { mountPreviewView } = await import('./PreviewView');
-      return mountPreviewView(mountRoot, route.filePath);
-    }
-    if (route.kind === 'editor') {
-      return mountEditorView(mountRoot, route.sessionId, { navigate });
-    }
-    return mountLandingView(mountRoot);
-  });
-  router.start();
-  return router;
+export async function mountWebNvim(root: HTMLElement): Promise<EditorHandle> {
+  return mountEditorView(root);
 }

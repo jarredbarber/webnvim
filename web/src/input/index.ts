@@ -27,8 +27,3 @@ export {
   type MouseControllerOptions,
   type GridHitCoords,
 } from './mouse';
-export {
-  TouchController,
-  type TouchControllerOptions,
-  type TouchLongPressInfo,
-} from './touch';

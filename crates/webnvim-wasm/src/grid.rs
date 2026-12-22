@@ -1045,13 +1045,8 @@ impl EditorState {
             .find_map(|(&gid, vp)| (vp.win == win_id).then_some(gid))
     }
 
-    /// Returns the composited visible text across all layers at root `row`, substituting
-    /// `overlay` (`(grid_id, local_row, cells)`) if it covers the matching grid row.
-    pub fn composited_row_text_with_overlay(
-        &self,
-        row: usize,
-        overlay: Option<(u64, usize, &[Cell])>,
-    ) -> String {
+    /// Returns the composited visible text across all layers at root `row`.
+    pub fn composited_row_text(&self, row: usize) -> String {
         let root_cols = self.root_grid().cols;
         let root_rows = self.root_grid().rows;
         if row >= root_rows || root_cols == 0 {
@@ -1069,18 +1064,12 @@ impl EditorState {
                 continue;
             }
             let local_r = rel_r as usize;
-            let ov_row = overlay.and_then(|(gid, r, c)| {
-                (gid == layer.grid_id && r == local_r).then_some(c)
-            });
             for local_c in 0..layer.width {
                 let global_c = start_col + local_c as isize;
                 if global_c < 0 || global_c >= root_cols as isize {
                     continue;
                 }
-                let cell = ov_row
-                    .and_then(|r| r.get(local_c))
-                    .or_else(|| grid.cell(local_r, local_c));
-                if let Some(cell) = cell {
+                if let Some(cell) = grid.cell(local_r, local_c) {
                     cells[global_c as usize] = cell.text.clone();
                 }
             }

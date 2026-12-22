@@ -3,15 +3,37 @@ import {
   IMAGE_ACTION_PLACE,
   IMAGE_ACTION_SYNC,
   IMAGE_ACTION_UPDATE,
+  IMAGES_ROUTE,
   NOTIFY_IMAGE,
-  buildImageUrl,
-  fetchImageBlob,
   parseImageNotificationPayload,
   type ImageAnchor,
   type ImageFit,
   type ImageNotificationPayload,
 } from '../net';
 import type { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
+
+function buildImageUrl(
+  src: string,
+  options?: { sessionId?: string; hash?: string },
+): string {
+  const params = new URLSearchParams();
+  params.set('src', src);
+  if (options?.sessionId) {
+    params.set('session', options.sessionId);
+  }
+  if (options?.hash) {
+    params.set('hash', options.hash);
+  }
+  return `${IMAGES_ROUTE}?${params.toString()}`;
+}
+
+async function fetchImageBlob(url: string, signal?: AbortSignal): Promise<Blob> {
+  const resp = await fetch(url, { signal });
+  if (!resp.ok) {
+    throw new Error(`Image request failed (${resp.status})`);
+  }
+  return resp.blob();
+}
 
 export type ImageAssetStatus = 'loading' | 'ready' | 'error';
 

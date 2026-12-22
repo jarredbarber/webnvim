@@ -1,73 +1,36 @@
 export {
-  AccessoryBar,
-  type AccessoryBarOptions,
-  type AccessoryModeGroup,
-} from './AccessoryBar';
-export {
+  DEFAULT_RESYNC_SETTLE_DELAY_MS,
+  InputLatencyTracker,
+  MultigridResyncController,
+  STALLED_FRAME_SETTLE_DT_SECS,
+  STALLED_FRAME_THRESHOLD_SECS,
+  computeAnimationStepDt,
+  computeInitialAnimationStepDt,
   mountEditorView,
   mountWebNvim,
+  type EditorHandle,
   type MountEditorOptions,
+  type WebNvimAnimationState,
+  type WebNvimCursorRect,
   type WebNvimDebugApi,
+  type WebNvimImageInfo,
+  type WebNvimLatencyStats,
+  type WebNvimLayerInfo,
 } from './App';
-export { mountFileBrowserView, type FileBrowserViewOptions } from './FileBrowserView';
 export {
-  createFileNavigator,
-  type FileNavigatorHandle,
-  type FileNavigatorOptions,
-  type FileNavigatorTab,
-} from './FileNavigator';
-export {
-  EditorSheetControls,
-  type EditorSheetControlsOptions,
-} from './EditorSheetControls';
-export { mountLandingView } from './LandingView';
-export { mountPreviewView } from './PreviewView';
-export { mountSettingsForm, mountSettingsView, type SettingsViewOptions } from './SettingsView';
-export {
-  TouchContextMenu,
-  type TouchContextMenuOptions,
-  type TouchMenuAction,
-} from './TouchContextMenu';
-export {
-  DeviceModeController,
-  classifyDeviceMode,
-  type DeviceLayoutState,
-  type DeviceMode,
-  type DeviceViewportMetrics,
-  type HingeOrientation,
-} from './deviceMode';
-export {
-  AppRouter,
-  buildFilesRoute,
-  buildSettingsRoute,
-  isPlainPrimaryClick,
-  matchRoute,
-  normalizePathname,
-  type AppRoute,
-  type RouteViewRenderer,
-  type ViewHandle,
-} from './router';
-export {
-  DEFAULT_ACCESSORY_KEYS,
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
   DEVICE_SETTINGS_STORAGE_KEY,
   DeviceSettingsValidationError,
   MAX_FONT_SIZE,
   MIN_FONT_SIZE,
-  ServerSettingsValidationError,
   clampFontSize,
   createDefaultDeviceSettings,
   getDeviceSettings,
   loadDeviceSettings,
   normalizeDeviceSettings,
-  normalizeServerSettings,
-  refreshServerSettings,
   saveDeviceSettings,
   subscribeDeviceSettings,
-  updateServerSettings,
   validateDeviceSettings,
-  validateServerSettings,
-  type AccessoryKeyConfig,
   type DeviceSettings,
 } from './settingsStore';
