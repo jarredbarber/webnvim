@@ -161,6 +161,10 @@ public final class AppEditorViewModel {
         openFileURI != nil && documentText != savedText
     }
 
+    public var canSave: Bool {
+        openFileURI != nil && isDirty && !(openFileMetadata?.readonly ?? false) && !isBusy
+    }
+
     public var openFileName: String {
         guard let openFileURI else { return "WebNvim" }
         return SystemURI.fileName(for: openFileURI)
@@ -359,7 +363,7 @@ public final class AppEditorViewModel {
     }
 
     public func save() async {
-        guard let uri = openFileURI else { return }
+        guard let uri = openFileURI, canSave else { return }
         await performWriteCas(uri: uri, expectedBase: baseRevision)
     }
 

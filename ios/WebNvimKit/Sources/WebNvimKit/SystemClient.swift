@@ -109,6 +109,7 @@ public actor SystemClient {
     private var connectionGeneration: UInt64 = 0
     private var nextRequestId: UInt64 = 1
     private var pendingRequests: [RequestId: PendingRequest] = [:]
+    private var timeoutTasks: [RequestId: Task<Void, Never>] = [:]
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
@@ -411,8 +412,9 @@ public actor SystemClient {
                     }
                 }
 
-                Task {
+                timeoutTasks[reqId] = Task {
                     try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
                     self.failPendingRequest(id: reqId, error: SystemClientError.timeout(method: "search"))
                 }
             }
@@ -464,8 +466,9 @@ public actor SystemClient {
                     }
                 }
 
-                Task {
+                timeoutTasks[reqId] = Task {
                     try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
                     self.failPendingRequest(id: reqId, error: SystemClientError.timeout(method: methodName))
                 }
             }
@@ -489,12 +492,18 @@ public actor SystemClient {
     }
 
     private func failPendingRequest(id: RequestId, error: Error) {
+        timeoutTasks.removeValue(forKey: id)?.cancel()
         if let pending = pendingRequests.removeValue(forKey: id) {
             pending.fail(with: error)
         }
     }
 
     private func failAllPending(error: Error) {
+        let timeouts = timeoutTasks
+        timeoutTasks.removeAll()
+        for (_, task) in timeouts {
+            task.cancel()
+        }
         let pending = pendingRequests
         pendingRequests.removeAll()
         for (_, item) in pending {
@@ -520,6 +529,7 @@ public actor SystemClient {
                 self.transport = nil
                 self.isOpen = false
             }
+            await newTransport.close(code: .abnormalClosure, reason: error.localizedDescription)
             throw error
         }
 
@@ -613,6 +623,7 @@ public actor SystemClient {
 
         switch pending {
         case .single(let cont):
+            timeoutTasks.removeValue(forKey: id)?.cancel()
             if case .error(let err) = response {
                 cont.resume(throwing: SystemClientError.protocolError(err))
             } else {
@@ -624,6 +635,7 @@ public actor SystemClient {
                 matches.append(match)
                 pendingRequests[id] = .search(matches: matches, continuation: cont)
             case .searchDone(let totalMatches, let truncated):
+                timeoutTasks.removeValue(forKey: id)?.cancel()
                 cont.resume(
                     returning: SearchResponse(
                         matches: matches,
@@ -632,10 +644,13 @@ public actor SystemClient {
                     )
                 )
             case .canceled:
+                timeoutTasks.removeValue(forKey: id)?.cancel()
                 cont.resume(throwing: CancellationError())
             case .error(let err):
+                timeoutTasks.removeValue(forKey: id)?.cancel()
                 cont.resume(throwing: SystemClientError.protocolError(err))
             default:
+                timeoutTasks.removeValue(forKey: id)?.cancel()
                 cont.resume(
                     throwing: SystemClientError.unexpectedResponse(
                         "Unexpected search response: \(response)"
@@ -692,7 +707,7 @@ public actor SystemClient {
     }
 
     private func scheduleReconnect() {
-        guard reconnectTask == nil, !intentionalClose else { return }
+        guard reconnectTask == nil, !intentionalClose, autoReconnect else { return }
         let attempt = reconnectAttempt
         reconnectAttempt += 1
 
@@ -708,11 +723,16 @@ public actor SystemClient {
         }
     }
 
-    private func performScheduledReconnect() {
+    private func performScheduledReconnect() async {
+        guard !Task.isCancelled else { return }
         reconnectTask = nil
-        guard !intentionalClose, !isOpen else { return }
-        Task {
-            try? await self.openSocket()
+        guard !intentionalClose, !isOpen, autoReconnect else { return }
+        do {
+            try await openSocket()
+        } catch {
+            if !intentionalClose && autoReconnect && !isOpen {
+                scheduleReconnect()
+            }
         }
     }
 

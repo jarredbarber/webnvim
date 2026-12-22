@@ -126,6 +126,7 @@ struct NativeEditorTextView: UIViewRepresentable {
         }
 
         func triggerSave() {
+            guard viewModel.canSave else { return }
             Task {
                 await viewModel.save()
             }

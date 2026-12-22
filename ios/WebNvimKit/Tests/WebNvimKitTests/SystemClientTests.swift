@@ -5,16 +5,26 @@ import Testing
 private actor MockWebSocketTransport: SystemWebSocketTransport {
     private(set) var sentMessages: [String] = []
     private(set) var pingCount: Int = 0
+    private(set) var closeCount: Int = 0
     private var inboundQueue: [String] = []
     private var receiveContinuations: [CheckedContinuation<String, Error>] = []
     private var isClosed = false
+    private let connectError: Error?
     private let onSent: (@Sendable (String, MockWebSocketTransport) async -> Void)?
 
-    init(onSent: (@Sendable (String, MockWebSocketTransport) async -> Void)? = nil) {
+    init(
+        connectError: Error? = nil,
+        onSent: (@Sendable (String, MockWebSocketTransport) async -> Void)? = nil
+    ) {
+        self.connectError = connectError
         self.onSent = onSent
     }
 
-    func connect() async throws {}
+    func connect() async throws {
+        if let connectError {
+            throw connectError
+        }
+    }
 
     func send(text: String) async throws {
         sentMessages.append(text)
@@ -58,6 +68,7 @@ private actor MockWebSocketTransport: SystemWebSocketTransport {
     }
 
     func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) async {
+        closeCount += 1
         failReceive(with: SystemClientError.connectionClosed(reason ?? "closed"))
     }
 }
@@ -276,5 +287,85 @@ struct SystemClientTests {
                 Issue.record("Expected .connectionClosed, got \(error)")
             }
         }
+    }
+
+    @Test("Reconnect reschedules across multiple failed connect() attempts and closes failed transports")
+    func reconnectRetriesAfterFailedAttemptsAndClosesFailedTransports() async throws {
+        let state = ReconnectAttemptTracker()
+
+        let client = try SystemClient(
+            url: URL(string: "ws://127.0.0.1:3000/ws")!,
+            heartbeatInterval: .seconds(60),
+            autoReconnect: true,
+            initialBackoff: .milliseconds(10),
+            maxBackoff: .milliseconds(30),
+            transportFactory: { _, _ in
+                let idx = state.nextAttemptIndex()
+                // Attempt 0: initial connect succeeds.
+                // Attempts 1 and 2: reconnect attempts fail during connect().
+                // Attempt 3: reconnect succeeds.
+                let err: Error? = (idx == 1 || idx == 2)
+                    ? SystemClientError.connectionClosed("attempt \(idx) failed")
+                    : nil
+                let transport = MockWebSocketTransport(connectError: err)
+                state.record(transport)
+                return transport
+            }
+        )
+
+        let events = await client.eventsStream()
+        try await client.connect()
+        #expect(state.transports.count == 1)
+
+        // Drop the initial connection to trigger auto-reconnect.
+        await state.transports[0].failReceive(with: SystemClientError.connectionClosed("drop"))
+
+        var connectedCount = 0
+        var disconnectedCount = 0
+        for await event in events {
+            switch event {
+            case .connected:
+                connectedCount += 1
+                if connectedCount == 2 {
+                    break
+                }
+            case .disconnected:
+                disconnectedCount += 1
+            default:
+                break
+            }
+            if connectedCount == 2 {
+                break
+            }
+        }
+
+        #expect(disconnectedCount == 1)
+        #expect(connectedCount == 2)
+        #expect(state.transports.count == 4)
+        // Both failed transports (indices 1 and 2) must have been closed cleanly.
+        #expect(await state.transports[1].closeCount >= 1)
+        #expect(await state.transports[2].closeCount >= 1)
+
+        await client.disconnect()
+    }
+}
+
+private final class ReconnectAttemptTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var attempt = 0
+    private(set) var transports: [MockWebSocketTransport] = []
+
+    func nextAttemptIndex() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = attempt
+        attempt += 1
+        return current
+    }
+
+    func record(_ transport: MockWebSocketTransport) {
+        lock.lock()
+        transports.append(transport)
+        lock.unlock()
     }
 }

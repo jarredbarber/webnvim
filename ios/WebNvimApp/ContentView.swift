@@ -107,7 +107,7 @@ struct ContentView: View {
                         Label("Save", systemImage: "square.and.arrow.down")
                     }
                 }
-                .disabled(viewModel.openFileURI == nil || !viewModel.isDirty || viewModel.isBusy)
+                .disabled(!viewModel.canSave)
                 .keyboardShortcut("s", modifiers: .command)
                 .accessibilityLabel("Save buffer")
 
