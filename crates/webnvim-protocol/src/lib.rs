@@ -58,20 +58,9 @@ pub const RPC_RESPONSE: u64 = 1;
 pub const RPC_NOTIFICATION: u64 = 2;
 
 /// Standard Neovim Msgpack-RPC method names.
-pub const NVIM_UI_ATTACH: &str = "nvim_ui_attach";
-pub const NVIM_UI_DETACH: &str = "nvim_ui_detach";
-pub const NVIM_UI_TRY_RESIZE: &str = "nvim_ui_try_resize";
-pub const NVIM_INPUT: &str = "nvim_input";
 pub const NVIM_INPUT_MOUSE: &str = "nvim_input_mouse";
 pub const NVIM_PASTE: &str = "nvim_paste";
-pub const NVIM_COMMAND: &str = "nvim_command";
-pub const NVIM_EVAL: &str = "nvim_eval";
-pub const NVIM_EXEC_LUA: &str = "nvim_exec_lua";
-pub const NVIM_GET_MODE: &str = "nvim_get_mode";
 pub const REDRAW_METHOD: &str = "redraw";
-
-/// Environment variable exposed to Neovim processes (`WEBNVIM=1`).
-pub const WEBNVIM_ENV_VAR: &str = "WEBNVIM";
 
 /// Custom webnvim RPC notification identifiers (shared contract with Lua companion).
 pub const NOTIFY_CLIPBOARD_SET: &str = "webnvim_clipboard_set";

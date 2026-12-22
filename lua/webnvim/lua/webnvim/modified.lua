@@ -16,7 +16,7 @@ local function supported_events(candidates)
   return events
 end
 
---- Returns true when `bufnr` is a listed normal (`""`) or VFS (`"acwrite"`) buffer
+--- Returns true when `bufnr` is a listed normal (`""`) or `"acwrite"` buffer
 --- whose modified state should guard tab close or reload.
 function M.is_trackable_buffer(bufnr)
   if type(bufnr) ~= "number" or not vim.api.nvim_buf_is_valid(bufnr) then
@@ -53,7 +53,7 @@ function M.sync(opts)
   return has_unsaved
 end
 
---- Installs autocmds tracking unsaved work in normal and VFS buffers.
+--- Installs autocmds tracking unsaved work in normal (`""`) and `"acwrite"` buffers.
 function M.setup()
   if M._setup_done then
     return
