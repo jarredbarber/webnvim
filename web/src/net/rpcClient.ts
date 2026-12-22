@@ -209,6 +209,7 @@ export interface RpcClientOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
+  fsRoots?: string[];
   hostFs?: boolean;
   nvimConfigFiles?: Record<string, string>;
   /**
@@ -247,6 +248,7 @@ export class RpcClient {
         workerUrl: options.workerUrl,
         wasmBaseUrl: options.wasmBaseUrl,
         workspaceRoot: options.workspaceRoot,
+        fsRoots: options.fsRoots,
         hostFs: options.hostFs,
         nvimConfigFiles: options.nvimConfigFiles,
       });

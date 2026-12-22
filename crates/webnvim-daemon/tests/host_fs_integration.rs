@@ -707,3 +707,136 @@ async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symli
         assert_eq!(err_json.get("errno").and_then(Value::as_str), Some("EACCES"));
     }
 }
+
+#[tokio::test]
+async fn api_fs_multi_root_allows_extra_roots_exposes_health_and_rejects_unmounted_and_cross_origin()
+{
+    let extra_dir = TempDir::new().unwrap_or_else(|e| panic!("extra tempdir: {e}"));
+    let canon_extra = std::fs::canonicalize(extra_dir.path())
+        .unwrap_or_else(|e| panic!("canonicalize extra: {e}"));
+    let extra_file = canon_extra.join("dep.lua");
+    std::fs::write(&extra_file, "-- external dependency\nreturn 42\n")
+        .unwrap_or_else(|e| panic!("write extra_file: {e}"));
+
+    let disallowed_dir = TempDir::new().unwrap_or_else(|e| panic!("disallowed tempdir: {e}"));
+    let canon_disallowed = std::fs::canonicalize(disallowed_dir.path())
+        .unwrap_or_else(|e| panic!("canonicalize disallowed: {e}"));
+    let disallowed_file = canon_disallowed.join("secret.lua");
+    std::fs::write(&disallowed_file, "-- secret\n")
+        .unwrap_or_else(|e| panic!("write disallowed_file: {e}"));
+
+    let extra_path_for_cfg = extra_dir.path().to_path_buf();
+    let srv = spawn_daemon(|cfg| {
+        cfg.extra_roots = vec![extra_path_for_cfg];
+        cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
+    })
+    .await;
+    let client = reqwest::Client::new();
+
+    // 1. /api/health exposes canonical workspace_root and fs_roots (workspace + extra_root)
+    let health_resp: Value = client
+        .get(format!("{}/api/health", base_url(srv.addr)))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("health: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("health json: {e}"));
+    let fs_roots = health_resp
+        .get("fs_roots")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("fs_roots array missing in health: {health_resp}"));
+    let fs_root_strs: Vec<&str> = fs_roots.iter().filter_map(Value::as_str).collect();
+    assert!(
+        fs_root_strs.contains(&srv.canon_root.to_string_lossy().as_ref()),
+        "fs_roots must include workspace_root: {fs_root_strs:?}"
+    );
+    assert!(
+        fs_root_strs.contains(&canon_extra.to_string_lossy().as_ref()),
+        "fs_roots must include canonical extra root: {fs_root_strs:?}"
+    );
+
+    // 2. /api/fs/stat, /api/fs/readdir, /api/fs/read work on extra_root
+    let stat_extra = client
+        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", extra_file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("stat extra: {e}"));
+    assert_eq!(stat_extra.status(), reqwest::StatusCode::OK);
+
+    let readdir_extra = client
+        .get(format!("{}{FS_READDIR_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", canon_extra.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("readdir extra: {e}"));
+    assert_eq!(readdir_extra.status(), reqwest::StatusCode::OK);
+
+    let read_extra = client
+        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", extra_file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("read extra: {e}"));
+    assert_eq!(read_extra.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        read_extra
+            .bytes()
+            .await
+            .unwrap_or_else(|e| panic!("read extra bytes: {e}"))
+            .as_ref(),
+        b"-- external dependency\nreturn 42\n"
+    );
+
+    // 3. Unmounted outside path is rejected with 403 / EACCES
+    let disallowed_stat = client
+        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", disallowed_file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("stat disallowed: {e}"));
+    assert_eq!(disallowed_stat.status(), reqwest::StatusCode::FORBIDDEN);
+    let disallowed_json: Value = disallowed_stat
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("disallowed json: {e}"));
+    assert_eq!(
+        disallowed_json.get("errno").and_then(Value::as_str),
+        Some("EACCES")
+    );
+
+    // 4. Escaping symlink inside extra_root pointing to disallowed_file is rejected with 403 / EACCES
+    #[cfg(unix)]
+    {
+        let escape_link = canon_extra.join("escape.lua");
+        std::os::unix::fs::symlink(&disallowed_file, &escape_link)
+            .unwrap_or_else(|e| panic!("symlink escape: {e}"));
+        let esc_read = client
+            .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+            .query(&[("path", escape_link.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("read escape symlink: {e}"));
+        assert_eq!(esc_read.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    // 5. Cross-origin / Sec-Fetch-Site: cross-site targeting extra_root -> 403
+    let evil_origin = client
+        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+        .header("Origin", "https://evil.example")
+        .query(&[("path", extra_file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("evil origin extra: {e}"));
+    assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let cross_site = client
+        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+        .header("Sec-Fetch-Site", "cross-site")
+        .query(&[("path", extra_file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("cross-site extra: {e}"));
+    assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+}
