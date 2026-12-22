@@ -109,6 +109,10 @@ async fn coop_coep_headers(req: Request, next: Next) -> Response {
         header::HeaderName::from_static("cross-origin-embedder-policy"),
         HeaderValue::from_static("require-corp"),
     );
+    headers.insert(
+        header::HeaderName::from_static("x-webnvim-daemon"),
+        HeaderValue::from_static("1"),
+    );
     resp
 }
 

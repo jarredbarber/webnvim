@@ -6,6 +6,18 @@ let ringData = null;
 let moduleRef = null;
 let stdinFd = 9;
 let stderrBuffer = [];
+let idbfsMounted = false;
+let persistTimer = null;
+let activeSyncPromise = null;
+
+const WEBNVIM_RTP_DIR = '/webnvim/rtp';
+const IDBFS_MOUNT_DIR = '/home/user';
+const IDBFS_PERSIST_DIRS = [
+  '/home/user/.config/nvim',
+  '/home/user/.local/share/nvim',
+  '/home/user/.local/state/nvim',
+];
+const IDBFS_SYNC_INTERVAL_MS = 30_000;
 
 function unreadCount() {
   if (!state) return 0;
@@ -148,7 +160,7 @@ function patchFsStat(m) {
 }
 
 function ensureRuntimeDirsAndParserStubs(m) {
-  ['/home/user/.config/nvim', '/home/user/.local/share/nvim', '/runtime/parser'].forEach(
+  [...IDBFS_PERSIST_DIRS, '/runtime/parser', WEBNVIM_RTP_DIR].forEach(
     (dir) => {
       try {
         m.FS.mkdirTree(dir);
@@ -165,6 +177,114 @@ function ensureRuntimeDirsAndParserStubs(m) {
       // Ignore if already present
     }
   });
+}
+
+function runSyncFs(m, populate) {
+  if (!m || !m.FS || typeof m.FS.syncfs !== 'function') {
+    return Promise.resolve();
+  }
+  const exec = () =>
+    new Promise((resolve, reject) => {
+      m.FS.syncfs(Boolean(populate), (err) => (err ? reject(err) : resolve()));
+    });
+  const next = activeSyncPromise ? activeSyncPromise.then(exec, exec) : exec();
+  activeSyncPromise = next.finally(() => {
+    if (activeSyncPromise === next) {
+      activeSyncPromise = null;
+    }
+  });
+  return next;
+}
+
+async function setupIdbfsPersistence(m) {
+  idbfsMounted = false;
+  try {
+    m.FS.mkdirTree(IDBFS_MOUNT_DIR);
+  } catch {
+    // Ignore if directory already exists
+  }
+
+  const hasIdbfs =
+    typeof indexedDB !== 'undefined' &&
+    Boolean(m.FS && m.FS.filesystems && m.FS.filesystems.IDBFS);
+  if (!hasIdbfs) {
+    ensurePersistDirsExist(m);
+    return false;
+  }
+
+  try {
+    m.FS.mount(m.FS.filesystems.IDBFS, {}, IDBFS_MOUNT_DIR);
+    idbfsMounted = true;
+  } catch (err) {
+    postMessage({ type: 'status', text: `[idbfs] mount ${IDBFS_MOUNT_DIR} skipped: ${err}` });
+  }
+
+  if (idbfsMounted) {
+    try {
+      await runSyncFs(m, true);
+    } catch (err) {
+      postMessage({ type: 'status', text: `[idbfs] initial syncfs(true) failed: ${err}` });
+    } finally {
+      try {
+        m.FS.filesystems.IDBFS.quit?.();
+      } catch {
+        // Ignore IDBFS cleanup error
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  ensurePersistDirsExist(m);
+  return idbfsMounted;
+}
+
+function ensurePersistDirsExist(m) {
+  for (const dir of IDBFS_PERSIST_DIRS) {
+    try {
+      m.FS.mkdirTree(dir);
+    } catch {
+      // Ignore if directory already exists
+    }
+  }
+}
+
+function installWebnvimRtp(m, rtpFiles) {
+  if (!rtpFiles || typeof rtpFiles !== 'object') {
+    return false;
+  }
+  let wroteAny = false;
+  for (const [rawRel, content] of Object.entries(rtpFiles)) {
+    if (typeof content !== 'string') continue;
+    const rel = String(rawRel).replace(/^\/+/, '');
+    if (!rel || rel.includes('..')) continue;
+    const target = `${WEBNVIM_RTP_DIR}/${rel}`;
+    const slash = target.lastIndexOf('/');
+    const parent = slash > 0 ? target.slice(0, slash) : WEBNVIM_RTP_DIR;
+    try {
+      m.FS.mkdirTree(parent);
+      m.FS.writeFile(target, content);
+      wroteAny = true;
+    } catch {
+      // Ignore individual file write failure
+    }
+  }
+  return wroteAny;
+}
+
+function startPeriodicPersist(m) {
+  if (persistTimer !== null || !idbfsMounted) {
+    return;
+  }
+  persistTimer = setInterval(() => {
+    if (!moduleRef || !idbfsMounted) return;
+    void runSyncFs(moduleRef, false).catch(() => {});
+  }, IDBFS_SYNC_INTERVAL_MS);
+}
+
+function stopPeriodicPersist() {
+  if (persistTimer !== null) {
+    clearInterval(persistTimer);
+    persistTimer = null;
+  }
 }
 
 self.onerror = (e) => {
@@ -211,6 +331,7 @@ self.onmessage = async (ev) => {
             mod.ENV.TERM = 'xterm-256color';
             mod.ENV.HOME = '/home/user';
             mod.ENV.VIMRUNTIME = '/runtime';
+            mod.ENV.WEBNVIM = '1';
           },
         ],
       });
@@ -222,22 +343,21 @@ self.onmessage = async (ev) => {
       installStdinGetChar(stdinStream);
       installStdoutWrite(stdoutStream);
 
-      try {
-        await new Promise((resolve, reject) =>
-          m.FS.syncfs(true, (err) => (err ? reject(err) : resolve())),
-        );
-      } catch {
-        // Initial syncfs may be a no-op before IDBFS mounts
-      }
-
+      await setupIdbfsPersistence(m);
       ensureRuntimeDirsAndParserStubs(m);
+      const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
 
-      const args =
+      const baseArgs =
         Array.isArray(msg.args) && msg.args.length > 0
-          ? msg.args
+          ? [...msg.args]
           : ['nvim', '--embed', '--cmd', 'set noautoread'];
-      const { argc, argv } = makeArgv(m, args);
+      if (hasWebnvimRtp && !baseArgs.some((a) => typeof a === 'string' && a.includes(WEBNVIM_RTP_DIR))) {
+        baseArgs.push('--cmd', `set rtp^=${WEBNVIM_RTP_DIR}`);
+      }
+      const { argc, argv } = makeArgv(m, baseArgs);
+
+      startPeriodicPersist(m);
 
       const statePtr = m.ccall('uv_browser_get_shared_state_ptr', 'number', [], []);
       postMessage({
@@ -266,6 +386,15 @@ self.onmessage = async (ev) => {
         }
       }
 
+      stopPeriodicPersist();
+      if (idbfsMounted) {
+        try {
+          await runSyncFs(m, false);
+        } catch {
+          // Ignore flush error on exit
+        }
+      }
+
       flushStderr();
       postMessage({ type: 'exited', code: exitCode });
       try {
@@ -289,13 +418,18 @@ self.onmessage = async (ev) => {
   }
 
   if (msg.type === 'persist') {
+    const persistId = typeof msg.id === 'number' ? msg.id : null;
     if (!moduleRef) {
-      postMessage({ type: 'persisted', error: 'module not ready' });
+      postMessage({ type: 'persisted', id: persistId, error: 'module not ready' });
       return;
     }
-    moduleRef.FS.syncfs(false, (err) =>
-      postMessage({ type: 'persisted', error: err ? String(err) : null }),
-    );
+    if (!idbfsMounted) {
+      postMessage({ type: 'persisted', id: persistId, error: null });
+      return;
+    }
+    runSyncFs(moduleRef, false)
+      .then(() => postMessage({ type: 'persisted', id: persistId, error: null }))
+      .catch((err) => postMessage({ type: 'persisted', id: persistId, error: String(err) }));
     return;
   }
 
@@ -305,6 +439,10 @@ self.onmessage = async (ev) => {
   }
 
   if (msg.type === 'shutdown') {
+    stopPeriodicPersist();
+    if (moduleRef && idbfsMounted) {
+      void runSyncFs(moduleRef, false).catch(() => {});
+    }
     if (state) {
       Atomics.store(state, 2, 1);
       Atomics.notify(state, 0);
