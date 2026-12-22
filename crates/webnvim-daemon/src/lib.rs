@@ -2,9 +2,10 @@
 
 pub use webnvim_protocol::{API_HEALTH_ROUTE, DEFAULT_HOST, DEFAULT_PORT, HEALTH_ROUTE, WS_ROUTE};
 pub use webnvim_system::{
-    DEFAULT_MAX_FILE_BYTES, exec_service, file_service, lsp_service, path_guard, search_service,
-    watch_service,
+    DEFAULT_MAX_FILE_BYTES, HostFsService, exec_service, file_service, lsp_service, path_guard,
+    search_service, watch_service,
 };
+pub mod fs_routes;
 pub mod nvim_config;
 pub mod ws;
 
@@ -52,6 +53,7 @@ impl DaemonConfig {
 pub struct AppState {
     pub config: DaemonConfig,
     pub file_service: FileService,
+    pub host_fs: HostFsService,
     pub watch_manager: WatchManager,
 }
 
@@ -64,10 +66,12 @@ impl AppState {
                     err.to_protocol_error().message
                 )
             })?;
+        let host_fs = HostFsService::from_file_service(&file_service, Vec::new());
         let watch_manager = WatchManager::new(file_service.clone())?;
         Ok(Self {
             config,
             file_service,
+            host_fs,
             watch_manager,
         })
     }
@@ -78,7 +82,8 @@ pub fn build_router(state: AppState) -> Router {
         .route(WS_ROUTE, get(ws_upgrade_handler))
         .route(HEALTH_ROUTE, get(health_handler))
         .route(API_HEALTH_ROUTE, get(health_handler))
-        .route(API_NVIM_CONFIG_ROUTE, get(nvim_config_handler));
+        .route(API_NVIM_CONFIG_ROUTE, get(nvim_config_handler))
+        .merge(fs_routes::fs_router(state.clone()));
 
     if let Some(dir) = resolve_static_dir(state.config.static_dir.as_ref()) {
         let manifest_path = dir.join("manifest.webmanifest");

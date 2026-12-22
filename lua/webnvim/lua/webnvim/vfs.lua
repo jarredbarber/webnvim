@@ -231,12 +231,18 @@ end
 
 local register_workspace_autocmds
 
+local function is_host_fs_enabled()
+  return vim.env.WEBNVIM_HOST_FS == "1"
+end
+
 --- Sets the active daemon workspace root pushed from the browser bridge.
 function M._set_workspace_root(root)
   if type(root) == "string" and root ~= "" then
     M.workspace_root = normalize_path(trim_trailing_slash(root))
-    if M._setup_done and register_workspace_autocmds then
-      register_workspace_autocmds()
+    if M._setup_done and not is_host_fs_enabled() then
+      if register_workspace_autocmds then
+        register_workspace_autocmds()
+      end
       clear_netrw_hooks()
     end
   end
@@ -910,7 +916,11 @@ function M._on_list_result(payload)
       local chosen = items[idx]
       close_picker()
       if chosen then
-        vim.cmd("edit " .. vim.fn.fnameescape(chosen.uri))
+        local target = chosen.uri
+        if is_host_fs_enabled() and target:sub(1, 7) == "file://" then
+          target = target:sub(8)
+        end
+        vim.cmd("edit " .. vim.fn.fnameescape(target))
       end
     end
 
@@ -935,9 +945,13 @@ function M._on_search_result(payload)
     local qf_items = {}
     for _, m in ipairs(matches) do
       if type(m) == "table" and type(m.uri) == "string" then
+        local filename = m.uri
+        if is_host_fs_enabled() and filename:sub(1, 7) == "file://" then
+          filename = filename:sub(8)
+        end
         local text = type(m.line_text) == "string" and m.line_text:gsub("[\r\n]+$", "") or ""
         qf_items[#qf_items + 1] = {
-          filename = m.uri,
+          filename = filename,
           lnum = type(m.line_number) == "number" and m.line_number or 1,
           col = type(m.column) == "number" and math.max(1, m.column) or 1,
           text = text,
@@ -968,6 +982,11 @@ end
 function M.open(target)
   if type(target) ~= "string" or target == "" then
     M.files()
+    return
+  end
+  if is_host_fs_enabled() then
+    local open_target = target:sub(1, 7) == "file://" and target:sub(8) or target
+    vim.cmd("edit " .. vim.fn.fnameescape(open_target))
     return
   end
   local uri, err = M.resolve_uri(target)
@@ -1127,55 +1146,59 @@ function M.setup()
     M.workspace_root = normalize_path(trim_trailing_slash(vim.env.WEBNVIM_WORKSPACE_ROOT))
   end
 
-  -- Prevent netrw's `file://*` handlers from intercepting remote workspace URIs,
-  -- and override netrw directory browsing with WebnvimFiles when workspace_root is active.
-  clear_netrw_hooks()
-
-  local group = vim.api.nvim_create_augroup("WebnvimVfs", { clear = true })
-  local patterns = { "file://*", "webnvim://*" }
-
-  vim.api.nvim_create_autocmd("VimEnter", {
-    group = group,
-    callback = clear_netrw_hooks,
-  })
-
-  vim.api.nvim_create_autocmd("BufReadCmd", {
-    group = group,
-    pattern = patterns,
-    callback = on_buf_read_cmd,
-  })
-  vim.api.nvim_create_autocmd("BufWriteCmd", {
-    group = group,
-    pattern = patterns,
-    callback = on_buf_write_cmd,
-  })
-  vim.api.nvim_create_autocmd("FileReadCmd", {
-    group = group,
-    pattern = patterns,
-    callback = on_file_read_cmd,
-  })
-  vim.api.nvim_create_autocmd("FileWriteCmd", {
-    group = group,
-    pattern = patterns,
-    callback = on_file_write_cmd,
-  })
-  register_workspace_autocmds()
-  vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete", "BufWipeout" }, {
-    group = group,
-    callback = function(ev)
-      if M._buffers[ev.buf] then
-        unregister_buffer(ev.buf)
-      end
-    end,
-  })
+  local persist_group = vim.api.nvim_create_augroup("WebnvimStatePersist", { clear = true })
   vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = group,
+    group = persist_group,
     callback = function()
       rpc.notify(rpc.methods.sync_fs, {
         mounts = M._collect_persist_snapshot(),
       })
     end,
   })
+
+  if not is_host_fs_enabled() then
+    -- Prevent netrw's `file://*` handlers from intercepting remote workspace URIs,
+    -- and override netrw directory browsing with WebnvimFiles when workspace_root is active.
+    clear_netrw_hooks()
+
+    local group = vim.api.nvim_create_augroup("WebnvimVfs", { clear = true })
+    local patterns = { "file://*", "webnvim://*" }
+
+    vim.api.nvim_create_autocmd("VimEnter", {
+      group = group,
+      callback = clear_netrw_hooks,
+    })
+
+    vim.api.nvim_create_autocmd("BufReadCmd", {
+      group = group,
+      pattern = patterns,
+      callback = on_buf_read_cmd,
+    })
+    vim.api.nvim_create_autocmd("BufWriteCmd", {
+      group = group,
+      pattern = patterns,
+      callback = on_buf_write_cmd,
+    })
+    vim.api.nvim_create_autocmd("FileReadCmd", {
+      group = group,
+      pattern = patterns,
+      callback = on_file_read_cmd,
+    })
+    vim.api.nvim_create_autocmd("FileWriteCmd", {
+      group = group,
+      pattern = patterns,
+      callback = on_file_write_cmd,
+    })
+    register_workspace_autocmds()
+    vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete", "BufWipeout" }, {
+      group = group,
+      callback = function(ev)
+        if M._buffers[ev.buf] then
+          unregister_buffer(ev.buf)
+        end
+      end,
+    })
+  end
 
   vim.api.nvim_create_user_command("WebnvimOpen", function(opts)
     M.open(opts.args)

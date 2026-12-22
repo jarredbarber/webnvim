@@ -1,0 +1,332 @@
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use webnvim_protocol::{
+    FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_READ_ROUTE, FS_READDIR_ROUTE,
+    FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE, FS_SYMLINK_ROUTE,
+    FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
+};
+use webnvim_system::HostFsError;
+
+use crate::AppState;
+use crate::ws::validate_request_origin;
+
+#[derive(Debug, Deserialize)]
+struct PathQuery {
+    path: String,
+    #[serde(default = "default_follow")]
+    follow: Option<u8>,
+}
+
+const fn default_follow() -> Option<u8> {
+    Some(1)
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadQuery {
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    length: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteQuery {
+    path: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default)]
+    created: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TruncateBody {
+    path: String,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModeBody {
+    path: String,
+    #[serde(default)]
+    mode: Option<u32>,
+    #[serde(default)]
+    follow: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UtimeBody {
+    path: String,
+    #[serde(default)]
+    atime_ms: Option<i64>,
+    #[serde(default)]
+    mtime_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameBody {
+    old_path: String,
+    new_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SymlinkBody {
+    target: String,
+    link_path: String,
+}
+
+fn errno_status(errno: &str) -> StatusCode {
+    match errno {
+        "ENOENT" => StatusCode::NOT_FOUND,
+        "EACCES" | "EPERM" | "EROFS" => StatusCode::FORBIDDEN,
+        "EEXIST" | "ENOTEMPTY" | "EBUSY" => StatusCode::CONFLICT,
+        "EFBIG" => StatusCode::PAYLOAD_TOO_LARGE,
+        "ENOSPC" => StatusCode::INSUFFICIENT_STORAGE,
+        "EINVAL" | "EISDIR" | "ENOTDIR" | "EXDEV" | "ELOOP" | "ENAMETOOLONG" => {
+            StatusCode::BAD_REQUEST
+        }
+        "ENOSYS" => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn fs_err_response(err: HostFsError) -> Response {
+    let status = errno_status(err.errno);
+    (
+        status,
+        Json(json!({
+            "errno": err.errno,
+            "error": err.message,
+        })),
+    )
+        .into_response()
+}
+
+async fn require_allowed_origin(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Err(status) = validate_request_origin(req.headers(), &state.config.allowed_origins) {
+        return (
+            status,
+            Json(json!({
+                "errno": "EACCES",
+                "error": "origin not allowed",
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+pub(crate) fn fs_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(FS_STAT_ROUTE, get(stat_handler))
+        .route(FS_READDIR_ROUTE, get(readdir_handler))
+        .route(FS_READ_ROUTE, get(read_handler))
+        .route(
+            FS_WRITE_ROUTE,
+            put(write_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route(FS_TRUNCATE_ROUTE, post(truncate_handler))
+        .route(FS_MKDIR_ROUTE, post(mkdir_handler))
+        .route(FS_MKNOD_ROUTE, post(mknod_handler))
+        .route(FS_CHMOD_ROUTE, post(chmod_handler))
+        .route(FS_UTIME_ROUTE, post(utime_handler))
+        .route(FS_UNLINK_ROUTE, delete(unlink_handler))
+        .route(FS_RMDIR_ROUTE, delete(rmdir_handler))
+        .route(FS_RENAME_ROUTE, post(rename_handler))
+        .route(FS_READLINK_ROUTE, get(readlink_handler))
+        .route(FS_SYMLINK_ROUTE, post(symlink_handler))
+        .layer(middleware::from_fn_with_state(state, require_allowed_origin))
+}
+
+async fn run_fs_blocking<T, F>(f: F) -> Result<T, HostFsError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, HostFsError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(HostFsError::new(
+            "EIO",
+            format!("filesystem worker failed: {err}"),
+        )),
+    }
+}
+
+async fn stat_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let follow = q.follow.unwrap_or(1) != 0;
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.stat(&path, follow)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn readdir_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.readdir(&path)).await {
+        Ok(entries) => Json(json!({ "entries": entries })).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn read_handler(State(state): State<AppState>, Query(q): Query<ReadQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.read(&path, q.offset, q.length)).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn write_handler(
+    State(state): State<AppState>,
+    Query(q): Query<WriteQuery>,
+    body: Body,
+) -> Response {
+    let max_bytes = state.host_fs.max_file_bytes();
+    let limit = usize::try_from(max_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let bytes = match axum::body::to_bytes(body, limit).await {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = err.to_string();
+            let errno = if msg.contains("length limit exceeded") {
+                "EFBIG"
+            } else {
+                "EIO"
+            };
+            return fs_err_response(HostFsError::new(errno, msg));
+        }
+    };
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return fs_err_response(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
+    }
+
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    let allow_readonly_created = q.created.unwrap_or(0) != 0;
+    match run_fs_blocking(move || fs.write(&path, q.offset, &bytes, allow_readonly_created)).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn truncate_handler(
+    State(state): State<AppState>,
+    Json(body): Json<TruncateBody>,
+) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(body.path);
+    match run_fs_blocking(move || fs.truncate(&path, body.size)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn mkdir_handler(State(state): State<AppState>, Json(body): Json<ModeBody>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(body.path);
+    match run_fs_blocking(move || fs.mkdir(&path, body.mode)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn mknod_handler(State(state): State<AppState>, Json(body): Json<ModeBody>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(body.path);
+    match run_fs_blocking(move || fs.mknod(&path, body.mode)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn chmod_handler(State(state): State<AppState>, Json(body): Json<ModeBody>) -> Response {
+    let Some(mode) = body.mode else {
+        return fs_err_response(HostFsError::new("EINVAL", "mode is required"));
+    };
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(body.path);
+    let follow = body.follow.unwrap_or(true);
+    match run_fs_blocking(move || fs.chmod(&path, mode, follow)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn utime_handler(State(state): State<AppState>, Json(body): Json<UtimeBody>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(body.path);
+    match run_fs_blocking(move || fs.utime(&path, body.atime_ms, body.mtime_ms)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn unlink_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.unlink(&path)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn rmdir_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.rmdir(&path)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn rename_handler(State(state): State<AppState>, Json(body): Json<RenameBody>) -> Response {
+    let fs = state.host_fs.clone();
+    let old_path = PathBuf::from(body.old_path);
+    let new_path = PathBuf::from(body.new_path);
+    match run_fs_blocking(move || fs.rename(&old_path, &new_path)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn readlink_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
+    let fs = state.host_fs.clone();
+    let path = PathBuf::from(q.path);
+    match run_fs_blocking(move || fs.readlink(&path)).await {
+        Ok(target) => Json(json!({ "target": target })).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn symlink_handler(State(state): State<AppState>, Json(body): Json<SymlinkBody>) -> Response {
+    let fs = state.host_fs.clone();
+    let target = PathBuf::from(body.target);
+    let link_path = PathBuf::from(body.link_path);
+    match run_fs_blocking(move || fs.symlink(&target, &link_path)).await {
+        Ok(stat) => Json(stat).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}

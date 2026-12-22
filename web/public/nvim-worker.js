@@ -15,6 +15,549 @@ const DEFAULT_HOME_DIR = '/home/user';
 const IDBFS_SYNC_INTERVAL_MS = 30_000;
 const ALLOWED_CONFIG_PREFIXES = ['.config/nvim/', '.local/share/nvim/'];
 
+const HOSTFS_ERRNO = {
+  EPERM: 63,
+  ENOENT: 44,
+  ESRCH: 71,
+  EINTR: 27,
+  EIO: 29,
+  ENXIO: 60,
+  E2BIG: 1,
+  ENOEXEC: 45,
+  EBADF: 8,
+  ECHILD: 12,
+  EAGAIN: 6,
+  EWOULDBLOCK: 6,
+  ENOMEM: 48,
+  EACCES: 2,
+  EFAULT: 21,
+  EBUSY: 10,
+  EEXIST: 20,
+  EXDEV: 75,
+  ENODEV: 43,
+  ENOTDIR: 54,
+  EISDIR: 31,
+  EINVAL: 28,
+  ENFILE: 41,
+  EMFILE: 33,
+  ENOTTY: 59,
+  ETXTBSY: 74,
+  EFBIG: 22,
+  ENOSPC: 51,
+  ESPIPE: 70,
+  EROFS: 69,
+  EMLINK: 34,
+  EPIPE: 64,
+  EDOM: 18,
+  ERANGE: 68,
+  ENOSYS: 52,
+  ENOTEMPTY: 55,
+  ENAMETOOLONG: 37,
+  ELOOP: 32,
+  EOPNOTSUPP: 138,
+  ENOTSUP: 138,
+  EOVERFLOW: 61,
+  ECANCELED: 11,
+};
+
+function parseHostFsErrno(xhr) {
+  try {
+    let text = '';
+    if (xhr.responseType === 'arraybuffer' && xhr.response instanceof ArrayBuffer) {
+      text = new TextDecoder().decode(new Uint8Array(xhr.response));
+    } else if (typeof xhr.responseText === 'string') {
+      text = xhr.responseText;
+    }
+    if (text) {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed.errno === 'string' && HOSTFS_ERRNO[parsed.errno] !== undefined) {
+        return HOSTFS_ERRNO[parsed.errno];
+      }
+    }
+  } catch {
+    // Fall back to HTTP status mapping
+  }
+  if (xhr.status === 404) return HOSTFS_ERRNO.ENOENT;
+  if (xhr.status === 403) return HOSTFS_ERRNO.EACCES;
+  if (xhr.status === 409) return HOSTFS_ERRNO.EEXIST;
+  if (xhr.status === 413) return HOSTFS_ERRNO.EFBIG;
+  if (xhr.status === 400) return HOSTFS_ERRNO.EINVAL;
+  if (xhr.status === 501) return HOSTFS_ERRNO.ENOSYS;
+  return HOSTFS_ERRNO.EIO;
+}
+
+function createHostFs(m) {
+  let deferOpenTruncate = false;
+  let inFsOpen = false;
+  let pendingOpenTruncNode = null;
+  let pendingCreatedNode = null;
+
+  function hostFsXhr(method, url, body, responseType) {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, false);
+    if (responseType) {
+      xhr.responseType = responseType;
+    }
+    if (body !== undefined && body !== null) {
+      if (body instanceof Uint8Array) {
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      } else if (typeof body === 'string') {
+        xhr.setRequestHeader('Content-Type', 'application/json');
+      }
+    }
+    try {
+      xhr.send(body ?? null);
+    } catch {
+      throw new m.FS.ErrnoError(HOSTFS_ERRNO.EIO);
+    }
+    if (xhr.status >= 200 && xhr.status < 300) {
+      return xhr;
+    }
+    throw new m.FS.ErrnoError(parseHostFsErrno(xhr));
+  }
+
+  function hostFsJson(method, url, payload) {
+    const body = payload !== undefined ? JSON.stringify(payload) : null;
+    const xhr = hostFsXhr(method, url, body, '');
+    if (!xhr.responseText) {
+      return {};
+    }
+    return JSON.parse(xhr.responseText);
+  }
+
+  function hostFsReadBytes(path, offset, length) {
+    const url =
+      `/api/fs/read?path=${encodeURIComponent(path)}` +
+      `&offset=${encodeURIComponent(String(offset))}` +
+      `&length=${encodeURIComponent(String(length))}`;
+    const xhr = hostFsXhr('GET', url, null, 'arraybuffer');
+    if (xhr.response instanceof ArrayBuffer) {
+      return new Uint8Array(xhr.response);
+    }
+    return new Uint8Array(0);
+  }
+
+  function childPath(parent, name) {
+    const base = m.FS.getPath(parent);
+    return base === '/' ? `/${name}` : `${base}/${name}`;
+  }
+
+  function createHostNode(parent, name, mode, rdev) {
+    const node = m.FS.createNode(parent, name, mode, rdev || 0);
+    node.node_ops = HOSTFS.node_ops;
+    node.stream_ops = HOSTFS.stream_ops;
+    if (m.FS.isDir(mode)) {
+      node._hostChildren = new Map();
+    }
+    if (parent && parent._hostChildren) {
+      parent._hostChildren.set(name, node);
+    }
+    return node;
+  }
+
+  function destroyHostNode(node) {
+    if (node.parent && node.parent._hostChildren && node.parent._hostChildren.get(node.name) === node) {
+      node.parent._hostChildren.delete(node.name);
+    }
+    m.FS.destroyNode(node);
+  }
+
+  function toMs(val) {
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'number' && Number.isFinite(val)) return Math.trunc(val);
+    return undefined;
+  }
+
+  function ensureHostStreamLoaded(stream) {
+    if (stream._hostLoaded) {
+      return;
+    }
+    const path = m.FS.getPath(stream.node);
+    const stat = hostFsJson('GET', `/api/fs/stat?path=${encodeURIComponent(path)}&follow=1`);
+    const size = typeof stat.size === 'number' && stat.size > 0 ? stat.size : 0;
+    if (size === 0) {
+      stream._hostWriteBuf = new Uint8Array(0);
+      stream._hostWriteLen = 0;
+    } else {
+      const existing = hostFsReadBytes(path, 0, size);
+      stream._hostWriteBuf = existing.slice();
+      stream._hostWriteLen = existing.length;
+    }
+    stream._hostLoaded = true;
+  }
+
+  function resizeHostStreamBuf(stream, newSize) {
+    ensureHostStreamLoaded(stream);
+    const targetSize = Math.max(0, Math.trunc(newSize));
+    if (targetSize <= stream._hostWriteBuf.length) {
+      if (targetSize < stream._hostWriteLen) {
+        stream._hostWriteBuf.fill(0, targetSize, stream._hostWriteLen);
+      }
+      stream._hostWriteLen = targetSize;
+    } else {
+      const next = new Uint8Array(targetSize);
+      if (stream._hostWriteLen > 0) {
+        next.set(stream._hostWriteBuf.subarray(0, stream._hostWriteLen), 0);
+      }
+      stream._hostWriteBuf = next;
+      stream._hostWriteLen = targetSize;
+    }
+    stream._hostDirty = true;
+  }
+
+  function flushHostWriteStream(stream) {
+    const path = m.FS.getPath(stream.node);
+    const payload = stream._hostWriteBuf
+      ? stream._hostWriteBuf.slice(0, stream._hostWriteLen)
+      : new Uint8Array(0);
+    const createdParam = stream._hostCreated ? '&created=1' : '';
+    const xhr = hostFsXhr(
+      'PUT',
+      `/api/fs/write?path=${encodeURIComponent(path)}${createdParam}`,
+      payload,
+      '',
+    );
+    stream._hostDirty = false;
+    stream._hostCreated = false;
+    try {
+      const res = JSON.parse(xhr.responseText || '{}');
+      if (typeof res.mtime_ms === 'number') {
+        stream.node.mtime = new Date(res.mtime_ms);
+      }
+    } catch {
+      // Ignore metadata parse failure after successful write
+    }
+  }
+
+  function wrapOpenForHostFs() {
+    const origOpen = m.FS.open.bind(m.FS);
+    const flagModes = {
+      r: 0,
+      'r+': 2,
+      w: 512 | 64 | 1,
+      'w+': 512 | 64 | 2,
+      a: 1024 | 64 | 1,
+      'a+': 1024 | 64 | 2,
+    };
+    m.FS.open = function (path, flags, mode) {
+      const numFlags = typeof flags === 'string' ? flagModes[flags] : flags;
+      const prevDefer = deferOpenTruncate;
+      const prevInOpen = inFsOpen;
+      const prevPendingTrunc = pendingOpenTruncNode;
+      const prevPendingCreated = pendingCreatedNode;
+      deferOpenTruncate = typeof numFlags === 'number' && (numFlags & 512) !== 0;
+      inFsOpen = true;
+      pendingOpenTruncNode = null;
+      pendingCreatedNode = null;
+      try {
+        return origOpen(path, flags, mode);
+      } finally {
+        deferOpenTruncate = prevDefer;
+        inFsOpen = prevInOpen;
+        pendingOpenTruncNode = prevPendingTrunc;
+        pendingCreatedNode = prevPendingCreated;
+      }
+    };
+  }
+
+  const HOSTFS = {
+    mount(mount) {
+      const rootPath = mount.mountpoint;
+      const stat = hostFsJson(
+        'GET',
+        `/api/fs/stat?path=${encodeURIComponent(rootPath)}&follow=1`,
+      );
+      return createHostNode(null, '/', stat.mode, stat.rdev || 0);
+    },
+    node_ops: {
+      getattr(node) {
+        const path = m.FS.getPath(node);
+        const follow = m.FS.isLink(node.mode) ? 0 : 1;
+        let stat;
+        try {
+          stat = hostFsJson(
+            'GET',
+            `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow}`,
+          );
+        } catch (err) {
+          if (
+            err &&
+            (err.errno === HOSTFS_ERRNO.ENOENT || err.errno === HOSTFS_ERRNO.ENOTDIR) &&
+            node.parent &&
+            node.parent !== node
+          ) {
+            destroyHostNode(node);
+          }
+          throw err;
+        }
+        node.mode = stat.mode;
+        node.rdev = stat.rdev || 0;
+        return {
+          dev: 1,
+          ino: stat.ino || node.id,
+          mode: stat.mode,
+          nlink: stat.nlink || 1,
+          uid: 0,
+          gid: 0,
+          rdev: stat.rdev || 0,
+          size: stat.size ?? 0,
+          blksize: stat.blksize || 4096,
+          blocks: stat.blocks || 0,
+          atime: new Date(stat.atime_ms ?? 0),
+          mtime: new Date(stat.mtime_ms ?? 0),
+          ctime: new Date(stat.ctime_ms ?? 0),
+        };
+      },
+      setattr(node, attr) {
+        if (
+          deferOpenTruncate &&
+          attr.size === 0 &&
+          attr.mode == null &&
+          attr.atime == null &&
+          attr.mtime == null
+        ) {
+          pendingOpenTruncNode = node;
+          return;
+        }
+        const path = m.FS.getPath(node);
+        if (attr.mode != null) {
+          const stat = hostFsJson('POST', '/api/fs/chmod', {
+            path,
+            mode: attr.mode & 0o777,
+            follow: !attr.dontFollow,
+          });
+          node.mode = stat.mode;
+        }
+        if (attr.size !== undefined) {
+          hostFsJson('POST', '/api/fs/truncate', { path, size: attr.size });
+        }
+        if (attr.atime != null || attr.mtime != null) {
+          const atimeMs = toMs(attr.atime);
+          const mtimeMs = toMs(attr.mtime);
+          if (atimeMs !== undefined || mtimeMs !== undefined) {
+            hostFsJson('POST', '/api/fs/utime', {
+              path,
+              atime_ms: atimeMs ?? null,
+              mtime_ms: mtimeMs ?? null,
+            });
+          }
+        }
+      },
+      lookup(parent, name) {
+        const path = childPath(parent, name);
+        const stat = hostFsJson(
+          'GET',
+          `/api/fs/stat?path=${encodeURIComponent(path)}&follow=0`,
+        );
+        return createHostNode(parent, name, stat.mode, stat.rdev || 0);
+      },
+      mknod(parent, name, mode) {
+        const path = childPath(parent, name);
+        if (m.FS.isDir(mode)) {
+          const stat = hostFsJson('POST', '/api/fs/mkdir', { path, mode: mode & 0o777 });
+          return createHostNode(parent, name, stat.mode, stat.rdev || 0);
+        }
+        if (m.FS.isFile(mode)) {
+          const stat = hostFsJson('POST', '/api/fs/mknod', { path, mode: mode & 0o777 });
+          const node = createHostNode(parent, name, stat.mode, stat.rdev || 0);
+          if (inFsOpen) {
+            pendingCreatedNode = node;
+          }
+          return node;
+        }
+        throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+      },
+      rename(oldNode, newDir, newName) {
+        const oldPath = m.FS.getPath(oldNode);
+        const newPath = childPath(newDir, newName);
+        hostFsJson('POST', '/api/fs/rename', { old_path: oldPath, new_path: newPath });
+        if (newDir._hostChildren && newDir._hostChildren.has(newName)) {
+          const overwritten = newDir._hostChildren.get(newName);
+          if (overwritten && overwritten !== oldNode) {
+            destroyHostNode(overwritten);
+          }
+        }
+        if (
+          oldNode.parent &&
+          oldNode.parent._hostChildren &&
+          oldNode.parent._hostChildren.get(oldNode.name) === oldNode
+        ) {
+          oldNode.parent._hostChildren.delete(oldNode.name);
+        }
+        oldNode.name = newName;
+        if (newDir._hostChildren) {
+          newDir._hostChildren.set(newName, oldNode);
+        }
+      },
+      unlink(parent, name) {
+        const path = childPath(parent, name);
+        hostFsJson('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
+        if (parent._hostChildren) {
+          parent._hostChildren.delete(name);
+        }
+      },
+      rmdir(parent, name) {
+        const path = childPath(parent, name);
+        hostFsJson('DELETE', `/api/fs/rmdir?path=${encodeURIComponent(path)}`);
+        if (parent._hostChildren) {
+          parent._hostChildren.delete(name);
+        }
+      },
+      readdir(node) {
+        const path = m.FS.getPath(node);
+        const res = hostFsJson('GET', `/api/fs/readdir?path=${encodeURIComponent(path)}`);
+        const entries = Array.isArray(res.entries) ? res.entries : [];
+        const seen = new Set();
+        if (!node._hostChildren) {
+          node._hostChildren = new Map();
+        }
+        for (const entry of entries) {
+          if (!entry || typeof entry.name !== 'string') continue;
+          seen.add(entry.name);
+          const existing = node._hostChildren.get(entry.name);
+          if (existing) {
+            if ((existing.mode & 0o170000) !== (entry.mode & 0o170000)) {
+              destroyHostNode(existing);
+              createHostNode(node, entry.name, entry.mode, entry.rdev || 0);
+            } else {
+              existing.mode = entry.mode;
+              existing.rdev = entry.rdev || 0;
+            }
+          } else {
+            createHostNode(node, entry.name, entry.mode, entry.rdev || 0);
+          }
+        }
+        for (const [childName, childNode] of node._hostChildren.entries()) {
+          if (!seen.has(childName)) {
+            destroyHostNode(childNode);
+          }
+        }
+        return ['.', '..', ...entries.map((e) => e.name)];
+      },
+      symlink(parent, newName, oldPath) {
+        const linkPath = childPath(parent, newName);
+        const stat = hostFsJson('POST', '/api/fs/symlink', {
+          target: oldPath,
+          link_path: linkPath,
+        });
+        return createHostNode(parent, newName, stat.mode, stat.rdev || 0);
+      },
+      readlink(node) {
+        if (!m.FS.isLink(node.mode)) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        }
+        const path = m.FS.getPath(node);
+        const res = hostFsJson('GET', `/api/fs/readlink?path=${encodeURIComponent(path)}`);
+        return res.target;
+      },
+    },
+    stream_ops: {
+      open(stream) {
+        stream._hostCreated = pendingCreatedNode === stream.node;
+        if (pendingCreatedNode === stream.node) {
+          pendingCreatedNode = null;
+        }
+        if (pendingOpenTruncNode === stream.node) {
+          pendingOpenTruncNode = null;
+          stream._hostDeferredTrunc = true;
+          stream._hostLoaded = true;
+          stream._hostWriteBuf = new Uint8Array(0);
+          stream._hostWriteLen = 0;
+          stream._hostDirty = true;
+        } else {
+          stream._hostDeferredTrunc = false;
+          stream._hostLoaded = false;
+          stream._hostWriteBuf = null;
+          stream._hostWriteLen = 0;
+          stream._hostDirty = false;
+        }
+      },
+      read(stream, buffer, offset, length, position) {
+        if (length <= 0) return 0;
+        if (stream._hostLoaded) {
+          if (position >= stream._hostWriteLen) return 0;
+          const size = Math.min(stream._hostWriteLen - position, length);
+          buffer.set(stream._hostWriteBuf.subarray(position, position + size), offset);
+          return size;
+        }
+        const bytes = hostFsReadBytes(m.FS.getPath(stream.node), position, length);
+        if (bytes.length > 0) {
+          buffer.set(bytes, offset);
+        }
+        return bytes.length;
+      },
+      write(stream, buffer, offset, length, position) {
+        ensureHostStreamLoaded(stream);
+        if (length <= 0) return 0;
+        const endPos = position + length;
+        if (endPos > stream._hostWriteBuf.length) {
+          const capNext = Math.max(
+            endPos,
+            stream._hostWriteBuf.length > 0 ? stream._hostWriteBuf.length * 2 : 256,
+          );
+          const next = new Uint8Array(capNext);
+          if (stream._hostWriteLen > 0) {
+            next.set(stream._hostWriteBuf.subarray(0, stream._hostWriteLen), 0);
+          }
+          stream._hostWriteBuf = next;
+        }
+        stream._hostWriteBuf.set(buffer.subarray(offset, offset + length), position);
+        if (endPos > stream._hostWriteLen) {
+          stream._hostWriteLen = endPos;
+        }
+        stream._hostDirty = true;
+        return length;
+      },
+      setattr(stream, attr) {
+        if (attr.size !== undefined) {
+          resizeHostStreamBuf(stream, attr.size);
+        }
+        if (attr.mode != null || attr.atime != null || attr.mtime != null) {
+          HOSTFS.node_ops.setattr(stream.node, {
+            mode: attr.mode,
+            atime: attr.atime,
+            mtime: attr.mtime,
+            dontFollow: attr.dontFollow,
+          });
+        }
+      },
+      llseek(stream, offset, whence) {
+        let position = offset;
+        if (whence === 1) {
+          position += stream.position;
+        } else if (whence === 2) {
+          if (m.FS.isFile(stream.node.mode)) {
+            if (stream._hostLoaded) {
+              position += stream._hostWriteLen;
+            } else {
+              const attr = HOSTFS.node_ops.getattr(stream.node);
+              position += attr.size;
+            }
+          }
+        }
+        if (position < 0) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        }
+        return position;
+      },
+      fsync(stream) {
+        if (stream._hostDirty) {
+          flushHostWriteStream(stream);
+        }
+        return 0;
+      },
+      close(stream) {
+        if (stream._hostDirty) {
+          flushHostWriteStream(stream);
+        }
+      },
+    },
+  };
+
+  wrapOpenForHostFs();
+  return HOSTFS;
+}
+
 function joinPath(base, rel) {
   const cleanRel = String(rel).replace(/^\/+/, '');
   if (!base || base === '/') {
@@ -380,7 +923,13 @@ self.onmessage = async (ev) => {
       rawWorkspaceRoot.length > 1
         ? rawWorkspaceRoot.replace(/\/+$/, '') || '/'
         : rawWorkspaceRoot;
-    const homeDir = workspaceRoot.length > 0 ? workspaceRoot : DEFAULT_HOME_DIR;
+    const hostFsEnabled = Boolean(msg.hostFs) && workspaceRoot.length > 0;
+    const homeDir =
+      !hostFsEnabled && workspaceRoot.length > 0
+        ? workspaceRoot
+        : workspaceRoot === DEFAULT_HOME_DIR
+          ? '/__webnvim_home'
+          : DEFAULT_HOME_DIR;
     const stateDir = getStateDir(homeDir);
     const runtimeXdgDirs = getRuntimeXdgDirs(homeDir);
 
@@ -408,6 +957,9 @@ self.onmessage = async (ev) => {
             if (workspaceRoot.length > 0) {
               mod.ENV.WEBNVIM_WORKSPACE_ROOT = workspaceRoot;
             }
+            if (hostFsEnabled) {
+              mod.ENV.WEBNVIM_HOST_FS = '1';
+            }
           },
         ],
       });
@@ -424,9 +976,24 @@ self.onmessage = async (ev) => {
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       installNvimConfig(m, homeDir, msg.nvimConfigFiles);
       patchFsStat(m);
-      if (workspaceRoot.length > 0) {
+      if (hostFsEnabled) {
         try {
           m.FS.mkdirTree(workspaceRoot);
+          const hostFs = createHostFs(m);
+          m.FS.mount(hostFs, { root: workspaceRoot }, workspaceRoot);
+        } catch (err) {
+          postMessage({
+            type: 'error',
+            message: `[hostfs] mount ${workspaceRoot} failed: ${err && err.message ? err.message : err}`,
+          });
+          throw err;
+        }
+      }
+      if (workspaceRoot.length > 0) {
+        try {
+          if (!hostFsEnabled) {
+            m.FS.mkdirTree(workspaceRoot);
+          }
           m.FS.chdir(workspaceRoot);
         } catch (err) {
           postMessage({ type: 'status', text: `[fs] chdir ${workspaceRoot} skipped: ${err}` });

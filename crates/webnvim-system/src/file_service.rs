@@ -229,7 +229,7 @@ impl RevisionCache {
 }
 
 #[derive(Debug, Default)]
-struct PathWriteLocks {
+pub(crate) struct PathWriteLocks {
     locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
 }
 
@@ -247,13 +247,13 @@ impl PathWriteLocks {
         mutex
     }
 
-    fn release_if_unused(&self, path: &Path, mutex: &Arc<Mutex<()>>) {
+    fn release_if_unused(&self, path: &Path, mutex_ptr: *const Mutex<()>) {
         let mut guard = self
             .locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(weak) = guard.get(path) {
-            if std::ptr::eq(weak.as_ptr(), Arc::as_ptr(mutex)) && Arc::strong_count(mutex) == 1 {
+            if std::ptr::eq(weak.as_ptr(), mutex_ptr) && weak.strong_count() == 0 {
                 guard.remove(path);
             }
         }
@@ -268,26 +268,35 @@ impl PathWriteLocks {
     }
 }
 
-struct PathWriteLease<'a> {
+pub(crate) struct PathWriteLease<'a> {
     table: &'a PathWriteLocks,
     path: PathBuf,
-    mutex: Arc<Mutex<()>>,
+    mutex: Option<Arc<Mutex<()>>>,
 }
 
 impl<'a> PathWriteLease<'a> {
-    fn lock(table: &'a PathWriteLocks, path: &Path) -> Self {
+    pub(crate) fn lock(table: &'a PathWriteLocks, path: &Path) -> Self {
         let mutex = table.acquire(path);
         Self {
             table,
             path: path.to_path_buf(),
-            mutex,
+            mutex: Some(mutex),
         }
+    }
+
+    pub(crate) fn mutex(&self) -> &Mutex<()> {
+        static FALLBACK: Mutex<()> = Mutex::new(());
+        self.mutex.as_deref().unwrap_or(&FALLBACK)
     }
 }
 
 impl Drop for PathWriteLease<'_> {
     fn drop(&mut self) {
-        self.table.release_if_unused(&self.path, &self.mutex);
+        if let Some(mutex) = self.mutex.take() {
+            let ptr = Arc::as_ptr(&mutex);
+            drop(mutex);
+            self.table.release_if_unused(&self.path, ptr);
+        }
     }
 }
 
@@ -323,6 +332,14 @@ impl FileService {
     #[must_use]
     pub const fn max_file_bytes(&self) -> u64 {
         self.max_file_bytes
+    }
+
+    pub(crate) fn revision_cache(&self) -> &Arc<RevisionCache> {
+        &self.revision_cache
+    }
+
+    pub(crate) fn write_locks(&self) -> &Arc<PathWriteLocks> {
+        &self.write_locks
     }
 
     fn ensure_file_uri(uri: &Uri) -> Result<(), FileServiceError> {
@@ -474,7 +491,7 @@ impl FileService {
 
         let path_lease = PathWriteLease::lock(&self.write_locks, &target);
         let _write_guard = path_lease
-            .mutex
+            .mutex()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -675,7 +692,7 @@ impl FileService {
     }
 }
 
-enum AtomicWriteError {
+pub(crate) enum AtomicWriteError {
     AlreadyExists,
     Io(io::Error),
 }
@@ -686,7 +703,7 @@ impl From<io::Error> for AtomicWriteError {
     }
 }
 
-fn write_atomic_temp(
+pub(crate) fn write_atomic_temp(
     parent_dir: &Path,
     target: &Path,
     bytes: &[u8],

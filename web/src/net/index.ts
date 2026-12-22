@@ -119,6 +119,7 @@ export {
 } from './systemWsClient';
 export {
   EMPTY_CLIPBOARD_RESULT,
+  FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_SETTINGS,
   NVIM_INPUT_MOUSE,

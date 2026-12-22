@@ -32,6 +32,7 @@ export interface WorkerTransportOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
+  hostFs?: boolean;
   args?: string[];
   rtpFiles?: Record<string, string>;
   nvimConfigFiles?: Record<string, string>;
@@ -200,6 +201,7 @@ export class WorkerTransport implements RpcTransport {
       cap: this.cap,
       wasmBaseUrl,
       workspaceRoot: this.options.workspaceRoot ?? null,
+      hostFs: Boolean(this.options.hostFs),
       args: this.options.args,
       rtpFiles,
       nvimConfigFiles: this.options.nvimConfigFiles ?? {},
