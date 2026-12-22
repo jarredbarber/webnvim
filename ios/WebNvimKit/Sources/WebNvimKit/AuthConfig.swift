@@ -1,18 +1,21 @@
 import Foundation
 
-/// Authentication headers and cookies for Cloudflare Access-protected `webnvim-daemon` instances.
-public struct CloudflareAccessAuth: Sendable, Equatable {
+/// Authentication headers and cookies for `webnvim-daemon` instances (Bearer token, Cloudflare Access, custom headers).
+public struct AuthConfig: Sendable, Equatable {
+    public var bearerToken: String?
     public var cfAuthorizationCookie: String?
     public var serviceTokenClientId: String?
     public var serviceTokenClientSecret: String?
     public var additionalHeaders: [String: String]
 
     public init(
+        bearerToken: String? = nil,
         cfAuthorizationCookie: String? = nil,
         serviceTokenClientId: String? = nil,
         serviceTokenClientSecret: String? = nil,
         additionalHeaders: [String: String] = [:]
     ) {
+        self.bearerToken = bearerToken
         self.cfAuthorizationCookie = cfAuthorizationCookie
         self.serviceTokenClientId = serviceTokenClientId
         self.serviceTokenClientSecret = serviceTokenClientSecret
@@ -20,6 +23,12 @@ public struct CloudflareAccessAuth: Sendable, Equatable {
     }
 
     public func apply(to request: inout URLRequest) {
+        if let bearer = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bearer.isEmpty
+        {
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        }
+
         if let token = cfAuthorizationCookie?.trimmingCharacters(in: .whitespacesAndNewlines),
            !token.isEmpty
         {
@@ -48,3 +57,5 @@ public struct CloudflareAccessAuth: Sendable, Equatable {
         }
     }
 }
+
+public typealias CloudflareAccessAuth = AuthConfig

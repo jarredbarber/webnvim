@@ -10,6 +10,8 @@ struct ConnectionSettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var serverURLString = ""
+    @State private var workspaceRootURI = ""
+    @State private var bearerToken = ""
     @State private var cfAuthorizationCookie = ""
     @State private var serviceTokenClientId = ""
     @State private var serviceTokenClientSecret = ""
@@ -18,18 +20,31 @@ struct ConnectionSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Daemon Server") {
-                    TextField("Base URL", text: $serverURLString)
+                Section("Daemon WebSocket") {
+                    TextField("WebSocket URL", text: $serverURLString)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text("Examples: http://127.0.0.1:3000 or https://nvim.example.com")
+                    Text("Examples: ws://127.0.0.1:3000/ws or wss://nvim.example.com/ws")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    TextField("Workspace root URI (optional)", text: $workspaceRootURI)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Text("Leave blank to auto-discover from daemon /health, or enter e.g. file:///Users/me/repo")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Cloudflare Access (Cookie)") {
-                    SecureField("CF_Authorization token (optional)", text: $cfAuthorizationCookie)
+                Section("Bearer Auth (Optional)") {
+                    SecureField("Bearer token", text: $bearerToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+
+                Section("Cloudflare Access (Optional)") {
+                    SecureField("CF_Authorization token", text: $cfAuthorizationCookie)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
@@ -45,18 +60,12 @@ struct ConnectionSettingsView: View {
                         Text(authNote)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
-                        Text("Paste a CF_Authorization JWT cookie or use Service Token headers below for headless access.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
-                }
 
-                Section("Cloudflare Access (Service Token)") {
-                    TextField("CF-Access-Client-Id (optional)", text: $serviceTokenClientId)
+                    TextField("CF-Access-Client-Id", text: $serviceTokenClientId)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("CF-Access-Client-Secret (optional)", text: $serviceTokenClientSecret)
+                    SecureField("CF-Access-Client-Secret", text: $serviceTokenClientSecret)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
@@ -70,6 +79,8 @@ struct ConnectionSettingsView: View {
                     Button("Connect") {
                         viewModel.profile = ConnectionProfile(
                             serverURLString: serverURLString,
+                            workspaceRootURI: workspaceRootURI,
+                            bearerToken: bearerToken,
                             cfAuthorizationCookie: cfAuthorizationCookie,
                             serviceTokenClientId: serviceTokenClientId,
                             serviceTokenClientSecret: serviceTokenClientSecret
@@ -85,6 +96,8 @@ struct ConnectionSettingsView: View {
             }
             .onAppear {
                 serverURLString = viewModel.profile.serverURLString
+                workspaceRootURI = viewModel.profile.workspaceRootURI
+                bearerToken = viewModel.profile.bearerToken
                 cfAuthorizationCookie = viewModel.profile.cfAuthorizationCookie
                 serviceTokenClientId = viewModel.profile.serviceTokenClientId
                 serviceTokenClientSecret = viewModel.profile.serviceTokenClientSecret
@@ -94,13 +107,19 @@ struct ConnectionSettingsView: View {
 
     #if canImport(AuthenticationServices)
     private func launchCloudflareWebAuth() {
-        guard let url = ConnectionProfile(serverURLString: serverURLString).parsedBaseURL else {
+        guard let rawURL = ConnectionProfile(serverURLString: serverURLString).parsedServerURL,
+              var comps = URLComponents(url: rawURL, resolvingAgainstBaseURL: false)
+        else {
             authNote = "Enter a valid server URL before starting Cloudflare Access sign-in."
             return
         }
+        if comps.scheme?.lowercased() == "ws" { comps.scheme = "http" }
+        if comps.scheme?.lowercased() == "wss" { comps.scheme = "https" }
+        comps.path = ""
+        guard let authURL = comps.url else { return }
 
         let session = ASWebAuthenticationSession(
-            url: url,
+            url: authURL,
             callbackURLScheme: "webnvim"
         ) { callbackURL, error in
             if let error {
@@ -110,8 +129,8 @@ struct ConnectionSettingsView: View {
                 return
             }
             if let callbackURL,
-               let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
-               let token = comps.queryItems?.first(where: { $0.name == "cf_authorization" || $0.name == "CF_Authorization" })?.value
+               let callbackComps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
+               let token = callbackComps.queryItems?.first(where: { $0.name == "cf_authorization" || $0.name == "CF_Authorization" })?.value
             {
                 Task { @MainActor in
                     cfAuthorizationCookie = token

@@ -2,33 +2,42 @@ import Foundation
 import Observation
 import WebNvimKit
 
-public protocol WebNvimRESTClientProtocol: Sendable {
-    func health() async throws -> HealthResponse
-    func listSessions() async throws -> [SessionInfo]
-    func createSession(_ request: CreateSessionRequest) async throws -> SessionInfo
-    func updateSession(id: String, _ request: UpdateSessionRequest) async throws -> SessionInfo
-    func deleteSession(id: String) async throws
-    func openInSession(sessionId: String, _ request: OpenInSessionRequest) async throws -> Bool
-    func listSessionBuffers(sessionId: String) async throws -> SessionBuffersResponse
-    func listFiles(path: String?) async throws -> FileListResponse
-}
-
-public protocol WebNvimRPCTransport: Sendable {
-    func eventsStream() async -> AsyncStream<RPCEvent>
+public protocol SystemClientProtocol: Sendable {
+    func eventsStream() async -> AsyncStream<SystemClientEvent>
     func connect() async throws
     func disconnect() async
+    func fetchHealth() async throws -> DaemonHealthResponse
+    func listDir(uri: String, recursive: Bool) async throws -> ListDirResult
+    func read(uri: String) async throws -> ReadResult
+    func writeCas(uri: String, expectedBase: BaseRevision?, content: String) async throws -> WriteCasResult
     @discardableResult
-    func attachUI(cols: Int, rows: Int, options: [String: MsgpackValue]?) async throws -> MsgpackValue
+    func watch(uri: String, recursive: Bool) async throws -> String
     @discardableResult
-    func tryResize(cols: Int, rows: Int) async throws -> MsgpackValue
-    @discardableResult
-    func input(_ keys: String) async throws -> Int64
-    func sendInput(_ keys: String) async throws
-    func command(_ command: String) async throws
+    func unwatch(uri: String) async throws -> String
+    func search(
+        query: String,
+        root: String?,
+        caseSensitive: Bool,
+        maxResults: UInt32?
+    ) async throws -> SearchResponse
 }
 
-extension WebNvimRESTClient: WebNvimRESTClientProtocol {}
-extension WebNvimRPCClient: WebNvimRPCTransport {}
+extension SystemClient: SystemClientProtocol {
+    public func search(
+        query: String,
+        root: String?,
+        caseSensitive: Bool,
+        maxResults: UInt32?
+    ) async throws -> SearchResponse {
+        try await search(
+            query: query,
+            root: root,
+            caseSensitive: caseSensitive,
+            maxResults: maxResults,
+            timeout: .seconds(20)
+        )
+    }
+}
 
 public enum ConnectionStatus: Sendable, Equatable {
     case disconnected
@@ -44,9 +53,12 @@ public enum ConnectionStatus: Sendable, Equatable {
 
     public var label: String {
         switch self {
-        case .disconnected: return "Disconnected"
-        case .connecting: return "Connecting…"
-        case .connected: return "Connected"
+        case .disconnected:
+            return "Disconnected"
+        case .connecting:
+            return "Connecting…"
+        case .connected:
+            return "Connected"
         case .reconnecting(let reason):
             if let reason, !reason.isEmpty {
                 return "Reconnecting (\(reason))"
@@ -58,78 +70,119 @@ public enum ConnectionStatus: Sendable, Equatable {
     }
 }
 
-public struct RenderedGridSnapshot: Sendable, Equatable {
-    public var lines: [String]
-    public var text: String
-    public var cursorOffsetUTF16: Int
+public enum ExternalChangeNotice: Sendable, Equatable {
+    case modified(uri: String, remoteRevision: BaseRevision?)
+    case removed(uri: String)
+
+    public var uri: String {
+        switch self {
+        case .modified(let uri, _), .removed(let uri):
+            return uri
+        }
+    }
+
+    public var message: String {
+        switch self {
+        case .modified(let uri, _):
+            return "\(SystemURI.fileName(for: uri)) changed on disk."
+        case .removed(let uri):
+            return "\(SystemURI.fileName(for: uri)) was removed on disk."
+        }
+    }
+
+    public var canReload: Bool {
+        if case .modified = self { return true }
+        return false
+    }
 }
 
-/// Cross-platform view-model managing daemon connection, session CRUD, Neovim UI state, and input routing.
+/// Cross-platform view model managing `webnvim-daemon` `/ws` connection, file browsing,
+/// native buffer editing, CAS saves, ripgrep search, and filesystem watch notifications.
 @MainActor
 @Observable
 public final class AppEditorViewModel {
-    public typealias RESTClientFactory = @Sendable (
-        _ baseURL: URL,
-        _ auth: CloudflareAccessAuth
-    ) -> any WebNvimRESTClientProtocol
-
-    public typealias RPCTransportFactory = @Sendable (
-        _ baseURL: URL,
-        _ auth: CloudflareAccessAuth,
-        _ sessionId: String?
-    ) throws -> any WebNvimRPCTransport
+    public typealias ClientFactory = @Sendable (
+        _ url: URL,
+        _ auth: AuthConfig
+    ) throws -> any SystemClientProtocol
 
     public var profile: ConnectionProfile
     public private(set) var connectionStatus: ConnectionStatus = .disconnected
-    public private(set) var sessions: [SessionInfo] = []
-    public private(set) var activeSessionId: String?
-    public private(set) var editorState = EditorState()
-    public private(set) var bufferSync = BufferSyncState()
-    public private(set) var accessoryBar = AccessoryBarModel()
-    public private(set) var renderedLines: [String] = []
-    public private(set) var renderedText: String = ""
-    public private(set) var cursorOffset: Int = 0
-    public private(set) var gridCols: Int = Int(WebNvimProtocol.defaultCols)
-    public private(set) var gridRows: Int = Int(WebNvimProtocol.defaultRows)
+    public private(set) var workspaceRootURI: String?
+    public private(set) var currentDirectoryURI: String?
+    public private(set) var directoryEntries: [FileMetadata] = []
+
+    public private(set) var openFileURI: String?
+    public private(set) var openFileMetadata: FileMetadata?
+    public private(set) var baseRevision: BaseRevision?
+    public var documentText: String = ""
+    public private(set) var savedText: String = ""
+
+    public private(set) var pendingLineJump: Int?
+    public private(set) var pendingJumpToken: UInt64 = 0
+
+    public private(set) var activeConflict: ConflictInfo?
+    public private(set) var externalChangeNotice: ExternalChangeNotice?
+
+    public var searchQuery: String = ""
+    public var searchCaseSensitive: Bool = false
+    public private(set) var searchResults: [SearchMatch] = []
+    public private(set) var searchTotalMatches: UInt64 = 0
+    public private(set) var searchTruncated: Bool = false
+    public private(set) var isSearching: Bool = false
+
     public private(set) var errorBanner: String?
+    public private(set) var statusMessage: String?
     public private(set) var isBusy: Bool = false
 
-    private let restClientFactory: RESTClientFactory
-    private let rpcTransportFactory: RPCTransportFactory
+    private let clientFactory: ClientFactory
     private let userDefaults: UserDefaults?
-    private var restClient: (any WebNvimRESTClientProtocol)?
-    private var rpcClient: (any WebNvimRPCTransport)?
+    private var client: (any SystemClientProtocol)?
     private var eventsTask: Task<Void, Never>?
-    private var rpcGeneration: UInt64 = 0
+    private var searchTask: Task<Void, Never>?
+    private var directoryRefreshTask: Task<Void, Never>?
+    private var clientGeneration: UInt64 = 0
 
     public init(
         profile: ConnectionProfile = ConnectionProfile(),
         userDefaults: UserDefaults? = nil,
-        restClientFactory: RESTClientFactory? = nil,
-        rpcTransportFactory: RPCTransportFactory? = nil
+        clientFactory: ClientFactory? = nil
     ) {
         self.profile = profile
         self.userDefaults = userDefaults
-        self.restClientFactory = restClientFactory ?? Self.liveRESTClientFactory
-        self.rpcTransportFactory = rpcTransportFactory ?? Self.liveRPCTransportFactory
+        self.clientFactory = clientFactory ?? Self.liveClientFactory
     }
 
-    public static let liveRESTClientFactory: RESTClientFactory = { baseURL, auth in
-        WebNvimRESTClient(baseURL: baseURL, auth: auth)
+    public static let liveClientFactory: ClientFactory = { url, auth in
+        try SystemClient(url: url, auth: auth, autoReconnect: true)
     }
 
-    public static let liveRPCTransportFactory: RPCTransportFactory = { baseURL, auth, sessionId in
-        let wsURL = try WebNvimRPCClient.buildWebSocketURL(baseURL: baseURL, sessionId: sessionId)
-        return WebNvimRPCClient(url: wsURL, auth: auth, autoReconnect: true)
+    public var isDirty: Bool {
+        openFileURI != nil && documentText != savedText
     }
 
-    public var activeSession: SessionInfo? {
-        guard let activeSessionId else { return nil }
-        return sessions.first(where: { $0.id == activeSessionId })
+    public var canSave: Bool {
+        openFileURI != nil && isDirty && !(openFileMetadata?.readonly ?? false) && !isBusy
     }
 
-    public var modeBadgeText: String {
-        editorState.currentModeName.uppercased()
+    public var openFileName: String {
+        guard let openFileURI else { return "WebNvim" }
+        return SystemURI.fileName(for: openFileURI)
+    }
+
+    public var openFileRelativePath: String? {
+        guard let openFileURI else { return nil }
+        return SystemURI.relativePath(of: openFileURI, fromRoot: workspaceRootURI)
+    }
+
+    public var currentDirectoryRelativePath: String {
+        guard let currentDirectoryURI else { return "." }
+        return SystemURI.relativePath(of: currentDirectoryURI, fromRoot: workspaceRootURI)
+    }
+
+    public var canNavigateUp: Bool {
+        guard let currentDirectoryURI else { return false }
+        return SystemURI.parentDirectoryURI(of: currentDirectoryURI, rootURI: workspaceRootURI) != nil
     }
 
     public func saveProfile() {
@@ -142,338 +195,339 @@ public final class AppEditorViewModel {
         errorBanner = nil
     }
 
-    public func connect(sessionId: String? = nil) async {
-        guard let baseURL = profile.parsedBaseURL else {
-            let message = "Invalid server URL: \(profile.serverURLString)"
+    public func clearStatusMessage() {
+        statusMessage = nil
+    }
+
+    public func clearPendingLineJump() {
+        pendingLineJump = nil
+    }
+
+    public func dismissConflict() {
+        activeConflict = nil
+    }
+
+    public func dismissExternalChangeNotice() {
+        externalChangeNotice = nil
+    }
+
+    // MARK: - Connection
+
+    public func connect() async {
+        guard let serverURL = profile.parsedServerURL else {
+            let message = "Invalid daemon URL: \(profile.serverURLString)"
             connectionStatus = .failed(message)
             errorBanner = message
             return
         }
 
         saveProfile()
+        await teardownClient()
+
         isBusy = true
         defer { isBusy = false }
         errorBanner = nil
+        statusMessage = nil
         connectionStatus = .connecting
 
         do {
-            let rest = restClientFactory(baseURL, profile.accessAuth)
-            restClient = rest
+            clientGeneration &+= 1
+            let generation = clientGeneration
+            let newClient = try clientFactory(serverURL, profile.authConfig)
+            self.client = newClient
 
-            _ = try await rest.health()
-            var fetched = try await rest.listSessions()
-            let targetSessionId: String?
-            if let sessionId {
-                targetSessionId = sessionId
-            } else if let existingActive = fetched.first(where: { $0.active }) ?? fetched.first {
-                targetSessionId = existingActive.id
-            } else {
-                let created = try await rest.createSession(CreateSessionRequest(title: "Main"))
-                fetched = [created]
-                targetSessionId = created.id
+            let stream = await newClient.eventsStream()
+            eventsTask = Task { [weak self] in
+                for await event in stream {
+                    guard !Task.isCancelled, let self, self.clientGeneration == generation else { break }
+                    self.handleClientEvent(event)
+                }
             }
 
-            sessions = fetched
-            try await attachRPCSession(baseURL: baseURL, sessionId: targetSessionId)
+            try await newClient.connect()
+
+            let resolvedRootURI: String
+            if let configured = profile.normalizedWorkspaceRootURI {
+                resolvedRootURI = configured
+            } else {
+                let health = try await newClient.fetchHealth()
+                resolvedRootURI = SystemURI.file(health.workspaceRoot)
+            }
+
+            workspaceRootURI = resolvedRootURI
+            currentDirectoryURI = resolvedRootURI
+            connectionStatus = .connected
+
+            let listed = try await newClient.listDir(uri: resolvedRootURI, recursive: false)
+            currentDirectoryURI = listed.uri
+            directoryEntries = listed.entries
+
+            _ = try? await newClient.watch(uri: resolvedRootURI, recursive: true)
         } catch {
+            await teardownClient()
             connectionStatus = .failed(error.localizedDescription)
             errorBanner = error.localizedDescription
         }
     }
 
     public func disconnect() {
-        rpcGeneration &+= 1
+        Task {
+            await teardownClient()
+            connectionStatus = .disconnected
+        }
+    }
+
+    private func teardownClient() async {
+        clientGeneration &+= 1
         eventsTask?.cancel()
         eventsTask = nil
-        let currentRPC = rpcClient
-        rpcClient = nil
-        Task {
-            await currentRPC?.disconnect()
-        }
-        connectionStatus = .disconnected
+        searchTask?.cancel()
+        searchTask = nil
+        directoryRefreshTask?.cancel()
+        directoryRefreshTask = nil
+        let existing = client
+        client = nil
+        await existing?.disconnect()
     }
 
-    public func refreshSessions() async {
-        guard let restClient else { return }
-        do {
-            sessions = try await restClient.listSessions()
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
+    // MARK: - File Browser
 
-    public func createSession(
-        title: String? = nil,
-        cwd: String? = nil,
-        file: String? = nil,
-        pinned: Bool = false,
-        switchToNew: Bool = true
-    ) async {
-        guard let restClient else {
+    public func navigateTo(uri: String) async {
+        guard let client else {
             errorBanner = "Not connected to daemon"
             return
         }
         isBusy = true
         defer { isBusy = false }
+        errorBanner = nil
 
         do {
-            let created = try await restClient.createSession(
-                CreateSessionRequest(title: title, cwd: cwd, file: file, pinned: pinned)
-            )
-            sessions = try await restClient.listSessions()
-            if !sessions.contains(where: { $0.id == created.id }) {
-                sessions.append(created)
-            }
-            if switchToNew {
-                await switchSession(id: created.id)
+            let listed = try await client.listDir(uri: uri, recursive: false)
+            currentDirectoryURI = listed.uri
+            directoryEntries = listed.entries
+        } catch {
+            errorBanner = error.localizedDescription
+        }
+    }
+
+    public func navigateUp() async {
+        guard let currentDirectoryURI,
+              let parent = SystemURI.parentDirectoryURI(of: currentDirectoryURI, rootURI: workspaceRootURI)
+        else { return }
+        await navigateTo(uri: parent)
+    }
+
+    public func refreshDirectory() async {
+        guard let target = currentDirectoryURI ?? workspaceRootURI else { return }
+        await navigateTo(uri: target)
+    }
+
+    // MARK: - Editor Operations
+
+    public func openFile(uri: String, line: Int? = nil) async {
+        guard let client else {
+            errorBanner = "Not connected to daemon"
+            return
+        }
+        isBusy = true
+        defer { isBusy = false }
+        errorBanner = nil
+        statusMessage = nil
+
+        do {
+            let result = try await client.read(uri: uri)
+            openFileURI = result.uri
+            openFileMetadata = result.metadata
+            baseRevision = result.baseRevision
+            savedText = result.content
+            documentText = result.content
+            activeConflict = nil
+            externalChangeNotice = nil
+            if let line {
+                pendingLineJump = max(1, line)
+                pendingJumpToken &+= 1
+            } else {
+                pendingLineJump = nil
             }
         } catch {
             errorBanner = error.localizedDescription
         }
     }
 
-    public func switchSession(id: String) async {
-        guard let baseURL = profile.parsedBaseURL else { return }
+    public func updateDocumentText(_ newText: String) {
+        guard documentText != newText else { return }
+        documentText = newText
+        if statusMessage == "Saved" {
+            statusMessage = nil
+        }
+    }
+
+    public func save() async {
+        guard let uri = openFileURI, canSave else { return }
+        await performWriteCas(uri: uri, expectedBase: baseRevision)
+    }
+
+    public func reloadCurrentFile() async {
+        guard let uri = openFileURI else { return }
+        await openFile(uri: uri)
+        if errorBanner == nil {
+            statusMessage = "Reloaded"
+        }
+    }
+
+    public func forceOverwriteSave() async {
+        guard let uri = openFileURI, let conflict = activeConflict else { return }
+        let expected = conflict.exists ? conflict.currentBase : nil
+        await performWriteCas(uri: uri, expectedBase: expected)
+    }
+
+    private func performWriteCas(uri: String, expectedBase: BaseRevision?) async {
+        guard let client else {
+            errorBanner = "Not connected to daemon"
+            return
+        }
         isBusy = true
         defer { isBusy = false }
         errorBanner = nil
 
         do {
-            try await attachRPCSession(baseURL: baseURL, sessionId: id)
-            await refreshSessions()
-        } catch {
-            connectionStatus = .failed(error.localizedDescription)
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    public func renameSession(id: String, title: String) async {
-        guard let restClient else { return }
-        do {
-            let updated = try await restClient.updateSession(id: id, UpdateSessionRequest(title: title))
-            replaceSession(updated)
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    public func togglePinSession(id: String) async {
-        guard let restClient,
-              let existing = sessions.first(where: { $0.id == id })
-        else { return }
-        do {
-            let updated = try await restClient.updateSession(
-                id: id,
-                UpdateSessionRequest(pinned: !existing.pinned)
+            let contentSnapshot = documentText
+            let result = try await client.writeCas(
+                uri: uri,
+                expectedBase: expectedBase,
+                content: contentSnapshot
             )
-            replaceSession(updated)
-        } catch {
-            errorBanner = error.localizedDescription
-        }
-    }
-
-    public func deleteSession(id: String) async {
-        guard let restClient else { return }
-        do {
-            try await restClient.deleteSession(id: id)
-            sessions.removeAll { $0.id == id }
-            if activeSessionId == id {
-                if let fallback = sessions.first {
-                    await switchSession(id: fallback.id)
-                } else {
-                    disconnect()
-                    activeSessionId = nil
-                }
+            switch result {
+            case .ok(let savedUri, let newBase, let metadata):
+                openFileURI = savedUri
+                openFileMetadata = metadata
+                baseRevision = newBase
+                savedText = contentSnapshot
+                activeConflict = nil
+                externalChangeNotice = nil
+                statusMessage = "Saved"
+            case .conflict(let info):
+                activeConflict = info
             }
         } catch {
             errorBanner = error.localizedDescription
         }
     }
 
-    public func openFile(path: String) async {
-        guard let restClient, let sessionId = activeSessionId else { return }
-        do {
-            _ = try await restClient.openInSession(
-                sessionId: sessionId,
-                OpenInSessionRequest(path: path)
-            )
-        } catch {
-            errorBanner = error.localizedDescription
+    // MARK: - Search
+
+    public func runSearch() async {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            searchResults = []
+            searchTotalMatches = 0
+            searchTruncated = false
+            return
         }
-    }
-
-    public func sendRawInput(_ keys: String) async {
-        guard !keys.isEmpty, let rpcClient else { return }
-        do {
-            _ = try await rpcClient.input(keys)
-        } catch {
-            errorBanner = error.localizedDescription
+        guard let client else {
+            errorBanner = "Not connected to daemon"
+            return
         }
-    }
 
-    public func handleTextInput(_ text: String) async {
-        guard let encoded = accessoryBar.encodeText(text) else { return }
-        await sendRawInput(encoded)
-    }
+        searchTask?.cancel()
+        isSearching = true
+        errorBanner = nil
 
-    public func handleBackspace() async {
-        await handleHardwareKey(HardwareKeyCommand(key: .backspace))
-    }
-
-    public func handleHardwareKey(_ command: HardwareKeyCommand) async {
-        guard let encoded = accessoryBar.encodeHardwareKey(command) else { return }
-        await sendRawInput(encoded)
-    }
-
-    public func handleAccessoryTap(_ item: AccessoryKeyItem) async {
-        guard let encoded = accessoryBar.tap(item) else { return }
-        await sendRawInput(encoded)
-    }
-
-    public func resize(cols: Int, rows: Int) async {
-        let clampedCols = max(10, cols)
-        let clampedRows = max(4, rows)
-        guard clampedCols != gridCols || clampedRows != gridRows else { return }
-        gridCols = clampedCols
-        gridRows = clampedRows
-        guard let rpcClient else { return }
-        do {
-            _ = try await rpcClient.tryResize(cols: clampedCols, rows: clampedRows)
-        } catch {
-            errorBanner = error.localizedDescription
+        let root = workspaceRootURI
+        let caseSensitive = searchCaseSensitive
+        let task = Task { [weak self] in
+            do {
+                let response = try await client.search(
+                    query: query,
+                    root: root,
+                    caseSensitive: caseSensitive,
+                    maxResults: 250
+                )
+                guard !Task.isCancelled, let self else { return }
+                self.searchResults = response.matches
+                self.searchTotalMatches = response.totalMatches
+                self.searchTruncated = response.truncated
+                self.isSearching = false
+            } catch is CancellationError {
+                guard let self else { return }
+                self.isSearching = false
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.isSearching = false
+                self.errorBanner = error.localizedDescription
+            }
         }
+        searchTask = task
+        await task.value
     }
 
-    public func applyRPCEvent(_ event: RPCEvent) {
+    public func cancelSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        isSearching = false
+    }
+
+    // MARK: - Watch & Connection Events
+
+    public func handleClientEvent(_ event: SystemClientEvent) {
         switch event {
         case .connected:
+            let wasReconnecting: Bool
+            if case .reconnecting = connectionStatus {
+                wasReconnecting = true
+            } else {
+                wasReconnecting = false
+            }
             connectionStatus = .connected
+            if wasReconnecting, let root = workspaceRootURI, let client {
+                Task { [weak self] in
+                    _ = try? await client.watch(uri: root, recursive: true)
+                    await self?.refreshDirectory()
+                }
+            }
         case .disconnected(let reason):
-            if rpcClient != nil {
+            if client != nil {
                 connectionStatus = .reconnecting(reason: reason)
             } else {
                 connectionStatus = .disconnected
             }
-        case .notification(let method, let params):
-            if method == WebNvimProtocol.redrawMethod {
-                let flushed = editorState.applyRedraw(params: params)
-                if accessoryBar.modeName != editorState.currentModeName {
-                    accessoryBar.setMode(editorState.currentModeName)
+        case .protocolError(let err):
+            errorBanner = err.message
+        case .watchEvent(let watchEvent):
+            handleWatchEvent(watchEvent)
+        }
+    }
+
+    private func handleWatchEvent(_ watchEvent: WatchEvent) {
+        if let openFileURI, watchEvent.uri == openFileURI {
+            switch watchEvent {
+            case .created(_, let metadata), .modified(_, let metadata):
+                if let remoteRev = metadata?.baseRevision, remoteRev == baseRevision {
+                    break
                 }
-                if flushed || renderedText.isEmpty {
-                    syncRenderedSnapshot()
-                }
-            } else {
-                bufferSync.applyNotification(method: method, params: params)
+                externalChangeNotice = .modified(
+                    uri: watchEvent.uri,
+                    remoteRevision: metadata?.baseRevision
+                )
+            case .removed(let uri):
+                externalChangeNotice = .removed(uri: uri)
             }
-        case .request:
-            break
+        }
+
+        if let currentDir = currentDirectoryURI {
+            let parentURI = SystemURI.parentDirectoryURI(of: watchEvent.uri)
+            if parentURI == currentDir || watchEvent.uri == currentDir {
+                scheduleDirectoryRefresh()
+            }
         }
     }
 
-    public static func renderSnapshot(from state: EditorState) -> RenderedGridSnapshot {
-        guard let grid = state.grids[1], grid.rows > 0 else {
-            return RenderedGridSnapshot(lines: [""], text: "", cursorOffsetUTF16: 0)
-        }
-
-        let cursorRow = max(0, min(state.cursorRow, grid.rows - 1))
-        let cursorCol = max(0, state.cursorCol)
-
-        var trimmedRows: [String] = []
-        trimmedRows.reserveCapacity(grid.rows)
-        var lastVisibleRow = 0
-
-        for rowIdx in 0..<grid.rows {
-            var line = grid.rowText(rowIdx)
-            while line.last == " " {
-                line.removeLast()
-            }
-            if !line.isEmpty || rowIdx == cursorRow {
-                lastVisibleRow = rowIdx
-            }
-            if rowIdx == cursorRow && line.count < cursorCol {
-                line.append(String(repeating: " ", count: cursorCol - line.count))
-            }
-            trimmedRows.append(line)
-        }
-
-        let visibleRows = Array(trimmedRows.prefix(lastVisibleRow + 1))
-        let joined = visibleRows.joined(separator: "\n")
-
-        var offset = 0
-        for rowIdx in 0..<cursorRow where rowIdx < visibleRows.count {
-            offset += visibleRows[rowIdx].utf16.count + 1
-        }
-        if cursorRow < visibleRows.count {
-            let linePrefix = visibleRows[cursorRow].prefix(cursorCol)
-            offset += String(linePrefix).utf16.count
-        }
-
-        return RenderedGridSnapshot(
-            lines: visibleRows,
-            text: joined,
-            cursorOffsetUTF16: offset
-        )
-    }
-
-    private func attachRPCSession(baseURL: URL, sessionId: String?) async throws {
-        rpcGeneration &+= 1
-        eventsTask?.cancel()
-        eventsTask = nil
-        if let previous = rpcClient {
-            rpcClient = nil
-            await previous.disconnect()
-        }
-
-        if restClient == nil {
-            restClient = restClientFactory(baseURL, profile.accessAuth)
-        }
-        let rpc = try rpcTransportFactory(baseURL, profile.accessAuth, sessionId)
-        rpcClient = rpc
-        activeSessionId = sessionId
-        editorState = EditorState()
-        bufferSync = BufferSyncState()
-        syncRenderedSnapshot()
-
-        let generation = rpcGeneration
-        let stream = await rpc.eventsStream()
-        eventsTask = Task { [weak self] in
-            for await event in stream {
-                guard !Task.isCancelled, let self, self.rpcGeneration == generation else { break }
-                self.applyRPCEvent(event)
-            }
-        }
-
-        do {
-            try await rpc.connect()
-            _ = try await rpc.attachUI(cols: gridCols, rows: gridRows, options: nil)
-            if self.rpcGeneration == generation {
-                connectionStatus = .connected
-            }
-        } catch {
-            if self.rpcGeneration == generation {
-                rpcGeneration &+= 1
-                eventsTask?.cancel()
-                eventsTask = nil
-                rpcClient = nil
-            }
-            await rpc.disconnect()
-            throw error
-        }
-    }
-
-    private func syncRenderedSnapshot() {
-        let snapshot = Self.renderSnapshot(from: editorState)
-        renderedLines = snapshot.lines
-        renderedText = snapshot.text
-        cursorOffset = snapshot.cursorOffsetUTF16
-    }
-
-    private func replaceSession(_ updated: SessionInfo) {
-        if let idx = sessions.firstIndex(where: { $0.id == updated.id }) {
-            sessions[idx] = updated
-        } else {
-            sessions.append(updated)
+    private func scheduleDirectoryRefresh() {
+        directoryRefreshTask?.cancel()
+        directoryRefreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self else { return }
+            await self.refreshDirectory()
         }
     }
 }
