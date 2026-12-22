@@ -12,10 +12,11 @@ import {
 } from '../net';
 import { normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
-  createDefaultDeviceSettings,
+  getDeviceSettings,
   subscribeDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
+import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import {
   DEFAULT_RESYNC_SETTLE_DELAY_MS,
   MultigridResyncController,
@@ -231,403 +232,510 @@ export async function mountEditorView(
   root: HTMLElement,
   options?: MountEditorOptions,
 ): Promise<EditorHandle> {
-  let disposed = false;
+  let outerDisposed = false;
+  let sessionGeneration = 0;
+  let activeDispose: (() => void) | null = null;
+  let restartPromise: Promise<void> | null = null;
   const hostFs = resolveHostFsFlag(options);
 
   const shell = document.createElement('div');
   shell.className = 'editor-shell';
 
-  const canvas = document.createElement('canvas');
-  canvas.id = 'editor-canvas';
-  canvas.tabIndex = 0;
-  canvas.setAttribute('aria-label', 'Neovim editor canvas');
-
-  const editorInput = createEditorInputElement();
-  shell.append(editorInput, canvas);
-  root.replaceChildren(shell);
-
-  let activeSettings = createDefaultDeviceSettings();
-  let activeFontSize = activeSettings.fontSize;
-  let activeLineHeight = activeSettings.lineHeight;
-
-  const session = new SessionLifecycle({
-    transport: options?.transport,
-    workerUrl: options?.workerUrl,
-    wasmBaseUrl: options?.wasmBaseUrl,
-    hostFs,
-    systemWsUrl: options?.systemWsUrl,
-    systemWsAuth: options?.systemWsAuth,
-    systemWsClient: options?.systemWsClient,
-    onModeChange: options?.onModeChange,
-    onNotification: options?.onNotification,
-    isClipboardSyncEnabled: () => activeSettings.clipboardSync,
+  const overlay = new ExitOverlay({
+    onRestart: () => {
+      if (outerDisposed || restartPromise) {
+        return;
+      }
+      const nextGen = ++sessionGeneration;
+      overlay.hide();
+      activeDispose?.();
+      activeDispose = null;
+      const run = startSessionInstance(nextGen)
+        .catch((err) => {
+          if (!outerDisposed && nextGen === sessionGeneration) {
+            const message = err instanceof Error ? err.message : String(err);
+            overlay.show({
+              kind: 'error',
+              title: 'Restart failed',
+              message,
+            });
+          }
+        })
+        .finally(() => {
+          if (restartPromise === run) {
+            restartPromise = null;
+          }
+        });
+      restartPromise = run;
+    },
   });
 
-  let cleanupUi: (() => void) | null = null;
+  shell.replaceChildren(overlay.element);
+  root.replaceChildren(shell);
+
   const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
+    if (outerDisposed) return;
+    outerDisposed = true;
+    sessionGeneration += 1;
     window.removeEventListener('beforeunload', dispose);
-    cleanupUi?.();
-    cleanupUi = null;
-    session.dispose();
+    activeDispose?.();
+    activeDispose = null;
+    overlay.dispose();
+    delete window.__webnvim;
   };
   window.addEventListener('beforeunload', dispose);
 
-  const probesPromise = session.probeHost();
-
-  const wasmExports =
-    cachedWasmExports ??
-    (await (async () => {
-      const resp = await fetch(WASM_URL).catch(() => null);
-      const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
-      cachedWasmExports = out;
-      return out;
-    })());
-
-  await probesPromise;
-
-  if (disposed || session.isDisposed() || !shell.isConnected) {
-    dispose();
-    return { dispose };
-  }
-
-  const dpr = normalizeDpr(window.devicePixelRatio);
-  const core = new WebNvimCore(activeFontSize, activeLineHeight, dpr);
-  let renderer: WebGL2Renderer;
-  try {
-    renderer = new WebGL2Renderer(canvas, wasmExports.memory, {
-      onContextRestored: () => scheduleRender(),
-      onDprChange: () => applyCanvasMetrics(true),
-    });
-  } catch (err) {
-    dispose();
-    core.free();
-    throw err;
-  }
-
-  let lastCols = 0;
-  let lastRows = 0;
-  let rafId: number | null = null;
-  let needsRender = false;
-  let lastFrameTimeMs: number | null = null;
-  let pendingAnimStartMs: number | null = null;
-  const latencyTracker = new InputLatencyTracker();
-  let renderCount = 0;
-  const canvasMetrics = new CanvasMetricsCache(canvas);
-
-  const tickFrame = (nowMs: number): void => {
-    rafId = null;
-    if (disposed) return;
-
-    let shouldDraw = needsRender;
-    needsRender = false;
-
-    if (core.rebuild_if_dirty()) {
-      shouldDraw = true;
+  async function startSessionInstance(generation: number): Promise<void> {
+    if (outerDisposed || generation !== sessionGeneration || !shell.isConnected) {
+      return;
     }
 
-    const animOriginMs = lastFrameTimeMs ?? pendingAnimStartMs;
-    pendingAnimStartMs = null;
-    if (animOriginMs !== null && core.has_active_animations()) {
-      const dt =
-        lastFrameTimeMs !== null
-          ? computeAnimationStepDt(nowMs, lastFrameTimeMs)
-          : computeInitialAnimationStepDt(nowMs, animOriginMs);
-      if (core.step_animations(dt)) {
+    let instanceDisposed = false;
+    let sessionEnded = false;
+    let cleanupUi: (() => void) | null = null;
+    let rafId: number | null = null;
+    let keyboard: KeyboardController | null = null;
+
+    const canvas = document.createElement('canvas');
+    canvas.id = 'editor-canvas';
+    canvas.tabIndex = 0;
+    canvas.setAttribute('aria-label', 'Neovim editor canvas');
+
+    const editorInput = createEditorInputElement();
+    shell.replaceChildren(editorInput, canvas, overlay.element);
+
+    let activeSettings = getDeviceSettings();
+    let activeFontSize = activeSettings.fontSize;
+    let activeLineHeight = activeSettings.lineHeight;
+
+    const showTerminalOverlay = (): void => {
+      if (outerDisposed || instanceDisposed || generation !== sessionGeneration || sessionEnded) {
+        return;
+      }
+      sessionEnded = true;
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      keyboard?.blur();
+      overlay.show(
+        describeSessionEnd({
+          status: session.getStatus(),
+          exitCode: session.getExitCode(),
+          lastError: session.getLastError(),
+        }),
+      );
+    };
+
+    const session = new SessionLifecycle({
+      transport: options?.transport,
+      workerUrl: options?.workerUrl,
+      wasmBaseUrl: options?.wasmBaseUrl,
+      hostFs,
+      systemWsUrl: options?.systemWsUrl,
+      systemWsAuth: options?.systemWsAuth,
+      systemWsClient: options?.systemWsClient,
+      onModeChange: options?.onModeChange,
+      onNotification: options?.onNotification,
+      onExit: () => {
+        showTerminalOverlay();
+      },
+      onClose: () => {
+        showTerminalOverlay();
+      },
+      onError: () => {
+        showTerminalOverlay();
+      },
+      isClipboardSyncEnabled: () => activeSettings.clipboardSync,
+    });
+
+    const disposeInstance = (): void => {
+      if (instanceDisposed) return;
+      instanceDisposed = true;
+      cleanupUi?.();
+      cleanupUi = null;
+      session.dispose();
+      canvas.remove();
+      editorInput.remove();
+    };
+    activeDispose = disposeInstance;
+
+    const probesPromise = session.probeHost();
+
+    const wasmExports =
+      cachedWasmExports ??
+      (await (async () => {
+        const resp = await fetch(WASM_URL).catch(() => null);
+        const out = await (resp?.ok ? initWasm({ module_or_path: resp }) : initWasm());
+        cachedWasmExports = out;
+        return out;
+      })());
+
+    await probesPromise;
+
+    if (
+      outerDisposed ||
+      instanceDisposed ||
+      generation !== sessionGeneration ||
+      session.isDisposed() ||
+      !shell.isConnected
+    ) {
+      disposeInstance();
+      return;
+    }
+
+    const dpr = normalizeDpr(window.devicePixelRatio);
+    const core = new WebNvimCore(activeFontSize, activeLineHeight, dpr);
+    let renderer: WebGL2Renderer;
+    try {
+      renderer = new WebGL2Renderer(canvas, wasmExports.memory, {
+        onContextRestored: () => scheduleRender(),
+        onDprChange: () => applyCanvasMetrics(true),
+      });
+    } catch (err) {
+      core.free();
+      disposeInstance();
+      throw err;
+    }
+
+    let lastCols = 0;
+    let lastRows = 0;
+    let needsRender = false;
+    let lastFrameTimeMs: number | null = null;
+    let pendingAnimStartMs: number | null = null;
+    const latencyTracker = new InputLatencyTracker();
+    let renderCount = 0;
+    const canvasMetrics = new CanvasMetricsCache(canvas);
+
+    const tickFrame = (nowMs: number): void => {
+      rafId = null;
+      if (outerDisposed || instanceDisposed || sessionEnded || generation !== sessionGeneration) {
+        return;
+      }
+
+      let shouldDraw = needsRender;
+      needsRender = false;
+
+      if (core.rebuild_if_dirty()) {
         shouldDraw = true;
       }
-    }
 
-    if (shouldDraw) {
-      const renderStartMs = performance.now();
-      renderer.render(core);
-      latencyTracker.recordRender(performance.now() - renderStartMs);
-      renderCount += 1;
-    }
+      const animOriginMs = lastFrameTimeMs ?? pendingAnimStartMs;
+      pendingAnimStartMs = null;
+      if (animOriginMs !== null && core.has_active_animations()) {
+        const dt =
+          lastFrameTimeMs !== null
+            ? computeAnimationStepDt(nowMs, lastFrameTimeMs)
+            : computeInitialAnimationStepDt(nowMs, animOriginMs);
+        if (core.step_animations(dt)) {
+          shouldDraw = true;
+        }
+      }
 
-    if (core.has_active_animations() || needsRender) {
-      lastFrameTimeMs = nowMs;
+      if (shouldDraw) {
+        const renderStartMs = performance.now();
+        renderer.render(core);
+        latencyTracker.recordRender(performance.now() - renderStartMs);
+        renderCount += 1;
+      }
+
+      if (core.has_active_animations() || needsRender) {
+        lastFrameTimeMs = nowMs;
+        rafId = requestAnimationFrame(tickFrame);
+      } else {
+        lastFrameTimeMs = null;
+      }
+    };
+
+    const scheduleRender = (triggerMs = performance.now()): void => {
+      if (outerDisposed || instanceDisposed || sessionEnded || generation !== sessionGeneration) {
+        return;
+      }
+      needsRender = true;
+      if (lastFrameTimeMs === null) {
+        pendingAnimStartMs = triggerMs;
+      }
+      if (rafId !== null) return;
       rafId = requestAnimationFrame(tickFrame);
-    } else {
-      lastFrameTimeMs = null;
-    }
-  };
+    };
 
-  const scheduleRender = (triggerMs = performance.now()): void => {
-    if (disposed) return;
-    needsRender = true;
-    if (lastFrameTimeMs === null) {
-      pendingAnimStartMs = triggerMs;
-    }
-    if (rafId !== null) return;
-    rafId = requestAnimationFrame(tickFrame);
-  };
+    const reducedMotionQuery =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
 
-  const reducedMotionQuery =
-    typeof window.matchMedia === 'function'
-      ? window.matchMedia('(prefers-reduced-motion: reduce)')
-      : null;
-
-  const syncAnimationPrefs = (): void => {
-    if (disposed) return;
-    const reducedMotion = reducedMotionQuery?.matches ?? false;
-    core.set_animation_prefs(
-      activeSettings.smoothScroll && !reducedMotion,
-      activeSettings.cursorAnimation && !reducedMotion,
-    );
-    scheduleRender();
-  };
-
-  const applyCanvasMetrics = (notifyResize: boolean): void => {
-    if (disposed) return;
-    const next = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
-    canvasMetrics.update(next.rect);
-    scheduleRender();
-    if (next.cols !== lastCols || next.rows !== lastRows) {
-      lastCols = next.cols;
-      lastRows = next.rows;
-      if (notifyResize) {
-        session.tryResize(next.cols, next.rows);
-      }
-    }
-  };
-
-  const dims = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
-  canvasMetrics.update(dims.rect);
-  lastCols = dims.cols;
-  lastRows = dims.rows;
-  syncAnimationPrefs();
-
-  const hitTestCoords = (xPx: number, yPx: number) => {
-    core.rebuild_if_dirty();
-    const res = core.hit_test(xPx, yPx);
-    try {
-      return {
-        gridId: res.grid_id,
-        row: res.row,
-        col: res.col,
-        isFloating: res.is_floating,
-      };
-    } finally {
-      res.free();
-    }
-  };
-
-  const hitTestGridCoords = (gridId: number, xPx: number, yPx: number) => {
-    core.rebuild_if_dirty();
-    const res = core.hit_test_grid(gridId, xPx, yPx);
-    try {
-      return {
-        gridId: res.grid_id,
-        row: res.row,
-        col: res.col,
-      };
-    } finally {
-      res.free();
-    }
-  };
-
-  const keyboard = new KeyboardController({
-    target: window,
-    inputElement: editorInput,
-    onInput: (keys) => {
-      session.sendInput(keys);
-    },
-    onPaste: (text) => {
-      session.paste(text);
-    },
-  });
-
-  const mouse = new MouseController({
-    canvas,
-    metricsCache: canvasMetrics,
-    hitTest: hitTestCoords,
-    hitTestGrid: hitTestGridCoords,
-    onFocusEditor: () => {
-      keyboard.focus();
-    },
-    onMouseInput: (button, action, modifier, grid, row, col) => {
-      session.sendMouseInput(button, action, modifier, grid, row, col);
-    },
-  });
-
-  const resizeObserver = new ResizeObserver(() => {
-    applyCanvasMetrics(true);
-  });
-  resizeObserver.observe(canvas);
-
-  const onReducedMotionChange = (): void => {
-    syncAnimationPrefs();
-  };
-  reducedMotionQuery?.addEventListener('change', onReducedMotionChange);
-
-  const unsubscribeDevice = subscribeDeviceSettings((next) => {
-    const prevFontSize = activeFontSize;
-    const prevLineHeight = activeLineHeight;
-    activeSettings = next;
-    activeFontSize = next.fontSize;
-    activeLineHeight = next.lineHeight;
-    renderer.setBackdropBlur(next.backdropBlur);
-    if (next.fontSize !== prevFontSize || next.lineHeight !== prevLineHeight) {
-      applyCanvasMetrics(true);
-    }
-    syncAnimationPrefs();
-  });
-
-  cleanupUi = (): void => {
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
-    unsubscribeDevice();
-    resizeObserver.disconnect();
-    mouse.dispose();
-    canvasMetrics.dispose();
-    keyboard.dispose();
-    delete window.__webnvim;
-    renderer.dispose();
-    core.free();
-  };
-
-  window.__webnvim = {
-    isConnected: () => session.isConnected(),
-    isSystemConnected: () => session.isSystemConnected(),
-    workspaceRoot: () => session.getWorkspaceRoot(),
-    flushWatches: () => session.flushWatches(),
-    cols: () => core.cols(),
-    rows: () => core.rows(),
-    cursorGrid: () => core.cursor_grid(),
-    cursorRow: () => core.cursor_row(),
-    cursorCol: () => core.cursor_col(),
-    mode: () => core.mode_name(),
-    getRowText: (row: number) => core.row_text(row),
-    getGridRowText: (gridId: number, row: number) => core.grid_row_text(gridId, row),
-    layerCount: () => {
-      core.rebuild_if_dirty();
-      return core.layer_count();
-    },
-    getLayers: () => {
-      core.rebuild_if_dirty();
-      const count = core.layer_count();
-      const layers: WebNvimLayerInfo[] = [];
-      for (let i = 0; i < count; i += 1) {
-        layers.push({
-          gridId: core.layer_grid_id(i),
-          winId: core.layer_win_id(i),
-          kind: core.layer_kind(i),
-          isFloating: core.layer_is_floating(i),
-          focusable: core.layer_focusable(i),
-          zindex: core.layer_zindex(i),
-          row: core.layer_grid_row(i),
-          col: core.layer_grid_col(i),
-          width: core.layer_grid_width(i),
-          height: core.layer_grid_height(i),
-          clipX: core.layer_clip_x(i),
-          clipY: core.layer_clip_y(i),
-          clipW: core.layer_clip_w(i),
-          clipH: core.layer_clip_h(i),
-          viewportTopline: core.layer_viewport_topline(i),
-          marginTop: core.layer_margin_top(i),
-          marginBottom: core.layer_margin_bottom(i),
-          marginLeft: core.layer_margin_left(i),
-          marginRight: core.layer_margin_right(i),
-        });
-      }
-      return layers;
-    },
-    hitTest: hitTestCoords,
-    glyphCount: () => {
-      core.rebuild_if_dirty();
-      return core.glyph_count();
-    },
-    bgCount: () => {
-      core.rebuild_if_dirty();
-      return core.bg_count();
-    },
-    primitiveCount: () => {
-      core.rebuild_if_dirty();
-      return core.primitive_count();
-    },
-    fontSize: () => activeFontSize,
-    lineHeight: () => activeLineHeight,
-    settings: () => ({
-      ...activeSettings,
-      lineHeight: activeLineHeight,
-      backdropBlur: renderer.isBackdropBlurEnabled(),
-    }),
-    cellWidth: () => core.cell_width(),
-    cellHeight: () => core.cell_height(),
-    setBackdropBlur: (enabled: boolean) => {
-      renderer.setBackdropBlur(enabled);
-      scheduleRender();
-    },
-    isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
-    animationState: () => {
-      core.rebuild_if_dirty();
-      const scrollOffsets: Record<number, number> = {};
-      const count = core.layer_count();
-      for (let i = 0; i < count; i += 1) {
-        const gid = core.layer_grid_id(i);
-        scrollOffsets[gid] = core.grid_scroll_offset_px(gid);
-      }
-      return {
-        hasActiveAnimations: core.has_active_animations(),
-        smoothScrollEnabled: core.smooth_scroll_enabled(),
-        cursorAnimationEnabled: core.cursor_animation_enabled(),
-        cursorAnimating: core.is_cursor_animating(),
-        cursorRect: {
-          x: core.cursor_anim_x(),
-          y: core.cursor_anim_y(),
-          w: core.cursor_anim_w(),
-          h: core.cursor_anim_h(),
-        },
-        cursorTargetRect: {
-          x: core.cursor_target_x(),
-          y: core.cursor_target_y(),
-          w: core.cursor_target_w(),
-          h: core.cursor_target_h(),
-        },
-        cursorShape: core.cursor_shape(),
-        scrollOffsets,
-        renderCount,
-      };
-    },
-    latencyStats: () => latencyTracker.stats(),
-  };
-
-  keyboard.focus();
-  await session.start({
-    core,
-    prepareAttach: () => {
-      const currentDims = renderer.measureAndResizeCanvas(
-        core,
-        activeFontSize,
-        activeLineHeight,
+    const syncAnimationPrefs = (): void => {
+      if (outerDisposed || instanceDisposed || generation !== sessionGeneration) return;
+      const reducedMotion = reducedMotionQuery?.matches ?? false;
+      core.set_animation_prefs(
+        activeSettings.smoothScroll && !reducedMotion,
+        activeSettings.cursorAnimation && !reducedMotion,
       );
-      canvasMetrics.update(currentDims.rect);
-      lastCols = currentDims.cols;
-      lastRows = currentDims.rows;
-      return { cols: lastCols, rows: lastRows };
-    },
-    getGridSize: () => ({ cols: lastCols, rows: lastRows }),
-    scheduleRender,
-    onBeforeOpen: () => {
-      latencyTracker.clearPending();
-    },
-    onRedrawFlush: (wasmStartMs, wasmEndMs) => {
-      latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
-    },
-    onInputRecorded: (sentAtMs) => {
-      latencyTracker.recordInput(sentAtMs);
-    },
-    onClose: () => {
-      latencyTracker.clearPending();
-    },
-  });
-  scheduleRender();
+      scheduleRender();
+    };
 
+    const applyCanvasMetrics = (notifyResize: boolean): void => {
+      if (outerDisposed || instanceDisposed || generation !== sessionGeneration) return;
+      const next = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
+      canvasMetrics.update(next.rect);
+      scheduleRender();
+      if (next.cols !== lastCols || next.rows !== lastRows) {
+        lastCols = next.cols;
+        lastRows = next.rows;
+        if (notifyResize && session.isConnected()) {
+          session.tryResize(next.cols, next.rows);
+        }
+      }
+    };
+
+    const dims = renderer.measureAndResizeCanvas(core, activeFontSize, activeLineHeight);
+    canvasMetrics.update(dims.rect);
+    lastCols = dims.cols;
+    lastRows = dims.rows;
+    syncAnimationPrefs();
+
+    const hitTestCoords = (xPx: number, yPx: number) => {
+      core.rebuild_if_dirty();
+      const res = core.hit_test(xPx, yPx);
+      try {
+        return {
+          gridId: res.grid_id,
+          row: res.row,
+          col: res.col,
+          isFloating: res.is_floating,
+        };
+      } finally {
+        res.free();
+      }
+    };
+
+    const hitTestGridCoords = (gridId: number, xPx: number, yPx: number) => {
+      core.rebuild_if_dirty();
+      const res = core.hit_test_grid(gridId, xPx, yPx);
+      try {
+        return {
+          gridId: res.grid_id,
+          row: res.row,
+          col: res.col,
+        };
+      } finally {
+        res.free();
+      }
+    };
+
+    keyboard = new KeyboardController({
+      target: window,
+      inputElement: editorInput,
+      isPaused: () => instanceDisposed || sessionEnded,
+      onInput: (keys) => {
+        if (!sessionEnded) {
+          session.sendInput(keys);
+        }
+      },
+      onPaste: (text) => {
+        if (!sessionEnded) {
+          session.paste(text);
+        }
+      },
+    });
+
+    const mouse = new MouseController({
+      canvas,
+      metricsCache: canvasMetrics,
+      hitTest: hitTestCoords,
+      hitTestGrid: hitTestGridCoords,
+      isPaused: () => instanceDisposed || sessionEnded,
+      onFocusEditor: () => {
+        keyboard?.focus();
+      },
+      onMouseInput: (button, action, modifier, grid, row, col) => {
+        if (!sessionEnded) {
+          session.sendMouseInput(button, action, modifier, grid, row, col);
+        }
+      },
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      applyCanvasMetrics(true);
+    });
+    resizeObserver.observe(canvas);
+
+    const onReducedMotionChange = (): void => {
+      syncAnimationPrefs();
+    };
+    reducedMotionQuery?.addEventListener('change', onReducedMotionChange);
+
+    const unsubscribeDevice = subscribeDeviceSettings((next) => {
+      const prevFontSize = activeFontSize;
+      const prevLineHeight = activeLineHeight;
+      activeSettings = next;
+      activeFontSize = next.fontSize;
+      activeLineHeight = next.lineHeight;
+      renderer.setBackdropBlur(next.backdropBlur);
+      if (next.fontSize !== prevFontSize || next.lineHeight !== prevLineHeight) {
+        applyCanvasMetrics(true);
+      }
+      syncAnimationPrefs();
+    });
+
+    cleanupUi = (): void => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      reducedMotionQuery?.removeEventListener('change', onReducedMotionChange);
+      unsubscribeDevice();
+      resizeObserver.disconnect();
+      mouse.dispose();
+      canvasMetrics.dispose();
+      keyboard?.dispose();
+      keyboard = null;
+      delete window.__webnvim;
+      renderer.dispose();
+      core.free();
+    };
+
+    window.__webnvim = {
+      isConnected: () => session.isConnected(),
+      isSystemConnected: () => session.isSystemConnected(),
+      workspaceRoot: () => session.getWorkspaceRoot(),
+      flushWatches: () => session.flushWatches(),
+      cols: () => core.cols(),
+      rows: () => core.rows(),
+      cursorGrid: () => core.cursor_grid(),
+      cursorRow: () => core.cursor_row(),
+      cursorCol: () => core.cursor_col(),
+      mode: () => core.mode_name(),
+      getRowText: (row: number) => core.row_text(row),
+      getGridRowText: (gridId: number, row: number) => core.grid_row_text(gridId, row),
+      layerCount: () => {
+        core.rebuild_if_dirty();
+        return core.layer_count();
+      },
+      getLayers: () => {
+        core.rebuild_if_dirty();
+        const count = core.layer_count();
+        const layers: WebNvimLayerInfo[] = [];
+        for (let i = 0; i < count; i += 1) {
+          layers.push({
+            gridId: core.layer_grid_id(i),
+            winId: core.layer_win_id(i),
+            kind: core.layer_kind(i),
+            isFloating: core.layer_is_floating(i),
+            focusable: core.layer_focusable(i),
+            zindex: core.layer_zindex(i),
+            row: core.layer_grid_row(i),
+            col: core.layer_grid_col(i),
+            width: core.layer_grid_width(i),
+            height: core.layer_grid_height(i),
+            clipX: core.layer_clip_x(i),
+            clipY: core.layer_clip_y(i),
+            clipW: core.layer_clip_w(i),
+            clipH: core.layer_clip_h(i),
+            viewportTopline: core.layer_viewport_topline(i),
+            marginTop: core.layer_margin_top(i),
+            marginBottom: core.layer_margin_bottom(i),
+            marginLeft: core.layer_margin_left(i),
+            marginRight: core.layer_margin_right(i),
+          });
+        }
+        return layers;
+      },
+      hitTest: hitTestCoords,
+      glyphCount: () => {
+        core.rebuild_if_dirty();
+        return core.glyph_count();
+      },
+      bgCount: () => {
+        core.rebuild_if_dirty();
+        return core.bg_count();
+      },
+      primitiveCount: () => {
+        core.rebuild_if_dirty();
+        return core.primitive_count();
+      },
+      fontSize: () => activeFontSize,
+      lineHeight: () => activeLineHeight,
+      settings: () => ({
+        ...activeSettings,
+        lineHeight: activeLineHeight,
+        backdropBlur: renderer.isBackdropBlurEnabled(),
+      }),
+      cellWidth: () => core.cell_width(),
+      cellHeight: () => core.cell_height(),
+      setBackdropBlur: (enabled: boolean) => {
+        renderer.setBackdropBlur(enabled);
+        scheduleRender();
+      },
+      isBackdropBlurEnabled: () => renderer.isBackdropBlurEnabled(),
+      animationState: () => {
+        core.rebuild_if_dirty();
+        const scrollOffsets: Record<number, number> = {};
+        const count = core.layer_count();
+        for (let i = 0; i < count; i += 1) {
+          const gid = core.layer_grid_id(i);
+          scrollOffsets[gid] = core.grid_scroll_offset_px(gid);
+        }
+        return {
+          hasActiveAnimations: core.has_active_animations(),
+          smoothScrollEnabled: core.smooth_scroll_enabled(),
+          cursorAnimationEnabled: core.cursor_animation_enabled(),
+          cursorAnimating: core.is_cursor_animating(),
+          cursorRect: {
+            x: core.cursor_anim_x(),
+            y: core.cursor_anim_y(),
+            w: core.cursor_anim_w(),
+            h: core.cursor_anim_h(),
+          },
+          cursorTargetRect: {
+            x: core.cursor_target_x(),
+            y: core.cursor_target_y(),
+            w: core.cursor_target_w(),
+            h: core.cursor_target_h(),
+          },
+          cursorShape: core.cursor_shape(),
+          scrollOffsets,
+          renderCount,
+        };
+      },
+      latencyStats: () => latencyTracker.stats(),
+    };
+
+    keyboard.focus();
+    await session.start({
+      core,
+      prepareAttach: () => {
+        const currentDims = renderer.measureAndResizeCanvas(
+          core,
+          activeFontSize,
+          activeLineHeight,
+        );
+        canvasMetrics.update(currentDims.rect);
+        lastCols = currentDims.cols;
+        lastRows = currentDims.rows;
+        return { cols: lastCols, rows: lastRows };
+      },
+      getGridSize: () => ({ cols: lastCols, rows: lastRows }),
+      scheduleRender,
+      onBeforeOpen: () => {
+        latencyTracker.clearPending();
+      },
+      onRedrawFlush: (wasmStartMs, wasmEndMs) => {
+        latencyTracker.recordRedrawFlush(wasmStartMs, wasmEndMs);
+      },
+      onInputRecorded: (sentAtMs) => {
+        latencyTracker.recordInput(sentAtMs);
+      },
+      onClose: () => {
+        latencyTracker.clearPending();
+      },
+    });
+    if (!outerDisposed && !instanceDisposed && !sessionEnded) {
+      scheduleRender();
+    }
+  }
+
+  await startSessionInstance(sessionGeneration);
   return { dispose };
 }
 

@@ -1,5 +1,6 @@
 import { decode as decodeMsgpack, encode as encodeMsgpack } from '@msgpack/msgpack';
 import { expect, test } from '@playwright/test';
+import { KeyboardController } from '../src/input';
 import {
   API_HEALTH_ROUTE,
   API_NVIM_CONFIG_ROUTE,
@@ -7,15 +8,17 @@ import {
   WS_CLOSED,
   WS_CONNECTING,
   WS_OPEN,
+  WorkerTransport,
   type WebSocketLike,
 } from '../src/net';
+import { describeSessionEnd } from '../src/ui/exitOverlay';
 import {
   SessionLifecycle,
   resolveHostFsFlag,
   type SessionCoreTarget,
   type SessionRuntime,
 } from '../src/ui/sessionLifecycle';
-import { MockRpcTransport } from './helpers';
+import { MockRpcTransport, MockWorker } from './helpers';
 
 class SpyRpcTransport extends MockRpcTransport {
   connectCalls = 0;
@@ -182,10 +185,19 @@ function trackTimers(): {
   }) as typeof clearInterval;
 
   globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
-    const id = origSetTimeout(...args);
+    const [fn, delay, ...rest] = args;
+    let id: ReturnType<typeof setTimeout>;
+    const wrapped =
+      typeof fn === 'function'
+        ? (...cbArgs: unknown[]) => {
+            activeTimeouts.delete(id);
+            (fn as (...innerArgs: unknown[]) => void)(...cbArgs);
+          }
+        : fn;
+    id = origSetTimeout(wrapped as Parameters<typeof setTimeout>[0], delay, ...rest);
     activeTimeouts.add(id);
     return id;
-  }) as typeof setTimeout;
+  }) as unknown as typeof setTimeout;
   globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
     if (id !== undefined) {
       activeTimeouts.delete(id);
@@ -438,4 +450,435 @@ test('SessionLifecycle resolves and exposes hostFs flag option', () => {
   const hostFsSession = new SessionLifecycle({ systemWsUrl: false, hostFs: true });
   expect(hostFsSession.isHostFsEnabled()).toBe(true);
   hostFsSession.dispose();
+});
+
+async function connectWorkerSession(options?: {
+  onExit?: (code: number) => void;
+  onClose?: () => void;
+  onError?: (message: string) => void;
+  isClipboardSyncEnabled?: () => boolean;
+}): Promise<{
+  session: SessionLifecycle;
+  transport: WorkerTransport;
+  worker: MockWorker;
+  systemWs: SystemWsClient;
+  timers: ReturnType<typeof trackTimers>;
+}> {
+  const timers = trackTimers();
+  const workers: MockWorker[] = [];
+  const transport = new WorkerTransport({
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
+  });
+  const { client: systemWs } = createSpySystemWsClient();
+  const session = new SessionLifecycle({
+    transport,
+    systemWsClient: systemWs,
+    fetch: createQuickProbeFetch('/tmp/ws-worker'),
+    onExit: options?.onExit,
+    onClose: options?.onClose,
+    onError: options?.onError,
+    isClipboardSyncEnabled: options?.isClipboardSyncEnabled,
+  });
+
+  const core = createMockCore();
+  await session.start(createMockRuntime(core));
+  const worker = workers[0];
+  expect(worker).toBeDefined();
+
+  // Emit worker ready and answer nvim_ui_attach
+  worker.emitMessage({ type: 'ready' });
+  const initMsg = worker.posted[0] as { sab: SharedArrayBuffer; cap: number };
+  const ringState = new Int32Array(initMsg.sab, 0, 3);
+  const ringData = new Uint8Array(initMsg.sab, 12, initMsg.cap);
+  const head = Atomics.load(ringState, 0);
+  const tail = Atomics.load(ringState, 1);
+  const attachFrame = ringData.slice(tail, head);
+  const attachReq = decodeMsgpack(attachFrame) as [number, number, string, unknown[]];
+  expect(attachReq[2]).toBe('nvim_ui_attach');
+
+  const attachResp = encodeMsgpack([1, attachReq[1], null, null]);
+  worker.emitMessage({ type: 'stdout', bytes: attachResp });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  return { session, transport, worker, systemWs, timers };
+}
+
+test('SessionLifecycle transitions to error, clears timers, terminates worker, and reports disconnected on post-connect worker error', async () => {
+  const errors: string[] = [];
+  let closeCalls = 0;
+  const { session, transport, worker, timers } = await connectWorkerSession({
+    onError: (msg) => errors.push(msg),
+    onClose: () => {
+      closeCalls += 1;
+    },
+  });
+
+  try {
+    expect(session.isConnected()).toBe(true);
+    expect(session.getStatus()).toBe('connected');
+    expect(timers.activeIntervals.size).toBe(1);
+
+    worker.emitMessage({ type: 'error', message: 'RuntimeError: memory access out of bounds' });
+
+    expect(errors).toEqual(['RuntimeError: memory access out of bounds']);
+    expect(closeCalls).toBe(1);
+    expect(session.isConnected()).toBe(false);
+    expect(session.getStatus()).toBe('error');
+    expect(session.getLastError()).toBe('RuntimeError: memory access out of bounds');
+    expect(transport.isOpen()).toBe(false);
+    expect(worker.terminated).toBe(true);
+    expect(timers.activeIntervals.size).toBe(0);
+    expect(timers.activeTimeouts.size).toBe(0);
+  } finally {
+    session.dispose();
+    timers.restore();
+  }
+});
+
+test('SessionLifecycle transitions to error on post-connect worker.onerror and terminates worker', async () => {
+  const errors: string[] = [];
+  const { session, transport, worker, timers } = await connectWorkerSession({
+    onError: (msg) => errors.push(msg),
+  });
+
+  try {
+    expect(session.isConnected()).toBe(true);
+    worker.emitError('Uncaught worker crash');
+
+    expect(errors).toEqual(['Uncaught worker crash']);
+    expect(session.isConnected()).toBe(false);
+    expect(session.getStatus()).toBe('error');
+    expect(session.getLastError()).toBe('Uncaught worker crash');
+    expect(transport.isOpen()).toBe(false);
+    expect(worker.terminated).toBe(true);
+    expect(timers.activeIntervals.size).toBe(0);
+  } finally {
+    session.dispose();
+    timers.restore();
+  }
+});
+
+test('SessionLifecycle handles synchronous rpc.connect() failure without leaking timers', async () => {
+  const timers = trackTimers();
+  try {
+    const transport = new SpyRpcTransport();
+    transport.connect = () => {
+      const msg = 'SharedArrayBuffer is unavailable';
+      transport.emitError(msg);
+      throw new Error(msg);
+    };
+    const { client: systemWs, sockets } = createSpySystemWsClient();
+    const errors: string[] = [];
+
+    const session = new SessionLifecycle({
+      transport,
+      systemWsClient: systemWs,
+      fetch: createQuickProbeFetch('/tmp/ws-sync-connect-err'),
+      onError: (msg) => errors.push(msg),
+    });
+
+    await session.start(createMockRuntime());
+
+    expect(session.isConnected()).toBe(false);
+    expect(session.getStatus()).toBe('error');
+    expect(session.getLastError()).toBe('SharedArrayBuffer is unavailable');
+    expect(errors).toEqual(['SharedArrayBuffer is unavailable']);
+    expect(sockets.length).toBe(0);
+    expect(timers.activeIntervals.size).toBe(0);
+    expect(timers.activeTimeouts.size).toBe(0);
+
+    session.dispose();
+  } finally {
+    timers.restore();
+  }
+});
+
+test('SessionLifecycle stays connected on non-fatal RPC handler error while WorkerTransport remains open', async () => {
+  const errors: string[] = [];
+  const { session, transport, worker, timers } = await connectWorkerSession({
+    onError: (msg) => errors.push(msg),
+    isClipboardSyncEnabled: () => {
+      throw new Error('transient clipboard error');
+    },
+  });
+
+  try {
+    expect(session.isConnected()).toBe(true);
+    // Simulate incoming RPC request whose sync/async handler errors while transport stays open
+    worker.emitMessage({
+      type: 'stdout',
+      bytes: encodeMsgpack([0, 99, 'webnvim_clipboard_get', []]),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Also emit non-fatal oversized queue error directly on transport while open
+    expect(transport.send(new Uint8Array(32 * 1024 * 1024))).toBe(false);
+
+    expect(session.isConnected()).toBe(true);
+    expect(session.getStatus()).toBe('connected');
+    expect(worker.terminated).toBe(false);
+    expect(timers.activeIntervals.size).toBe(1);
+    expect(errors).toEqual([]);
+  } finally {
+    session.dispose();
+    timers.restore();
+  }
+});
+
+test('WorkerTransport terminates worker on exited event without posting shutdown', async () => {
+  const workers: MockWorker[] = [];
+  const transport = new WorkerTransport({
+    createWorker: () => {
+      const w = new MockWorker();
+      workers.push(w);
+      return w;
+    },
+  });
+
+  const exits: number[] = [];
+  transport.onExit((code) => exits.push(code));
+  transport.connect();
+  const w = workers[0];
+  w.emitMessage({ type: 'ready' });
+  const postedBeforeExit = w.posted.length;
+
+  w.emitMessage({ type: 'exited', code: 0 });
+  expect(exits).toEqual([0]);
+  expect(transport.isOpen()).toBe(false);
+  expect(w.terminated).toBe(true);
+  expect(w.posted.length).toBe(postedBeforeExit);
+});
+
+test('SessionLifecycle sets connected=false inside onExit(0) and clears timers', async () => {
+  let connectedDuringExit: boolean | null = null;
+  let exitCodeObserved: number | null = null;
+  const { session, worker, timers } = await connectWorkerSession({
+    onExit: (code) => {
+      exitCodeObserved = code;
+      connectedDuringExit = session.isConnected();
+    },
+  });
+
+  try {
+    worker.emitMessage({ type: 'exited', code: 0 });
+    expect(exitCodeObserved).toBe(0);
+    expect(connectedDuringExit).toBe(false);
+    expect(session.isConnected()).toBe(false);
+    expect(session.getStatus()).toBe('exited');
+    expect(session.getExitCode()).toBe(0);
+    expect(timers.activeIntervals.size).toBe(0);
+  } finally {
+    session.dispose();
+    timers.restore();
+  }
+});
+
+test('KeyboardController blur() and isPaused allow Enter/Space activation without forwarding to dead session', () => {
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+  const target = {
+    addEventListener(type: string, cb: (ev: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev: unknown) => void) {
+      listeners.get(type)?.delete(cb);
+    },
+    emit(type: string, event: Record<string, unknown>) {
+      let defaultPrevented = false;
+      let propagationStopped = false;
+      const ev = {
+        preventDefault() {
+          defaultPrevented = true;
+        },
+        stopPropagation() {
+          propagationStopped = true;
+        },
+        ...event,
+      };
+      for (const cb of [...(listeners.get(type) ?? [])]) {
+        cb(ev);
+      }
+      return { defaultPrevented, propagationStopped };
+    },
+  };
+
+  let blurCalls = 0;
+  let focusCalls = 0;
+  const inputElement = {
+    value: 'x',
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    focus: () => {
+      focusCalls += 1;
+    },
+    blur: () => {
+      blurCalls += 1;
+    },
+  };
+
+  const origDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document: unknown }).document = {
+    activeElement: inputElement,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    visibilityState: 'visible',
+  };
+
+  const sent: string[] = [];
+  let paused = false;
+  const controller = new KeyboardController({
+    target: target as unknown as Window,
+    inputElement: inputElement as unknown as HTMLTextAreaElement,
+    onInput: (keys) => sent.push(keys),
+    keyboardLock: false,
+    isPaused: () => paused,
+  });
+
+  try {
+    controller.focus();
+    expect(focusCalls).toBe(1);
+
+    const activeEnter = target.emit('keydown', {
+      key: 'Enter',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      target: inputElement,
+    });
+    expect(activeEnter.defaultPrevented).toBe(true);
+    expect(sent).toEqual(['<CR>']);
+
+    paused = true;
+    controller.blur();
+    expect(blurCalls).toBe(1);
+    expect(inputElement.value).toBe('');
+
+    controller.focus();
+    expect(focusCalls).toBe(1); // does not re-focus while paused
+
+    const pausedEnter = target.emit('keydown', {
+      key: 'Enter',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      target: null,
+    });
+    const pausedSpace = target.emit('keydown', {
+      key: ' ',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      target: null,
+    });
+    expect(pausedEnter.defaultPrevented).toBe(false);
+    expect(pausedEnter.propagationStopped).toBe(false);
+    expect(pausedSpace.defaultPrevented).toBe(false);
+    expect(pausedSpace.propagationStopped).toBe(false);
+    expect(sent).toEqual(['<CR>']);
+  } finally {
+    controller.dispose();
+    (globalThis as { document?: unknown }).document = origDoc;
+  }
+});
+
+test('describeSessionEnd distinguishes clean exit from non-zero exit, fatal error, and unexpected close', () => {
+  const clean = describeSessionEnd({ status: 'exited', exitCode: 0, lastError: null });
+  expect(clean.kind).toBe('exited');
+  expect(clean.title).toMatch(/exited/i);
+
+  const nonZero = describeSessionEnd({ status: 'exited', exitCode: 1, lastError: null });
+  expect(nonZero.kind).toBe('error');
+  expect(nonZero.message).toContain('1');
+  expect(nonZero.title).not.toBe(clean.title);
+
+  const crashed = describeSessionEnd({
+    status: 'error',
+    exitCode: null,
+    lastError: 'RuntimeError: unreachable',
+  });
+  expect(crashed.kind).toBe('error');
+  expect(crashed.message).toContain('RuntimeError: unreachable');
+  expect(crashed.title).not.toBe(clean.title);
+
+  const closed = describeSessionEnd({ status: 'closed', exitCode: null, lastError: null });
+  expect(closed.kind).toBe('error');
+  expect(closed.title).not.toBe(clean.title);
+});
+
+test('MouseController ignores click, pointerdown, and wheel when isPaused() is true', async () => {
+  const { MouseController } = await import('../src/input');
+  const listeners = new Map<string, Set<(ev: unknown) => void>>();
+  const canvas = {
+    addEventListener(type: string, cb: (ev: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener(type: string, cb: (ev: unknown) => void) {
+      listeners.get(type)?.delete(cb);
+    },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+    focus: () => {},
+  };
+  const emit = (type: string, extra: Record<string, unknown>) => {
+    let defaultPrevented = false;
+    const ev = {
+      preventDefault() {
+        defaultPrevented = true;
+      },
+      clientX: 10,
+      clientY: 10,
+      ...extra,
+    };
+    for (const cb of [...(listeners.get(type) ?? [])]) {
+      cb(ev);
+    }
+    return { defaultPrevented };
+  };
+
+  let paused = false;
+  let focusCalls = 0;
+  const mouseEvents: unknown[] = [];
+  const controller = new MouseController({
+    canvas: canvas as unknown as HTMLCanvasElement,
+    hitTest: () => ({ gridId: 1, row: 1, col: 1 }),
+    hitTestGrid: () => ({ gridId: 1, row: 1, col: 1 }),
+    isPaused: () => paused,
+    onFocusEditor: () => {
+      focusCalls += 1;
+    },
+    onMouseInput: (...args) => mouseEvents.push(args),
+  });
+
+  try {
+    emit('pointerdown', { button: 0, pointerId: 1, pointerType: 'mouse' });
+    emit('pointerup', { button: 0, pointerId: 1, pointerType: 'mouse' });
+    expect(focusCalls).toBe(1);
+    expect(mouseEvents).toHaveLength(2);
+
+    paused = true;
+    const pd = emit('pointerdown', { button: 0, pointerId: 2, pointerType: 'mouse' });
+    const wh = emit('wheel', { deltaY: 100, deltaX: 0, deltaMode: 0 });
+    emit('click', { pointerType: 'mouse' });
+    expect(pd.defaultPrevented).toBe(false);
+    expect(wh.defaultPrevented).toBe(false);
+    expect(focusCalls).toBe(1);
+    expect(mouseEvents).toHaveLength(2);
+  } finally {
+    controller.dispose();
+  }
 });

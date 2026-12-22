@@ -1033,14 +1033,12 @@ self.onmessage = async (ev) => {
       });
       postMessage({ type: 'ready' });
 
-      const nvimPromise = m._nvim_main(argc, argv);
-
       let exitCode = 0;
       try {
-        exitCode = await nvimPromise;
+        exitCode = await m._nvim_main(argc, argv);
       } catch (e) {
         flushStderr();
-        if (e && e.name === 'ExitStatus') {
+        if (e && (e.name === 'ExitStatus' || typeof e.status === 'number')) {
           exitCode = typeof e.status === 'number' ? e.status : 0;
         } else {
           postMessage({
@@ -1068,6 +1066,7 @@ self.onmessage = async (ev) => {
         // Ignore if runtime already exited
       }
     } catch (e) {
+      stopPeriodicPersist();
       flushStderr();
       postMessage({
         type: 'error',

@@ -269,6 +269,7 @@ export class SessionLifecycle {
   private started = false;
   private disposed = false;
   private connected = false;
+  private rpcClosed = false;
   private lastModeId = 0;
   private status: SessionStatus = 'idle';
   private exitCode: number | null = null;
@@ -409,11 +410,17 @@ export class SessionLifecycle {
               this.options.onConnected?.();
             }
           })
-          .catch(() => {
+          .catch((err) => {
             if (this.resync.isCurrentGeneration(gen)) {
               this.connected = false;
               if (!this.disposed && this.status === 'attaching') {
+                const msg = err instanceof Error ? err.message : String(err);
+                this.lastError = this.lastError ?? msg;
                 this.status = 'error';
+                this.rpc?.close();
+                if (!this.disposed) {
+                  this.options.onError?.(this.lastError);
+                }
               }
             }
           });
@@ -529,31 +536,31 @@ export class SessionLifecycle {
       },
       onExit: (code) => {
         if (this.disposed) return;
+        this.connected = false;
         this.exitCode = code;
         this.status = 'exited';
-        this.options.onExit?.(code);
-      },
-      onClose: () => {
-        if (!this.disposed) {
-          runtime.core.clear_rpc_stream();
-          if (this.status !== 'exited' && this.status !== 'error') {
-            this.status = 'closed';
-          }
+        if (code !== 0 && !this.lastError) {
+          this.lastError = `Neovim exited with code ${code}`;
         }
         this.resync.onClose();
         this.clearPeriodicSyncTimer();
-        runtime.onClose?.();
-        this.connected = false;
-        if (!this.disposed) {
-          this.options.onClose?.();
-        }
+        this.options.onExit?.(code);
+      },
+      onClose: () => {
+        this.finalizeRpcClose(runtime);
       },
       onError: (message) => {
+        if (this.disposed) return;
+        const isFatal = !this.rpc || !this.rpc.isOpen();
+        if (!isFatal) {
+          console.warn('[webnvim] worker rpc warning:', message);
+          return;
+        }
         console.error('[webnvim] worker rpc error:', message);
         this.lastError = message;
-        if (!this.disposed && !this.connected) {
-          this.status = 'error';
-        }
+        this.connected = false;
+        this.status = 'error';
+        this.rpc?.close();
         if (!this.disposed) {
           this.options.onError?.(message);
         }
@@ -601,7 +608,22 @@ export class SessionLifecycle {
       );
     }
 
-    rpc.connect();
+    try {
+      rpc.connect();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!this.disposed) {
+        const alreadyErrored = this.getStatus() === 'error' && this.lastError !== null;
+        this.connected = false;
+        this.status = 'error';
+        this.lastError = this.lastError ?? msg;
+        this.rpc?.close();
+        if (!alreadyErrored && !this.disposed) {
+          this.options.onError?.(this.lastError);
+        }
+      }
+      return;
+    }
     if (this.systemWs && !this.disposed) {
       if (this.explicitSystemWsClient) {
         if (!this.systemWs.isOpen()) {
@@ -687,6 +709,26 @@ export class SessionLifecycle {
     this.resync.dispose();
     this.systemBridge = null;
     this.runtime = null;
+  }
+
+  private finalizeRpcClose(runtime: SessionRuntime): void {
+    if (this.rpcClosed) {
+      return;
+    }
+    this.rpcClosed = true;
+    if (!this.disposed) {
+      runtime.core.clear_rpc_stream();
+      if (this.status !== 'exited' && this.status !== 'error') {
+        this.status = 'closed';
+      }
+    }
+    this.resync.onClose();
+    this.clearPeriodicSyncTimer();
+    runtime.onClose?.();
+    this.connected = false;
+    if (!this.disposed) {
+      this.options.onClose?.();
+    }
   }
 
   private startPeriodicSyncTimer(): void {

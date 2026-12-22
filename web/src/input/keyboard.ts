@@ -310,6 +310,24 @@ export class KeyboardController {
     }
   }
 
+  blur(): void {
+    this.resetTransientInputState();
+    if (typeof document === 'undefined') {
+      return;
+    }
+    if (this.inputElement && document.activeElement === this.inputElement) {
+      this.inputElement.blur();
+      return;
+    }
+    if (
+      typeof HTMLElement !== 'undefined' &&
+      this.target instanceof HTMLElement &&
+      document.activeElement === this.target
+    ) {
+      this.target.blur();
+    }
+  }
+
   private resetTransientInputState(): void {
     this.isComposing = false;
     this.clearKeydownSuppression();
@@ -452,7 +470,11 @@ export class KeyboardController {
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
-    if (this.disposed || this.isPaused?.()) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.isPaused?.()) {
+      this.resetTransientInputState();
       return;
     }
     if (isInteractiveControlOutsideCanvas(event.target, this.inputElement ?? undefined)) {

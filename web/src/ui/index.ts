@@ -28,6 +28,14 @@ export {
   type SessionStatus,
 } from './sessionLifecycle';
 export {
+  ExitOverlay,
+  describeSessionEnd,
+  type ExitOverlayKind,
+  type ExitOverlayOptions,
+  type ExitOverlayState,
+  type SessionEndInfo,
+} from './exitOverlay';
+export {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
   DeviceSettingsValidationError,
