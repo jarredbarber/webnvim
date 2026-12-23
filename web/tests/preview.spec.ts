@@ -636,3 +636,149 @@ test('security: one render inlines at most 25 MiB', async ({ page }) => {
   await expect(inFrame(page, '#a')).toHaveAttribute('src', /^data:/);
   await expect(inFrame(page, '#b')).toHaveAttribute('src', /^data:/);
 });
+
+const HEADER = '.editor-preview-path';
+
+/** Evaluate a Lua expression in Neovim and return it as a string. */
+async function luaValue(page: Page, expression: string): Promise<string> {
+  const name = `lua-${Math.random().toString(36).slice(2)}.txt`;
+  await runNvimCommand(
+    page,
+    `:lua vim.fn.writefile({tostring(${expression}), 'end'}, '${daemon.workdir}/${name}')`,
+  );
+  const file = path.join(daemon.workdir, name);
+  await expect.poll(() => readFileDuringSave(file)).toContain('end');
+  return fs.readFileSync(file, 'utf8').split('\n')[0];
+}
+
+test('the header shows the path and the close button closes the preview', async ({ page }) => {
+  const md = write('doc.md', '# Title\n');
+  await open(page, 'doc.md');
+  const full = await cols(page);
+  await openPreview(page);
+  await expect(page.locator(HEADER)).toHaveText(md);
+  await expect(page.locator(HEADER)).toHaveAttribute('title', md);
+
+  await page.locator('.editor-preview-close').click();
+  await expect(page.locator(PANE)).toHaveCount(0);
+  await expect(page.locator(HEADER)).toHaveCount(0);
+  await expect.poll(() => cols(page)).toBe(full);
+  await keys(page, 'ccafter close');
+  await waitForCanvasText(page, 'after close');
+  await openPreview(page);
+  await expect(inFrame(page, 'p')).toHaveText('after close');
+
+  await runNvimCommand(page, ':enew!');
+  await runNvimCommand(page, ':set filetype=markdown');
+  await keys(page, 'iunnamed');
+  await expect(page.locator(HEADER)).toHaveText('[No Name]');
+});
+
+test('a file argument pins a file without a buffer', async ({ page }) => {
+  const doc = write('other/doc.md', '# Other\n');
+  await open(page, 'note.txt');
+  await runNvimCommand(page, ':WebnvimPreview other/doc.md');
+  await expect(inFrame(page, 'h1')).toHaveText('Other');
+  await expect(page.locator(HEADER)).toHaveText(doc);
+  expect(await luaValue(page, "vim.fn.expand('%:t')")).toBe('note.txt');
+  expect(await luaValue(page, `vim.fn.bufexists('${doc}')`)).toBe('0');
+
+  // Not a Markdown name: an error, and the pane stays.
+  await page.keyboard.type(':WebnvimPreview note.txt\n');
+  await waitForCanvasText(page, 'needs a markdown file');
+  await page.keyboard.press('Escape');
+  await expect(inFrame(page, 'h1')).toHaveText('Other');
+});
+
+test('a pinned buffer shows unsaved edits until another markdown buffer is entered', async ({
+  page,
+}) => {
+  write('a.md', 'file a\n');
+  write('b.md', 'file b\n');
+  write('c.md', 'file c\n');
+  await open(page, 'b.md');
+  await keys(page, 'ccunsaved b');
+  await runNvimCommand(page, ':set hidden');
+  await runNvimCommand(page, ':edit a.md');
+  await runNvimCommand(page, ':WebnvimPreview b.md');
+  await expect(inFrame(page, 'p')).toHaveText('unsaved b');
+  // An edit of the buffer while it is not the current one.
+  await runNvimCommand(page, ":lua vim.api.nvim_buf_set_lines(vim.fn.bufnr('b.md'), 0, -1, false, {'api edit'})");
+  await expect(inFrame(page, 'p')).toHaveText('api edit');
+  // The markdown buffer of the pin does not end it.
+  await keys(page, 'ccedit of a');
+  await page.waitForTimeout(500);
+  await expect(inFrame(page, 'p')).toHaveText('api edit');
+  await runNvimCommand(page, ':edit c.md');
+  await expect(inFrame(page, 'p')).toHaveText('file c');
+});
+
+test('links to local markdown files are followed', async ({ page }) => {
+  const top = write('my top.md', '# Top\n');
+  const other = write('other/abs.md', '# Absolute\n');
+  write(
+    'docs/start.md',
+    `# Start\n\n[rel](../my%20top.md?x#y)\n`,
+  );
+  write('docs/abs.md', `[abs](${other})\n`);
+  await open(page, 'docs/start.md');
+  await openPreview(page);
+
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Top');
+  await expect(page.locator(HEADER)).toHaveText(top);
+  await expect(page.locator(PANE)).not.toBeFocused();
+  await keys(page, 'ggOkeys in nvim');
+  await waitForCanvasText(page, 'keys in nvim');
+
+  await runNvimCommand(page, ':WebnvimPreview docs/abs.md');
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Absolute');
+  await expect(page.locator(HEADER)).toHaveText(other);
+});
+
+test('security: other links leave the pane on the same document', async ({ page }) => {
+  write('t.md', '# Target\n');
+  write('note.md.txt', 'no\n');
+  const hrefs = [
+    'http://example.invalid/t.md',
+    'javascript:t.md',
+    `file://${path.join(daemon.workdir, 't.md')}`,
+    `//${path.join(daemon.workdir, 't.md')}`,
+    'note.txt',
+    'note.md.txt',
+    't%00.md',
+    'x%5C..%5Ct.md',
+    '%zz',
+    'missing.md',
+  ];
+  write('doc.md', `# Start\n\n${hrefs.map((h, i) => `<a id="l${i}" href="${h}">${h}</a>`).join('\n\n')}\n`);
+  await open(page, 'doc.md');
+  await openPreview(page);
+  for (let i = 0; i < hrefs.length; i += 1) {
+    await inFrame(page, `#l${i}`).click();
+    await expect(page.locator(PANE)).not.toBeFocused();
+  }
+  await waitForCanvasText(page, 'cannot read');
+  await page.waitForTimeout(500);
+  await expect(inFrame(page, 'h1')).toHaveText('Start');
+  await expect(page.locator(HEADER)).toHaveText(path.join(daemon.workdir, 'doc.md'));
+});
+
+test('security: the asset root is the directory of the shown file', async ({ page }) => {
+  write('a/only-a.png', PNG);
+  write('a/b/own.png', PNG);
+  write('top.png', PNG);
+  write('a/doc.md', '[go](b/linked.md)\n');
+  write(
+    'a/b/linked.md',
+    '# Linked\n\n<img id="own" src="own.png"><img id="a" src="only-a.png"><img id="up" src="../only-a.png">\n',
+  );
+  await open(page, 'a/doc.md');
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Linked');
+  await expect(inFrame(page, '#own')).toHaveAttribute('src', /^data:/);
+  await expect(inFrame(page, '#a')).toHaveAttribute('src', 'only-a.png');
+  await expect(inFrame(page, '#up')).toHaveAttribute('src', '../only-a.png');
+});

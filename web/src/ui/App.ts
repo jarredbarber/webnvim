@@ -606,6 +606,7 @@ export async function mountEditorView(
       anchor: canvas,
       fsRoots,
       focusEditor: () => keyboard?.focus(),
+      callLua: (code, args) => session.execLua(code, args),
     });
 
     cleanupUi = (): void => {
