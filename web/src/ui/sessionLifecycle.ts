@@ -468,6 +468,13 @@ export class SessionLifecycle {
     });
   }
 
+  execLua(code: string, args: unknown[]): void {
+    if (this.disposed || !this.rpc?.isOpen()) return;
+    this.rpc.sendRequest('nvim_exec_lua', [code, args]).catch((err) => {
+      console.warn('[webnvim] lua call failed:', err);
+    });
+  }
+
   sendMouseInput(
     button: MouseButton,
     action: MouseAction,

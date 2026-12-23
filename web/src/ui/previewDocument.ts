@@ -221,7 +221,7 @@ addEventListener('click', (e) => {
   if (!link) return;
   e.preventDefault();
   const href = link instanceof SVGAElement ? link.href.animVal : link.getAttribute('href');
-  if (!href.startsWith('#')) return;
+  if (!href.startsWith('#')) return host.postMessage({ link: href }, '*');
   let id = href.slice(1);
   try { id = decodeURIComponent(id); } catch {}
   const target = find('[id="' + CSS.escape(id) + '"], a[name="' + CSS.escape(id) + '"]');

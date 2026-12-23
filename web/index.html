@@ -50,12 +50,43 @@
       .editor-shell {
         display: flex;
       }
-      iframe.editor-preview {
+      .editor-preview-pane {
+        display: flex;
+        flex-direction: column;
         flex: 1 1 0;
         min-width: 0;
         height: 100%;
-        border: 0;
         border-left: 1px solid #45475a;
+      }
+      .editor-preview-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 2px 4px 2px 10px;
+        border-bottom: 1px solid #45475a;
+        background: #181825;
+        font-size: 0.8rem;
+      }
+      .editor-preview-path {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .editor-preview-close {
+        border: 0;
+        background: none;
+        color: inherit;
+        font: inherit;
+        font-size: 1.1rem;
+        cursor: pointer;
+      }
+      iframe.editor-preview {
+        flex: 1;
+        min-height: 0;
+        width: 100%;
+        border: 0;
       }
       canvas#editor-canvas {
         display: block;

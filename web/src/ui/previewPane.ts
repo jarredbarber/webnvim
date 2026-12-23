@@ -1,4 +1,4 @@
-/** The `:WebnvimPreview` pane: a sandboxed frame beside the canvas. */
+/** The `:WebnvimPreview` pane: a header and a sandboxed frame beside the canvas. */
 import type { PreviewColors, PreviewPayload } from '../net';
 import {
   ESCAPE_MESSAGE,
@@ -14,6 +14,7 @@ export interface PreviewPaneOptions {
   anchor: Element;
   fsRoots: readonly string[];
   focusEditor: () => void;
+  callLua: (code: string, args: unknown[]) => void;
 }
 
 /** The parser builds each object with the same key order. */
@@ -21,6 +22,8 @@ const sameColors = (a: PreviewColors, b: PreviewColors): boolean =>
   JSON.stringify(a) === JSON.stringify(b);
 
 export class PreviewPane {
+  private pane: HTMLDivElement | null = null;
+  private pathLabel: HTMLSpanElement | null = null;
   private frame: HTMLIFrameElement | null = null;
   private frameLoaded = false;
   /** The newest buffer state that was received. */
@@ -65,7 +68,9 @@ export class PreviewPane {
     this.generation += 1;
     this.latest = null;
     this.shown = null;
-    this.frame?.remove();
+    this.pane?.remove();
+    this.pane = null;
+    this.pathLabel = null;
     this.frame = null;
     window.removeEventListener('message', this.onMessage);
   }
@@ -112,10 +117,35 @@ export class PreviewPane {
     if (this.frame) {
       this.frame.replaceWith(frame);
     } else {
-      this.options.anchor.after(frame);
+      this.createPane().append(frame);
       window.addEventListener('message', this.onMessage);
     }
     this.frame = frame;
+    const path = this.shown!.path || '[No Name]';
+    this.pathLabel!.textContent = this.pathLabel!.title = path;
+  }
+
+  private createPane(): HTMLDivElement {
+    const pane = (this.pane = document.createElement('div'));
+    pane.className = 'editor-preview-pane';
+    const header = document.createElement('div');
+    header.className = 'editor-preview-header';
+    this.pathLabel = document.createElement('span');
+    this.pathLabel.className = 'editor-preview-path';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'editor-preview-close';
+    close.setAttribute('aria-label', 'Close preview');
+    close.textContent = '\u00d7';
+    // Neovim closes the pane, so that the Lua state stays correct.
+    close.addEventListener('click', () => {
+      this.options.focusEditor();
+      this.options.callLua('require("webnvim.preview").close()', []);
+    });
+    header.append(this.pathLabel, close);
+    pane.append(header);
+    this.options.anchor.after(pane);
+    return pane;
   }
 
   /** Sends new content and the cursor line to the frame. */
@@ -133,10 +163,17 @@ export class PreviewPane {
     this.frame?.contentWindow?.postMessage(message, '*');
   }
 
-  /** The frame is untrusted. The one thing it can ask for is focus on the editor. */
+  /** The frame is untrusted. It can ask for focus on the editor, or to follow a link. */
   private readonly onMessage = (event: MessageEvent): void => {
-    if (event.source === this.frame?.contentWindow && event.data === ESCAPE_MESSAGE) {
+    if (event.source !== this.frame?.contentWindow) return;
+    if (event.data === ESCAPE_MESSAGE) {
       this.options.focusEditor();
+      return;
     }
+    const link = (event.data as { link?: unknown } | null)?.link;
+    if (typeof link !== 'string') return;
+    // A new document replaces the frame, so focus must not stay in it.
+    this.options.focusEditor();
+    this.options.callLua('require("webnvim.preview").follow(...)', [this.shown?.path ?? '', link]);
   };
 }
