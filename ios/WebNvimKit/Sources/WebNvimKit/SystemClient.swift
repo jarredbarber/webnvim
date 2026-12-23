@@ -360,7 +360,9 @@ public actor SystemClient {
         for entry in readdir.entries {
             let entryURI = SystemURI.childURI(of: normalizedDirURI, name: entry.name)
             if entry.isSymlink {
-                if let resolved = try? await stat(uri: entryURI) {
+                if let targetStat = entry.targetStat {
+                    entries.append(Self.metadata(from: targetStat, uri: entryURI))
+                } else if let resolved = try? await stat(uri: entryURI) {
                     entries.append(resolved)
                 } else {
                     entries.append(

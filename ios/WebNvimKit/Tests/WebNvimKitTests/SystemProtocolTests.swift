@@ -111,6 +111,25 @@ struct SystemProtocolTests {
         #expect(errRes.error == "no such file or directory")
     }
 
+    @Test("HostFsDirEntry decodes with and without target_stat and ignores stat and link_target")
+    func decodesDirEntryTargetStat() throws {
+        let statJSON = #"{"mode":33188,"size":1234,"ino":9,"rdev":0,"nlink":1,"uid":501,"gid":20,"atime_ms":1,"mtime_ms":2,"ctime_ms":3,"blksize":4096,"blocks":1}"#
+        let entry = #""name":"l","mode":41471,"rdev":0,"ino":3,"size":7"#
+        let json = """
+        {"entries":[
+            {\(entry)},
+            {\(entry),"target_stat":\(statJSON)},
+            {\(entry),"stat":\(statJSON),"link_target":"a.txt","target_stat":\(statJSON)}
+        ]}
+        """
+
+        let decoder = JSONDecoder()
+        let entries = try decoder.decode(HostFsReaddirResponse.self, from: Data(json.utf8)).entries
+        let expected = try decoder.decode(HostFsStat.self, from: Data(statJSON.utf8))
+
+        #expect(entries.map(\.targetStat) == [nil, expected, expected])
+    }
+
     @Test("SystemRequestEnvelope encodes spawn_* requests matching Rust serde format")
     func requestEncodingMatchesRustSpawnSerde() throws {
         let start = SpawnStart(
