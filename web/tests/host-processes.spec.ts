@@ -279,6 +279,58 @@ return res
   });
 });
 
+// As native Neovim: only a read of a pipe waits for a background child that holds it.
+test('a background child that holds stdout or stderr does not delay the exit', async ({ page }) => {
+  const logged: string[] = [];
+  page.on('console', (message) => logged.push(message.text()));
+  await withEditor(page, {}, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = {}
+local function quick(name, f)
+  local start = vim.uv.hrtime()
+  local value = f()
+  res[name] = { (vim.uv.hrtime() - start) / 1e9 < 5, value }
+end
+quick('execute', function() return os.execute('sleep 20 & echo from-execute') end)
+quick('w_close', function()
+  local w = io.popen('sleep 20 & cat > /dev/null', 'w')
+  return w:close()
+end)
+quick('r_stderr', function() return io.popen('sleep 20 > /dev/null & echo x'):read('*a') end)
+quick('r_close', function() return io.popen('sleep 20 & echo x'):close() end)
+quick('system', function() return vim.fn.system('sleep 20 & echo x') end)
+quick('jobstart', function() return vim.fn.jobwait({ vim.fn.jobstart('sleep 20 & echo x') }, 10000) end)
+-- A read waits for every holder of its pipe.
+quick('r_late', function() return io.popen('(sleep 1; echo late) & echo x'):read('*a') end)
+-- The background child still writes after the exit of its parent.
+os.execute('(sleep 1; echo from-background) &')
+-- Python ignores SIGPIPE: only a closed read end stops it.
+quick('r_close_python', function()
+  return io.popen([[python3 -c 'while True: print(1)' 2> py.err]]):close()
+end)
+res.py_err = io.open('py.err'):read('*a'):match('BrokenPipeError') or ''
+return res
+`,
+    );
+    expect(res).toEqual({
+      execute: [true, 0],
+      w_close: [true, true],
+      r_stderr: [true, 'x\n'],
+      r_close: [true, true],
+      system: [true, 'x\n'],
+      jobstart: [true, [0]],
+      r_late: [true, 'x\nlate\n'],
+      r_close_python: [true, true],
+      py_err: 'BrokenPipeError',
+    });
+    await expect.poll(() => logged.join('')).toContain('from-background');
+    expect(logged.join('')).toContain('from-execute');
+  });
+});
+
 interface ProcessDaemonHandle {
   url: string;
   workdir: string;

@@ -13,7 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use webnvim_protocol::{
-    ErrorCode, PTY_WINDOW_BYTES, ProtocolError, PtySize, SpawnConsumed, SpawnExit, SpawnKill,
+    ErrorCode, PTY_WINDOW_BYTES, ProtocolError, PtySize, SpawnCloseOutput, SpawnConsumed, SpawnExit, SpawnKill,
     SpawnOutput, SpawnResize, SpawnSignal, SpawnStart, SpawnStdin, SystemResponse,
 };
 
@@ -31,10 +31,19 @@ const DISCONNECT_REAP_GRACE: Duration = Duration::from_millis(250);
 /// keep the terminal open and write without end.
 const PTY_DRAIN_IDLE: Duration = Duration::from_millis(100);
 
+/// After a process with pipes exits, its own output is still in them. Another process that holds
+/// them can write without end. `ProcessExit` waits for this much silence, this much output, or
+/// this much time apart from the time to send.
+const EXIT_DRAIN_IDLE: Duration = Duration::from_millis(50);
+const EXIT_DRAIN_MAX: Duration = Duration::from_millis(500);
+const EXIT_DRAIN_BYTES: usize = 256 * 1024;
+
 /// Unsolicited streaming events emitted by [`SpawnManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnEvent {
     Output(SpawnOutput),
+    /// The process has exited, and its output is still open. `Exit` follows.
+    ProcessExit(SpawnExit),
     Exit(SpawnExit),
 }
 
@@ -43,6 +52,7 @@ impl SpawnEvent {
     pub fn into_response(self) -> SystemResponse {
         match self {
             Self::Output(output) => SystemResponse::SpawnOutput(output),
+            Self::ProcessExit(exit) => SystemResponse::SpawnProcessExit(exit),
             Self::Exit(exit) => SystemResponse::SpawnExit(exit),
         }
     }
@@ -61,6 +71,8 @@ enum Control {
     Consumed(u32),
     /// Closes the pseudoterminal, so the kernel sends `SIGHUP` to its processes.
     Hangup,
+    /// Closes the read end of a pipe.
+    CloseOutput { is_stderr: bool },
 }
 
 #[derive(Clone)]
@@ -204,6 +216,7 @@ impl SpawnManager {
             let _ = ready_rx.await;
             let process = ProcessLoop {
                 stream_id,
+                pid: child.id(),
                 child,
                 stdout: RawPipe::new(stdout),
                 stderr: RawPipe::new(stderr),
@@ -318,6 +331,13 @@ impl SpawnManager {
     pub async fn consumed(&self, req: SpawnConsumed) -> Result<u64, SystemError> {
         self.control(req.stream_id, Control::Consumed(req.bytes))
             .await
+    }
+
+    pub async fn close_output(&self, req: SpawnCloseOutput) -> Result<u64, SystemError> {
+        let control = Control::CloseOutput {
+            is_stderr: req.is_stderr,
+        };
+        self.control(req.stream_id, control).await
     }
 
     fn handles(&self, stream_id: u64) -> Result<ActiveSpawnHandles, SystemError> {
@@ -477,8 +497,8 @@ fn parse_signal_name(raw: &str) -> Option<i32> {
 }
 
 #[cfg(unix)]
-fn send_signal_to_child(child: &mut Child, sig: i32) {
-    let Some(pid) = child.id() else {
+fn send_signal_to_child(child: &mut Child, pid: Option<u32>, sig: i32) {
+    let Some(pid) = pid else {
         return;
     };
     let Ok(pid_i32) = i32::try_from(pid) else {
@@ -487,16 +507,17 @@ fn send_signal_to_child(child: &mut Child, sig: i32) {
     if pid_i32 <= 0 {
         return;
     }
-    // SAFETY: `pid_i32` is a live child process group leader spawned with `process_group(0)`.
+    // SAFETY: `pid_i32` is the group of a child spawned with `process_group(0)` or on a new
+    // session. The child can be reaped while other members of the group still hold its pipes.
     let pg_res = unsafe { libc::kill(-pid_i32, sig) };
-    if pg_res != 0 {
+    if pg_res != 0 && child.id().is_some() {
         // SAFETY: fallback to signaling the direct child PID if process group signaling failed.
         let _ = unsafe { libc::kill(pid_i32, sig) };
     }
 }
 
 #[cfg(not(unix))]
-fn send_signal_to_child(child: &mut Child, _sig: i32) {
+fn send_signal_to_child(child: &mut Child, _pid: Option<u32>, _sig: i32) {
     let _ = child.start_kill();
 }
 
@@ -714,6 +735,8 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 /// Streams the output of one process and reports its exit.
 struct ProcessLoop {
     stream_id: u64,
+    /// Also the process group, which can outlive the reaped child while it holds a pipe.
+    pid: Option<u32>,
     child: Child,
     stdout: RawPipe<ProcessReader>,
     stderr: RawPipe<ProcessReader>,
@@ -736,11 +759,13 @@ impl ProcessLoop {
         let mut status: Option<ExitStatus> = None;
         let mut exited = false;
         let mut drain_budget = i64::from(PTY_WINDOW_BYTES);
+        let mut drain: Option<Drain> = None;
+        // `ProcessExit` is sent. An empty output then marks the end of a pipe.
+        let mut reported = false;
 
-        // A process with pipes ends when they close. A PTY ends when its leader exits.
+        // A process with pipes ends when they close and it exits. A PTY ends when its leader exits.
         while !canceled && (!exited || self.stdout.is_open() || self.stderr.is_open()) {
             let readable = !is_pty || self.credit > 0;
-            let pipes_open = self.stdout.is_open() || self.stderr.is_open();
             tokio::select! {
                 changed = self.cancel_rx.changed() => {
                     if changed.is_err() || *self.cancel_rx.borrow() {
@@ -751,20 +776,36 @@ impl ProcessLoop {
                 () = sleep_until_opt(self.timeout_deadline), if self.timeout_deadline.is_some() => {
                     self.timed_out = true;
                     self.timeout_deadline = None;
-                    send_signal_to_child(&mut self.child, SIGTERM_NUM);
+                    send_signal_to_child(&mut self.child, self.pid, SIGTERM_NUM);
                     self.escalation_deadline =
                         Some(tokio::time::Instant::now() + TIMEOUT_ESCALATION_GRACE);
                 }
                 () = sleep_until_opt(self.escalation_deadline), if self.escalation_deadline.is_some() => {
                     self.escalation_deadline = None;
-                    send_signal_to_child(&mut self.child, SIGKILL_NUM);
+                    send_signal_to_child(&mut self.child, self.pid, SIGKILL_NUM);
                     // Another process can keep a pipe open.
                     self.stdout.close();
                     self.stderr.close();
                 }
-                res = self.child.wait(), if !exited && (is_pty || !pipes_open) => {
+                res = self.child.wait(), if !exited => {
                     exited = true;
                     status = res.ok();
+                    if !is_pty {
+                        drain = Some(Drain::new());
+                    }
+                }
+                () = sleep_until_opt(drain.as_ref().map(Drain::deadline)), if drain.is_some() => {
+                    drain = None;
+                    reported = true;
+                    let exit = self.exit(status);
+                    canceled |= self.events_tx.send(SpawnEvent::ProcessExit(exit)).await.is_err();
+                    for (is_stderr, open) in
+                        [(false, self.stdout.is_open()), (true, self.stderr.is_open())]
+                    {
+                        if !open {
+                            canceled |= !self.send(is_stderr, &[]).await;
+                        }
+                    }
                 }
                 // A new sleep for each turn of the loop, so it counts only idle time in which
                 // the output can be read.
@@ -772,7 +813,8 @@ impl ProcessLoop {
                     self.stdout.close();
                 }
                 chunk = self.stdout.next_chunk(), if readable && self.stdout.is_open() => {
-                    if let Some(bytes) = chunk {
+                    let bytes = chunk.unwrap_or_default();
+                    if reported || !bytes.is_empty() {
                         let used = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
                         self.credit = self.credit.saturating_sub(used);
                         if exited && is_pty {
@@ -781,12 +823,21 @@ impl ProcessLoop {
                                 self.stdout.close();
                             }
                         }
+                        let start = tokio::time::Instant::now();
                         canceled |= !self.send(false, &bytes).await;
+                        if let Some(drain) = &mut drain {
+                            drain.sent(bytes.len(), start);
+                        }
                     }
                 }
                 chunk = self.stderr.next_chunk(), if self.stderr.is_open() => {
-                    if let Some(bytes) = chunk {
+                    let bytes = chunk.unwrap_or_default();
+                    if reported || !bytes.is_empty() {
+                        let start = tokio::time::Instant::now();
                         canceled |= !self.send(true, &bytes).await;
+                        if let Some(drain) = &mut drain {
+                            drain.sent(bytes.len(), start);
+                        }
                     }
                 }
             }
@@ -794,21 +845,23 @@ impl ProcessLoop {
 
         if canceled {
             self.hangup();
-            terminate_and_reap(&mut self.child).await;
+            terminate_and_reap(&mut self.child, self.pid).await;
             return;
         }
 
         self.hangup();
+        let exit = self.exit(status);
+        let _ = self.events_tx.send(SpawnEvent::Exit(exit)).await;
+    }
+
+    fn exit(&self, status: Option<ExitStatus>) -> SpawnExit {
         let (exit_code, signal) = status.map_or((None, None), exit_status_parts);
-        let _ = self
-            .events_tx
-            .send(SpawnEvent::Exit(SpawnExit {
-                stream_id: self.stream_id,
-                exit_code,
-                signal,
-                timed_out: self.timed_out,
-            }))
-            .await;
+        SpawnExit {
+            stream_id: self.stream_id,
+            exit_code,
+            signal,
+            timed_out: self.timed_out,
+        }
     }
 
     async fn send(&mut self, is_stderr: bool, bytes: &[u8]) -> bool {
@@ -824,7 +877,7 @@ impl ProcessLoop {
 
     fn control(&mut self, control: Control) {
         match control {
-            Control::Signal(sig) => send_signal_to_child(&mut self.child, sig),
+            Control::Signal(sig) => send_signal_to_child(&mut self.child, self.pid, sig),
             Control::Resize(size) => {
                 #[cfg(unix)]
                 if let Some(pty) = &self.pty {
@@ -849,6 +902,14 @@ impl ProcessLoop {
                     .min(i64::from(PTY_WINDOW_BYTES));
             }
             Control::Hangup => self.hangup(),
+            Control::CloseOutput { is_stderr } if self.pty.is_none() => {
+                if is_stderr {
+                    self.stderr.close();
+                } else {
+                    self.stdout.close();
+                }
+            }
+            Control::CloseOutput { .. } => {}
         }
     }
 
@@ -864,15 +925,52 @@ impl ProcessLoop {
     }
 }
 
-async fn terminate_and_reap(child: &mut Child) {
-    send_signal_to_child(child, SIGTERM_NUM);
+/// The read of the last output of a process with pipes, before `ProcessExit`.
+struct Drain {
+    idle_end: tokio::time::Instant,
+    end: tokio::time::Instant,
+    bytes_left: usize,
+}
+
+impl Drain {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            idle_end: now + EXIT_DRAIN_IDLE,
+            end: now + EXIT_DRAIN_MAX,
+            bytes_left: EXIT_DRAIN_BYTES,
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.idle_end.min(self.end)
+    }
+
+    /// Counts output whose send began at `start`. A slow client does not shorten the read.
+    fn sent(&mut self, len: usize, start: tokio::time::Instant) {
+        // The deadline must not move again after the byte limit.
+        if self.bytes_left == 0 {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        self.idle_end = now + EXIT_DRAIN_IDLE;
+        self.end += now - start;
+        self.bytes_left = self.bytes_left.saturating_sub(len);
+        if self.bytes_left == 0 {
+            self.end = now;
+        }
+    }
+}
+
+async fn terminate_and_reap(child: &mut Child, pid: Option<u32>) {
+    send_signal_to_child(child, pid, SIGTERM_NUM);
     if tokio::time::timeout(DISCONNECT_REAP_GRACE, child.wait())
         .await
         .is_ok()
     {
         return;
     }
-    send_signal_to_child(child, SIGKILL_NUM);
+    send_signal_to_child(child, pid, SIGKILL_NUM);
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
@@ -1116,5 +1214,86 @@ mod tests {
             }
         }
         assert_eq!(cat_out, b"one-shot-\xff\x00");
+    }
+
+    #[tokio::test]
+    async fn spawn_manager_reports_exit_while_output_is_held_and_closes_read_ends() {
+        // A holder that is never silent for `EXIT_DRAIN_IDLE`, and one that never pauses.
+        report_exit_while_output_is_held("while echo x; do sleep 0.02; done").await;
+        report_exit_while_output_is_held("exec yes").await;
+    }
+
+    async fn report_exit_while_output_is_held(holder: &str) {
+        let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon = std::fs::canonicalize(dir.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let mgr = SpawnManager::new(canon, tx);
+        // The background child holds stdout and writes to it until a write fails. Its stderr is
+        // closed, so the end of stderr comes first.
+        mgr.start(SpawnStart {
+            stream_id: 1,
+            command: "sh".to_owned(),
+            args: vec![
+                "-c".to_owned(),
+                format!("(exec 2>&-; {holder}) & exit 3"),
+            ],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: true,
+            stdin_b64: None,
+            pty: None,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("start: {e}"));
+
+        // Output never stops, so a bound on each event alone would not end the test.
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut next = async || {
+            assert!(tokio::time::Instant::now() < end, "too slow");
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|e| panic!("no event: {e}"))
+        };
+        let status = SpawnExit {
+            stream_id: 1,
+            exit_code: Some(3),
+            signal: None,
+            timed_out: false,
+        };
+        let mut reported = false;
+        let mut stderr_end = false;
+        while !(reported && stderr_end) {
+            match next().await {
+                Some(SpawnEvent::ProcessExit(exit)) => {
+                    assert_eq!(exit, status);
+                    reported = true;
+                }
+                Some(SpawnEvent::Output(o)) if o.is_stderr => {
+                    assert!(reported && o.data_b64.is_empty());
+                    stderr_end = true;
+                }
+                Some(SpawnEvent::Output(_)) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        mgr.close_output(SpawnCloseOutput {
+            stream_id: 1,
+            is_stderr: false,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("close: {e}"));
+        loop {
+            match next().await {
+                Some(SpawnEvent::Exit(exit)) => {
+                    assert_eq!(exit, status);
+                    break;
+                }
+                Some(SpawnEvent::Output(_)) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
     }
 }

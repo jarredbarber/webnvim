@@ -442,6 +442,21 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                             result.map(|stream_id| SystemResponse::SpawnConsumedAck { stream_id })
                         });
                     }
+                    SystemRequest::SpawnCloseOutput(close_req) => {
+                        let spawn_clone = spawn_manager.clone();
+                        let outbound_clone = outbound_tx.clone();
+                        replies.spawn(async move {
+                            let response = match spawn_clone.close_output(close_req).await {
+                                Ok(stream_id) => {
+                                    SystemResponse::SpawnCloseOutputAck { stream_id }
+                                }
+                                Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                            };
+                            let _ = outbound_clone
+                                .send(SystemResponseEnvelope::new(Some(req_id), response))
+                                .await;
+                        });
+                    }
                 }
             }
             Message::Close(_) => break,

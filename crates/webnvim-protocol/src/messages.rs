@@ -82,6 +82,14 @@ pub struct SpawnKill {
     pub signal: Option<SpawnSignal>,
 }
 
+/// Request to close the read end of an output of a process. A later write of the process fails
+/// with `EPIPE`, as for any pipe without a reader. A pseudoterminal ignores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnCloseOutput {
+    pub stream_id: u64,
+    pub is_stderr: bool,
+}
+
 /// Byte-exact base64-encoded stdout or stderr chunk from a spawned process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnOutput {
@@ -138,6 +146,7 @@ pub enum SystemRequest {
     SpawnKill(SpawnKill),
     SpawnResize(SpawnResize),
     SpawnConsumed(SpawnConsumed),
+    SpawnCloseOutput(SpawnCloseOutput),
 }
 
 /// Responses and streamed events sent from `webnvim-daemon` to client.
@@ -148,9 +157,14 @@ pub enum SystemResponse {
     SpawnStdinAck { stream_id: u64 },
     SpawnOutput(SpawnOutput),
     SpawnKillAck { stream_id: u64 },
+    /// The process has exited, but another process still holds its stdout or stderr. More
+    /// `SpawnOutput` can follow, and then `SpawnExit`. From now on, an empty `SpawnOutput` marks
+    /// the end of that output.
+    SpawnProcessExit(SpawnExit),
     SpawnExit(SpawnExit),
     SpawnResizeAck { stream_id: u64 },
     SpawnConsumedAck { stream_id: u64 },
+    SpawnCloseOutputAck { stream_id: u64 },
     Error(ProtocolError),
 }
 

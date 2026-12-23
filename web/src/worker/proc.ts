@@ -7,6 +7,7 @@ import {
   PROC_EXIT,
   PROC_FAILED,
   PROC_FRAME_HEADER_BYTES,
+  PROC_PROCESS_EXIT,
   PROC_RING_HEADER_BYTES,
   PROC_STARTED,
   PROC_STDERR,
@@ -24,7 +25,6 @@ const O_RDWR = 2;
 const O_NONBLOCK = 0o4000;
 const EAGAIN = 6;
 const ESRCH = 71;
-const SIGPIPE = 13;
 /** Output of a pseudoterminal that is read before the daemon hears of it. */
 const CONSUMED_REPORT_BYTES = 32 * 1024;
 /** A terminal that prints all the time must not keep the HOSTFS cache empty. */
@@ -49,7 +49,7 @@ interface Stream {
   queue: Uint8Array[];
   queued: number;
   eof: boolean;
-  /** Neovim closed its end while the process still wrote to it. */
+  /** Neovim closed its end. */
   closed?: boolean;
   /** The other end of `uv_pipe`. */
   peer?: Stream;
@@ -67,6 +67,10 @@ interface Proc {
   /** On a pseudoterminal: the output that Neovim has read and the daemon has not heard of. */
   consumed?: number;
   exit?: { code: number; signal: number };
+  /** Neovim has read `exit`. Output can still follow. */
+  reaped?: boolean;
+  /** The process has exited and its output is at its end. */
+  ended?: boolean;
 }
 
 export interface ProcOptions {
@@ -162,12 +166,15 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       streams.delete(stream.fd);
       s.fd = -1;
       s.closed = true;
-      // Closing the stream that feeds stdin of a process is the end of its input. A terminal stays
-      // open until `hangup`.
+      // A terminal stays open until `hangup`.
       const proc = procs.get(s.pid);
-      if (proc && proc.consumed === undefined && proc.out !== s && proc.err !== s) {
-        sendStdin(s.pid, new Uint8Array(0), true);
-      }
+      if (!proc || proc.consumed !== undefined) return;
+      // Closing the stream that feeds stdin of a process is the end of its input.
+      if (proc.out !== s && proc.err !== s) return sendStdin(s.pid, new Uint8Array(0), true);
+      // The read end. A process that writes to it later gets `EPIPE`.
+      if (s.eof) return;
+      if (proc.out === s) send(s.pid, { op: 'close', stderr: false });
+      if (proc.err === s) send(s.pid, { op: 'close', stderr: true });
     },
   });
   function openStream(): number {
@@ -208,23 +215,29 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
         proc.started = true;
       } else if (type === PROC_FAILED) {
         proc.failed = view.getInt32(0, true);
-      } else if (type === PROC_EXIT) {
-        proc.exit = { code: view.getInt32(0, true), signal: view.getInt32(4, true) };
-        for (const s of [proc.out, proc.err]) {
-          if (!s) continue;
-          s.eof = true;
-          setReadable(s);
+      } else if (type === PROC_EXIT || type === PROC_PROCESS_EXIT) {
+        proc.exit ??= { code: view.getInt32(0, true), signal: view.getInt32(4, true) };
+        if (type === PROC_EXIT) {
+          proc.ended = true;
+          for (const s of [proc.out, proc.err]) {
+            if (!s) continue;
+            s.eof = true;
+            setReadable(s);
+          }
+          if (proc.reaped) procs.delete(header.getUint32(5, true));
         }
         changed ||= !proc.internal;
       } else {
         const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
-        // SIGPIPE, as for a process that writes to a closed pipe. A terminal has no pipe, and
-        // ends with `hangup`, so drop its output.
-        if (s?.closed) {
-          if (proc.consumed === undefined) {
-            send(header.getUint32(5, true), { op: 'kill', signal: SIGPIPE });
+        if (s && !s.closed) {
+          if (body.length > 0) enqueue(s, body);
+          else if (proc.out !== proc.err) {
+            // The end of this output, while another output of the process is still open. If both
+            // outputs are one stream, only `PROC_EXIT` ends it.
+            s.eof = true;
+            setReadable(s);
           }
-        } else if (s) enqueue(s, body);
+        }
         // A command in a shell that still runs can have changed files.
         terminalOutput ||= proc.consumed !== undefined;
       }
@@ -312,12 +325,15 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       poll();
     },
     takeExit(pid: number): Proc['exit'] {
-      const exit = procs.get(pid)?.exit;
-      if (exit) procs.delete(pid);
-      return exit;
+      const proc = procs.get(pid);
+      if (!proc?.exit || proc.reaped) return undefined;
+      proc.reaped = true;
+      if (proc.ended) procs.delete(pid);
+      return proc.exit;
     },
     kill(pid: number, signal: number): number {
-      if (!procs.has(pid)) return -ESRCH;
+      const proc = procs.get(pid);
+      if (!proc || proc.reaped) return -ESRCH;
       if (signal !== 0) send(pid, { op: 'kill', signal: SIGNAL_NAMES[signal] ?? signal });
       return 0;
     },
