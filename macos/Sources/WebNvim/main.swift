@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import WebKit
 
 /// `scheme://host[:port]` in the form of `location.origin`.
@@ -9,17 +10,18 @@ func originString(_ scheme: String, _ host: String, _ port: Int) -> String {
     return "\(scheme)://\(host)" + (isDefault ? "" : ":\(port)")
 }
 
-/// The URL if the editor can run there, else the reason why not.
+/// The URL if it can be loaded, else the reason why not.
 func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
     guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-          let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased()
+          let scheme = url.scheme?.lowercased(), url.host != nil
     else { return (nil, "Enter a full URL, such as https://webnvim.example.com.") }
-    switch scheme {
-    case "https": return (url, "")
-    case "http" where ["localhost", "127.0.0.1", "::1"].contains(host): return (url, "")
-    case "http": return (nil, "Plain http works only for localhost. The editor needs https for a remote server.")
-    default: return (nil, "The URL must start with https:// or http://.")
-    }
+    guard ["http", "https"].contains(scheme) else { return (nil, "The URL must start with https:// or http://.") }
+    return (url, "")
+}
+
+/// Unencrypted traffic that leaves this machine. It goes through the `Forwarder`.
+func isRemoteHTTP(_ url: URL) -> Bool {
+    url.scheme?.lowercased() == "http" && !["localhost", "127.0.0.1", "::1"].contains(url.host?.lowercased())
 }
 
 /// These context menu items leave the editor without the unsaved-work prompt.
@@ -39,41 +41,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var webView: WKWebView!
     private var confirming = false
     private var serverURL = UserDefaults.standard.string(forKey: "serverURL").flatMap { parseServerURL($0).url }
-
-    private var serverOrigin: String? {
-        guard let url = serverURL, let scheme = url.scheme, let host = url.host else { return nil }
-        return originString(scheme, host, url.port ?? 0)
-    }
+    /// The server URL of the committed page. Nil means there is no session to lose.
+    private var pageURL: URL?
+    /// The origin the web view loads. It is a loopback origin when the `Forwarder` is in use.
+    private var loadOrigin: String?
+    private var forwarder: Forwarder?
+    private var settings: NSWindow!
+    private let urlField = NSTextField(frame: NSRect(x: 20, y: 98, width: 400, height: 24))
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
 
     func applicationDidFinishLaunching(_: Notification) {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
-        webView = EditorWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 750), configuration: configuration)
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
-
         window = NSWindow(
-            contentRect: webView.frame, styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered, defer: false)
+            contentRect: NSRect(x: 0, y: 0, width: 1100, height: 750),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "WebNvim"
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = webView
         window.center()
-        window.setFrameAutosaveName("main")
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(webView)
-        if !selfCheck { NSApp.activate(ignoringOtherApps: true) }
+        makeWebView()
+        buildSettings()
+        if !selfCheck {
+            window.setFrameAutosaveName("main")
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
-        if serverURL == nil { askForServer() } else { load() }
+        if serverURL == nil { openSettings() } else { load() }
         if selfCheck { runSelfCheck() }
     }
 
     // MARK: Server
 
+    /// A new web view for each load ends the old page at once, before the `Forwarder` changes its target.
+    private func makeWebView() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = selfCheck ? .nonPersistent() : .default()
+        configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
+        webView = EditorWebView(frame: window.contentLayoutRect, configuration: configuration)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        window.contentView = webView
+        window.makeFirstResponder(webView)
+    }
+
     private func load() {
-        guard let url = serverURL, let origin = serverOrigin else { return }
+        guard let url = serverURL, let host = url.host else { return }
+        pageURL = nil
+        makeWebView()
+        forwarder?.forward(to: nil)
+        var target = url
+        if isRemoteHTTP(url) {
+            do {
+                let forwarder = try forwarder ?? Forwarder()
+                self.forwarder = forwarder
+                let port = NWEndpoint.Port(rawValue: UInt16(clamping: url.port ?? 80))!
+                forwarder.forward(to: .hostPort(host: NWEndpoint.Host(host), port: port))
+            } catch {
+                return openSettings("Cannot listen on 127.0.0.1:\(Forwarder.port): \(error.localizedDescription)")
+            }
+            var components = URLComponents(url: url, resolvingAgainstBaseURL: true)!
+            components.host = "127.0.0.1"
+            components.port = Int(Forwarder.port)
+            target = components.url!
+        }
+        let origin = originString(target.scheme!, target.host!, target.port ?? 0)
+        loadOrigin = origin
         // A dropped file or link must not replace the editor. WebKit also refuses clipboard calls without
         // a user gesture, and yank and paste come from the worker.
         let script = """
@@ -86,52 +118,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
               }
             }
             """
-        let controller = webView.configuration.userContentController
-        controller.removeAllUserScripts()
-        controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        webView.load(URLRequest(url: url))
-    }
-
-    private func askForServer(_ reason: String = "", text: String? = nil) {
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.stringValue = text ?? serverURL?.absoluteString ?? ""
-        field.placeholderString = "https://webnvim.example.com"
-        let alert = NSAlert()
-        alert.messageText = "WebNvim server URL"
-        alert.informativeText = reason
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Connect")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        alert.window.preventsApplicationTerminationWhenModal = false
-        alert.beginSheetModal(for: window) { response in
-            alert.window.orderOut(nil)
-            guard response == .alertFirstButtonReturn else {
-                if self.serverURL == nil { NSApp.terminate(nil) }
-                return
-            }
-            let parsed = parseServerURL(field.stringValue)
-            guard let url = parsed.url else { return self.askForServer(parsed.reason, text: field.stringValue) }
-            UserDefaults.standard.set(url.absoluteString, forKey: "serverURL")
-            self.serverURL = url
-            self.load()
-        }
+        webView.configuration.userContentController.addUserScript(
+            WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        webView.load(URLRequest(url: target))
     }
 
     private func loadFailed(_ error: Error) {
         let error = error as NSError
         // A newer navigation replaced this one, or WebKit handed it off.
         if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return }
-        if selfCheck { print("load failed: \(error.localizedDescription)") }
+        let cause = forwarder?.lastError.map { " (\($0.localizedDescription))" } ?? ""
+        openSettings("Cannot load \(serverURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)")
+    }
+
+    // MARK: Settings
+
+    private func buildSettings() {
+        settings = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 160), styleMask: [.titled], backing: .buffered,
+            defer: false)
+        settings.isReleasedWhenClosed = false
+        settings.preventsApplicationTerminationWhenModal = false
+        let label = NSTextField(labelWithString: "Server URL")
+        label.frame = NSRect(x: 18, y: 127, width: 400, height: 17)
+        urlField.placeholderString = "https://webnvim.example.com"
+        urlField.setAccessibilityLabel("Server URL")
+        urlField.usesSingleLineMode = true
+        urlField.cell?.isScrollable = true
+        errorLabel.frame = NSRect(x: 18, y: 46, width: 404, height: 48)
+        errorLabel.textColor = .systemRed
+        errorLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        let connect = NSButton(title: "Connect", target: self, action: #selector(connect(_:)))
+        connect.keyEquivalent = "\r"
+        connect.frame = NSRect(x: 334, y: 10, width: 92, height: 32)
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelSettings(_:)))
+        cancel.keyEquivalent = "\u{1b}"
+        cancel.frame = NSRect(x: 242, y: 10, width: 92, height: 32)
+        [label, urlField, errorLabel, cancel, connect].forEach { settings.contentView?.addSubview($0) }
+        settings.initialFirstResponder = urlField
+    }
+
+    private func openSettings(_ error: String = "") {
+        if selfCheck {
+            print(error.isEmpty ? "no server URL" : error)
+            exit(1)
+        }
+        errorLabel.stringValue = error
+        if settings.sheetParent != nil { return }
+        urlField.stringValue = serverURL?.absoluteString ?? ""
+        window.beginSheet(settings)
+    }
+
+    @objc private func connect(_: Any?) {
+        guard !confirming else { return }
+        let parsed = parseServerURL(urlField.stringValue)
+        guard let url = parsed.url else { return errorLabel.stringValue = parsed.reason }
+        errorLabel.stringValue = ""
+        if url == pageURL { return save(url) }
+        let replace = {
+            self.confirmDiscard("Changing the server") { proceed in
+                guard proceed else { return }
+                self.save(url)
+                self.load()
+            }
+        }
+        guard url != serverURL, isRemoteHTTP(url) else { return replace() }
+        confirming = true
+        ask(
+            "Are you sure?",
+            "Traffic to \(url.host ?? "this server"), including files, keystrokes and command execution, is unencrypted "
+                + "and can be read or changed on the network.",
+            proceed: "Connect"
+        ) { proceed in
+            self.confirming = false
+            if proceed { replace() }
+        }
+    }
+
+    private func save(_ url: URL) {
+        UserDefaults.standard.set(url.absoluteString, forKey: "serverURL")
+        serverURL = url
+        window.endSheet(settings)
+    }
+
+    @objc private func cancelSettings(_: Any?) {
+        guard !confirming else { return }
+        if serverURL == nil { return NSApp.terminate(nil) }
+        window.endSheet(settings)
+    }
+
+    /// A prompt goes on top of the settings sheet. On the main window it would wait behind that sheet.
+    private func ask(_ title: String, _ text: String, proceed: String, then reply: @escaping (Bool) -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Cannot load \(serverURL?.absoluteString ?? "the server")"
-        alert.informativeText = error.localizedDescription
-        alert.addButton(withTitle: "Retry")
-        alert.addButton(withTitle: "Change Server")
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: proceed)
         alert.window.preventsApplicationTerminationWhenModal = false
-        alert.beginSheetModal(for: window) { response in
+        alert.beginSheetModal(for: window.attachedSheet ?? window) { response in
             alert.window.orderOut(nil)
-            if response == .alertFirstButtonReturn { self.load() } else { self.askForServer() }
+            reply(response == .alertSecondButtonReturn)
         }
     }
 
@@ -139,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     /// `WKWebView` shows no `beforeunload` prompt on close or quit, so ask the page.
     private func confirmDiscard(_ action: String, then reply: @escaping (Bool) -> Void) {
+        guard pageURL != nil else { return reply(true) }
         let probe = "!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))"
         confirming = true
         reveal() // A Dock quit can arrive while the window is hidden or minimized.
@@ -148,19 +235,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         webView.evaluateJavaScript(probe) { result, _ in
             guard result as? Bool == true else { return done(true) }
-            let alert = NSAlert()
-            alert.messageText = "You have unsaved changes"
-            alert.informativeText = "\(action) discards them."
-            alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Discard Changes")
-            alert.beginSheetModal(for: self.window) { response in
-                alert.window.orderOut(nil)
-                done(response == .alertSecondButtonReturn)
-            }
+            self.ask("You have unsaved changes", "\(action) discards them.", proceed: "Discard Changes", then: done)
         }
     }
 
     private func reveal() {
+        if selfCheck { return }
         NSApp.unhide(nil)
         window.deminiaturize(nil)
         window.makeKeyAndOrderFront(nil)
@@ -177,8 +257,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             reveal()
             return .terminateCancel
         }
-        // The URL prompt and the load error have no session to lose.
-        if window.attachedSheet != nil { return .terminateNow }
+        // Not the presence of a sheet: the settings sheet can be open over a live session.
+        if pageURL == nil { return .terminateNow }
         confirmDiscard("Quitting") { NSApp.reply(toApplicationShouldTerminate: $0) }
         return .terminateLater
     }
@@ -188,18 +268,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         confirmDiscard("Reloading") { if $0 { self.load() } }
     }
 
-    @objc func changeServer(_: Any?) {
+    @objc func showSettings(_: Any?) {
         guard !confirming, window.attachedSheet == nil else { return }
-        confirmDiscard("Changing the server") { if $0 { self.askForServer() } }
+        openSettings()
     }
 
     // MARK: Web view
+
+    func webView(_: WKWebView, didCommit _: WKNavigation!) {
+        pageURL = serverURL
+    }
 
     func webView(_: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error) {
         loadFailed(error)
     }
 
     func webView(_: WKWebView, didFail _: WKNavigation!, withError error: Error) {
+        pageURL = nil
         loadFailed(error)
     }
 
@@ -211,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         _: WKWebView, createWebViewWith _: WKWebViewConfiguration, for action: WKNavigationAction,
         windowFeatures _: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = action.request.url, ["http", "https"].contains(url.scheme?.lowercased()) {
+        if !selfCheck, let url = action.request.url, ["http", "https"].contains(url.scheme?.lowercased()) {
             NSWorkspace.shared.open(url)
         }
         return nil
@@ -223,8 +308,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     ) {
         let origin = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame,
-              originString(origin.protocol, origin.host, origin.port) == serverOrigin
+              originString(origin.protocol, origin.host, origin.port) == loadOrigin
         else { return replyHandler(nil, "clipboard access denied") }
+        // A test run must not touch the system clipboard. The reply still shows that the origin matched.
+        if selfCheck { return replyHandler("", nil) }
         let pasteboard = NSPasteboard.general
         if let text = (message.body as? [String: Any])?["text"] as? String {
             pasteboard.clearContents()
@@ -243,8 +330,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             for (let i = 0; i < 300 && !window.__webnvim?.isConnected(); i++) {
               await new Promise((resolve) => setTimeout(resolve, 100));
             }
+            const clipboardRoute = await navigator.clipboard.writeText('self-check').then(() => true, () => false);
             return JSON.stringify({
               url: location.href,
+              clipboardRoute,
               crossOriginIsolated,
               sharedArrayBuffer: typeof SharedArrayBuffer === 'function',
               nvimConnected: window.__webnvim?.isConnected() === true,
@@ -274,7 +363,7 @@ func buildMenu(_ delegate: AppDelegate) -> NSMenu {
         return item
     }
     submenu("WebNvim", [
-        item("Change Server…", #selector(AppDelegate.changeServer), ",", delegate),
+        item("Settings…", #selector(AppDelegate.showSettings), ",", delegate),
         .separator(),
         item("Hide WebNvim", #selector(NSApplication.hide), "h"),
         item("Quit WebNvim", #selector(NSApplication.terminate), "q"),
@@ -293,12 +382,14 @@ func buildMenu(_ delegate: AppDelegate) -> NSMenu {
     return main
 }
 
+// A test run shows no window, takes no focus and writes no preferences.
+let testRun = CommandLine.arguments.contains("--self-check")
 // Without this a held `j` shows the accent picker and does not repeat.
-UserDefaults.standard.set(false, forKey: "ApplePressAndHoldEnabled")
+if !testRun { UserDefaults.standard.set(false, forKey: "ApplePressAndHoldEnabled") }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(testRun ? .prohibited : .regular)
 app.mainMenu = buildMenu(delegate)
 app.run()
