@@ -37,11 +37,11 @@ Then open `http://127.0.0.1:3000`. With `WEBNVIM_HOME="$HOME"`, Neovim uses your
 
 ### Security
 
-**webnvim has no authentication and no sandbox.** A client that can reach the daemon can read and write each file that the daemon user can, and can run any command. The daemon listens on `127.0.0.1` by default. To use it from another machine, put it behind your own authentication, such as Cloudflare Tunnel with Access, Tailscale, or a reverse proxy with auth.
+**webnvim has no login and no sandbox.** Except in the local daemon of the [macOS app](#macos-app), a client that can reach the daemon can read and write each file that the daemon user can, and can run any command. The daemon listens on `127.0.0.1` by default. To use it from another machine, put it behind your own authentication, such as Cloudflare Tunnel with Access, Tailscale, or a reverse proxy with auth.
 
 ### Daemon options
 
-Each variable also has a CLI flag, see `webnvim-daemon --help`.
+Each variable also has a CLI flag, see `webnvim-daemon --help`. The flag `--token-stdin` has no variable. With it, the daemon reads a token from the first line of stdin and answers 401 to each request without the cookie `webnvim_token=<token>`. The [macOS app](#macos-app) uses it.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -131,13 +131,13 @@ ssh user@host true   # accept the host key once, then enter ssh://user@host in t
 
 ssh cannot ask questions, so the host key must be known and the login must work without a typed password. An error from ssh shows in the settings window. If the connection drops, select **Connect** there with the same URL. This restarts only the tunnel, and Neovim keeps its unsaved buffers.
 
-`macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated and Neovim is connected, and exits.
+`macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated, whether Neovim and `/ws` are connected, the status of a file request and whether page scripts cannot read the token cookie, and exits.
 
 Limits:
 
 - Some identity providers, such as Google, refuse login in an embedded web view. Passkey login is likely to fail. These two limits are not verified.
 - When the proxy session expires, file and process requests fail until you reload and log in again. A reload restarts Neovim.
-- The local daemon has no authentication. Other users and processes on your Mac can connect to it and run commands as you while the app uses it.
+- The local daemon accepts only requests with a random token, which the app makes for each launch of the daemon. A browser or `curl` gets 401. If the daemon stops while the page is open and another program then takes port 47814, the page can send the old token to that program and get false data from it.
 - Only one app at a time can run the local daemon.
 - An app started from Finder has a short `PATH`. Give a full path for a program in `ProxyCommand` or `Match exec` in `~/.ssh/config`.
 - While the SSH tunnel is open, other processes on your Mac can connect to port 47815. Only one app can use the tunnel at a time.
