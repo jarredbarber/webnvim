@@ -160,6 +160,31 @@ fn write_in_place(target: &Path, offset: u64, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+fn append_to_file(target: &Path, bytes: &[u8]) -> io::Result<std::fs::Metadata> {
+    let mut file = OpenOptions::new().create(true).append(true).open(target)?;
+    if !bytes.is_empty() {
+        file.write_all(bytes)?;
+    }
+    file.sync_all()?;
+    file.metadata()
+}
+
+fn set_owner_writable(target: &Path, orig_perms: &std::fs::Permissions) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = orig_perms.clone();
+        perms.set_mode(perms.mode() | 0o200);
+        std::fs::set_permissions(target, perms)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = orig_perms.clone();
+        perms.set_readonly(false);
+        std::fs::set_permissions(target, perms)
+    }
+}
+
 #[derive(Debug, Default)]
 struct PathWriteLocks {
     locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
@@ -522,6 +547,34 @@ impl HostFsService {
         Ok(buf)
     }
 
+    fn resolve_writable_target(&self, path: &Path) -> Result<(PathBuf, PathBuf), HostFsError> {
+        let target = resolve_target_within_canon_roots(&self.canon_roots, path)?;
+        if self.is_root(&target) {
+            return Err(HostFsError::new("EISDIR", "cannot overwrite root directory"));
+        }
+        let parent_dir = target
+            .parent()
+            .ok_or_else(|| HostFsError::new("EINVAL", "target has no parent directory"))?
+            .to_path_buf();
+        Ok((target, parent_dir))
+    }
+
+    fn validate_writable_metadata(
+        meta: &std::fs::Metadata,
+        allow_readonly_created: bool,
+    ) -> Result<(), HostFsError> {
+        if meta.is_dir() {
+            return Err(HostFsError::new("EISDIR", "is a directory"));
+        }
+        if !meta.is_file() {
+            return Err(HostFsError::new("EINVAL", "not a regular file"));
+        }
+        if meta.permissions().readonly() && !allow_readonly_created {
+            return Err(HostFsError::new("EACCES", "permission denied"));
+        }
+        Ok(())
+    }
+
     pub fn write(
         &self,
         path: &Path,
@@ -537,13 +590,7 @@ impl HostFsService {
             return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
         }
 
-        let target = resolve_target_within_canon_roots(&self.canon_roots, path)?;
-        if self.is_root(&target) {
-            return Err(HostFsError::new("EISDIR", "cannot overwrite root directory"));
-        }
-        let parent_dir = target
-            .parent()
-            .ok_or_else(|| HostFsError::new("EINVAL", "target has no parent directory"))?;
+        let (target, parent_dir) = self.resolve_writable_target(path)?;
 
         let lease = PathWriteLease::lock(&self.write_locks, &target);
         let _guard = lease
@@ -553,15 +600,7 @@ impl HostFsService {
 
         let (preserve_permissions, existing_bytes, hard_linked) = match std::fs::metadata(&target) {
             Ok(meta) => {
-                if meta.is_dir() {
-                    return Err(HostFsError::new("EISDIR", "is a directory"));
-                }
-                if !meta.is_file() {
-                    return Err(HostFsError::new("EINVAL", "not a regular file"));
-                }
-                if meta.permissions().readonly() && !allow_readonly_created {
-                    return Err(HostFsError::new("EACCES", "permission denied"));
-                }
+                Self::validate_writable_metadata(&meta, allow_readonly_created)?;
                 let existing = if offset > 0 {
                     if meta.len() > self.max_file_bytes {
                         return Err(HostFsError::new("EFBIG", "file exceeds max_file_bytes"));
@@ -602,7 +641,7 @@ impl HostFsService {
             write_in_place(&target, offset, bytes)?;
         } else {
             let exists = preserve_permissions.is_some();
-            match write_atomic_temp(parent_dir, &target, final_slice, preserve_permissions) {
+            match write_atomic_temp(&parent_dir, &target, final_slice, preserve_permissions) {
                 // The directory does not allow a new file, but the target itself can be writable.
                 Err(AtomicWriteError::Io(err))
                     if exists && err.kind() == io::ErrorKind::PermissionDenied =>
@@ -614,6 +653,60 @@ impl HostFsService {
         }
 
         let new_meta = std::fs::metadata(&target)?;
+        let stat = metadata_to_stat(&new_meta);
+        Ok(HostFsWriteResult {
+            written: bytes.len(),
+            size: new_meta.len(),
+            mtime_ms: stat.mtime_ms,
+        })
+    }
+
+    pub fn append(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        allow_readonly_created: bool,
+    ) -> Result<HostFsWriteResult, HostFsError> {
+        let payload_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if payload_len > self.max_file_bytes {
+            return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
+        }
+
+        let (target, _parent_dir) = self.resolve_writable_target(path)?;
+
+        let lease = PathWriteLease::lock(&self.write_locks, &target);
+        let _guard = lease
+            .mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let restore_perms = match std::fs::metadata(&target) {
+            Ok(meta) => {
+                Self::validate_writable_metadata(&meta, allow_readonly_created)?;
+                let new_len = meta.len().checked_add(payload_len).ok_or_else(|| {
+                    HostFsError::new("EFBIG", "write offset overflows maximum file size")
+                })?;
+                if new_len > self.max_file_bytes {
+                    return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
+                }
+                if meta.permissions().readonly() {
+                    Some(meta.permissions())
+                } else {
+                    None
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(HostFsError::from_io(&err)),
+        };
+
+        if let Some(ref orig_perms) = restore_perms {
+            set_owner_writable(&target, orig_perms)?;
+        }
+        let write_res = append_to_file(&target, bytes);
+        if let Some(orig_perms) = restore_perms {
+            let _ = std::fs::set_permissions(&target, orig_perms);
+        }
+        let new_meta = write_res?;
         let stat = metadata_to_stat(&new_meta);
         Ok(HostFsWriteResult {
             written: bytes.len(),
@@ -1365,6 +1458,96 @@ mod tests {
                 .read(&file, 0, length)
                 .unwrap_or_else(|e| panic!("read: {e}"));
             assert_eq!(data.len(), len);
+        }
+    }
+
+    #[test]
+    fn append_preserves_existing_bytes_and_enforces_limits_and_permissions() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = HostFsService::new(root.path(), &[], 16)
+            .unwrap_or_else(|e| panic!("host fs service: {e}"));
+        let file = root.path().join("log.txt");
+
+        let res1 = svc
+            .append(&file, b"one\n", false)
+            .unwrap_or_else(|e| panic!("append create: {e}"));
+        assert_eq!(res1.written, 4);
+        assert_eq!(res1.size, 4);
+
+        let empty = svc
+            .append(&file, b"", false)
+            .unwrap_or_else(|e| panic!("append empty: {e}"));
+        assert_eq!(empty.written, 0);
+        assert_eq!(empty.size, 4);
+
+        let mut ext = OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap_or_else(|e| panic!("open ext: {e}"));
+        ext.write_all(b"host\n")
+            .unwrap_or_else(|e| panic!("ext write: {e}"));
+        drop(ext);
+
+        let res2 = svc
+            .append(&file, b"two\n", false)
+            .unwrap_or_else(|e| panic!("append two: {e}"));
+        assert_eq!(res2.written, 4);
+        assert_eq!(res2.size, 13);
+        assert_eq!(
+            std::fs::read(&file).ok().as_deref(),
+            Some(b"one\nhost\ntwo\n".as_slice())
+        );
+
+        let efbig = svc
+            .append(&file, b"1234", false)
+            .err()
+            .unwrap_or_else(|| panic!("expected EFBIG"));
+        assert_eq!(efbig.errno, "EFBIG");
+        assert_eq!(
+            std::fs::read(&file).ok().as_deref(),
+            Some(b"one\nhost\ntwo\n".as_slice())
+        );
+
+        let sub = root.path().join("dir");
+        std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let eisdir = svc
+            .append(&sub, b"x", false)
+            .err()
+            .unwrap_or_else(|| panic!("expected EISDIR"));
+        assert_eq!(eisdir.errno, "EISDIR");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = root.path().join("ro.txt");
+            std::fs::write(&ro, b"seed").unwrap_or_else(|e| panic!("write ro: {e}"));
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444))
+                .unwrap_or_else(|e| panic!("chmod 444: {e}"));
+
+            let eacces = svc
+                .append(&ro, b"+more", false)
+                .err()
+                .unwrap_or_else(|| panic!("expected EACCES"));
+            assert_eq!(eacces.errno, "EACCES");
+
+            let created_ok = svc
+                .append(&ro, b"+more", true)
+                .unwrap_or_else(|e| panic!("append allow_readonly_created: {e}"));
+            assert_eq!(created_ok.size, 9);
+            assert_eq!(
+                std::fs::metadata(&ro)
+                    .unwrap_or_else(|e| panic!("meta: {e}"))
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(
+                std::fs::read(&ro).ok().as_deref(),
+                Some(b"seed+more".as_slice())
+            );
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644))
+                .unwrap_or_else(|e| panic!("restore 644: {e}"));
         }
     }
 }

@@ -436,6 +436,17 @@ function createHostFs(m) {
     stream._hostDirty = true;
   }
 
+  function applyWriteResponseMtime(stream, xhr) {
+    try {
+      const res = JSON.parse(xhr.responseText || '{}');
+      if (typeof res.mtime_ms === 'number') {
+        stream.node.mtime = new Date(res.mtime_ms);
+      }
+    } catch {
+      // Ignore metadata parse failure after successful write
+    }
+  }
+
   function flushHostWriteStream(stream) {
     const path = m.FS.getPath(stream.node);
     const payload = stream._hostWriteBuf
@@ -451,14 +462,7 @@ function createHostFs(m) {
     stream._hostDirty = false;
     stream._hostCreated = false;
     dropEntries(path);
-    try {
-      const res = JSON.parse(xhr.responseText || '{}');
-      if (typeof res.mtime_ms === 'number') {
-        stream.node.mtime = new Date(res.mtime_ms);
-      }
-    } catch {
-      // Ignore metadata parse failure after successful write
-    }
+    applyWriteResponseMtime(stream, xhr);
   }
 
   function wrapOpenForHostFs() {
@@ -477,7 +481,8 @@ function createHostFs(m) {
       const prevInOpen = inFsOpen;
       const prevPendingTrunc = pendingOpenTruncNode;
       const prevPendingCreated = pendingCreatedNode;
-      deferOpenTruncate = typeof numFlags === 'number' && (numFlags & 512) !== 0;
+      deferOpenTruncate =
+        typeof numFlags === 'number' && (numFlags & 512) !== 0 && (numFlags & 1024) === 0;
       inFsOpen = true;
       pendingOpenTruncNode = null;
       pendingCreatedNode = null;
@@ -704,15 +709,19 @@ function createHostFs(m) {
         if (truncated) {
           pendingOpenTruncNode = null;
         }
+        stream._hostAppend = Boolean(stream.isAppend && stream.isWrite);
         // A file that this open created or truncated is empty, so there is nothing to load.
-        stream._hostLoaded = stream._hostCreated || truncated;
+        stream._hostLoaded = !stream._hostAppend && (stream._hostCreated || truncated);
         stream._hostWriteBuf = stream._hostLoaded ? new Uint8Array(0) : null;
         stream._hostWriteLen = 0;
-        stream._hostDirty = truncated;
+        stream._hostDirty = !stream._hostAppend && truncated;
         stream._hostReadWindow = null;
       },
       read(stream, buffer, offset, length, position) {
         if (length <= 0) return 0;
+        if (stream._hostAppend && position === 0 && stream._hostReadWindow?.start === 0) {
+          stream._hostReadWindow = null;
+        }
         const copyFrom = (bytes, start, end, done = 0) => {
           const size = Math.max(0, Math.min(end - start, length - done));
           buffer.set(bytes.subarray(start, start + size), offset + done);
@@ -722,7 +731,7 @@ function createHostFs(m) {
           return copyFrom(stream._hostWriteBuf, position, stream._hostWriteLen);
         }
         const path = m.FS.getPath(stream.node);
-        const prefetchedBytes = readCache.get(path);
+        const prefetchedBytes = stream._hostAppend ? undefined : readCache.get(path);
         if (prefetchedBytes !== undefined) {
           return copyFrom(prefetchedBytes, position, prefetchedBytes.length);
         }
@@ -756,6 +765,23 @@ function createHostFs(m) {
         return done;
       },
       write(stream, buffer, offset, length, position) {
+        if (stream._hostAppend) {
+          if (length <= 0) return 0;
+          const path = m.FS.getPath(stream.node);
+          const payload = buffer.slice(offset, offset + length);
+          const createdParam = stream._hostCreated ? '&created=1' : '';
+          const xhr = hostFsXhr(
+            'PUT',
+            `/api/fs/write?path=${encodeURIComponent(path)}&append=1${createdParam}`,
+            payload,
+            '',
+          );
+          stream._hostCreated = false;
+          stream._hostReadWindow = null;
+          dropEntries(path);
+          applyWriteResponseMtime(stream, xhr);
+          return length;
+        }
         ensureHostStreamLoaded(stream);
         if (length <= 0) return 0;
         const endPos = position + length;
@@ -778,6 +804,9 @@ function createHostFs(m) {
         return length;
       },
       getattr(stream) {
+        if (stream._hostAppend) {
+          statCache.delete(m.FS.getPath(stream.node));
+        }
         const attr = HOSTFS.node_ops.getattr(stream.node);
         if (stream._hostLoaded) {
           attr.size = stream._hostWriteLen;
@@ -786,7 +815,11 @@ function createHostFs(m) {
       },
       setattr(stream, attr) {
         if (attr.size !== undefined) {
-          resizeHostStreamBuf(stream, attr.size);
+          if (stream._hostAppend) {
+            HOSTFS.node_ops.setattr(stream.node, { size: attr.size });
+          } else {
+            resizeHostStreamBuf(stream, attr.size);
+          }
         }
         if (attr.mode != null || attr.atime != null || attr.mtime != null) {
           HOSTFS.node_ops.setattr(stream.node, {
@@ -798,13 +831,19 @@ function createHostFs(m) {
         }
       },
       llseek(stream, offset, whence) {
+        if (stream._hostAppend) {
+          stream._hostReadWindow = null;
+        }
         let position = offset;
         if (whence === 1) {
           position += stream.position;
         } else if (whence === 2) {
           if (m.FS.isFile(stream.node.mode)) {
-            if (stream.isWrite) {
-              // FS.write seeks to the end before it writes to an O_APPEND stream.
+            if (stream._hostAppend) {
+              const attr = HOSTFS.stream_ops.getattr(stream);
+              position += attr.size;
+            } else if (stream.isWrite) {
+              // FS.write seeks to the end before it writes to a non-append write stream.
               ensureHostStreamLoaded(stream);
               position += stream._hostWriteLen;
             } else {
