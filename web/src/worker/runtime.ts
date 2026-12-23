@@ -5,7 +5,6 @@ import { HOSTFS_ERRNO } from './errno';
 export const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 // Guest scratch is under `/webnvim`, so that `/tmp` is free for the host.
 export const MEMFS_CACHE_HOME = '/webnvim/cache';
-export const MEMFS_SWAP_DIR = '/webnvim/swap';
 export const MEMFS_TMP_DIR = '/webnvim/tmp';
 
 /** Entries of `/` that stay in memory when the host is mounted. */
@@ -56,7 +55,6 @@ export function ensureRuntimeDirsAndParserStubs(m: EmscriptenModule, extraDirs: 
     ...extraDirs,
     MEMFS_CACHE_HOME,
     `${MEMFS_CACHE_HOME}/nvim`,
-    MEMFS_SWAP_DIR,
     MEMFS_TMP_DIR,
     '/runtime/parser',
     WEBNVIM_RTP_DIR,
@@ -106,7 +104,7 @@ export function installWebnvimRtp(m: EmscriptenModule, rtpFiles: unknown): boole
  * such a directory fails too. Not a `chmod`: `:w!` makes a read-only file writable.
  */
 export function refuseGuestWrites(m: EmscriptenModule): void {
-  const scratch = [MEMFS_CACHE_HOME, MEMFS_SWAP_DIR, MEMFS_TMP_DIR];
+  const scratch = [MEMFS_CACHE_HOME, MEMFS_TMP_DIR];
   const isGuestOnly = (path: string): boolean =>
     GUEST_ROOT_NAMES.has(path.split('/')[1]) &&
     !scratch.some((dir) => path.startsWith(`${dir}/`));
