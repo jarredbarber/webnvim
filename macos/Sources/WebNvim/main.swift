@@ -257,7 +257,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             save(url)
             // Only the tunnel starts again. A new load of the page would restart Neovim.
             // The new daemon has a new token.
-            if isSSH(url), tunnel?.isRunning != true { startTunnel(url) { self.setToken(self.tunnel?.token) } }
+            if isSSH(url), tunnel?.isRunning != true {
+                startTunnel(url) {
+                    self.window.subtitle = ""
+                    self.setToken(self.tunnel?.token)
+                }
+            }
             return
         }
         let replace = {

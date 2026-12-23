@@ -158,19 +158,23 @@ final class SSHTunnel {
         }
         let version = try String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
         // The daemon starts through the login shell, so that jobs get the `PATH` of the user. The token is
-        // sent after the startup files ran, so they cannot read it.
+        // sent after the startup files ran, so they cannot read it. The `echo` before each marker ends a line that
+        // a startup file left open. The subshell keeps the `umask` away from the daemon.
         let script = """
             d="$HOME/.cache/webnvim/\(version)"
             if [ ! -x "$d/webnvim-daemon" ]; then
+              echo
               echo "webnvim-need $(uname -sm)"
-              read -r size || exit 1
-              umask 077
-              t="$d.$$"
-              mkdir -p "$t" && head -c "$size" | tar -xzf - -C "$t" || { rm -rf "$t"; exit 1; }
-              [ -e "$d" ] || mv "$t" "$d"
-              rm -rf "$t"
+              (
+                read -r size || exit 1
+                umask 077
+                t="$d.$$"
+                mkdir -p "$t" && head -c "$size" | tar -xzf - -C "$t" || { rm -rf "$t"; exit 1; }
+                [ -e "$d" ] || mv "$t" "$d"
+                rm -rf "$t"
+              ) || exit 1
             fi
-            exec "${SHELL:-/bin/sh}" -ilc "echo webnvim-token; exec env -u WEBNVIM_ORIGINS -u WEBNVIM_MAX_FILE_BYTES -u RUST_LOG \\"$d/webnvim-daemon\\" --host 127.0.0.1 --port \(port) --workspace \\"$HOME\\" --home \\"$HOME\\" --static-dir \\"$d/web\\" --exit-on-stdin-eof --token-stdin"
+            exec "${SHELL:-/bin/sh}" -ilc "echo; echo webnvim-token; exec env -u WEBNVIM_ORIGINS -u WEBNVIM_MAX_FILE_BYTES -u RUST_LOG \\"$d/webnvim-daemon\\" --host 127.0.0.1 --port \(port) --workspace \\"$HOME\\" --home \\"$HOME\\" --static-dir \\"$d/web\\" --exit-on-stdin-eof --token-stdin"
             """
         return "exec sh -c '\(script)'"
     }
