@@ -34,12 +34,6 @@ jobs:
           nvim --version
           nvim --headless +'if has("nvim-0.10") == 0 | cquit 1 | endif' +q
 
-      - name: Install ripgrep
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
-          rg --version
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -1088,226 +1088,28 @@ test('E2E: default host_fs with separate --home root mounts both workspace and h
   }
 });
 
-test('E2E: default path runs :WebnvimFiles (<leader>e, <leader>ff) and :WebnvimSearch (<leader>fg) via host rg spawn stream', async ({
-  page,
-}) => {
-  const daemon = await startDaemon({ initialContent: 'alpha host line\nneedle_rg_token_one\n' });
+test('E2E: webnvim adds no file or search commands and no leader mappings', async ({ page }) => {
+  const daemon = await startDaemon({ initialContent: 'no picker\n' });
   try {
-    fs.mkdirSync(path.join(daemon.workdir, 'sub'), { recursive: true });
-    fs.writeFileSync(
-      path.join(daemon.workdir, 'sub', 'inside.txt'),
-      'inside host line\nneedle_rg_token_two\n',
-      'utf8',
-    );
-    for (const ignoredDir of ['.git', 'node_modules', 'target', '.hg', '.svn']) {
-      fs.mkdirSync(path.join(daemon.workdir, ignoredDir), { recursive: true });
-      fs.writeFileSync(
-        path.join(daemon.workdir, ignoredDir, `ignored_${ignoredDir.replace('.', '')}.txt`),
-        'needle_rg_token_ignored\n',
-        'utf8',
-      );
-    }
-
-    const legacySearchListMethods: string[] = [];
-    await page.addInitScript(() => {
-      const OrigWs = window.WebSocket;
-      const methods: string[] = [];
-      (window as unknown as { __legacyMethods: string[] }).__legacyMethods = methods;
-      window.WebSocket = class extends OrigWs {
-        send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
-          if (typeof data === 'string') {
-            try {
-              const parsed = JSON.parse(data) as { method?: string };
-              if (parsed.method === 'list' || parsed.method === 'search') {
-                methods.push(parsed.method);
-              }
-            } catch {
-              // ignore
-            }
-          }
-          super.send(data);
-        }
-      };
-    });
-
-    await openEditor(page, daemon.url, { openFile: false });
-
-    // 1. :WebnvimFiles lists host files via rg --files (excluding .git/node_modules/target/.hg/.svn)
-    await runNvimCommand(page, ':WebnvimFiles');
-    await waitForCanvasText(page, ['Webnvim Files', 'note.txt', 'sub/inside.txt']);
-    const pickerScreen = await page.evaluate(() => {
-      const w = window.__webnvim!;
-      const rows: string[] = [];
-      for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
-      return rows.join('\n');
-    });
-    expect(pickerScreen).not.toContain('ignored_git.txt');
-    expect(pickerScreen).not.toContain('ignored_node_modules.txt');
-    expect(pickerScreen).not.toContain('ignored_target.txt');
-    expect(pickerScreen).not.toContain('ignored_hg.txt');
-    expect(pickerScreen).not.toContain('ignored_svn.txt');
-
-    // Selecting sub/inside.txt opens the host file directly (buftype == '')
-    await page.keyboard.press('j');
-    await page.keyboard.press('Enter');
-    await waitForCanvasText(page, 'inside host line');
+    await openEditor(page, daemon.url);
     await runNvimLua(
       page,
-      "vim.g._picker_buftype = vim.bo.buftype == '' and 'normal-buf' or vim.bo.buftype",
-    );
-    await runNvimCommand(page, ':echo g:_picker_buftype');
-    await waitForCanvasText(page, 'normal-buf');
-
-    // 2. Fallback keymaps <leader>e and <leader>ff open Webnvim Files
-    await page.keyboard.type('\\e', { delay: 10 });
-    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
-    await page.keyboard.press('q');
-    await waitForAnimationsSettled(page);
-
-    await page.keyboard.type('\\ff', { delay: 10 });
-    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
-    await page.keyboard.press('q');
-    await waitForAnimationsSettled(page);
-
-    // 3. :WebnvimSearch and <leader>fg run host rg via spawn stream and populate quickfix
-    await runNvimCommand(page, ':WebnvimSearch needle_rg_token');
-    await waitForCanvasText(page, ['Quickfix List', 'needle_rg_token_one', 'needle_rg_token_two']);
-    const qfScreen = await page.evaluate(() => {
-      const w = window.__webnvim!;
-      const rows: string[] = [];
-      for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
-      return rows.join('\n');
-    });
-    expect(qfScreen).not.toContain('needle_rg_token_ignored');
-    await page.keyboard.press('Enter');
-    await waitForCanvasText(page, 'alpha host line');
-    await runNvimCommand(page, ':cclose');
-
-    await page.keyboard.type('\\fg', { delay: 10 });
-    await page.waitForFunction(() => (window.__webnvim?.mode() ?? '').startsWith('cmdline'));
-    await page.keyboard.type('needle_rg_token_two', { delay: 5 });
-    await page.keyboard.press('Enter');
-    await waitForCanvasText(page, ['Quickfix List', 'needle_rg_token_two']);
-    await runNvimCommand(page, ':cclose');
-
-    // 4. User init.lua mapping for <leader>e is NOT clobbered by fallback keymaps on default path
-    const hostInitDir = path.join(daemon.workdir, '.config', 'nvim');
-    fs.mkdirSync(hostInitDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(hostInitDir, 'init.lua'),
       [
-        "vim.g.mapleader = ' '",
-        `vim.keymap.set('n', '<leader>e', ":echo 'user-custom-e-hostfs'<CR>")`,
-        "vim.g.user_init_hostfs = 'loaded'",
-        '',
+        'local found = {}',
+        "for _, lhs in ipairs({ '<leader>e', '<leader>ff', '<leader>fg' }) do",
+        "  if vim.fn.maparg(lhs, 'n') ~= '' then found[#found + 1] = lhs end",
+        'end',
+        "for _, name in ipairs({ 'Open', 'Files', 'Search' }) do",
+        "  if vim.fn.exists(':Webnvim' .. name) == 2 then found[#found + 1] = name end",
+        'end',
+        // :Run shows that the companion plugin is loaded.
+        "vim.g.found = 'run=' .. vim.fn.exists(':Run') .. ' found=' .. table.concat(found, ',') .. ';'",
       ].join('\n'),
-      'utf8',
     );
-
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    await waitForEditorConnected(page);
-    await waitForSystemConnected(page);
-    await waitForAnimationsSettled(page);
-    await page.locator('#editor-canvas').click();
-
-    await runNvimCommand(page, ':echo g:user_init_hostfs');
-    await waitForCanvasText(page, 'loaded');
-
-    await page.keyboard.type(' e', { delay: 10 });
-    await waitForCanvasText(page, 'user-custom-e-hostfs');
-
-    await page.keyboard.type(' ff', { delay: 10 });
-    await waitForCanvasText(page, ['Webnvim Files', 'note.txt']);
-    await page.keyboard.press('q');
-
-    const recordedLegacy = await page.evaluate(
-      () => (window as unknown as { __legacyMethods?: string[] }).__legacyMethods ?? [],
-    );
-    legacySearchListMethods.push(...recordedLegacy);
-    expect(legacySearchListMethods).toEqual([]);
+    await runNvimCommand(page, ':echo g:found');
+    await waitForCanvasText(page, 'run=2 found=;');
   } finally {
     await daemon.stop();
-  }
-});
-
-test('E2E: default path reports clear PATH error when rg is missing for :WebnvimFiles and :WebnvimSearch', async ({
-  page,
-}) => {
-  const rawWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-no-rg-ws-'));
-  const workdir = fs.realpathSync(rawWorkdir);
-  const emptyBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-empty-bin-'));
-  fs.writeFileSync(path.join(workdir, 'note.txt'), 'hello without rg\n', 'utf8');
-
-  const child: ChildProcess = spawn(
-    DAEMON_BIN,
-    ['--host', '127.0.0.1', '--port', '0', '--workspace', workdir, '--static-dir', STATIC_DIR],
-    {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PATH: emptyBinDir, RUST_LOG: 'info' },
-    },
-  );
-
-  try {
-    const url = await new Promise<string>((resolve, reject) => {
-      let logs = '';
-      const timer = setTimeout(() => reject(new Error(`Daemon timeout:\n${logs}`)), 10_000);
-      const onData = (chunk: Buffer): void => {
-        logs += chunk.toString('utf8');
-        const m = logs.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/);
-        if (m) {
-          clearTimeout(timer);
-          resolve(m[1]);
-        }
-      };
-      child.stdout?.on('data', onData);
-      child.stderr?.on('data', onData);
-      child.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(new Error(`Daemon exited (${code}):\n${logs}`));
-      });
-    });
-
-    await openEditor(page, url, { openFile: false });
-
-    await runNvimCommand(page, ':WebnvimFiles');
-    await expect
-      .poll(async () => {
-        await runNvimCommand(page, ':messages');
-        return page.evaluate(() => {
-          const w = window.__webnvim!;
-          const rows: string[] = [];
-          for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
-          return rows.join('\n');
-        });
-      })
-      .toMatch(/ripgrep \(rg\) not found in PATH/);
-    await page.keyboard.press('Enter');
-    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
-
-    await runNvimCommand(page, ':messages clear');
-    await runNvimCommand(page, ':WebnvimSearch hello');
-    await expect
-      .poll(async () => {
-        await runNvimCommand(page, ':messages');
-        return page.evaluate(() => {
-          const w = window.__webnvim!;
-          const rows: string[] = [];
-          for (let r = 0; r < w.rows(); r += 1) rows.push(w.getRowText(r));
-          return rows.join('\n');
-        });
-      })
-      .toMatch(/ripgrep \(rg\) not found in PATH/);
-  } finally {
-    child.kill('SIGTERM');
-    await new Promise<void>((resolve) => {
-      child.once('exit', () => resolve());
-      setTimeout(() => {
-        child.kill('SIGKILL');
-        resolve();
-      }, 2000);
-    });
-    fs.rmSync(workdir, { recursive: true, force: true });
-    fs.rmSync(emptyBinDir, { recursive: true, force: true });
   }
 });
 

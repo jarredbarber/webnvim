@@ -27,25 +27,6 @@ local function setup_fallback_ux()
   vim.api.nvim_create_autocmd("VimEnter", {
     group = group,
     callback = function()
-      local function map_if_unmapped(lhs, rhs, opts)
-        local existing = vim.fn.maparg(lhs, "n", false, true)
-        if type(existing) ~= "table" or next(existing) == nil then
-          vim.keymap.set("n", lhs, rhs, opts)
-        end
-      end
-
-      map_if_unmapped("<leader>e", "<cmd>WebnvimFiles<CR>", {
-        silent = true,
-        desc = "Webnvim: list workspace files",
-      })
-      map_if_unmapped("<leader>ff", "<cmd>WebnvimFiles<CR>", {
-        silent = true,
-        desc = "Webnvim: find files",
-      })
-      map_if_unmapped("<leader>fg", ":WebnvimSearch ", {
-        desc = "Webnvim: search workspace",
-      })
-
       -- Neovim does not always treat an unmapped <C-S-x> as <C-x>: <C-S-n> scrolls a page, and
       -- <C-S-e> inserts text in insert mode. It also ignores a mapping of <C-x>.
       for letter in ("abcdefghijklmnopqrstuvwxyz"):gmatch(".") do
