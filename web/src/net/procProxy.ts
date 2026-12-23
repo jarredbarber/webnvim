@@ -77,8 +77,11 @@ export class ProcProxy {
   dispose(): void {
     this.disposed = true;
     this.pending.length = 0;
-    for (const proc of this.procs.values()) {
-      void proc.handle?.kill(15).catch(() => {});
+    for (const { handle } of this.procs.values()) {
+      if (!handle) continue;
+      void handle.kill(15).catch(() => {});
+      // For a process that ignores SIGTERM. The daemon rejects this if the process has exited.
+      setTimeout(() => void handle.kill(9).catch(() => {}), 500);
     }
     this.procs.clear();
   }
