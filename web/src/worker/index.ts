@@ -7,6 +7,7 @@ import {
   normalizeMountPath,
 } from './paths';
 import {
+  GUEST_ROOT_NAMES,
   MEMFS_CACHE_HOME,
   MEMFS_SWAP_DIR,
   MEMFS_TMP_DIR,
@@ -14,6 +15,7 @@ import {
   ensureRuntimeDirsAndParserStubs,
   installWebnvimRtp,
   patchFsStat,
+  refuseGuestWrites,
 } from './runtime';
 import {
   STDIN_FD,
@@ -50,9 +52,6 @@ interface ExitLike {
 }
 
 const DEFAULT_HOME_DIR = '/home/user';
-
-/** Entries of `/` that stay in memory. */
-const GUEST_ROOT_NAMES = new Set(['dev', 'proc', 'runtime', 'webnvim']);
 
 let moduleRef: EmscriptenModule | null = null;
 let exitHandled = false;
@@ -242,6 +241,7 @@ self.onmessage = async (ev: MessageEvent) => {
       if (hasWorkspace) {
         const hostFs = createHostFs(m);
         mountHost(m, hostFs);
+        refuseGuestWrites(m);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));
         // Throws, and so stops the start, if the workspace cannot be entered.
         m.FS.chdir(workspaceRoot);
