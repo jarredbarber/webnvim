@@ -1,0 +1,194 @@
+diff --git a/src/nvim/event/proc.c b/src/nvim/event/proc.c
+index 73e7861..a0c0bc1 100644
+--- a/src/nvim/event/proc.c
++++ b/src/nvim/event/proc.c
+@@ -356,9 +356,12 @@ static void flush_stream(Proc *proc, RStream *stream)
+   }
+ 
+   size_t max_bytes = SIZE_MAX;
+-#if defined(MSWIN) || defined(__EMSCRIPTEN__)
+-  // Emscripten: the output of an exited host process is all in memory, and no more can arrive.
+-  if (proc->type == kProcTypePty) {
++#if defined(MSWIN)
++  if (true) {
++#elif defined(__EMSCRIPTEN__)
++  // The output of an exited host process is all in memory, and no more can arrive. A PTY process
++  // that still runs at teardown can write without end.
++  if (proc->type == kProcTypePty && proc->status < 0) {
+ #else
+   // Don't limit remaining data size of PTY master unless when tearing down, as it may
+   // have more remaining data than system buffer size (at least on Linux). #3030
+diff --git a/src/nvim/os/pty_proc_unix.c b/src/nvim/os/pty_proc_unix.c
+index 6b3145a..b06fa7f 100644
+--- a/src/nvim/os/pty_proc_unix.c
++++ b/src/nvim/os/pty_proc_unix.c
+@@ -50,6 +50,16 @@ int forkpty(int *, char *, const struct termios *, const struct winsize *);
+ 
+ #include "os/pty_proc_unix.c.generated.h"
+ 
++#ifdef __EMSCRIPTEN__
++// The daemon owns the pseudoterminal. The process is a libuv process of the proxy, with one pipe
++// for each direction. See `webnvim_proc.js`.
++# include "nvim/os/os.h"
++
++extern void webnvim_pty_next(int cols, int rows);
++extern void webnvim_pty_resize(int pid, int cols, int rows);
++extern void webnvim_pty_hangup(int pid);
++#endif
++
+ #if !defined(HAVE_FORKPTY) && !defined(__APPLE__)
+ 
+ // this header defines STR, just as nvim.h, but it is defined as ('S'<<8),
+@@ -166,6 +176,58 @@ pid_t vim_forkpty(int *amaster, char *name, struct termios *termp, struct winsiz
+ # define forkpty vim_forkpty
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++static void webnvim_pty_exit_cb(uv_process_t *handle, int64_t status, int term_signal)
++{
++  Proc *proc = handle->data;
++  proc->status = term_signal ? 128 + term_signal : (int)status;
++  proc->internal_exit_cb(proc);
++}
++
++static void webnvim_pty_close_cb(uv_handle_t *handle)
++{
++  Proc *proc = handle->data;
++  if (proc->internal_close_cb) {
++    proc->internal_close_cb(proc);
++  }
++}
++
++/// @returns zero on success, or negative error code
++int pty_proc_spawn(PtyProc *ptyproc)
++  FUNC_ATTR_NONNULL_ALL
++{
++  Proc *proc = (Proc *)ptyproc;
++  assert(proc->err.s.closed);
++  assert(proc->env);
++  uv_stdio_container_t stdio[2] = { 0 };
++  if (!proc->in.closed) {
++    stdio[0].flags = UV_CREATE_PIPE | UV_READABLE_PIPE;
++    stdio[0].data.stream = (uv_stream_t *)&proc->in.uv.pipe;
++  }
++  if (!proc->out.s.closed) {
++    stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
++    stdio[1].data.stream = (uv_stream_t *)&proc->out.s.uv.pipe;
++  }
++  uv_process_options_t options = {
++    .file = proc_get_exepath(proc),
++    .args = proc->argv,
++    .cwd = proc->cwd,
++    .env = tv_dict_to_env(proc->env),
++    .exit_cb = webnvim_pty_exit_cb,
++    .stdio = stdio,
++    .stdio_count = 2,
++  };
++  ptyproc->uv.data = proc;
++  webnvim_pty_next(ptyproc->width, ptyproc->height);
++  int status = uv_spawn(&proc->loop->uv, &ptyproc->uv, &options);
++  os_free_fullenv(options.env);
++  if (status == 0) {
++    proc->pid = ptyproc->uv.pid;
++    ptyproc->tty_fd = 0;  // Open. There is no file descriptor.
++  }
++  return status;
++}
++#else
+ /// @returns zero on success, or negative error code
+ int pty_proc_spawn(PtyProc *ptyproc)
+   FUNC_ATTR_NONNULL_ALL
+@@ -232,17 +294,28 @@ error:
+   waitpid(pid, NULL, 0);
+   return status;
+ }
++#endif
+ 
+ const char *pty_proc_tty_name(PtyProc *ptyproc)
+ {
++#ifdef __EMSCRIPTEN__
++  return "";  // The daemon does not report the name of the terminal.
++#else
+   return ptsname(ptyproc->tty_fd);
++#endif
+ }
+ 
+ void pty_proc_resize(PtyProc *ptyproc, uint16_t width, uint16_t height)
+   FUNC_ATTR_NONNULL_ALL
+ {
+   ptyproc->winsize = (struct winsize){ height, width, 0, 0 };
++#ifdef __EMSCRIPTEN__
++  if (ptyproc->tty_fd >= 0) {
++    webnvim_pty_resize(((Proc *)ptyproc)->pid, width, height);
++  }
++#else
+   ioctl(ptyproc->tty_fd, TIOCSWINSZ, &ptyproc->winsize);
++#endif
+ }
+ 
+ void pty_proc_resume(PtyProc *ptyproc)
+@@ -273,17 +346,25 @@ void pty_proc_close(PtyProc *ptyproc)
+   FUNC_ATTR_NONNULL_ALL
+ {
+   pty_proc_close_master(ptyproc);
++#ifdef __EMSCRIPTEN__
++  uv_close((uv_handle_t *)&ptyproc->uv, webnvim_pty_close_cb);
++#else
+   Proc *proc = (Proc *)ptyproc;
+   if (proc->internal_close_cb) {
+     proc->internal_close_cb(proc);
+   }
++#endif
+ }
+ 
+ void pty_proc_close_master(PtyProc *ptyproc)
+   FUNC_ATTR_NONNULL_ALL
+ {
+   if (ptyproc->tty_fd >= 0) {
++#ifdef __EMSCRIPTEN__
++    webnvim_pty_hangup(((Proc *)ptyproc)->pid);
++#else
+     close(ptyproc->tty_fd);
++#endif
+     ptyproc->tty_fd = -1;
+   }
+ }
+@@ -293,6 +374,7 @@ void pty_proc_teardown(Loop *loop)
+   uv_signal_stop(&loop->children_watcher);
+ }
+ 
++#ifndef __EMSCRIPTEN__
+ static void init_child(PtyProc *ptyproc)
+   FUNC_ATTR_NONNULL_ALL FUNC_ATTR_NORETURN
+ {
+@@ -453,6 +535,8 @@ static void chld_handler(uv_signal_t *handle, int signum)
+   }
+ }
+ 
++#endif
++
+ PtyProc pty_proc_init(Loop *loop, void *data)
+ {
+   PtyProc rv = { 0 };
+diff --git a/src/nvim/os/pty_proc_unix.h b/src/nvim/os/pty_proc_unix.h
+index d3bc8b7..f0d6deb 100644
+--- a/src/nvim/os/pty_proc_unix.h
++++ b/src/nvim/os/pty_proc_unix.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stdint.h>
+ #include <sys/ioctl.h>
++#include <uv.h>
+ 
+ #include "nvim/event/defs.h"
+ 
+@@ -11,6 +12,9 @@ typedef struct {
+   uint16_t width, height;
+   struct winsize winsize;
+   int tty_fd;
++#ifdef __EMSCRIPTEN__
++  uv_process_t uv;  ///< The host process, which runs on a pseudoterminal of the daemon.
++#endif
+ } PtyProc;
+ 
+ #include "os/pty_proc_unix.h.generated.h"

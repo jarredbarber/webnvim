@@ -5,9 +5,7 @@ pub mod msgpack;
 pub mod uri;
 
 pub use messages::{
-    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SpawnExit, SpawnKill, SpawnOutput,
-    SpawnSignal, SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse,
-    SystemResponseEnvelope,
+    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, PTY_WINDOW_BYTES, PtySize, SpawnConsumed, SpawnResize,
 };
 pub use uri::{Uri, UriError, UriScheme};
 

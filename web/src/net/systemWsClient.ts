@@ -4,6 +4,7 @@ import {
   resolveDefaultSystemWsUrl,
   type ErrorCode,
   type ProtocolError,
+  type PtySize,
   type RequestId,
   type SpawnExit,
   type SpawnRequestParams,
@@ -54,6 +55,9 @@ export interface SpawnHandle {
   write: (data: Uint8Array | string, eof?: boolean) => Promise<void>;
   closeStdin: () => Promise<void>;
   kill: (signal?: SpawnSignal) => Promise<void>;
+  resize: (size: PtySize) => Promise<void>;
+  /** Lets the daemon read this much more output of a pseudoterminal. */
+  consumed: (bytes: number) => Promise<void>;
 }
 
 interface ActiveSpawnStream {
@@ -293,6 +297,7 @@ export class SystemWsClient {
           timeout_ms: params.timeoutMs ?? null,
           close_stdin: params.closeStdin ?? false,
           stdin_b64: stdinB64,
+          pty: params.pty ?? null,
         },
       },
       (env) => {
@@ -311,64 +316,26 @@ export class SystemWsClient {
       throw error;
     });
 
+    const acked = (req: SystemRequest): Promise<void> =>
+      this.unaryRequest<void>(req, (env) => {
+        if (env.kind !== `${req.method}_ack`) {
+          throw new Error(`Unexpected response kind for ${req.method}: ${env.kind}`);
+        }
+      });
+    const writeStdin = (dataB64: string, eof: boolean): Promise<void> =>
+      acked({ method: 'spawn_stdin', params: { stream_id: streamId, data_b64: dataB64, eof } });
+
     return {
       streamId,
       started,
       exit,
-      write: async (data, eof = false) => {
-        const dataB64 = encodeStdinToBase64(data);
-        await this.unaryRequest<void>(
-          {
-            method: 'spawn_stdin',
-            params: {
-              stream_id: streamId,
-              data_b64: dataB64,
-              eof,
-            },
-          },
-          (env) => {
-            if (env.kind === 'spawn_stdin_ack') {
-              return;
-            }
-            throw new Error(`Unexpected response kind for spawn_stdin: ${env.kind}`);
-          },
-        );
-      },
-      closeStdin: async () => {
-        await this.unaryRequest<void>(
-          {
-            method: 'spawn_stdin',
-            params: {
-              stream_id: streamId,
-              data_b64: '',
-              eof: true,
-            },
-          },
-          (env) => {
-            if (env.kind === 'spawn_stdin_ack') {
-              return;
-            }
-            throw new Error(`Unexpected response kind for spawn_stdin: ${env.kind}`);
-          },
-        );
-      },
-      kill: async (signal) => {
-        await this.unaryRequest<void>(
-          {
-            method: 'spawn_kill',
-            params: {
-              stream_id: streamId,
-              signal: signal ?? null,
-            },
-          },
-          (env) => {
-            if (env.kind === 'spawn_kill_ack') {
-              return;
-            }
-            throw new Error(`Unexpected response kind for spawn_kill: ${env.kind}`);
-          },
-        );
-      },
+      write: async (data, eof = false) => writeStdin(encodeStdinToBase64(data), eof),
+      closeStdin: () => writeStdin('', true),
+      kill: (signal) =>
+        acked({ method: 'spawn_kill', params: { stream_id: streamId, signal: signal ?? null } }),
+      resize: (size) => acked({ method: 'spawn_resize', params: { stream_id: streamId, size } }),
+      consumed: (bytes) =>
+        acked({ method: 'spawn_consumed', params: { stream_id: streamId, bytes } }),
     };
   }
 

@@ -61,6 +61,7 @@ fn spawn_payloads_roundtrip() {
         timeout_ms: Some(2500),
         close_stdin: false,
         stdin_b64: Some("aGVsbG8=".to_owned()),
+        pty: None,
     };
     let stdin = SpawnStdin {
         stream_id: 99,
@@ -110,6 +111,7 @@ fn system_request_and_response_envelopes_roundtrip() {
             timeout_ms: None,
             close_stdin: false,
             stdin_b64: None,
+            pty: None,
         }),
         SystemRequest::SpawnStdin(SpawnStdin {
             stream_id: 2,

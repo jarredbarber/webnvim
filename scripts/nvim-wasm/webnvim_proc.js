@@ -10,11 +10,12 @@ addToLibrary({
   // The host has its own environment. Send only what differs from the startup environment of
   // Neovim, so that for example `VIMRUNTIME=/runtime` and `PATH=/` do not reach the host.
   $webnvimEnv__deps: ['$webnvimList', '$getEnvStrings'],
-  $webnvimEnv: (envp) => {
+  // `pty`: Neovim chooses `TERM` for a terminal, so send it also when it is the startup value.
+  $webnvimEnv: (envp, pty) => {
     const list = webnvimList(envp);
     const startup = new Set(getEnvStrings());
     return {
-      env: list.filter((entry) => !startup.has(entry)),
+      env: list.filter((entry) => !startup.has(entry) || (pty && entry.startsWith('TERM='))),
       // Without `HOME`, the caller did not start from the environment of Neovim (`clear_env`).
       clearEnv: !list.some((entry) => entry.startsWith('HOME=')),
     };
@@ -27,11 +28,20 @@ addToLibrary({
   },
   // Returns a pid, or -1 (ENOENT), -2 (EACCES) or -3 (other errors).
   webnvim_spawn__deps: ['$webnvimList', '$webnvimEnv', '$UTF8ToString'],
-  webnvim_spawn: (file, args, envp, cwd, fin, fout, ferr) =>
-    Module['webnvimProc'].spawn(
+  webnvim_spawn: (file, args, envp, cwd, fin, fout, ferr) => {
+    const pty = Module['webnvimPty'];
+    Module['webnvimPty'] = undefined;
+    return Module['webnvimProc'].spawn(
       { command: UTF8ToString(file), args: webnvimList(args).slice(1),
-        cwd: cwd ? UTF8ToString(cwd) : '', ...webnvimEnv(envp) },
-      fin, fout, ferr),
+        cwd: cwd ? UTF8ToString(cwd) : '', pty, ...webnvimEnv(envp, pty) },
+      fin, fout, ferr);
+  },
+  // The next `webnvim_spawn` runs on a pseudoterminal of this size. See `pty_proc_unix.c`.
+  webnvim_pty_next: (cols, rows) => {
+    Module['webnvimPty'] = { cols, rows };
+  },
+  webnvim_pty_resize: (pid, cols, rows) => Module['webnvimProc'].resize(pid, { cols, rows }),
+  webnvim_pty_hangup: (pid) => Module['webnvimProc'].hangup(pid),
   // Returns the length of the path of the program `name` on the host, or 0 if there is none.
   webnvim_which__deps: ['$webnvimEnv', '$UTF8ToString', '$stringToUTF8'],
   webnvim_which: (name, envp, buf, size) => {

@@ -62,7 +62,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, RUST_LOG: 'info' },
+      // `'shell'` comes from `$SHELL`, so the shell of the developer must not decide.
+      env: { ...process.env, RUST_LOG: 'info', SHELL: '/bin/sh' },
     },
   );
 
