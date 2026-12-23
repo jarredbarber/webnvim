@@ -10,6 +10,7 @@ import {
   PROC_RING_HEADER_BYTES,
   PROC_SOCK_ACCEPT,
   PROC_SOCK_DATA,
+  PROC_SOCK_DATAGRAM,
   PROC_SOCK_FAILED,
   PROC_SOCK_OPENED,
   PROC_SOCK_RESOLVED,
@@ -19,7 +20,9 @@ import {
   PROC_STDOUT,
   type ProcMessage,
   type SockAddr,
+  type SockKind,
 } from './procFrames';
+import { encodeBase64 } from './base64';
 import {
   SystemProtocolError,
   type SockCallbacks,
@@ -50,6 +53,15 @@ interface Sock extends Input {
   handle: SockHandle | null;
   /** Close after the writes that wait. */
   closing?: boolean;
+  /** Tells the worker that a write failed, or the socket did. */
+  fail: (err: unknown) => void;
+}
+
+/** The errno name of a failed request. A request without a connection means a lost socket. */
+function errnoOf(err: unknown): string {
+  return err instanceof SystemProtocolError && /^E[A-Z0-9]+$/.test(err.message)
+    ? err.message
+    : 'ECONNRESET';
 }
 
 function jsonBody(value: object): Uint8Array {
@@ -96,16 +108,24 @@ export class ProcProxy {
       void this.spawn(msg);
       return;
     }
-    if (msg.op === 'listen' || msg.op === 'connect') {
-      void this.open(msg.pid, msg.op, msg.addr);
+    if (msg.op === 'bind' || msg.op === 'listen' || msg.op === 'connect') {
+      void this.open(msg.pid, msg.op, msg.addr, msg.kind);
       return;
     }
     if (msg.op === 'resolve') {
-      void this.resolve(msg.pid, msg.host);
+      void this.resolve(msg.pid, msg.host, msg.service);
       return;
     }
     const sock = this.socks.get(msg.pid);
     if (sock) {
+      if (msg.op === 'send') {
+        void sock.handle?.send(msg.data, msg.addr).catch(sock.fail);
+        return;
+      }
+      if (msg.op === 'setopt') {
+        void sock.handle?.setOption(msg.option).catch(() => {});
+        return;
+      }
       if (msg.op === 'sock_close') {
         this.socks.delete(msg.pid);
         sock.closing = true;
@@ -175,24 +195,55 @@ export class ProcProxy {
         if (data.length > 0) this.push(PROC_SOCK_DATA, id, data);
         if (eof) this.push(PROC_SOCK_DATA, id, new Uint8Array(0));
       },
+      onDatagram: (data, from) =>
+        this.push(PROC_SOCK_DATAGRAM, id, jsonBody({ from, data_b64: encodeBase64(data) })),
       onAccept: (handle, local, peer) => {
         // Not the id of the daemon, which starts again after a lost connection.
         const conn = this.nextConn++;
-        this.socks.set(conn, { handle, stdin: [], eof: false, writing: false });
+        this.socks.set(conn, {
+          handle,
+          stdin: [],
+          eof: false,
+          writing: false,
+          fail: this.sockFailure(conn),
+        });
         this.push(PROC_SOCK_ACCEPT, conn, jsonBody({ listener: id, local, peer }));
         return this.sockCallbacks(conn);
       },
     };
   }
 
-  private async open(id: number, op: 'listen' | 'connect', addr: SockAddr): Promise<void> {
-    const sock: Sock = { handle: null, stdin: [], eof: false, writing: false };
+  private sockFailure(id: number): (err: unknown) => void {
+    return (err) => this.push(PROC_SOCK_FAILED, id, jsonBody({ errno: errnoOf(err) }));
+  }
+
+  /** `listen` and `connect` after a `bind` continue the socket of the daemon. */
+  private async open(
+    id: number,
+    op: 'bind' | 'listen' | 'connect',
+    addr: SockAddr,
+    kind: SockKind,
+  ): Promise<void> {
+    const bound = this.socks.get(id);
+    const sock: Sock = bound ?? {
+      handle: null,
+      stdin: [],
+      eof: false,
+      writing: false,
+      fail: this.sockFailure(id),
+    };
     this.socks.set(id, sock);
     try {
       if (!this.client) throw new Error('no host connection');
       await this.client.waitUntilOpen();
       if (this.disposed || sock.closing) return;
-      const handle = this.client.openSocket(op, addr, this.sockCallbacks(id));
+      const handle = this.client.openSocket(
+        op,
+        addr,
+        this.sockCallbacks(id),
+        kind,
+        bound?.handle?.streamId,
+      );
       sock.handle = handle;
       // Writes go in order behind the `connect`, which the daemon applies at once.
       void this.writeStdin(sock);
@@ -204,15 +255,15 @@ export class ProcProxy {
     }
   }
 
-  private async resolve(id: number, host: string): Promise<void> {
-    let addresses: string[] = [];
+  private async resolve(id: number, host: string | null, service: string | null): Promise<void> {
+    let answer: { addresses: string[]; port: number | null } = { addresses: [], port: null };
     try {
       await this.client?.waitUntilOpen();
-      addresses = (await this.client?.resolve(host)) ?? [];
+      answer = (await this.client?.resolve(host, service)) ?? answer;
     } catch {
       // No answer is the same as no address.
     }
-    this.push(PROC_SOCK_RESOLVED, id, jsonBody({ addresses }));
+    this.push(PROC_SOCK_RESOLVED, id, jsonBody(answer));
   }
 
   /** Not through the stdin queue, which waits while the process does not read. */
@@ -296,7 +347,16 @@ export class ProcProxy {
         at += part.length;
         closed = last && at >= data.length;
         // The process can exit or close its stdin first. The data then has no reader.
-        await proc.handle.write(part, closed).catch(() => {});
+        let failed = false;
+        await proc.handle.write(part, closed).catch((err) => {
+          failed = true;
+          if ('fail' in proc) proc.fail(err);
+        });
+        // A socket that failed takes no more data.
+        if (failed && 'fail' in proc) {
+          proc.stdin.length = 0;
+          closed = true;
+        }
       } while (at < data.length);
     }
     proc.writing = false;

@@ -126,11 +126,54 @@ pub enum SockAddr {
 /// Ids of accepted connections start here. The client chooses ids below for its own sockets.
 pub const FIRST_ACCEPTED_SOCK_ID: u64 = 1 << 31;
 
-/// Listen on, or connect to, an address. A listener accepts connections at once.
+/// The kind of a socket: a byte stream or datagrams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SockKind {
+    #[default]
+    Stream,
+    /// UDP. The daemon keeps the boundaries of the datagrams.
+    Datagram,
+}
+
+/// Bind, listen on, or connect to an address. A `sock_listen` for an id that `sock_bind` has bound
+/// listens on that socket, and a `sock_connect` for it connects from that socket. Otherwise they
+/// bind and connect or listen at once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SockOpen {
     pub stream_id: u64,
     pub addr: SockAddr,
+    #[serde(default)]
+    pub kind: SockKind,
+}
+
+/// One datagram. Without `addr`, it goes to the address that the socket connected to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SockSend {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub addr: Option<SockAddr>,
+    #[serde(default)]
+    pub data_b64: String,
+}
+
+/// A datagram that a socket received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SockDatagram {
+    pub stream_id: u64,
+    pub from: SockAddr,
+    #[serde(default)]
+    pub data_b64: String,
+}
+
+/// A socket option. The values are those that `setsockopt` takes. Seconds for the times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SockOption {
+    KeepAlive(bool),
+    KeepIdle(u32),
+    KeepInterval(u32),
+    KeepCount(u32),
 }
 
 /// Bytes for a connection. `eof` shuts down the write side.
@@ -182,11 +225,21 @@ pub enum SystemRequest {
     SpawnResize(SpawnResize),
     SpawnConsumed(SpawnConsumed),
     SpawnCloseOutput(SpawnCloseOutput),
+    SockBind(SockOpen),
     SockListen(SockOpen),
     SockConnect(SockOpen),
     SockWrite(SockData),
+    SockSend(SockSend),
+    SockSetOpt {
+        stream_id: u64,
+        option: SockOption,
+    },
     SockClose { stream_id: u64 },
-    SockResolve { host: String },
+    /// Resolves `host` to every address, and `service` to a port. Either can be `None`.
+    SockResolve {
+        host: Option<String>,
+        service: Option<String>,
+    },
 }
 
 /// Responses and streamed events sent from `webnvim-daemon` to client.
@@ -230,9 +283,16 @@ pub enum SystemResponse {
     /// Bytes from a connection. `eof` is the end of its input.
     SockData(SockData),
     SockWriteAck { stream_id: u64 },
+    /// A datagram from a socket of `sock_bind` or `sock_connect` with `kind` `datagram`.
+    SockDatagram(SockDatagram),
+    SockSetOptAck { stream_id: u64 },
     SockCloseAck { stream_id: u64 },
-    /// Empty if the name does not resolve.
-    SockResolved { addresses: Vec<String> },
+    /// `addresses` is empty if the host does not resolve. `port` is `None` if the service has no
+    /// port, or none was asked for.
+    SockResolved {
+        addresses: Vec<String>,
+        port: Option<u16>,
+    },
     Error(ProtocolError),
 }
 

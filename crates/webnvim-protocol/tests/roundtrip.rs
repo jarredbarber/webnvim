@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use webnvim_protocol::{
     ErrorCode, ProtocolError, RequestId, SpawnCloseOutput, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnState,
     SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse,
-    SystemResponseEnvelope, Uri, UriScheme,
+    SystemResponseEnvelope, Uri, UriScheme, SockAddr, SockDatagram, SockKind, SockOpen, SockOption, SockSend,
 };
 
 fn assert_json_roundtrip<T>(value: &T)
@@ -197,4 +197,52 @@ fn spawn_started_and_state_have_the_wire_shape_the_web_client_reads() {
         serde_json::to_string(&state).unwrap_or_default(),
         r#"{"kind":"spawn_state","result":{"stream_id":1,"stopped":false}}"#
     );
+}
+
+#[test]
+fn sock_messages_roundtrip_and_keep_their_wire_names() {
+    let addr = SockAddr::Tcp {
+        host: "127.0.0.1".to_owned(),
+        port: 9,
+    };
+    let requests = [
+        SystemRequest::SockBind(SockOpen {
+            stream_id: 1,
+            addr: addr.clone(),
+            kind: SockKind::Datagram,
+        }),
+        SystemRequest::SockSend(SockSend {
+            stream_id: 1,
+            addr: Some(addr.clone()),
+            data_b64: "aGk=".to_owned(),
+        }),
+        SystemRequest::SockSetOpt {
+            stream_id: 1,
+            option: SockOption::KeepIdle(10),
+        },
+        SystemRequest::SockResolve {
+            host: Some("localhost".to_owned()),
+            service: Some("http".to_owned()),
+        },
+    ];
+    for (idx, request) in requests.into_iter().enumerate() {
+        assert_json_roundtrip(&SystemRequestEnvelope::new(
+            RequestId::Number(idx as u64),
+            request,
+        ));
+    }
+    // A request without `kind` is a stream.
+    let open: SockOpen = serde_json::from_str(r#"{"stream_id":1,"addr":{"unix":{"path":"/x"}}}"#)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(open.kind, SockKind::Stream);
+    assert_eq!(
+        serde_json::to_string(&SockOption::KeepAlive(true)).unwrap_or_default(),
+        r#"{"keep_alive":true}"#
+    );
+    let datagram = SystemResponse::SockDatagram(SockDatagram {
+        stream_id: 1,
+        from: addr,
+        data_b64: String::new(),
+    });
+    assert_json_roundtrip(&SystemResponseEnvelope::new(None, datagram));
 }

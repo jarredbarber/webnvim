@@ -6,9 +6,9 @@ export type RequestId = number | string;
 
 export type SpawnSignal = number | string;
 
-import type { PtySize, SockAddr } from './procFrames';
+import type { PtySize, SockAddr, SockKind, SockOption } from './procFrames';
 
-export type { PtySize, SockAddr };
+export type { PtySize, SockAddr, SockKind, SockOption };
 
 export interface SpawnStart {
   stream_id: number;
@@ -74,10 +74,18 @@ export type SystemRequest =
   | { method: 'spawn_resize'; params: { stream_id: number; size: PtySize } }
   | { method: 'spawn_consumed'; params: { stream_id: number; bytes: number } }
   | { method: 'spawn_close_output'; params: SpawnCloseOutput }
-  | { method: 'sock_listen' | 'sock_connect'; params: { stream_id: number; addr: SockAddr } }
+  | {
+      method: 'sock_bind' | 'sock_listen' | 'sock_connect';
+      params: { stream_id: number; addr: SockAddr; kind: SockKind };
+    }
   | { method: 'sock_write'; params: { stream_id: number; data_b64: string; eof: boolean } }
+  | {
+      method: 'sock_send';
+      params: { stream_id: number; addr: SockAddr | null; data_b64: string };
+    }
+  | { method: 'sock_set_opt'; params: { stream_id: number; option: SockOption } }
   | { method: 'sock_close'; params: { stream_id: number } }
-  | { method: 'sock_resolve'; params: { host: string } };
+  | { method: 'sock_resolve'; params: { host: string | null; service: string | null } };
 
 export type SystemRequestEnvelope = SystemRequest & {
   jsonrpc: typeof JSONRPC_VERSION;
@@ -105,8 +113,10 @@ export type SystemResponse =
     }
   | { kind: 'sock_data'; result: { stream_id: number; data_b64: string; eof: boolean } }
   | { kind: 'sock_write_ack'; result: { stream_id: number } }
+  | { kind: 'sock_datagram'; result: { stream_id: number; from: SockAddr; data_b64: string } }
+  | { kind: 'sock_set_opt_ack'; result: { stream_id: number } }
   | { kind: 'sock_close_ack'; result: { stream_id: number } }
-  | { kind: 'sock_resolved'; result: { addresses: string[] } }
+  | { kind: 'sock_resolved'; result: { addresses: string[]; port: number | null } }
   | { kind: 'error'; result: ProtocolError };
 
 export type SystemResponseEnvelope = SystemResponse & {
