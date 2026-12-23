@@ -42,6 +42,10 @@ interface EmscriptenFs {
   isDir(mode: number): boolean;
   isFile(mode: number): boolean;
   isLink(mode: number): boolean;
+  isChrdev(mode: number): boolean;
+  /** Both return an errno, or 0 to allow. */
+  mayCreate(dir: FsNode, name: string): number;
+  mayOpen(node: FsNode, flags: number): number;
   getPath(node: FsNode): string;
   createNode(parent: FsNode | null, name: string, mode: number, rdev: number): FsNode;
   destroyNode(node: FsNode): void;

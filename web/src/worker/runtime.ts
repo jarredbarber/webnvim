@@ -1,11 +1,15 @@
 /** Prepares the in-memory part of Neovim's filesystem. */
 import type { EmscriptenModule, FsAttr } from './emscripten';
+import { HOSTFS_ERRNO } from './errno';
 
 export const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 // Guest scratch is under `/webnvim`, so that `/tmp` is free for the host.
 export const MEMFS_CACHE_HOME = '/webnvim/cache';
 export const MEMFS_SWAP_DIR = '/webnvim/swap';
 export const MEMFS_TMP_DIR = '/webnvim/tmp';
+
+/** Entries of `/` that stay in memory when the host is mounted. */
+export const GUEST_ROOT_NAMES = new Set(['dev', 'proc', 'runtime', 'webnvim']);
 
 function sanitizeAttr(attr: FsAttr): FsAttr {
   attr.dev = attr.dev ?? 1;
@@ -94,4 +98,30 @@ export function installWebnvimRtp(m: EmscriptenModule, rtpFiles: unknown): boole
     }
   }
   return wroteAny;
+}
+
+/**
+ * Makes writes to the memory-only directories fail, except in Neovim's scratch directories.
+ * Such a write never reaches the host. These checks get resolved nodes, so a host symlink into
+ * such a directory fails too. Not a `chmod`: `:w!` makes a read-only file writable.
+ */
+export function refuseGuestWrites(m: EmscriptenModule): void {
+  const scratch = [MEMFS_CACHE_HOME, MEMFS_SWAP_DIR, MEMFS_TMP_DIR];
+  const isGuestOnly = (path: string): boolean =>
+    GUEST_ROOT_NAMES.has(path.split('/')[1]) &&
+    !scratch.some((dir) => path.startsWith(`${dir}/`));
+
+  const mayCreate = m.FS.mayCreate.bind(m.FS);
+  m.FS.mayCreate = (dir, name) =>
+    mayCreate(dir, name) ||
+    (isGuestOnly(`${m.FS.getPath(dir)}/${name}`) ? HOSTFS_ERRNO.EROFS : 0);
+
+  const mayOpen = m.FS.mayOpen.bind(m.FS);
+  m.FS.mayOpen = (node, flags) => {
+    const errno = mayOpen(node, flags);
+    // Access mode or O_TRUNC. A device such as `/dev/null` keeps nothing.
+    const writes = (flags & (3 | 512)) !== 0;
+    if (errno || !writes || m.FS.isChrdev(node.mode)) return errno;
+    return isGuestOnly(m.FS.getPath(node)) ? HOSTFS_ERRNO.EROFS : 0;
+  };
 }

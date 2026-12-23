@@ -2446,3 +2446,46 @@ test('E2E: startup fails for a workspace or $HOME in a directory that stays in t
     await daemon.stop();
   }
 });
+
+test('E2E: a write into a directory that stays in the browser fails, also through a host symlink', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const links = {
+    shm: '/dev/shm/wnv351',
+    proc: '/proc/wnv351',
+    runtime: '/runtime/filetype.lua',
+    webnvim: '/webnvim/wnv351',
+  };
+  for (const [name, target] of Object.entries(links)) {
+    fs.symlinkSync(target, path.join(daemon.workdir, name));
+  }
+  const paths = [...Object.keys(links), ...Object.values(links), '/dev/shm/tmp/wnv351'];
+  const result = path.join(daemon.workdir, 'result.json');
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimLua(
+      page,
+      `local written = {}
+      for _, p in ipairs({ ${paths.map((p) => `'${p}'`).join(', ')} }) do
+        for _, cmd in ipairs({ 'write ', 'write! ' }) do
+          vim.cmd('enew!')
+          vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'x' })
+          if pcall(vim.cmd, cmd .. p) then table.insert(written, cmd .. p) end
+        end
+      end
+      local temp = vim.fn.tempname()
+      vim.fn.writefile({ 'x' }, temp)
+      vim.fn.writefile({ 'x' }, '/dev/null')
+      vim.fn.writefile(
+        { vim.json.encode({ written = written, temp = vim.fn.readfile(temp) }) },
+        '${result}'
+      )`,
+    );
+    await expect
+      .poll(() => JSON.parse(readFileDuringSave(result) || 'null'))
+      .toEqual({ written: [], temp: ['x'] });
+  } finally {
+    await daemon.stop();
+  }
+});
