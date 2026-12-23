@@ -464,6 +464,23 @@ function createHostFs(m) {
     applyWriteResponseMtime(stream, xhr);
   }
 
+  // Emscripten and the daemon both refuse to truncate a 0444 file. The stream that created it may.
+  function wrapTruncateForHostFs() {
+    const origDoTruncate = m.FS.doTruncate.bind(m.FS);
+    m.FS.doTruncate = function (stream, node, len) {
+      const mode = node.mode;
+      if (!stream?._hostCreated || mode & 0o200) {
+        return origDoTruncate(stream, node, len);
+      }
+      m.FS.chmod(node, mode | 0o200);
+      try {
+        return origDoTruncate(stream, node, len);
+      } finally {
+        m.FS.chmod(node, mode);
+      }
+    };
+  }
+
   function wrapOpenForHostFs() {
     const origOpen = m.FS.open.bind(m.FS);
     const flagModes = {
@@ -942,6 +959,7 @@ function createHostFs(m) {
 
   HOSTFS.prefetch = prefetch;
   wrapOpenForHostFs();
+  wrapTruncateForHostFs();
   wrapLstatForClearMarker();
   return HOSTFS;
 }

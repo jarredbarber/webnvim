@@ -2029,10 +2029,12 @@ test('E2E: open streams keep created-file write access and do not serve stale re
         `assert(vim.uv.fs_write(fd, 'one\\n'))`,
         `assert(vim.uv.fs_fsync(fd))`,
         `assert(vim.uv.fs_write(fd, 'two\\n'))`,
+        `assert(vim.uv.fs_ftruncate(fd, 6))`,
         `assert(vim.uv.fs_close(fd))`,
         `local ap = assert(vim.uv.fs_open('${root}/ro_append.txt', 'a', 292))`,
         `assert(vim.uv.fs_write(ap, 'one\\n'))`,
         `assert(vim.uv.fs_write(ap, 'two\\n'))`,
+        `assert(vim.uv.fs_ftruncate(ap, 6))`,
         `assert(vim.uv.fs_close(ap))`,
         `vim.g._ro_new = 'RO_NEW'`,
       ].join('; '),
@@ -2040,7 +2042,7 @@ test('E2E: open streams keep created-file write access and do not serve stale re
     await runNvimCommand(page, ':echo g:_ro_new');
     await waitForCanvasText(page, 'RO_NEW');
     for (const name of ['ro_new.txt', 'ro_append.txt']) {
-      expect(fs.readFileSync(path.join(root, name), 'utf8')).toBe('one\ntwo\n');
+      expect(fs.readFileSync(path.join(root, name), 'utf8')).toBe('one\ntw');
       expect(fs.statSync(path.join(root, name)).mode & 0o777).toBe(0o444);
     }
 
