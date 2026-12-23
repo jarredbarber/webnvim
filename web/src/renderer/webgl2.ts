@@ -642,7 +642,7 @@ export class WebGL2Renderer {
     }
   }
 
-  setBackdropBlur(enabled: boolean): void {
+  setBackdropBlur(enabled: boolean | undefined): void {
     this.backdropBlurExplicit = enabled;
   }
 

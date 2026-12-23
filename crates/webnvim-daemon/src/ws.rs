@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 use tracing::debug;
 use webnvim_protocol::{
-    ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
+    DEFAULT_WS_HEARTBEAT_SECS, ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope,
 };
 use webnvim_system::task_guard::{
@@ -286,6 +288,27 @@ pub(crate) async fn ws_upgrade_handler(
         .into_response()
 }
 
+/// Sends queued responses, and a ping when the connection is idle, so that proxies keep it open.
+async fn write_outbound<S: Sink<Message> + Unpin>(
+    sink: &mut S,
+    outbound_rx: &mut mpsc::Receiver<SystemResponseEnvelope>,
+) {
+    let heartbeat = Duration::from_secs(DEFAULT_WS_HEARTBEAT_SECS);
+    loop {
+        let message = match timeout(heartbeat, outbound_rx.recv()).await {
+            Ok(Some(envelope)) => match serde_json::to_string(&envelope) {
+                Ok(text) => Message::Text(text.into()),
+                Err(_) => continue,
+            },
+            Ok(None) => break,
+            Err(_) => Message::Ping(Vec::new().into()),
+        };
+        if sink.send(message).await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn serve_ws(socket: WebSocket, state: AppState) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -299,14 +322,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     );
 
     let writer_task = tokio::spawn(async move {
-        while let Some(envelope) = outbound_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&envelope) else {
-                continue;
-            };
-            if ws_sender.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
-        }
+        write_outbound(&mut ws_sender, &mut outbound_rx).await;
     });
 
     let spawn_outbound = outbound_tx.clone();
@@ -467,7 +483,6 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    use std::time::Duration;
 
     #[test]
     fn validate_host_allows_only_loopback_ips_and_configured_hosts() {
@@ -863,5 +878,30 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_outbound_pings_when_idle_and_stops_when_the_queue_closes() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(async move {
+            let mut sink = Box::pin(futures_util::sink::unfold(sent_tx, |out, msg| async move {
+                out.send(msg).map(|()| out)
+            }));
+            write_outbound(&mut sink, &mut rx).await;
+        });
+
+        let start = tokio::time::Instant::now();
+        for beat in 1..=2 {
+            assert!(matches!(sent_rx.recv().await, Some(Message::Ping(_))));
+            assert_eq!(start.elapsed().as_secs(), beat * DEFAULT_WS_HEARTBEAT_SECS);
+        }
+
+        let response = SystemResponse::SpawnStdinAck { stream_id: 1 };
+        assert!(tx.send(SystemResponseEnvelope::new(None, response)).await.is_ok());
+        assert!(matches!(sent_rx.recv().await, Some(Message::Text(_))));
+
+        drop(tx);
+        assert!(writer.await.is_ok());
     }
 }

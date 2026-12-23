@@ -11,7 +11,8 @@ export interface DeviceSettings {
   lineHeight: number;
   smoothScroll: boolean;
   cursorAnimation: boolean;
-  backdropBlur: boolean;
+  /** Undefined when the user did not set it: the renderer then follows the system preference. */
+  backdropBlur?: boolean;
 }
 
 export function createDefaultDeviceSettings(): DeviceSettings {
@@ -21,7 +22,6 @@ export function createDefaultDeviceSettings(): DeviceSettings {
     lineHeight: DEFAULT_LINE_HEIGHT,
     smoothScroll: true,
     cursorAnimation: false,
-    backdropBlur: true,
   };
 }
 
@@ -64,7 +64,7 @@ export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSetting
     lineHeight: Number(settings.lineHeight),
     smoothScroll: Boolean(settings.smoothScroll),
     cursorAnimation: Boolean(settings.cursorAnimation),
-    backdropBlur: Boolean(settings.backdropBlur),
+    backdropBlur: settings.backdropBlur,
   };
 }
 
@@ -116,8 +116,7 @@ export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings 
     typeof rawClipboardSync === 'boolean' ? rawClipboardSync : defaults.clipboardSync;
 
   const rawBackdropBlur = record.backdrop_blur ?? record.backdropBlur;
-  const backdropBlur =
-    typeof rawBackdropBlur === 'boolean' ? rawBackdropBlur : defaults.backdropBlur;
+  const backdropBlur = typeof rawBackdropBlur === 'boolean' ? rawBackdropBlur : undefined;
 
   return {
     clipboardSync,

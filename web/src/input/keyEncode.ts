@@ -84,6 +84,8 @@ export function encodeKeyboardEvent(e: KeyEventLike): string | null {
       const mods: string[] = [];
       if (ctrlKey) mods.push('C');
       if (altKey) mods.push('M');
+      // Neovim ignores the case of `<C-x>`, so a letter needs an explicit Shift. A symbol such as `?` does not.
+      if (ctrlKey && !altKey && e.shiftKey && /^[a-z]$/i.test(e.key)) mods.push('S');
       const base =
         e.key === '<' ? 'lt' : e.key === ' ' ? 'Space' : ctrlKey ? e.key.toLowerCase() : e.key;
       return `<${mods.join('-')}-${base}>`;

@@ -44,6 +44,19 @@ local function setup_fallback_ux()
       map_if_unmapped("<leader>fg", ":WebnvimSearch ", {
         desc = "Webnvim: search workspace",
       })
+
+      -- Neovim does not always treat an unmapped <C-S-x> as <C-x>: <C-S-n> scrolls a page, and
+      -- <C-S-e> inserts text in insert mode. It also ignores a mapping of <C-x>.
+      for letter in ("abcdefghijklmnopqrstuvwxyz"):gmatch(".") do
+        local lhs = "<C-S-" .. letter .. ">"
+        for _, mode in ipairs({ "n", "x", "s", "o", "i", "c" }) do
+          -- A mapped <Tab> does not start command-line completion.
+          local is_cmdline_tab = mode == "c" and letter == "i"
+          if not is_cmdline_tab and vim.fn.maparg(lhs, mode) == "" then
+            vim.keymap.set(mode, lhs, "<C-" .. letter .. ">", { remap = true })
+          end
+        end
+      end
     end,
   })
 end

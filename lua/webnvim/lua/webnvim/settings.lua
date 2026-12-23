@@ -13,7 +13,7 @@ local DEFAULTS = {
   smooth_scroll = true,
   cursor_animation = false,
   clipboard_sync = true,
-  backdrop_blur = true,
+  -- No backdrop_blur: when the user does not set it, the browser follows prefers-reduced-transparency.
 }
 
 local BOOLEAN_KEYS = {
@@ -42,8 +42,9 @@ local STARTER_TEMPLATE = {
   "  -- Sync '+' and '*' registers with browser clipboard",
   "  clipboard_sync = true,",
   "",
-  "  -- Blur backdrop behind translucent floating windows",
-  "  backdrop_blur = true,",
+  "  -- Blur backdrop behind translucent floating windows.",
+  "  -- Default: on, unless the system asks for reduced transparency.",
+  "  -- backdrop_blur = true,",
   "}",
 }
 
@@ -72,7 +73,6 @@ local function copy_defaults()
     smooth_scroll = DEFAULTS.smooth_scroll,
     cursor_animation = DEFAULTS.cursor_animation,
     clipboard_sync = DEFAULTS.clipboard_sync,
-    backdrop_blur = DEFAULTS.backdrop_blur,
   }
 end
 
