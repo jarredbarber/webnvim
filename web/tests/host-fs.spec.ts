@@ -2007,6 +2007,7 @@ test('E2E: an open append stream preserves host appends before and after interme
   }
 });
 
+<<<<<<< HEAD
 test('E2E: open streams keep created-file write access and do not serve stale read windows', async ({
   page,
 }) => {
@@ -2089,6 +2090,115 @@ test('E2E: open streams keep created-file write access and do not serve stale re
     );
     expect(afterTrunc).toBe('23');
   } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: :e <dir>/<Tab> completes with 1 readdir and 0 child stat or readlink XHRs', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const dir = path.join(daemon.workdir, 'sub_complete');
+    const nested = path.join(dir, 'nested_dir');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'alpha.txt'), 'alpha\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'beta.txt'), 'beta\n', 'utf8');
+    fs.writeFileSync(path.join(nested, 'inside.txt'), 'inside\n', 'utf8');
+    fs.symlinkSync('alpha.txt', path.join(dir, 'link_alpha'));
+
+    await openEditor(page, proxy.url, { openFile: false });
+    proxy.stats.reset();
+
+    await page.keyboard.type(':e sub_complete/', { delay: 5 });
+    await page.keyboard.press('Tab');
+    await waitForCanvasText(page, 'alpha.txt');
+    await page.keyboard.press('Escape');
+
+    // Follow-up stat, lstat, and readlink on children should also hit seeded worker caches
+    await runNvimLua(
+      page,
+      [
+        'local uv = vim.uv or vim.loop',
+        `local d = '${dir}'`,
+        "assert(uv.fs_stat(d .. '/alpha.txt').size == 6)",
+        "assert(uv.fs_stat(d .. '/nested_dir').type == 'directory')",
+        "assert(uv.fs_lstat(d .. '/link_alpha').type == 'link')",
+        "assert(uv.fs_stat(d .. '/link_alpha').size == 6)",
+        "assert(uv.fs_readlink(d .. '/link_alpha') == 'alpha.txt')",
+        "vim.g._tab_complete_ok = 'TAB_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_tab_complete_ok');
+    await waitForCanvasText(page, 'TAB_OK');
+
+    const childStatReqs = proxy.stats.requests.filter((r) => {
+      if (!r.url.startsWith('/api/fs/stat?')) return false;
+      const p = new URL(r.url, 'http://localhost').searchParams.get('path') ?? '';
+      return p.startsWith(`${dir}/`);
+    });
+    const childReadlinkReqs = proxy.stats.requests.filter((r) => {
+      if (!r.url.startsWith('/api/fs/readlink?')) return false;
+      const p = new URL(r.url, 'http://localhost').searchParams.get('path') ?? '';
+      return p.startsWith(`${dir}/`);
+    });
+    const dirReaddirReqs = proxy.stats.requests.filter((r) => {
+      if (!r.url.startsWith('/api/fs/readdir?')) return false;
+      const p = new URL(r.url, 'http://localhost').searchParams.get('path') ?? '';
+      return p === dir;
+    });
+
+    expect(dirReaddirReqs).toHaveLength(1);
+    expect(childStatReqs).toEqual([]);
+    expect(childReadlinkReqs).toEqual([]);
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: setattr (chmod) re-seeds statCache with 0 follow-up stat XHRs', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const file = path.join(daemon.workdir, 'attr_test.txt');
+    fs.writeFileSync(file, 'hello world\n', { mode: 0o644 });
+
+    await openEditor(page, proxy.url, { openFile: false });
+    await runNvimLua(
+      page,
+      `local uv = vim.uv or vim.loop; assert(uv.fs_stat('${file}').size == 12); vim.g._attr_warm = 'WARM'`,
+    );
+    await runNvimCommand(page, ':echo g:_attr_warm');
+    await waitForCanvasText(page, 'WARM');
+
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      [
+        'local uv = vim.uv or vim.loop',
+        `local p = '${file}'`,
+        'assert(uv.fs_chmod(p, 493))',
+        'local st1 = assert(uv.fs_stat(p))',
+        'assert(bit.band(st1.mode, 511) == 493)',
+        'local lst1 = assert(uv.fs_lstat(p))',
+        'assert(bit.band(lst1.mode, 511) == 493)',
+        "assert(vim.fn.setfperm(p, 'rw-r--r--') == 1)",
+        'local st2 = assert(uv.fs_stat(p))',
+        'assert(bit.band(st2.mode, 511) == 420)',
+        "vim.g._setattr_ok = 'SETATTR_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_setattr_ok');
+    await waitForCanvasText(page, 'SETATTR_OK');
+
+    expect(proxy.stats.byRoute['/api/fs/chmod']).toBe(2);
+    expect(proxy.stats.byRoute['/api/fs/stat'] ?? 0).toBe(0);
+  } finally {
+    await proxy.close();
     await daemon.stop();
   }
 });
