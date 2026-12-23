@@ -439,6 +439,18 @@ fn content_hash(bytes: &[u8]) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// JavaScript rounds integers above 2^53 - 1, and exFAT on macOS has inodes near 2^64. Rounded
+/// inodes are equal for different files. A larger inode keeps its low 52 bits and gets bit 52.
+#[cfg(unix)]
+fn safe_ino(ino: u64) -> u64 {
+    const BIT_52: u64 = 1 << 52;
+    if ino < BIT_52 << 1 {
+        ino.max(1)
+    } else {
+        BIT_52 | (ino & (BIT_52 - 1))
+    }
+}
+
 fn metadata_to_stat(meta: &std::fs::Metadata) -> HostFsStat {
     let atime_ms = meta.accessed().map(system_time_to_ms).unwrap_or(0);
     let mtime_ms = meta.modified().map(system_time_to_ms).unwrap_or(0);
@@ -453,7 +465,7 @@ fn metadata_to_stat(meta: &std::fs::Metadata) -> HostFsStat {
         HostFsStat {
             mode: meta.mode(),
             size: if meta.is_dir() { 4096 } else { meta.len() },
-            ino: meta.ino().max(1),
+            ino: safe_ino(meta.ino()),
             rdev: meta.rdev(),
             nlink: meta.nlink(),
             uid: 0,
@@ -1537,6 +1549,20 @@ impl<'a> PrefetchWalker<'a> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn inodes_stay_exact_and_distinct_in_javascript() {
+        const MAX_SAFE: u64 = (1 << 53) - 1;
+        for (ino, expected) in [(0, 1), (1, 1), (42, 42), (1 << 52, 1 << 52), (MAX_SAFE, MAX_SAFE)] {
+            assert_eq!(safe_ino(ino), expected, "{ino}");
+        }
+        // exFAT on macOS gives inodes near u64::MAX.
+        let large = [1 << 53, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+        let mapped = large.map(safe_ino);
+        assert!(mapped.iter().all(|ino| *ino <= MAX_SAFE), "{mapped:?}");
+        assert_eq!(HashSet::<u64>::from_iter(mapped).len(), large.len(), "{mapped:?}");
+    }
 
     fn make_service(root: &Path) -> HostFsService {
         service_with_limit(root, 1024 * 1024)
