@@ -586,7 +586,6 @@ async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_a
     assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn api_fs_read_rejects_no_cors_requests_from_other_local_ports() {
     let srv = spawn_daemon(|cfg| {
@@ -635,6 +634,7 @@ async fn api_fs_read_rejects_no_cors_requests_from_other_local_ports() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symlinks() {
     use std::os::unix::fs::symlink;
