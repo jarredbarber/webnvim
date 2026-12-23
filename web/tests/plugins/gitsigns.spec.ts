@@ -5,7 +5,7 @@ import path from 'node:path';
 import { runChunk } from '../helpers';
 import { pluginTest } from './pins';
 
-pluginTest('gitsigns.nvim finds a hunk with the host git', { pins: ['gitsigns.nvim'], fixme: 'yield across pcall fails in Lua 5.1, see #427' }, async (ctx) => {
+pluginTest('gitsigns.nvim finds a hunk with the host git', { pins: ['gitsigns.nvim'] }, async (ctx) => {
   const repo = path.join(ctx.daemon.workdir, 'repo');
   fs.mkdirSync(repo);
   const git = (...args: string[]): void => {
