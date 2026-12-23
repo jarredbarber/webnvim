@@ -43,6 +43,7 @@ interface PageMessage {
   homeDir?: unknown;
   hostPath?: unknown;
   hostShell?: unknown;
+  runtimeDir?: unknown;
   args?: unknown;
   rtpFiles?: unknown;
 }
@@ -192,6 +193,12 @@ self.onmessage = async (ev: MessageEvent) => {
         : workspaceRoot
       : DEFAULT_HOME_DIR;
     const runtimeXdgDirs = getRuntimeXdgDirs(homeDir);
+    // A directory of this session, because Neovim names its server socket after its pid, which is
+    // the same in every session.
+    const runtimeDir =
+      hasWorkspace && typeof msg.runtimeDir === 'string'
+        ? `${msg.runtimeDir}/${crypto.randomUUID().slice(0, 8)}`
+        : null;
 
     try {
       // Without this check, writes to such a path succeed but stay in memory.
@@ -229,6 +236,8 @@ self.onmessage = async (ev: MessageEvent) => {
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
             mod.ENV.XDG_STATE_HOME = `${homeDir}/.local/state`;
             mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
+            // A host directory, so that host processes reach `v:servername`.
+            if (runtimeDir) mod.ENV.XDG_RUNTIME_DIR = runtimeDir;
             mod.ENV.TMPDIR = MEMFS_TMP_DIR;
             mod.ENV.VIMRUNTIME = '/runtime';
             mod.ENV.WEBNVIM = '1';
@@ -261,6 +270,14 @@ self.onmessage = async (ev: MessageEvent) => {
         mountHost(m, hostFs);
         refuseGuestWrites(m);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));
+        if (runtimeDir) {
+          try {
+            m.FS.mkdirTree(runtimeDir);
+          } catch (err) {
+            // Only the server socket needs it.
+            postMessage({ type: 'status', text: `[hostfs] ${runtimeDir}: ${String(err)}` });
+          }
+        }
         // Throws, and so stops the start, if the workspace cannot be entered.
         m.FS.chdir(workspaceRoot);
       }

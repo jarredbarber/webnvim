@@ -9,6 +9,9 @@ import {
   PROC_FRAME_HEADER_BYTES,
   PROC_PROCESS_EXIT,
   PROC_RING_HEADER_BYTES,
+  PROC_SOCK_ACCEPT,
+  PROC_SOCK_DATA,
+  PROC_SOCK_OPENED,
   PROC_STARTED,
   PROC_STDERR,
   PROC_STDOUT,
@@ -18,6 +21,7 @@ import {
 } from '../net/procFrames';
 import type { EmscriptenModule } from './emscripten';
 import { MEMFS_TMP_DIR } from './runtime';
+import { createSock } from './sock';
 
 /** Larger than any pid that Emscripten uses. `uv_kill` sends these pids to this module. */
 const PID_BASE = 1_000_000;
@@ -43,7 +47,7 @@ for d in $PATH; do p=\${d:-.}/$1; [ -f "$p" ] && [ -x "$p" ] && { printf %s "$p"
 exit 1`;
 
 /** Where the bytes of a pipe go. `fd` is -1 for the output that this module reads itself. */
-interface Stream {
+export interface Stream {
   fd: number;
   pid: number;
   queue: Uint8Array[];
@@ -55,6 +59,10 @@ interface Stream {
   peer?: Stream;
   /** Takes the bytes in place of the queue. */
   sink?: (data: Uint8Array) => void;
+  /** A socket: takes the bytes that Neovim writes. */
+  write?: (data: Uint8Array) => void;
+  /** A socket: Neovim closed the fd. */
+  onClose?: () => void;
 }
 
 interface Proc {
@@ -90,7 +98,7 @@ function inheritedStream(): Stream {
   return { ...newStream(-1), sink: (data) => console.warn(decoder.decode(data, { stream: true })) };
 }
 
-function newStream(fd: number): Stream {
+export function newStream(fd: number): Stream {
   return { fd, pid: 0, queue: [], queued: 0, eof: false };
 }
 
@@ -124,6 +132,9 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const send = (pid: number, message: object, transfer: Transferable[] = []): void => {
     postMessage({ type: 'proc', pid, ...message } as ProcMessage, { transfer });
   };
+  const setWritable = (s: Stream, writable: boolean): void => {
+    if (s.fd >= 0) Atomics.store(shared(), 257 + s.fd, writable ? 1 : 0);
+  };
   const sendStdin = (pid: number, data: Uint8Array, eof: boolean): void => {
     send(pid, { op: 'stdin', data, eof }, [data.buffer]);
   };
@@ -156,7 +167,8 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     write(stream: any, buffer: Int8Array, offset: number, length: number): number {
       const s = streams.get(stream.fd)!;
       const data = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
-      if (s.pid) sendStdin(s.pid, data, false);
+      if (s.write) s.write(data);
+      else if (s.pid) sendStdin(s.pid, data, false);
       else if (s.peer) enqueue(s.peer, data);
       return length;
     },
@@ -166,6 +178,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       streams.delete(stream.fd);
       s.fd = -1;
       s.closed = true;
+      s.onClose?.();
       // A terminal stays open until `hangup`.
       const proc = procs.get(s.pid);
       if (!proc || proc.consumed !== undefined) return;
@@ -177,15 +190,16 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       if (proc.err === s) send(s.pid, { op: 'close', stderr: true });
     },
   });
-  function openStream(): number {
+  function openStream(stream = newStream(-1)): number {
     // Neovim cannot create files in `/dev` after the host is mounted.
     const path = `${MEMFS_TMP_DIR}/proc-${nextDevice++}`;
     FS.mkdev(path, major);
     const fd: number = FS.open(path, O_RDWR | O_NONBLOCK).fd;
     FS.unlink(path);
-    streams.set(fd, newStream(fd));
-    Atomics.store(shared(), 1 + fd, 0);
-    Atomics.store(shared(), 257 + fd, 1);
+    stream.fd = fd;
+    streams.set(fd, stream);
+    setReadable(stream);
+    setWritable(stream, true);
     return fd;
   }
 
@@ -209,6 +223,14 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       const proc = procs.get(header.getUint32(5, true));
       const body = ringBytes((tail + PROC_FRAME_HEADER_BYTES) % ring.length, length);
       tail = (tail + PROC_FRAME_HEADER_BYTES + length) % ring.length;
+      if (type >= PROC_SOCK_OPENED) {
+        sock.frame(type, header.getUint32(5, true), body);
+        // A host process that connects to Neovim can have changed files before. A new listener
+        // made a socket file.
+        changed ||= type === PROC_SOCK_ACCEPT || type === PROC_SOCK_OPENED;
+        terminalOutput ||= type === PROC_SOCK_DATA;
+        continue;
+      }
       if (!proc) continue;
       const view = new DataView(body.buffer);
       if (type === PROC_STARTED) {
@@ -286,8 +308,21 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     return proc.failed ?? PROC_ENOENT;
   }
 
-  m.webnvimProc = {
+  const sock = createSock(module, {
+    enabled: options.enabled,
+    newId: () => nextPid++,
     openStream,
+    stream: (fd) => streams.get(fd),
+    setReadable,
+    setWritable,
+    enqueue,
+    send,
+    block,
+  });
+  (m as { webnvimSock?: object }).webnvimSock = sock.api;
+
+  m.webnvimProc = {
+    openStream: () => openStream(),
     wait,
     pipe(): [number, number] {
       const r = streams.get(openStream())!;

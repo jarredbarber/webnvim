@@ -17,7 +17,7 @@ use webnvim_protocol::{
     SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope,
 };
-use webnvim_system::{SpawnEvent, SpawnManager, SystemError, ws_payload_limit};
+use webnvim_system::{SockManager, SpawnEvent, SpawnManager, SystemError, ws_payload_limit};
 
 use crate::AppState;
 
@@ -295,6 +295,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         state.canon_workspace_root.clone(),
         spawn_events_tx,
     );
+    let socks = SockManager::new(outbound_tx.clone());
 
     let writer_task = tokio::spawn(async move {
         write_outbound(&mut ws_sender, &mut outbound_rx).await;
@@ -457,6 +458,18 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                                 .await;
                         });
                     }
+                    sock_req @ (SystemRequest::SockListen(_)
+                    | SystemRequest::SockConnect(_)
+                    | SystemRequest::SockWrite(_)
+                    | SystemRequest::SockClose { .. }
+                    | SystemRequest::SockResolve { .. }) => {
+                        // `request` applies in the order of the requests. Only the reply waits.
+                        if let Some(reply) = socks.request(sock_req) {
+                            reply_later(&mut replies, &outbound_tx, req_id, async move {
+                                Ok(reply.await)
+                            });
+                        }
+                    }
                 }
             }
             Message::Close(_) => break,
@@ -465,6 +478,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     }
 
     spawn_manager.shutdown_all().await;
+    socks.shutdown_all();
     drop(replies);
     spawn_forwarder.abort();
     writer_task.abort();

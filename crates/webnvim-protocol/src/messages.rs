@@ -108,6 +108,34 @@ pub struct SpawnExit {
     pub timed_out: bool,
 }
 
+/// Address of a socket on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SockAddr {
+    Tcp { host: String, port: u16 },
+    Unix { path: String },
+}
+
+/// Ids of accepted connections start here. The client chooses ids below for its own sockets.
+pub const FIRST_ACCEPTED_SOCK_ID: u64 = 1 << 31;
+
+/// Listen on, or connect to, an address. A listener accepts connections at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SockOpen {
+    pub stream_id: u64,
+    pub addr: SockAddr,
+}
+
+/// Bytes for a connection. `eof` shuts down the write side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SockData {
+    pub stream_id: u64,
+    #[serde(default)]
+    pub data_b64: String,
+    #[serde(default)]
+    pub eof: bool,
+}
+
 /// JSON-RPC request correlation identifier.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -147,6 +175,11 @@ pub enum SystemRequest {
     SpawnResize(SpawnResize),
     SpawnConsumed(SpawnConsumed),
     SpawnCloseOutput(SpawnCloseOutput),
+    SockListen(SockOpen),
+    SockConnect(SockOpen),
+    SockWrite(SockData),
+    SockClose { stream_id: u64 },
+    SockResolve { host: String },
 }
 
 /// Responses and streamed events sent from `webnvim-daemon` to client.
@@ -165,6 +198,27 @@ pub enum SystemResponse {
     SpawnResizeAck { stream_id: u64 },
     SpawnConsumedAck { stream_id: u64 },
     SpawnCloseOutputAck { stream_id: u64 },
+    /// A listener or connection is open. `local` is the real address.
+    SockOpened {
+        stream_id: u64,
+        local: SockAddr,
+        peer: Option<SockAddr>,
+    },
+    /// A socket request failed. `errno` is a POSIX name, such as `ECONNREFUSED`.
+    SockFailed { stream_id: u64, errno: String },
+    /// A listener accepted a connection. Its id is at least [`FIRST_ACCEPTED_SOCK_ID`].
+    SockAccept {
+        listener_id: u64,
+        stream_id: u64,
+        local: SockAddr,
+        peer: SockAddr,
+    },
+    /// Bytes from a connection. `eof` is the end of its input.
+    SockData(SockData),
+    SockWriteAck { stream_id: u64 },
+    SockCloseAck { stream_id: u64 },
+    /// Empty if the name does not resolve.
+    SockResolved { addresses: Vec<String> },
     Error(ProtocolError),
 }
 

@@ -6,6 +6,7 @@ pub mod fs_routes;
 pub mod ws;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -54,12 +55,27 @@ fn canonicalize_dir_root(label: &str, root: &Path) -> anyhow::Result<PathBuf> {
     Ok(canon)
 }
 
+fn create_runtime_dir() -> Option<Arc<tempfile::TempDir>> {
+    if !cfg!(unix) {
+        return None;
+    }
+    tempfile::Builder::new()
+        .prefix("webnvim-")
+        .tempdir_in("/tmp")
+        .inspect_err(|err| tracing::warn!("no runtime directory for sockets: {err}"))
+        .ok()
+        .map(Arc::new)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: DaemonConfig,
     pub canon_workspace_root: PathBuf,
     pub canon_home_dir: Option<PathBuf>,
     pub host_fs: HostFsService,
+    /// `$XDG_RUNTIME_DIR` of the editor, so that host processes reach its sockets. Private to the
+    /// user, short enough for a socket path, and removed when the daemon exits.
+    pub runtime_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 impl AppState {
@@ -82,6 +98,7 @@ impl AppState {
             canon_workspace_root,
             canon_home_dir,
             host_fs,
+            runtime_dir: create_runtime_dir(),
         })
     }
 }
@@ -221,6 +238,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "path": std::env::var("PATH").ok(),
         // The default of `'shell'`.
         "shell": std::env::var("SHELL").ok(),
+        "runtime_dir": state.runtime_dir.as_ref().map(|d| d.path().to_string_lossy()),
     }))
 }
 
