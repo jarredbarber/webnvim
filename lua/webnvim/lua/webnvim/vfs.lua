@@ -5,11 +5,10 @@ M._setup_done = false
 -- The worker intercepts an lstat of this path (HOSTFS_CLEAR_MARKER in web/src/worker/hostFs.ts).
 local CLEAR_MARKER = "/.webnvim-clear"
 
---- Drops every HOSTFS cache entry, so that the next access reads the host.
---- `opts.keep_prefetched` keeps entries that still come from the startup prefetch.
-function M.clear_all(opts)
-  local suffix = opts and opts.keep_prefetched and ":keep-prefetched" or ""
-  vim.uv.fs_lstat(CLEAR_MARKER .. suffix)
+--- Makes every HOSTFS cache entry stale. The next access asks the host, in one request, which
+--- entries changed.
+function M.clear_all()
+  vim.uv.fs_lstat(CLEAR_MARKER)
 end
 
 --- Drops the HOSTFS cache entries for one absolute path, including symlink targets.
@@ -19,15 +18,9 @@ function M.clear_path(path)
   end
 end
 
---- Runs when the browser regains focus: refreshes everything except prefetched files that are
---- not open, then lets Neovim compare its buffers with the host.
+--- Runs when the browser regains focus: lets Neovim compare its buffers with the host.
 function M.focus_checktime()
-  M.clear_all({ keep_prefetched = true })
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" then
-      M.clear_path(vim.api.nvim_buf_get_name(buf))
-    end
-  end
+  M.clear_all()
   vim.schedule(function()
     pcall(vim.cmd, "checktime")
   end)

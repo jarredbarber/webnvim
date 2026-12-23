@@ -24,7 +24,7 @@ pub fn ws_payload_limit(max_file_bytes: u64) -> usize {
 }
 
 pub use host_fs::{
-    HostFsDirEntry, HostFsError, HostFsPrefetchResult, HostFsService, HostFsStat,
+    HostFsChange, HostFsClaim, HostFsDirEntry, HostFsError, HostFsPrefetchResult, HostFsService, HostFsStat, HostFsStatClaim,
     HostFsWriteResult, PREFETCH_MAX_ENTRIES, PREFETCH_MAX_FILE_BYTES, PREFETCH_MAX_TOTAL_BYTES,
 };
 pub use path_guard::{

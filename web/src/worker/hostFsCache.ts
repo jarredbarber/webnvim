@@ -34,8 +34,36 @@ export interface PrefetchData {
   dirs?: Record<string, HostDirEntry[]>;
   /** File contents in base64. */
   files?: Record<string, string>;
+  hashes?: Record<string, string>;
   missing?: string[];
 }
+
+/** A `stat` result on the wire: the stat, or the errno name of an absent path. */
+export type StatClaim = HostStat | string;
+
+/** What is cached for one path, in a `/api/fs/revalidate` request. */
+export interface CacheClaim {
+  path: string;
+  stat?: StatClaim;
+  lstat?: StatClaim;
+  link?: string;
+  /** Name and mode of each directory entry. */
+  listing?: [string, number][];
+  hash?: string;
+}
+
+/** The claims about one path that the host says are no longer true. */
+export interface CacheChange {
+  path: string;
+  stat?: StatClaim;
+  lstat?: StatClaim;
+  link?: boolean;
+  listing?: boolean;
+  content?: boolean;
+}
+
+/** Returns `null` if the host could not be asked. */
+export type Revalidate = (claims: CacheClaim[]) => CacheChange[] | null;
 
 type StatResult = { ok: true; stat: HostStat } | { ok: false; errno: number };
 
@@ -48,6 +76,11 @@ interface DirListing {
 
 /** `readdir` responses of this length or more can be truncated. */
 const MAX_COMPLETE_ENTRIES = 50_000;
+
+function statClaim(result: StatResult): StatClaim {
+  if (result.ok) return result.stat;
+  return result.errno === HOSTFS_ERRNO.ENOTDIR ? 'ENOTDIR' : 'ENOENT';
+}
 
 export function isLinkMode(mode: number): boolean {
   return (mode & 0o170000) === 0o120000;
@@ -97,19 +130,19 @@ export class HostFsCache {
   private readonly leafStats = new Map<string, StatResult>();
   private readonly links = new Map<string, string>();
   private readonly listings = new Map<string, DirListing>();
-  private readonly contents = new Map<string, Uint8Array>();
-  /** Paths whose cached entries all come from a prefetch. */
-  private readonly prefetched = new Set<string>();
-  // `prefetched` is last, because `clear` reads it while it clears the others.
+  private readonly contents = new Map<string, { bytes: Uint8Array; hash: string }>();
   private readonly all = [
     this.followStats,
     this.leafStats,
     this.links,
     this.listings,
     this.contents,
-    this.prefetched,
   ];
   private gen = 0;
+  /** Set by `clear`. No entry is returned until the host has confirmed the entries. */
+  private stale = false;
+
+  constructor(private readonly revalidate: Revalidate) {}
 
   /** Changes on every drop or clear, so that open streams drop their read-ahead window. */
   get generation(): number {
@@ -118,6 +151,7 @@ export class HostFsCache {
 
   /** The cached result, or an ENOENT that a complete parent listing proves. */
   stat(path: string, follow: boolean): StatResult | undefined {
+    this.settle();
     const cached = this.statsFor(follow).get(path);
     if (cached) return cached;
     if (path !== '/') {
@@ -154,6 +188,7 @@ export class HostFsCache {
   }
 
   link(path: string): string | undefined {
+    this.settle();
     return this.links.get(path);
   }
 
@@ -162,6 +197,7 @@ export class HostFsCache {
   }
 
   listing(dir: string): DirListing | undefined {
+    this.settle();
     return this.listings.get(dir);
   }
 
@@ -184,7 +220,8 @@ export class HostFsCache {
 
   /** The prefetched contents of a file. */
   bytes(path: string): Uint8Array | undefined {
-    return this.contents.get(path);
+    this.settle();
+    return this.contents.get(path)?.bytes;
   }
 
   seedPrefetch(data: PrefetchData): void {
@@ -211,14 +248,12 @@ export class HostFsCache {
       this.putListing(dir, namedEntries(entries), true);
     }
     for (const [path, b64] of recordEntries(data.files)) {
-      if (typeof b64 === 'string') {
-        this.contents.set(path, decodeBase64Bytes(b64));
+      const hash = data.hashes?.[path];
+      // Contents without a hash could not be confirmed later.
+      if (typeof b64 === 'string' && typeof hash === 'string') {
+        this.contents.set(path, { bytes: decodeBase64Bytes(b64), hash });
       }
     }
-    for (const cache of this.all) {
-      for (const path of cache.keys()) this.prefetched.add(path);
-    }
-    // Missing paths are not marked as prefetched, so every `clear` removes them.
     for (const path of Array.isArray(data.missing) ? data.missing : []) {
       if (typeof path === 'string' && path.length > 0) {
         this.putStatError(path, false, HOSTFS_ERRNO.ENOENT);
@@ -243,12 +278,58 @@ export class HostFsCache {
     this.listings.delete(parent);
   }
 
-  clear(keepPrefetched = false): void {
+  /** Makes every entry stale. The next read of the cache asks the host which ones still hold. */
+  clear(): void {
     this.gen += 1;
-    for (const cache of this.all) {
-      for (const path of cache.keys()) {
-        if (!keepPrefetched || !this.prefetched.has(path)) cache.delete(path);
+    this.stale = true;
+  }
+
+  private settle(): void {
+    if (!this.stale) return;
+    const claims = this.claims();
+    const changes = claims.length > 0 ? this.revalidate(claims) : [];
+    this.stale = false;
+    if (!changes) {
+      for (const cache of this.all) cache.clear();
+      return;
+    }
+    for (const change of changes) {
+      const { path } = change;
+      if (change.stat !== undefined) this.replaceStat(this.followStats, path, change.stat);
+      if (change.lstat !== undefined) this.replaceStat(this.leafStats, path, change.lstat);
+      if (change.link) this.links.delete(path);
+      if (change.listing) this.listings.delete(path);
+      if (change.content) this.contents.delete(path);
+    }
+  }
+
+  private claims(): CacheClaim[] {
+    const claims = new Map<string, CacheClaim>();
+    const claim = (path: string): CacheClaim => {
+      let found = claims.get(path);
+      if (!found) {
+        found = { path };
+        claims.set(path, found);
       }
+      return found;
+    };
+    for (const [path, result] of this.followStats) claim(path).stat = statClaim(result);
+    for (const [path, result] of this.leafStats) claim(path).lstat = statClaim(result);
+    for (const [path, target] of this.links) claim(path).link = target;
+    for (const [path, { entries }] of this.listings) {
+      claim(path).listing = entries.map((e) => [e.name, e.mode]);
+    }
+    for (const [path, { hash }] of this.contents) claim(path).hash = hash;
+    return [...claims.values()];
+  }
+
+  private replaceStat(stats: Map<string, StatResult>, path: string, now: StatClaim): void {
+    if (typeof now !== 'string') {
+      stats.set(path, { ok: true, stat: now });
+    } else if (now === 'ENOENT' || now === 'ENOTDIR') {
+      stats.set(path, { ok: false, errno: HOSTFS_ERRNO[now] });
+    } else {
+      stats.delete(path);
     }
   }
 

@@ -49,6 +49,7 @@ pub const FS_READLINK_ROUTE: &str = "/api/fs/readlink";
 pub const FS_SYMLINK_ROUTE: &str = "/api/fs/symlink";
 pub const FS_UTIME_ROUTE: &str = "/api/fs/utime";
 pub const FS_PREFETCH_ROUTE: &str = "/api/fs/prefetch";
+pub const FS_REVALIDATE_ROUTE: &str = "/api/fs/revalidate";
 
 /// Msgpack-RPC message type tags.
 pub const RPC_REQUEST: u64 = 0;
