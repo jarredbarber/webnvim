@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { defineConfig } from 'vite';
+import zlib from 'node:zlib';
+import { defineConfig, type Plugin } from 'vite';
 
 function fsAllowPaths(): string[] {
   const dirs = new Set<string>([path.resolve('..')]);
@@ -19,7 +20,64 @@ const coopCoepHeaders = {
   'Cross-Origin-Embedder-Policy': 'require-corp',
 };
 
+function readNvimWasmSha(): string {
+  try {
+    return fs.readFileSync(path.resolve('public/nvim-wasm/.sha256'), 'utf8').trim();
+  } catch (cause) {
+    throw new Error('public/nvim-wasm/.sha256 is missing; run scripts/fetch-nvim-wasm.sh', { cause });
+  }
+}
+
+/**
+ * Writes the `.gz` files that the daemon serves, and gives `nvim-wasm` a versioned URL under
+ * `/assets/`, where the daemon marks every file immutable.
+ *
+ * A running daemon can serve `dist` during a build. Each file therefore gets its final name only
+ * when it is complete, and `index.html` is written last.
+ */
+function compressAndVersionAssets(): Plugin {
+  let nvimWasmDir = '';
+  let indexHtml: string | Uint8Array = '';
+
+  const writeAtomic = (file: string, data: string | Uint8Array): void => {
+    fs.writeFileSync(`${file}.tmp`, data);
+    fs.renameSync(`${file}.tmp`, file);
+  };
+
+  return {
+    name: 'webnvim-compress-and-version-assets',
+    apply: 'build',
+    enforce: 'post',
+    config() {
+      nvimWasmDir = `assets/nvim-wasm-${readNvimWasmSha()}`;
+      return { define: { __WEBNVIM_NVIM_WASM_DIR__: JSON.stringify(`${nvimWasmDir}/`) } };
+    },
+    generateBundle(_options, bundle) {
+      const index = bundle['index.html'];
+      if (index?.type !== 'asset') {
+        throw new Error('index.html is not in the bundle');
+      }
+      indexHtml = index.source;
+      delete bundle['index.html'];
+    },
+    writeBundle({ dir = 'dist' }) {
+      for (const name of fs.readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+        if (/\.(js|wasm|data|html)$/.test(name)) {
+          const file = path.join(dir, name);
+          writeAtomic(`${file}.gz`, zlib.gzipSync(fs.readFileSync(file), { level: 9 }));
+        }
+      }
+      fs.renameSync(path.join(dir, 'nvim-wasm'), path.join(dir, nvimWasmDir));
+
+      const indexFile = path.join(dir, 'index.html');
+      writeAtomic(`${indexFile}.gz`, zlib.gzipSync(indexHtml, { level: 9 }));
+      writeAtomic(indexFile, indexHtml);
+    },
+  };
+}
+
 export default defineConfig({
+  plugins: [compressAndVersionAssets()],
   define: {
     __WEBNVIM_BUILD_ID__: JSON.stringify(String(Date.now())),
   },

@@ -104,14 +104,23 @@ pub fn build_router(state: AppState) -> Router {
         let manifest_path = dir.join("manifest.webmanifest");
         let icons_dir = dir.join("icons");
         let index_file = dir.join("index.html");
-        let serve = ServeDir::new(&dir).fallback(ServeFile::new(index_file));
-        router = router
+        let assets = ServeDir::new(dir.join("assets"))
+            .precompressed_gzip()
+            .append_index_html_on_directories(false);
+        let serve = ServeDir::new(&dir)
+            .precompressed_gzip()
+            .fallback(ServeFile::new(index_file).precompressed_gzip());
+        let static_router = Router::new()
             .route(
                 "/manifest.webmanifest",
                 get(move || serve_manifest_file(manifest_path.clone())),
             )
             .nest_service("/icons", ServeDir::new(icons_dir))
-            .fallback_service(serve);
+            // No SPA fallback: a missing asset must be a 404, not an immutable `index.html`.
+            .nest_service("/assets", assets)
+            .fallback_service(serve)
+            .layer(middleware::map_response(vary_on_encoding));
+        router = router.merge(static_router);
     } else {
         router = router.fallback(missing_static_handler);
     }
@@ -122,8 +131,23 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn should_disable_cache(path: &str) -> bool {
-    matches!(path, "/" | "/index.html" | "/nvim-worker.js") || path.starts_with("/api/")
+fn cache_control(path: &str, status: StatusCode) -> Option<&'static str> {
+    if path.starts_with("/assets/") {
+        // Vite puts a content hash or the nvim-wasm SHA in every URL under `/assets/`.
+        if status.is_success() || status == StatusCode::NOT_MODIFIED {
+            return Some("public, max-age=31536000, immutable");
+        }
+        return Some("no-cache");
+    }
+    (matches!(path, "/" | "/index.html" | "/nvim-worker.js") || path.starts_with("/api/"))
+        .then_some("no-cache")
+}
+
+/// `ServeDir` selects the `.gz` file from `Accept-Encoding`, but does not send `Vary`.
+async fn vary_on_encoding(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    resp
 }
 
 /// Rejects untrusted `Host` values on every route, so new endpoints are covered by default.
@@ -139,8 +163,9 @@ async fn require_allowed_host(State(state): State<AppState>, req: Request, next:
 }
 
 async fn coop_coep_headers(req: Request, next: Next) -> Response {
-    let disable_cache = should_disable_cache(req.uri().path());
+    let path = req.uri().path().to_owned();
     let mut resp = next.run(req).await;
+    let cache_control = cache_control(&path, resp.status());
     let headers = resp.headers_mut();
     headers.insert(
         header::HeaderName::from_static("cross-origin-opener-policy"),
@@ -154,8 +179,8 @@ async fn coop_coep_headers(req: Request, next: Next) -> Response {
         header::HeaderName::from_static("x-webnvim-daemon"),
         HeaderValue::from_static("1"),
     );
-    if disable_cache {
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Some(value) = cache_control {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
     }
     resp
 }

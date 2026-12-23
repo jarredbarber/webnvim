@@ -1,11 +1,13 @@
 import { test, expect } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {
   runNvimLua,
   sampleCanvasUniqueColors,
   startDaemon,
+  STATIC_DIR,
   waitForAnimationsSettled,
   waitForCanvasText,
   waitForEditorConnected,
@@ -162,13 +164,20 @@ test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and
 
   try {
     // 1. Verify HTTP COOP/COEP headers and Cache-Control policy across HTML, worker/WASM static assets, and /api/health
-    for (const route of ['/', '/nvim-worker.js', '/nvim-wasm/nvim.wasm', '/api/health']) {
-      const resp = await fetch(`${daemon.url}${route}`);
+    const nvimWasmDirs = fs
+      .readdirSync(path.join(STATIC_DIR, 'assets'))
+      .filter((name) => /^nvim-wasm-[0-9a-f]{64}$/.test(name));
+    expect(nvimWasmDirs).toHaveLength(1);
+    const nvimWasmRoute = `/assets/${nvimWasmDirs[0]}/nvim.wasm`;
+    for (const route of ['/', '/nvim-worker.js', nvimWasmRoute, '/api/health']) {
+      const resp = await fetch(`${daemon.url}${route}`, { headers: { 'Accept-Encoding': 'gzip' } });
       expect(resp.ok, `GET ${route} should succeed (${resp.status})`).toBe(true);
       expect(resp.headers.get('cross-origin-opener-policy')).toBe('same-origin');
       expect(resp.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
-      if (route === '/nvim-wasm/nvim.wasm') {
-        expect(resp.headers.get('cache-control')).toBeNull();
+      if (route === nvimWasmRoute) {
+        expect(resp.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+        expect(resp.headers.get('content-encoding')).toBe('gzip');
+        expect(resp.headers.get('content-type')).toBe('application/wasm');
       } else {
         expect(resp.headers.get('cache-control')).toBe('no-cache');
       }

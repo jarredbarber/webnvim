@@ -94,7 +94,10 @@ function defaultWorkerUrl(): string {
 }
 
 function defaultWasmBaseUrl(): string {
-  return `${defaultBaseUrl()}nvim-wasm/`;
+  // Only `vite build` defines the versioned directory.
+  const dir =
+    typeof __WEBNVIM_NVIM_WASM_DIR__ === 'string' ? __WEBNVIM_NVIM_WASM_DIR__ : 'nvim-wasm/';
+  return `${defaultBaseUrl()}${dir}`;
 }
 
 function toUint8Array(raw: Uint8Array | ArrayBuffer | number[]): Uint8Array {
