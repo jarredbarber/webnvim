@@ -221,7 +221,7 @@ private actor MockSystemClient: SystemClientProtocol {
 @Suite("AppEditorViewModel State Machine")
 @MainActor
 struct AppEditorViewModelTests {
-    @Test("Connects, discovers root via /health, and lists directory")
+    @Test("Connects, discovers root via /api/health, and lists directory")
     func connectAndBrowse() async {
         let mock = MockSystemClient()
         await mock.setDirectory("file:///repo", entries: [

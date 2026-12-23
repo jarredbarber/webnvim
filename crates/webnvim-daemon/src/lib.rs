@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-pub use webnvim_protocol::{API_HEALTH_ROUTE, DEFAULT_HOST, DEFAULT_PORT, HEALTH_ROUTE, WS_ROUTE};
+pub use webnvim_protocol::{API_HEALTH_ROUTE, DEFAULT_HOST, DEFAULT_PORT, WS_ROUTE};
 pub use webnvim_system::{DEFAULT_MAX_FILE_BYTES, HostFsService, path_guard};
 pub mod fs_routes;
 pub mod ws;
@@ -96,7 +96,6 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route(WS_ROUTE, get(ws_upgrade_handler))
-        .route(HEALTH_ROUTE, get(health_handler))
         .route(API_HEALTH_ROUTE, get(health_handler))
         .merge(fs_routes::fs_router(state.clone()));
 

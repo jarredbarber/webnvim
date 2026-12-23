@@ -46,7 +46,6 @@ export {
   clampLineHeight,
   createDefaultDeviceSettings,
   getDeviceSettings,
-  loadDeviceSettings,
   normalizeDeviceSettings,
   parseLuaSettingsNotification,
   resetDeviceSettings,

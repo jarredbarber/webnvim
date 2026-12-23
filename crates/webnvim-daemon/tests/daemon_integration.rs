@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use webnvim_daemon::{
-    API_HEALTH_ROUTE, AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, HEALTH_ROUTE, WS_ROUTE,
+    API_HEALTH_ROUTE, AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, WS_ROUTE,
     build_router,
 };
 use webnvim_protocol::{
@@ -188,31 +188,29 @@ fn is_pid_alive(pid: u32) -> bool {
 #[tokio::test]
 async fn health_endpoint_returns_ok_and_workspace_metadata() {
     let srv = spawn_daemon(|_| {}).await;
-    for route in [HEALTH_ROUTE, API_HEALTH_ROUTE] {
-        let url = format!("http://{}{route}", srv.addr);
-        let resp = reqwest::get(&url)
-            .await
-            .unwrap_or_else(|e| panic!("GET {route}: {e}"));
-        assert_eq!(resp.status().as_u16(), 200);
-        assert_coop_coep_headers(resp.headers());
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .unwrap_or_else(|e| panic!("health json: {e}"));
-        assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
-        assert_eq!(
-            body.get("max_file_bytes").and_then(|v| v.as_u64()),
-            Some(DEFAULT_MAX_FILE_BYTES)
-        );
-        assert_eq!(
-            body.get("workspace_root").and_then(|v| v.as_str()),
-            Some(srv.canon_root.to_string_lossy().as_ref())
-        );
-        assert!(
-            body.get("home_dir").is_some_and(serde_json::Value::is_null),
-            "default daemon health must leave home_dir null so tests stay isolated"
-        );
-    }
+    let url = format!("http://{}{API_HEALTH_ROUTE}", srv.addr);
+    let resp = reqwest::get(&url)
+        .await
+        .unwrap_or_else(|e| panic!("GET {API_HEALTH_ROUTE}: {e}"));
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_coop_coep_headers(resp.headers());
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("health json: {e}"));
+    assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(
+        body.get("max_file_bytes").and_then(|v| v.as_u64()),
+        Some(DEFAULT_MAX_FILE_BYTES)
+    );
+    assert_eq!(
+        body.get("workspace_root").and_then(|v| v.as_str()),
+        Some(srv.canon_root.to_string_lossy().as_ref())
+    );
+    assert!(
+        body.get("home_dir").is_some_and(serde_json::Value::is_null),
+        "default daemon health must leave home_dir null so tests stay isolated"
+    );
 
     let removed_cfg = reqwest::get(format!("http://{}/api/nvim-config", srv.addr))
         .await
@@ -318,11 +316,11 @@ async fn host_guard_rejects_unknown_domains_on_every_route() {
         }
     };
 
-    for route in [HEALTH_ROUTE, API_HEALTH_ROUTE, "/api/fs/stat?path=.", "/"] {
+    for route in [API_HEALTH_ROUTE, "/api/fs/stat?path=.", "/"] {
         assert_eq!(status(route, "evil.example:3000", false).await, 403, "{route}");
     }
     assert_eq!(status(WS_ROUTE, "evil.example:3000", true).await, 403);
-    assert_eq!(status(HEALTH_ROUTE, "webnvim.example", false).await, 200);
+    assert_eq!(status(API_HEALTH_ROUTE, "webnvim.example", false).await, 200);
     assert_eq!(status(WS_ROUTE, "webnvim.example", true).await, 101);
 }
 

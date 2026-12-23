@@ -243,7 +243,7 @@ struct SystemClientTests {
         #expect(fromWss.absoluteString == "wss://editor.example.com/ws")
 
         let healthFromWss = try SystemClient.buildHealthURL(from: URL(string: "wss://editor.example.com/ws")!)
-        #expect(healthFromWss.absoluteString == "https://editor.example.com/health")
+        #expect(healthFromWss.absoluteString == "https://editor.example.com/api/health")
 
         let fsRead = try SystemClient.buildFsURL(
             from: URL(string: "wss://editor.example.com/ws")!,

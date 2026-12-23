@@ -1,6 +1,5 @@
 export const JSONRPC_VERSION = '2.0' as const;
 export const SYSTEM_WS_ROUTE = '/ws' as const;
-export const HEALTH_ROUTE = '/health' as const;
 export const API_HEALTH_ROUTE = '/api/health' as const;
 
 export type RequestId = number | string;
