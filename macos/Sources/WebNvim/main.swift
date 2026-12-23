@@ -181,7 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let replace = {
             self.confirmDiscard("Changing the server") { proceed in
                 guard proceed else { return }
-                self.forwarder?.forward(to: nil) // The old page must not refill the cache.
+                // End the old page so that it cannot refill the cache, and block the UI until the load.
+                self.confirming = true
+                self.pageURL = nil
+                self.makeWebView()
+                self.forwarder?.forward(to: nil)
                 // Forwarded servers share one origin. A cached page or service worker of the old one must go.
                 self.webView.configuration.websiteDataStore.removeData(
                     ofTypes: [
@@ -189,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                         WKWebsiteDataTypeServiceWorkerRegistrations,
                     ], modifiedSince: .distantPast
                 ) {
+                    self.confirming = false
                     self.save(url)
                     self.load()
                 }
