@@ -163,6 +163,8 @@ vim.env.PATH = vim.env.PATH .. ':/nowhere'
 res.appended = vim.system({ 'sh', '-c', 'printf %s "$PATH"' }):wait().stdout
 -- Output that is still unread when the process exits is not lost.
 local big = 'head -c 3000000 /dev/zero | tr "[:cntrl:]" a'
+-- Another process that exits meanwhile must not cut it off.
+for i = 1, 5 do vim.fn.jobstart({ 'sleep', '0.' .. i }) end
 res.big = #vim.fn.system(big)
 vim.cmd('enew!')
 vim.cmd('r !' .. big)
