@@ -230,8 +230,10 @@ export function createHostFs(m: EmscriptenModule) {
     if (m.FS.isDir(mode)) {
       node._hostChildren = new Map();
     }
-    if (parent && parent._hostChildren) {
-      parent._hostChildren.set(name, node);
+    if (parent) {
+      // `getattr` can turn a file node into a directory, which then has no map yet. `rename`
+      // reads the map, so every node must be in it.
+      (parent._hostChildren ??= new Map()).set(name, node);
     }
     return node;
   }
@@ -491,7 +493,18 @@ export function createHostFs(m: EmscriptenModule) {
       rename(oldNode: HostNode, newDir: HostNode, newName: string): void {
         const oldPath = m.FS.getPath(oldNode);
         const newPath = childPath(newDir, newName);
-        client.json('POST', '/api/fs/rename', { old_path: oldPath, new_path: newPath });
+        // Without a node, the destination is only believed to be absent. The host can have it.
+        const noReplace = !newDir._hostChildren?.has(newName);
+        try {
+          client.json('POST', '/api/fs/rename', {
+            old_path: oldPath,
+            new_path: newPath,
+            no_replace: noReplace,
+          });
+        } catch (err) {
+          if (errnoOf(err) === HOSTFS_ERRNO.EEXIST) cache.drop(newPath);
+          throw err;
+        }
         cache.drop(oldPath, true);
         cache.drop(newPath, true);
         if (newDir._hostChildren && newDir._hostChildren.has(newName)) {
