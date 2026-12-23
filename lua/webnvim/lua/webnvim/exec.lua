@@ -887,6 +887,7 @@ function M.setup()
   M._originals.chanclose = vim.fn.chanclose
 
   install_vim_v_shell_error_wrapper()
+  require("webnvim.popen").setup()
 
   vim.system = M.system
   vim.fn.system = M.fn_system

@@ -495,3 +495,90 @@ return res
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
+
+// The expected values are those of LuaJIT in stock Neovim on Linux and macOS.
+test('io.popen and os.execute run on the host with Lua 5.1 return values', async ({ page }) => {
+  const initLua = `
+local f = io.popen('echo startup')
+vim.g.startup = { f and f:read('*a'), os.execute('exit 2') }`;
+  await withEditor(page, { initLua }, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = { startup = vim.g.startup, no_command = os.execute() }
+res.status = {
+  os.execute('true'),
+  os.execute('exit 3'),
+  os.execute('kill -9 $$'),
+  os.execute('nosuchcmd'),
+}
+os.execute('echo made > made.txt')
+res.made = io.open('made.txt'):read('*a')
+
+local f = io.popen([[printf 'a\\n12 3.5\\nx\\ny\\n'; echo err >&2; exit 3]])
+res.kind = io.type(f)
+res.read = { f:read(), f:read('*n', '*n') }
+f:read()
+for line in f:lines() do res.read[#res.read + 1] = line end
+res.at_end = f:read() == nil
+res.close = { f:close() }
+res.closed = { io.type(f), pcall(f.read, f) }
+res.io_close = io.close(io.popen('true'))
+res.bad_args = { io.popen('true', 'z') == nil, { pcall(io.popen) }, { pcall(os.execute, {}) } }
+
+local w = io.popen('cat > written.txt; exit 2', 'w')
+res.write = w:write('one ', 2, '\\n')
+w:write('three\\n')
+res.before_close = vim.uv.fs_stat('written.txt') == nil
+res.w_close = { w:close() }
+require('webnvim.vfs').clear_all()
+res.written = io.open('written.txt'):read('*a')
+res.w_closed = { pcall(w.write, w, 'x') }
+w = io.popen('cat > io_close.txt', 'w')
+w:write('via io.close')
+res.w_io_close = io.close(w)
+require('webnvim.vfs').clear_all()
+res.io_closed = io.open('io_close.txt'):read('*a')
+
+local timer, done = vim.uv.new_timer(), nil
+timer:start(0, 0, function()
+  local ok, err = pcall(function()
+    local handle, message = io.popen('true')
+    return { vim.in_fast_event(), os.execute('true'), handle == nil, message }
+  end)
+  done = { ok, err }
+  timer:close()
+end)
+vim.wait(5000, function() return done ~= nil end)
+res.fast = done
+return res
+`,
+    );
+    expect(res).toEqual({
+      startup: ['startup\n', 512],
+      no_command: 1,
+      status: [0, 768, 9, 32512],
+      made: 'made\n',
+      kind: 'file',
+      read: ['a', 12, 3.5, 'x', 'y'],
+      at_end: true,
+      close: [true],
+      closed: ['closed file', false, 'attempt to use a closed file'],
+      io_close: true,
+      bad_args: [
+        true,
+        [false, "bad argument #1 to 'popen' (string expected, got nil)"],
+        [false, "bad argument #1 to 'execute' (string expected, got table)"],
+      ],
+      write: true,
+      before_close: true,
+      w_close: [true],
+      written: 'one 2\nthree\n',
+      w_closed: [false, 'attempt to use a closed file'],
+      w_io_close: true,
+      io_closed: 'via io.close',
+      fast: [true, [true, -1, true, 'true: cannot run a command in a fast event context']],
+    });
+  });
+});
