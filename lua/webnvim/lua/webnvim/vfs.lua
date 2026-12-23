@@ -2,7 +2,7 @@ local M = {}
 
 M._setup_done = false
 
--- The worker intercepts an lstat of this path (HOSTFS_CLEAR_MARKER in nvim-worker.js).
+-- The worker intercepts an lstat of this path (HOSTFS_CLEAR_MARKER in web/src/worker/hostFs.ts).
 local CLEAR_MARKER = "/.webnvim-clear"
 
 --- Drops every HOSTFS cache entry, so that the next access reads the host.

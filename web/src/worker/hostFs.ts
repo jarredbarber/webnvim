@@ -1,0 +1,774 @@
+/** The Emscripten filesystem for host paths: its node and stream operations. */
+import type { EmscriptenModule, FsAttr, FsNode, FsStream } from './emscripten';
+import { HOSTFS_ERRNO } from './errno';
+import {
+  HostFsCache,
+  isLinkMode,
+  joinChild,
+  namedEntries,
+  parentDirOf,
+  type HostDirEntry,
+  type HostStat,
+  type PrefetchData,
+} from './hostFsCache';
+import { HostFsClient } from './hostFsClient';
+
+// Lua clears HOSTFS caches with `uv.fs_lstat(HOSTFS_CLEAR_MARKER .. suffix)`. The suffix is empty
+// (clear everything), HOSTFS_CLEAR_KEEP_PREFETCHED, or the absolute path to clear.
+const HOSTFS_CLEAR_MARKER = '/.webnvim-clear';
+const HOSTFS_CLEAR_KEEP_PREFETCHED = ':keep-prefetched';
+
+const READ_AHEAD_BYTES = 1024 * 1024;
+// The daemon returns at most this many bytes per read.
+const LOAD_CHUNK_BYTES = 16 * 1024 * 1024;
+
+interface HostNode extends FsNode {
+  parent: HostNode;
+  _hostChildren?: Map<string, HostNode>;
+}
+
+interface ReadWindow {
+  start: number;
+  bytes: Uint8Array;
+  atEof: boolean;
+  gen: number;
+}
+
+interface HostStream extends FsStream {
+  node: HostNode;
+  _hostCreated: boolean;
+  _hostAppend: boolean;
+  _hostLoaded: boolean;
+  _hostWriteBuf: Uint8Array | null;
+  _hostWriteLen: number;
+  _hostDirty: boolean;
+  _hostReadWindow: ReadWindow | null;
+}
+
+/** A stream that holds the whole file. */
+type LoadedStream = HostStream & { _hostWriteBuf: Uint8Array };
+
+function errnoOf(err: unknown): number | undefined {
+  return (err as { errno?: number } | null | undefined)?.errno;
+}
+
+function toMs(val: unknown): number | undefined {
+  if (val instanceof Date) return val.getTime();
+  if (typeof val === 'number' && Number.isFinite(val)) return Math.trunc(val);
+  return undefined;
+}
+
+export function createHostFs(m: EmscriptenModule) {
+  let deferOpenTruncate = false;
+  let inFsOpen = false;
+  let pendingOpenTruncNode: HostNode | null = null;
+  let pendingCreatedNode: HostNode | null = null;
+
+  const cache = new HostFsCache();
+  const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
+  const mountedRoots = new Set<HostNode>();
+
+  function collectOpenNodeAncestors(): Set<HostNode> {
+    const keep = new Set<HostNode>();
+    const streams = m.FS && Array.isArray(m.FS.streams) ? m.FS.streams : [];
+    for (let i = 0; i < streams.length; i += 1) {
+      let cur = streams[i]?.node as HostNode | undefined;
+      while (cur && !keep.has(cur)) {
+        keep.add(cur);
+        if (cur.parent === cur) break;
+        cur = cur.parent;
+      }
+    }
+    return keep;
+  }
+
+  function pruneHostNode(node: HostNode, keepNodes: Set<HostNode>): void {
+    for (const child of Array.from(node._hostChildren?.values() ?? [])) {
+      pruneHostNode(child, keepNodes);
+    }
+    if (!keepNodes.has(node)) {
+      destroyHostNode(node);
+    }
+  }
+
+  function clearAll(keepPrefetched = false): void {
+    cache.clear(keepPrefetched);
+    const keepNodes = collectOpenNodeAncestors();
+    for (const rootNode of mountedRoots) {
+      for (const child of Array.from(rootNode._hostChildren!.values())) {
+        pruneHostNode(child, keepNodes);
+      }
+    }
+  }
+
+  function lookupDir(dir: string, budget: { steps: number }): HostNode | null {
+    const lookup = () => m.FS.lookupPath(dir, { follow: true }).node as HostNode;
+    try {
+      return lookup();
+    } catch {
+      if (dir === '/') return null;
+    }
+    // A cached ENOENT for an ancestor hides everything below it, so clear from the top down.
+    clearPath(dir, budget);
+    try {
+      return lookup();
+    } catch {
+      return null;
+    }
+  }
+
+  // Clears `path` and, when it is a symlink, every hop to its final target.
+  // `budget` is shared with the recursion through lookupDir, so symlink loops end.
+  function clearPath(path: string, budget = { steps: 40 }): void {
+    let next: string | undefined = path;
+    while (next !== undefined && budget.steps > 0) {
+      budget.steps -= 1;
+      const current: string = next.replace(/\/+$/, '');
+      if (current === '') return;
+      const parent = lookupDir(parentDirOf(current), budget);
+      if (!parent) return;
+      const name = current.slice(current.lastIndexOf('/') + 1);
+      const canonical = childPath(parent, name);
+      const target = cache.link(canonical);
+      cache.drop(canonical);
+      const node = parent._hostChildren?.get(name);
+      if (node) {
+        pruneHostNode(node, collectOpenNodeAncestors());
+      }
+      next = target === undefined || target.startsWith('/') ? target : childPath(parent, target);
+    }
+  }
+
+  function wrapLstatForClearMarker(): void {
+    const origLstat = m.FS.lstat.bind(m.FS);
+    m.FS.lstat = function (path) {
+      if (typeof path !== 'string' || !path.startsWith(HOSTFS_CLEAR_MARKER)) {
+        return origLstat(path);
+      }
+      const suffix = path.slice(HOSTFS_CLEAR_MARKER.length);
+      if (suffix.startsWith('/')) {
+        clearPath(suffix);
+      } else {
+        clearAll(suffix === HOSTFS_CLEAR_KEEP_PREFETCHED);
+      }
+      throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
+    };
+  }
+
+  function getCachedStat(path: string, follow: boolean): HostStat {
+    const cached = cache.stat(path, follow);
+    if (cached) {
+      if (cached.ok) {
+        return cached.stat;
+      }
+      throw new m.FS.ErrnoError(cached.errno);
+    }
+    try {
+      const stat = client.json<HostStat>(
+        'GET',
+        `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`,
+      );
+      cache.putStat(path, follow, stat);
+      return stat;
+    } catch (err) {
+      const errno = errnoOf(err);
+      if (errno !== undefined) cache.putStatError(path, follow, errno);
+      throw err;
+    }
+  }
+
+  function syncReaddirChildren(node: HostNode, entries: HostDirEntry[]): void {
+    const seen = new Set<string>();
+    if (!node._hostChildren) {
+      node._hostChildren = new Map();
+    }
+    for (const entry of entries) {
+      if (!entry || typeof entry.name !== 'string') continue;
+      seen.add(entry.name);
+      const existing = node._hostChildren.get(entry.name);
+      if (existing) {
+        if ((existing.mode & 0o170000) !== (entry.mode & 0o170000)) {
+          destroyHostNode(existing);
+          createHostNode(node, entry.name, entry.mode, entry.rdev || 0);
+        } else {
+          existing.mode = entry.mode;
+          existing.rdev = entry.rdev || 0;
+        }
+      } else {
+        createHostNode(node, entry.name, entry.mode, entry.rdev || 0);
+      }
+    }
+    for (const [childName, childNode] of node._hostChildren.entries()) {
+      if (!seen.has(childName)) {
+        destroyHostNode(childNode);
+      }
+    }
+  }
+
+  function childPath(parent: HostNode, name: string): string {
+    return joinChild(m.FS.getPath(parent), name);
+  }
+
+  function createHostNode(
+    parent: HostNode | null,
+    name: string,
+    mode: number,
+    rdev?: number,
+  ): HostNode {
+    const node = m.FS.createNode(parent, name, mode, rdev || 0) as HostNode;
+    node.node_ops = HOSTFS.node_ops;
+    node.stream_ops = HOSTFS.stream_ops;
+    if (m.FS.isDir(mode)) {
+      node._hostChildren = new Map();
+    }
+    if (parent && parent._hostChildren) {
+      parent._hostChildren.set(name, node);
+    }
+    return node;
+  }
+
+  function destroyHostNode(node: HostNode): void {
+    if (node.parent && node.parent._hostChildren && node.parent._hostChildren.get(node.name) === node) {
+      node.parent._hostChildren.delete(node.name);
+    }
+    m.FS.destroyNode(node);
+  }
+
+  // A flush sends the whole file, so the load must read the current bytes and must not take its
+  // length from a cached stat.
+  function ensureHostStreamLoaded(stream: HostStream): asserts stream is LoadedStream {
+    if (stream._hostLoaded) {
+      return;
+    }
+    const path = m.FS.getPath(stream.node);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let chunk: Uint8Array;
+    do {
+      chunk = client.read(path, size, LOAD_CHUNK_BYTES);
+      chunks.push(chunk);
+      size += chunk.length;
+    } while (chunk.length === LOAD_CHUNK_BYTES);
+    if (chunks.length === 1) {
+      stream._hostWriteBuf = chunk;
+    } else {
+      stream._hostWriteBuf = new Uint8Array(size);
+      let offset = 0;
+      for (const part of chunks) {
+        stream._hostWriteBuf.set(part, offset);
+        offset += part.length;
+      }
+    }
+    stream._hostWriteLen = size;
+    stream._hostReadWindow = null;
+    stream._hostLoaded = true;
+  }
+
+  function resizeHostStreamBuf(stream: HostStream, newSize: number): void {
+    ensureHostStreamLoaded(stream);
+    const targetSize = Math.max(0, Math.trunc(newSize));
+    if (targetSize <= stream._hostWriteBuf.length) {
+      if (targetSize < stream._hostWriteLen) {
+        stream._hostWriteBuf.fill(0, targetSize, stream._hostWriteLen);
+      }
+      stream._hostWriteLen = targetSize;
+    } else {
+      const next = new Uint8Array(targetSize);
+      if (stream._hostWriteLen > 0) {
+        next.set(stream._hostWriteBuf.subarray(0, stream._hostWriteLen), 0);
+      }
+      stream._hostWriteBuf = next;
+      stream._hostWriteLen = targetSize;
+    }
+    stream._hostDirty = true;
+  }
+
+  function applyWriteMtime(stream: HostStream, mtimeMs: number | undefined): void {
+    if (mtimeMs !== undefined) {
+      stream.node.mtime = new Date(mtimeMs);
+    }
+  }
+
+  function flushHostWriteStream(stream: HostStream): void {
+    const path = m.FS.getPath(stream.node);
+    const payload = stream._hostWriteBuf
+      ? stream._hostWriteBuf.slice(0, stream._hostWriteLen)
+      : new Uint8Array(0);
+    const mtimeMs = client.write(path, payload, { created: stream._hostCreated });
+    stream._hostDirty = false;
+    cache.drop(path);
+    applyWriteMtime(stream, mtimeMs);
+  }
+
+  // Emscripten and the daemon both refuse to truncate a 0444 file. The stream that created it may.
+  function wrapTruncateForHostFs(): void {
+    const origDoTruncate = m.FS.doTruncate.bind(m.FS);
+    m.FS.doTruncate = function (stream, node, len) {
+      const mode = node.mode;
+      if (!(stream as HostStream | null | undefined)?._hostCreated || mode & 0o200) {
+        return origDoTruncate(stream, node, len);
+      }
+      m.FS.chmod(node, mode | 0o200);
+      try {
+        return origDoTruncate(stream, node, len);
+      } finally {
+        m.FS.chmod(node, mode);
+      }
+    };
+  }
+
+  function wrapOpenForHostFs(): void {
+    const origOpen = m.FS.open.bind(m.FS);
+    const flagModes: Record<string, number> = {
+      r: 0,
+      'r+': 2,
+      w: 512 | 64 | 1,
+      'w+': 512 | 64 | 2,
+      a: 1024 | 64 | 1,
+      'a+': 1024 | 64 | 2,
+    };
+    m.FS.open = function (path, flags, mode) {
+      const numFlags = typeof flags === 'string' ? flagModes[flags] : flags;
+      const prevDefer = deferOpenTruncate;
+      const prevInOpen = inFsOpen;
+      const prevPendingTrunc = pendingOpenTruncNode;
+      const prevPendingCreated = pendingCreatedNode;
+      deferOpenTruncate =
+        typeof numFlags === 'number' && (numFlags & 512) !== 0 && (numFlags & 1024) === 0;
+      inFsOpen = true;
+      pendingOpenTruncNode = null;
+      pendingCreatedNode = null;
+      try {
+        return origOpen(path, flags, mode);
+      } finally {
+        deferOpenTruncate = prevDefer;
+        inFsOpen = prevInOpen;
+        pendingOpenTruncNode = prevPendingTrunc;
+        pendingCreatedNode = prevPendingCreated;
+      }
+    };
+  }
+
+  const HOSTFS = {
+    mount(mount: { mountpoint: string }): HostNode {
+      const rootPath = mount.mountpoint;
+      const stat = getCachedStat(rootPath, true);
+      const rootNode = createHostNode(null, '/', stat.mode, stat.rdev || 0);
+      mountedRoots.add(rootNode);
+      return rootNode;
+    },
+    node_ops: {
+      getattr(node: HostNode) {
+        const path = m.FS.getPath(node);
+        const follow = !m.FS.isLink(node.mode);
+        let stat: HostStat;
+        try {
+          stat = getCachedStat(path, follow);
+        } catch (err) {
+          const errno = errnoOf(err);
+          if (
+            (errno === HOSTFS_ERRNO.ENOENT || errno === HOSTFS_ERRNO.ENOTDIR) &&
+            node.parent &&
+            node.parent !== node
+          ) {
+            destroyHostNode(node);
+          }
+          throw err;
+        }
+        node.mode = stat.mode;
+        node.rdev = stat.rdev || 0;
+        return {
+          dev: 1,
+          ino: stat.ino || node.id,
+          mode: stat.mode,
+          nlink: stat.nlink || 1,
+          uid: 0,
+          gid: 0,
+          rdev: stat.rdev || 0,
+          size: stat.size ?? 0,
+          blksize: stat.blksize || 4096,
+          blocks: stat.blocks || 0,
+          atime: new Date(stat.atime_ms ?? 0),
+          mtime: new Date(stat.mtime_ms ?? 0),
+          ctime: new Date(stat.ctime_ms ?? 0),
+        };
+      },
+      setattr(node: HostNode, attr: FsAttr): void {
+        if (
+          deferOpenTruncate &&
+          attr.size === 0 &&
+          attr.mode == null &&
+          attr.atime == null &&
+          attr.mtime == null
+        ) {
+          pendingOpenTruncNode = node;
+          return;
+        }
+        const path = m.FS.getPath(node);
+        const wasLink = m.FS.isLink(node.mode);
+        let mutated = false;
+        let lastStat: HostStat | null = null;
+        let lastFollow = true;
+        let succeeded = false;
+        try {
+          if (attr.mode != null) {
+            const follow = !attr.dontFollow;
+            const stat = client.json<HostStat>('POST', '/api/fs/chmod', {
+              path,
+              mode: attr.mode & 0o777,
+              follow,
+            });
+            node.mode = stat.mode;
+            mutated = true;
+            lastStat = stat;
+            lastFollow = follow;
+          }
+          if (attr.size !== undefined) {
+            lastStat = client.json<HostStat>('POST', '/api/fs/truncate', { path, size: attr.size });
+            lastFollow = true;
+            mutated = true;
+          }
+          if (attr.atime != null || attr.mtime != null) {
+            const atimeMs = toMs(attr.atime);
+            const mtimeMs = toMs(attr.mtime);
+            if (atimeMs !== undefined || mtimeMs !== undefined) {
+              lastStat = client.json<HostStat>('POST', '/api/fs/utime', {
+                path,
+                atime_ms: atimeMs ?? null,
+                mtime_ms: mtimeMs ?? null,
+              });
+              lastFollow = true;
+              mutated = true;
+            }
+          }
+          succeeded = true;
+        } finally {
+          if (mutated) {
+            cache.drop(path);
+            if (succeeded && lastStat && typeof lastStat === 'object') {
+              cache.putStat(path, lastFollow, lastStat, !wasLink && !isLinkMode(lastStat.mode));
+            }
+          }
+        }
+      },
+      lookup(parent: HostNode, name: string): HostNode {
+        const path = childPath(parent, name);
+        const stat = getCachedStat(path, false);
+        return createHostNode(parent, name, stat.mode, stat.rdev || 0);
+      },
+      mknod(parent: HostNode, name: string, mode: number): HostNode {
+        const path = childPath(parent, name);
+        const isDir = m.FS.isDir(mode);
+        if (!isDir && !m.FS.isFile(mode)) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        }
+        let stat: HostStat;
+        try {
+          stat = client.json<HostStat>('POST', isDir ? '/api/fs/mkdir' : '/api/fs/mknod', {
+            path,
+            mode: mode & 0o777,
+          });
+        } finally {
+          // On EEXIST the host created the path after its ENOENT was cached.
+          cache.drop(path);
+        }
+        cache.putStat(path, true, stat, true);
+        const node = createHostNode(parent, name, stat.mode, stat.rdev || 0);
+        if (!isDir && inFsOpen) {
+          pendingCreatedNode = node;
+        }
+        return node;
+      },
+      rename(oldNode: HostNode, newDir: HostNode, newName: string): void {
+        const oldPath = m.FS.getPath(oldNode);
+        const newPath = childPath(newDir, newName);
+        client.json('POST', '/api/fs/rename', { old_path: oldPath, new_path: newPath });
+        cache.drop(oldPath, true);
+        cache.drop(newPath, true);
+        if (newDir._hostChildren && newDir._hostChildren.has(newName)) {
+          const overwritten = newDir._hostChildren.get(newName);
+          if (overwritten && overwritten !== oldNode) {
+            destroyHostNode(overwritten);
+          }
+        }
+        if (
+          oldNode.parent &&
+          oldNode.parent._hostChildren &&
+          oldNode.parent._hostChildren.get(oldNode.name) === oldNode
+        ) {
+          oldNode.parent._hostChildren.delete(oldNode.name);
+        }
+        oldNode.name = newName;
+        if (newDir._hostChildren) {
+          newDir._hostChildren.set(newName, oldNode);
+        }
+      },
+      unlink(parent: HostNode, name: string): void {
+        const path = childPath(parent, name);
+        client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
+        cache.drop(path);
+        if (parent._hostChildren) {
+          parent._hostChildren.delete(name);
+        }
+      },
+      rmdir(parent: HostNode, name: string): void {
+        const path = childPath(parent, name);
+        client.json('DELETE', `/api/fs/rmdir?path=${encodeURIComponent(path)}`);
+        cache.drop(path, true);
+        if (parent._hostChildren) {
+          parent._hostChildren.delete(name);
+        }
+      },
+      readdir(node: HostNode): string[] {
+        const path = m.FS.getPath(node);
+        const cached = cache.listing(path);
+        if (cached) {
+          syncReaddirChildren(node, cached.entries);
+          return ['.', '..', ...cached.entries.map((e) => e.name)];
+        }
+        const res = client.json<{ entries?: unknown }>(
+          'GET',
+          `/api/fs/readdir?path=${encodeURIComponent(path)}`,
+        );
+        const entries = namedEntries(res.entries);
+        cache.seedListing(path, entries);
+        syncReaddirChildren(node, entries);
+        return ['.', '..', ...entries.map((e) => e.name)];
+      },
+      symlink(parent: HostNode, newName: string, oldPath: string): HostNode {
+        const linkPath = childPath(parent, newName);
+        const stat = client.json<HostStat>('POST', '/api/fs/symlink', {
+          target: oldPath,
+          link_path: linkPath,
+        });
+        cache.drop(linkPath);
+        cache.putStat(linkPath, false, stat, false);
+        cache.putLink(linkPath, oldPath);
+        return createHostNode(parent, newName, stat.mode, stat.rdev || 0);
+      },
+      readlink(node: HostNode): string {
+        if (!m.FS.isLink(node.mode)) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        }
+        const path = m.FS.getPath(node);
+        const cached = cache.link(path);
+        if (cached !== undefined) {
+          return cached;
+        }
+        const res = client.json<{ target: string }>(
+          'GET',
+          `/api/fs/readlink?path=${encodeURIComponent(path)}`,
+        );
+        cache.putLink(path, res.target);
+        return res.target;
+      },
+    },
+    stream_ops: {
+      open(stream: HostStream): void {
+        stream._hostCreated = pendingCreatedNode === stream.node;
+        if (stream._hostCreated) {
+          pendingCreatedNode = null;
+        }
+        const truncated = pendingOpenTruncNode === stream.node;
+        if (truncated) {
+          pendingOpenTruncNode = null;
+        }
+        stream._hostAppend = Boolean(stream.isAppend && stream.isWrite);
+        // A file that this open created or truncated is empty, so there is nothing to load.
+        stream._hostLoaded = !stream._hostAppend && (stream._hostCreated || truncated);
+        stream._hostWriteBuf = stream._hostLoaded ? new Uint8Array(0) : null;
+        stream._hostWriteLen = 0;
+        stream._hostDirty = !stream._hostAppend && truncated;
+        stream._hostReadWindow = null;
+      },
+      read(
+        stream: HostStream,
+        buffer: Uint8Array,
+        offset: number,
+        length: number,
+        position: number,
+      ): number {
+        if (length <= 0) return 0;
+        if (stream._hostAppend && position === 0 && stream._hostReadWindow?.start === 0) {
+          stream._hostReadWindow = null;
+        }
+        const copyFrom = (bytes: Uint8Array, start: number, end: number, done = 0) => {
+          const size = Math.max(0, Math.min(end - start, length - done));
+          buffer.set(bytes.subarray(start, start + size), offset + done);
+          return size;
+        };
+        if (stream._hostLoaded) {
+          return copyFrom(stream._hostWriteBuf!, position, stream._hostWriteLen);
+        }
+        const path = m.FS.getPath(stream.node);
+        const prefetchedBytes = stream._hostAppend ? undefined : cache.bytes(path);
+        if (prefetchedBytes !== undefined) {
+          return copyFrom(prefetchedBytes, position, prefetchedBytes.length);
+        }
+        let done = 0;
+        // Callers take a short read as EOF, so continue across window borders.
+        while (done < length) {
+          const pos = position + done;
+          let window = stream._hostReadWindow;
+          if (window && window.gen !== cache.generation) window = null;
+          const windowEnd = window ? window.start + window.bytes.length : 0;
+          if (window?.atEof && pos === windowEnd) {
+            // Report EOF once from the short read. The next read asks the daemon for appended bytes.
+            if (done === 0) stream._hostReadWindow = null;
+            break;
+          }
+          if (!window || pos < window.start || pos >= windowEnd) {
+            const wanted = Math.min(Math.max(length - done, READ_AHEAD_BYTES), LOAD_CHUNK_BYTES);
+            const bytes = client.read(path, pos, wanted);
+            window = {
+              start: pos,
+              bytes,
+              // An append stream must see host appends, so it always asks past the window end.
+              atEof: !stream._hostAppend && bytes.length > 0 && bytes.length < wanted,
+              gen: cache.generation,
+            };
+            stream._hostReadWindow = window;
+          }
+          const size = copyFrom(window.bytes, pos - window.start, window.bytes.length, done);
+          if (size === 0) break;
+          done += size;
+        }
+        return done;
+      },
+      write(
+        stream: HostStream,
+        buffer: Uint8Array | Int8Array,
+        offset: number,
+        length: number,
+        position: number,
+      ): number {
+        if (stream._hostAppend) {
+          if (length <= 0) return 0;
+          const path = m.FS.getPath(stream.node);
+          const payload = buffer.slice(offset, offset + length);
+          const mtimeMs = client.write(path, payload, {
+            append: true,
+            created: stream._hostCreated,
+          });
+          stream._hostReadWindow = null;
+          cache.drop(path);
+          applyWriteMtime(stream, mtimeMs);
+          return length;
+        }
+        ensureHostStreamLoaded(stream);
+        if (length <= 0) return 0;
+        const endPos = position + length;
+        if (endPos > stream._hostWriteBuf.length) {
+          const capNext = Math.max(
+            endPos,
+            stream._hostWriteBuf.length > 0 ? stream._hostWriteBuf.length * 2 : 256,
+          );
+          const next = new Uint8Array(capNext);
+          if (stream._hostWriteLen > 0) {
+            next.set(stream._hostWriteBuf.subarray(0, stream._hostWriteLen), 0);
+          }
+          stream._hostWriteBuf = next;
+        }
+        stream._hostWriteBuf.set(buffer.subarray(offset, offset + length), position);
+        if (endPos > stream._hostWriteLen) {
+          stream._hostWriteLen = endPos;
+        }
+        stream._hostDirty = true;
+        return length;
+      },
+      getattr(stream: HostStream) {
+        if (stream._hostAppend) {
+          cache.forgetFollowStat(m.FS.getPath(stream.node));
+        }
+        const attr = HOSTFS.node_ops.getattr(stream.node);
+        if (stream._hostLoaded) {
+          attr.size = stream._hostWriteLen;
+        }
+        return attr;
+      },
+      setattr(stream: HostStream, attr: FsAttr): void {
+        if (attr.size !== undefined) {
+          if (stream._hostAppend) {
+            HOSTFS.node_ops.setattr(stream.node, { size: attr.size });
+          } else {
+            resizeHostStreamBuf(stream, attr.size);
+          }
+        }
+        if (attr.mode != null || attr.atime != null || attr.mtime != null) {
+          HOSTFS.node_ops.setattr(stream.node, {
+            mode: attr.mode,
+            atime: attr.atime,
+            mtime: attr.mtime,
+            dontFollow: attr.dontFollow,
+          });
+        }
+      },
+      llseek(stream: HostStream, offset: number, whence: number): number {
+        if (stream._hostAppend) {
+          stream._hostReadWindow = null;
+        }
+        let position = offset;
+        if (whence === 1) {
+          position += stream.position;
+        } else if (whence === 2) {
+          if (m.FS.isFile(stream.node.mode)) {
+            if (stream._hostAppend) {
+              const attr = HOSTFS.stream_ops.getattr(stream);
+              position += attr.size;
+            } else if (stream.isWrite) {
+              // FS.write seeks to the end before it writes to a non-append write stream.
+              ensureHostStreamLoaded(stream);
+              position += stream._hostWriteLen;
+            } else {
+              const attr = HOSTFS.node_ops.getattr(stream.node);
+              position += attr.size;
+            }
+          }
+        }
+        if (position < 0) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        }
+        return position;
+      },
+      fsync(stream: HostStream): number {
+        if (stream._hostDirty) {
+          flushHostWriteStream(stream);
+        }
+        return 0;
+      },
+      close(stream: HostStream): void {
+        stream._hostReadWindow = null;
+        if (stream._hostDirty) {
+          flushHostWriteStream(stream);
+        }
+      },
+    },
+    async prefetch(paths: string[]): Promise<void> {
+      if (!Array.isArray(paths) || paths.length === 0) {
+        return;
+      }
+      try {
+        const resp = await fetch('/api/fs/prefetch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paths }),
+        });
+        if (!resp.ok) {
+          return;
+        }
+        const data = (await resp.json()) as PrefetchData | null;
+        if (!data || typeof data !== 'object') {
+          return;
+        }
+        cache.seedPrefetch(data);
+      } catch {
+        // Prefetch is best-effort; fall back to normal HOSTFS XHRs
+      }
+    },
+  };
+
+  wrapOpenForHostFs();
+  wrapTruncateForHostFs();
+  wrapLstatForClearMarker();
+  return HOSTFS;
+}

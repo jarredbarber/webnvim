@@ -7,6 +7,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - **Browser Neovim + GPU Renderer**:
   - `nvim-wasm` (`v0.14.0`) runs in a dedicated Web Worker using `SharedArrayBuffer` for stdin ring buffering, mounts host workspace and `$HOME` paths directly via Emscripten `HOSTFS` over `/api/fs/*` when connected to `webnvim-daemon` (falling back to MEMFS in standalone mode), and requires `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` on all static/HTML responses.
   - `crates/webnvim-wasm` (`cdylib` via `wasm-bindgen`, zero DOM/Canvas calls) decodes Msgpack-RPC `redraw` frames, owns `ext_multigrid` state, shapes runs (`rustybuzz` + `swash`), steps scroll/cursor springs, and packs flat GPU instance buffers in WASM linear memory.
+  - `web/src/worker/` — The worker that runs `nvim-wasm`; `vite.config.ts` emits it as the classic script `/nvim-worker.js`. All HOSTFS cache filling and clearing rules belong in `hostFsCache.ts`, which must not depend on Emscripten or the network.
   - `web/src/renderer/` (`WebGL2Renderer`) reads WASM linear memory views directly for instanced WebGL2 rendering.
   - `web/src/input/` — **Single source of truth** for keyboard/IME encoding (`keydown` + `beforeinput` + `compositionend`), mouse encoding, and `navigator.keyboard.lock()`.
   - `web/src/net/` (`RpcClient`, `SystemWsClient`, `SystemBridge`, `ClipboardBridge`) — **Single source of truth** for Msgpack-RPC transport, `/ws` `spawn_*` process streaming, and browser clipboard integration.
