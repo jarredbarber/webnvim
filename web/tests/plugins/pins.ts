@@ -47,6 +47,21 @@ export const PINS = {
     sha: '4111fbea7a68b1f64527f3e531f78be895b286ee',
     tools: ['git'],
   },
+  'toggleterm.nvim': {
+    repo: 'https://github.com/akinsho/toggleterm.nvim',
+    sha: '9a88eae817ef395952e08650b3283726786fb5fb',
+    tools: ['git', 'sh'],
+  },
+  'gitsigns.nvim': {
+    repo: 'https://github.com/lewis6991/gitsigns.nvim',
+    sha: 'af9d944f1975414b5642cc189fb80af65f04d547',
+    tools: ['git'],
+  },
+  'snacks.nvim': {
+    repo: 'https://github.com/folke/snacks.nvim',
+    sha: 'c3c86b1f7bd0b5da81f04d6a36b137ae50f2f44e',
+    tools: ['git'],
+  },
 } as const satisfies Record<string, Pin>;
 
 export type PinName = keyof typeof PINS;
