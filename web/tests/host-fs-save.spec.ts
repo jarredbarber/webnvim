@@ -709,3 +709,28 @@ test('E2E: backupcopy set in init.lua takes effect', async ({ page }) => {
     },
   );
 });
+
+// An empty buffer for a file that never loaded must not be able to replace it (#390).
+test('E2E: a file over the size limit fails to open and :w! keeps it', async ({ page }) => {
+  const daemon = await startDaemon({ extraArgs: ['--max-file-bytes', '1000'] });
+  const big = path.join(daemon.workdir, 'big.txt');
+  const content = 'x'.repeat(4000);
+  fs.writeFileSync(big, content);
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    await page.keyboard.type(':edit big.txt', { delay: 2 });
+    await page.keyboard.press('Enter');
+    await waitForCanvasText(page, '[File too big]');
+    for (const command of [':w!', ':set nobackup nowritebackup | w!', ':set backupcopy=yes | w!']) {
+      await page.keyboard.type('Ohello');
+      await page.keyboard.press('Escape');
+      await page.keyboard.type(command, { delay: 2 });
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(1000);
+      await page.keyboard.press('Escape');
+      expect(fs.readFileSync(big, 'utf8')).toBe(content);
+    }
+  } finally {
+    await daemon.stop();
+  }
+});

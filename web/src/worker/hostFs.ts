@@ -327,6 +327,26 @@ export function createHostFs(m: EmscriptenModule) {
     stream._hostLoaded = true;
   }
 
+  // The daemon refuses to read a file over its size limit. The open must fail then, so that Neovim
+  // does not take the file for an empty one.
+  function preloadHostStream(stream: HostStream): void {
+    const path = m.FS.getPath(stream.node);
+    if (cache.bytes(path) !== undefined) return;
+    try {
+      stream._hostReadWindow = readHostWindow(path, 0, READ_AHEAD_BYTES);
+    } catch (err) {
+      // `FS.open` keeps the descriptor of a stream whose `open` threw.
+      m.FS.closeStream(stream.fd);
+      throw err;
+    }
+  }
+
+  function readHostWindow(path: string, start: number, wanted: number): ReadWindow {
+    const bytes = client.read(path, start, wanted);
+    const atEof = bytes.length > 0 && bytes.length < wanted;
+    return { start, bytes, atEof, gen: cache.generation };
+  }
+
   function resizeHostStreamBuf(stream: HostStream, newSize: number): void {
     ensureHostStreamLoaded(stream);
     const targetSize = Math.max(0, Math.trunc(newSize));
@@ -812,6 +832,9 @@ export function createHostFs(m: EmscriptenModule) {
         // The unlink of a failed copy follows its close at once. A later one is a real delete.
         keepNode = null;
         stream._hostReadWindow = null;
+        if (!held && !stream.isWrite && !truncated && m.FS.isFile(stream.node.mode)) {
+          preloadHostStream(stream);
+        }
       },
       read(
         stream: HostStream,
@@ -851,14 +874,9 @@ export function createHostFs(m: EmscriptenModule) {
           }
           if (!window || pos < window.start || pos >= windowEnd) {
             const wanted = Math.min(Math.max(length - done, READ_AHEAD_BYTES), LOAD_CHUNK_BYTES);
-            const bytes = client.read(path, pos, wanted);
-            window = {
-              start: pos,
-              bytes,
-              // An append stream must see host appends, so it always asks past the window end.
-              atEof: !stream._hostAppend && bytes.length > 0 && bytes.length < wanted,
-              gen: cache.generation,
-            };
+            window = readHostWindow(path, pos, wanted);
+            // An append stream must see host appends, so it always asks past the window end.
+            if (stream._hostAppend) window.atEof = false;
             stream._hostReadWindow = window;
           }
           const size = copyFrom(window.bytes, pos - window.start, window.bytes.length, done);
