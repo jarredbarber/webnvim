@@ -181,8 +181,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let replace = {
             self.confirmDiscard("Changing the server") { proceed in
                 guard proceed else { return }
-                self.save(url)
-                self.load()
+                self.forwarder?.forward(to: nil) // The old page must not refill the cache.
+                // Forwarded servers share one origin. A cached page or service worker of the old one must go.
+                self.webView.configuration.websiteDataStore.removeData(
+                    ofTypes: [
+                        WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache,
+                        WKWebsiteDataTypeServiceWorkerRegistrations,
+                    ], modifiedSince: .distantPast
+                ) {
+                    self.save(url)
+                    self.load()
+                }
             }
         }
         guard url != serverURL, isRemoteHTTP(url) else { return replace() }
