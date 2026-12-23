@@ -12,6 +12,7 @@ export interface FsNode {
 }
 
 export interface FsStream {
+  fd: number;
   node: FsNode;
   path: string;
   position: number;
@@ -61,6 +62,7 @@ interface EmscriptenFs {
   stat(path: unknown): FsAttr;
   fstat(fd: number): FsAttr;
   open(path: unknown, flags: unknown, mode?: unknown): unknown;
+  closeStream(fd: number): void;
   doTruncate(stream: FsStream | null | undefined, node: FsNode, len: number): unknown;
 }
 

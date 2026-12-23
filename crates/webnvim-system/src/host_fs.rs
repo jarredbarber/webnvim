@@ -791,6 +791,14 @@ impl HostFsService {
         Ok(())
     }
 
+    /// A file over the limit cannot be read, so the client never has its content to replace.
+    fn check_replaceable(&self, meta: &std::fs::Metadata) -> Result<(), HostFsError> {
+        if meta.len() > self.max_file_bytes {
+            return Err(HostFsError::new("EFBIG", "file exceeds max_file_bytes"));
+        }
+        Ok(())
+    }
+
     /// With `backup`, an existing file is copied there before it changes. If the copy fails, the
     /// file is not written.
     pub fn write(
@@ -815,6 +823,7 @@ impl HostFsService {
         let original = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
+                self.check_replaceable(&meta)?;
                 Some(meta)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -931,6 +940,7 @@ impl HostFsService {
         if meta.permissions().readonly() {
             return Err(HostFsError::new("EACCES", "permission denied"));
         }
+        self.check_replaceable(&meta)?;
 
         let file = OpenOptions::new().write(true).open(&canon_path)?;
         file.set_len(size)?;
@@ -1076,6 +1086,11 @@ impl HostFsService {
             resolve_nofollow_target_within_canon_roots(&self.canon_roots, new_path)?;
         if self.is_root(&new_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
+        }
+        // Neovim can rename a file away as its backup, then write a new one and delete the backup.
+        let meta = std::fs::symlink_metadata(&old_resolved)?;
+        if meta.is_file() {
+            self.check_replaceable(&meta)?;
         }
         if no_replace {
             rename_no_replace(&old_resolved, &new_resolved)?;
@@ -1561,6 +1576,22 @@ mod tests {
     fn service_with_limit(root: &Path, max_file_bytes: u64) -> HostFsService {
         let canon = std::fs::canonicalize(root).unwrap_or_else(|e| panic!("canon: {e}"));
         HostFsService::from_canon_roots(canon, Vec::new(), max_file_bytes)
+    }
+
+    #[test]
+    fn a_file_over_the_limit_cannot_be_replaced_truncated_or_renamed() {
+        let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = root.path().join("big");
+        std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
+        let svc = service_with_limit(root.path(), 4);
+
+        let write = svc.write(&file, b"x", false, None).map(|_| ());
+        assert_eq!(write.err().map(|e| e.errno), Some("EFBIG"));
+        let truncate = svc.truncate(&file, 0).map(|_| ());
+        assert_eq!(truncate.err().map(|e| e.errno), Some("EFBIG"));
+        let rename = svc.rename(&file, &root.path().join("big~"), false);
+        assert_eq!(rename.err().map(|e| e.errno), Some("EFBIG"));
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(&b"12345678"[..]));
     }
 
     #[cfg(unix)]
