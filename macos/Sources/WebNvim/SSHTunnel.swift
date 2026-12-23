@@ -23,7 +23,8 @@ final class SSHTunnel {
     /// The last lines that ssh wrote to stderr.
     var errors: String {
         let text = String(decoding: lock.withLock { errorText }, as: UTF8.self)
-        return text.split(whereSeparator: \.isNewline).suffix(3).joined(separator: "\n")
+        var seen = Set<Substring>() // WebKit tries again, so ssh repeats a line.
+        return text.split(whereSeparator: \.isNewline).filter { seen.insert($0).inserted }.suffix(3).joined(separator: "\n")
     }
 
     init(url: URL, ready: @escaping () -> Void, ended: @escaping (String) -> Void) throws {
@@ -33,6 +34,9 @@ final class SSHTunnel {
         let options = [
             "BatchMode=yes", "ConnectTimeout=15", "ExitOnForwardFailure=yes", "ControlMaster=no", "ControlPath=none",
             "ServerAliveInterval=15", "RemoteCommand=none",
+            // ~/.ssh/config must not detach ssh, drop the forward or the errors, or close the stdin of `cat`.
+            "ForkAfterAuthentication=no", "LogLevel=INFO", "ClearAllForwardings=no", "StdinNull=no",
+            "SessionType=default",
             // Runs after the forward listens. So another process on the port cannot look like a ready tunnel.
             "PermitLocalCommand=yes", "LocalCommand=echo \(Self.marker)",
         ]

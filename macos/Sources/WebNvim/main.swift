@@ -17,6 +17,12 @@ func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
     else { return (nil, "Enter a full URL, such as https://webnvim.example.com or ssh://user@host.") }
     guard ["http", "https", "ssh"].contains(scheme)
     else { return (nil, "The URL must start with https://, http:// or ssh://.") }
+    // Nothing else reaches ssh. A password would also be saved as plain text.
+    if scheme == "ssh" {
+        guard let host = url.host, !host.isEmpty, !host.hasPrefix("-"), url.user?.hasPrefix("-") != true,
+              url.password == nil, ["", "/"].contains(url.path), url.query == nil, url.fragment == nil
+        else { return (nil, "Use the form ssh://[user@]host[:daemonPort].") }
+    }
     return (url, "")
 }
 
