@@ -103,8 +103,11 @@ addToLibrary({
       return -{{{ cDefs.EAFNOSUPPORT }}};
     }
     // The low bits are the type. The others are flags such as `SOCK_NONBLOCK`.
-    if ((type & 0xf) !== {{{ cDefs.SOCK_STREAM }}}) return -{{{ cDefs.EPROTONOSUPPORT }}};
-    return Module['webnvimSock'].socket(domain);
+    const kind = type & 0xf;
+    if (kind !== {{{ cDefs.SOCK_STREAM }}} && kind !== {{{ cDefs.SOCK_DGRAM }}}) {
+      return -{{{ cDefs.EPROTONOSUPPORT }}};
+    }
+    return Module['webnvimSock'].socket(domain, kind === {{{ cDefs.SOCK_DGRAM }}});
   },
   __syscall_bind__deps: ['$webnvimReadAddr'],
   __syscall_bind__proxy: 'sync',
@@ -157,49 +160,169 @@ addToLibrary({
     HEAP32[optlen >>> 2] = 4;
     return 0;
   },
-  // Options such as `SO_REUSEADDR` and `TCP_NODELAY` succeed and do nothing here.
+  // `SO_KEEPALIVE` and the keepalive times go to the daemon. Other options, such as
+  // `SO_REUSEADDR` and `TCP_NODELAY`, succeed and do nothing. The numbers are those of Linux,
+  // which musl uses.
   __syscall_setsockopt__deps: [],
   __syscall_setsockopt__proxy: 'sync',
-  __syscall_setsockopt: (fd) =>
-    Module['webnvimSock'].isSocket(fd) ? 0 : -{{{ cDefs.ENOTSOCK }}},
+  __syscall_setsockopt: (fd, level, optname, optval, optlen) => {
+    const sock = Module['webnvimSock'];
+    if (!sock.isSocket(fd)) return -{{{ cDefs.ENOTSOCK }}};
+    const value = optlen >= 4 ? HEAP32[optval >>> 2] : 0;
+    let option = null;
+    if (level === {{{ cDefs.SOL_SOCKET }}} && optname === 9) {
+      option = { keep_alive: value !== 0 };
+    } else if (level === {{{ cDefs.IPPROTO_TCP }}}) {
+      if (optname === 4) option = { keep_idle: value };
+      else if (optname === 5) option = { keep_interval: value };
+      else if (optname === 6) option = { keep_count: value };
+    }
+    return option ? sock.setOption(fd, option) : 0;
+  },
+  // Datagrams. libuv uses `sendmsg` and `recvmsg`. Each call is one datagram.
+  $webnvimGather__deps: [],
+  $webnvimGather: (message) => {
+    const iov = HEAPU32[(message + {{{ C_STRUCTS.msghdr.msg_iov }}}) >>> 2];
+    const count = HEAP32[(message + {{{ C_STRUCTS.msghdr.msg_iovlen }}}) >>> 2];
+    const parts = [];
+    for (let i = 0; i < count; i++) {
+      const entry = iov + i * {{{ C_STRUCTS.iovec.__size__ }}};
+      parts.push([HEAPU32[(entry + {{{ C_STRUCTS.iovec.iov_base }}}) >>> 2],
+                  HEAPU32[(entry + {{{ C_STRUCTS.iovec.iov_len }}}) >>> 2]]);
+    }
+    return parts;
+  },
+  // Copies `data` into the buffers `parts` and returns the size that fits.
+  $webnvimScatter: (parts, data) => {
+    let at = 0;
+    for (const [base, length] of parts) {
+      const take = Math.min(length, data.length - at);
+      HEAPU8.set(data.subarray(at, at + take), base);
+      at += take;
+    }
+    return at;
+  },
+  __syscall_sendmsg__deps: ['$webnvimGather', '$webnvimReadAddr'],
+  __syscall_sendmsg__proxy: 'sync',
+  __syscall_sendmsg: (fd, message) => {
+    const name = HEAPU32[(message + {{{ C_STRUCTS.msghdr.msg_name }}}) >>> 2];
+    const namelen = HEAP32[(message + {{{ C_STRUCTS.msghdr.msg_namelen }}}) >>> 2];
+    const addr = name ? webnvimReadAddr(name, namelen) : null;
+    if (name && !addr) return -{{{ cDefs.EINVAL }}};
+    const parts = webnvimGather(message);
+    const data = new Uint8Array(parts.reduce((total, [, length]) => total + length, 0));
+    let at = 0;
+    for (const [base, length] of parts) {
+      data.set(HEAPU8.subarray(base, base + length), at);
+      at += length;
+    }
+    return Module['webnvimSock'].sendDatagram(fd, data, addr);
+  },
+  __syscall_sendto__deps: ['$webnvimReadAddr'],
+  __syscall_sendto__proxy: 'sync',
+  __syscall_sendto: (fd, buf, len, flags, addr, addrlen) => {
+    const to = addr ? webnvimReadAddr(addr, addrlen) : null;
+    if (addr && !to) return -{{{ cDefs.EINVAL }}};
+    return Module['webnvimSock'].sendDatagram(fd, HEAPU8.slice(buf, buf + len), to);
+  },
+  __syscall_recvmsg__deps: ['$webnvimGather', '$webnvimScatter', '$webnvimWriteAddr'],
+  __syscall_recvmsg__proxy: 'sync',
+  __syscall_recvmsg: (fd, message) => {
+    const result = Module['webnvimSock'].receiveDatagram(fd);
+    if (typeof result === 'number') return result;
+    const name = HEAPU32[(message + {{{ C_STRUCTS.msghdr.msg_name }}}) >>> 2];
+    if (name) {
+      webnvimWriteAddr(name, message + {{{ C_STRUCTS.msghdr.msg_namelen }}}, result.from);
+    }
+    return webnvimScatter(webnvimGather(message), result.data);
+  },
+  __syscall_recvfrom__deps: ['$webnvimScatter', '$webnvimWriteAddr'],
+  __syscall_recvfrom__proxy: 'sync',
+  __syscall_recvfrom: (fd, buf, len, flags, addr, addrlen) => {
+    const result = Module['webnvimSock'].receiveDatagram(fd);
+    if (typeof result === 'number') return result;
+    if (addr) webnvimWriteAddr(addr, addrlen, result.from);
+    return webnvimScatter([[buf, len]], result.data);
+  },
   __syscall_shutdown__deps: [],
   __syscall_shutdown__proxy: 'sync',
   __syscall_shutdown: (fd, how) => Module['webnvimSock'].shutdown(fd, how),
 
-  // Emscripten makes up addresses for host names. Ask the daemon. There is one result, because
-  // `freeaddrinfo` of Emscripten does not follow `ai_next`. IPv4 comes first.
+  // Emscripten makes up addresses for host names. Ask the daemon. The result is a list with each
+  // address of the host, IPv4 first. `uv_freeaddrinfo` calls `webnvim_freeaddrinfo`, because the
+  // `freeaddrinfo` of Emscripten frees only the first entry (`libuv/0002-*.patch`).
   getaddrinfo__deps: ['$writeSockaddr', '$inetPton4', '$inetPton6', '$UTF8ToString', 'malloc'],
   getaddrinfo__proxy: 'sync',
   getaddrinfo: (node, service, hint, out) => {
-    const family = hint ? HEAP32[(hint + {{{ C_STRUCTS.addrinfo.ai_family }}}) >>> 2] : 0;
-    const flags = hint ? HEAP32[(hint + {{{ C_STRUCTS.addrinfo.ai_flags }}}) >>> 2] : 0;
-    const socktype = (hint && HEAP32[(hint + {{{ C_STRUCTS.addrinfo.ai_socktype }}}) >>> 2]) ||
-      {{{ cDefs.SOCK_STREAM }}};
+    const field = (name) => (hint ? HEAP32[(hint + name) >>> 2] : 0);
+    const family = field({{{ C_STRUCTS.addrinfo.ai_family }}});
+    const flags = field({{{ C_STRUCTS.addrinfo.ai_flags }}});
+    const socktype = field({{{ C_STRUCTS.addrinfo.ai_socktype }}}) || {{{ cDefs.SOCK_STREAM }}};
+    const protocol = socktype === {{{ cDefs.SOCK_DGRAM }}}
+      ? {{{ cDefs.IPPROTO_UDP }}} : {{{ cDefs.IPPROTO_TCP }}};
     if (!node && !service) return {{{ cDefs.EAI_NONAME }}};
-    const port = service ? Number(UTF8ToString(service)) : 0;
-    if (!Number.isInteger(port) || port < 0 || port > 65535) return {{{ cDefs.EAI_SERVICE }}};
+    const serviceText = service ? UTF8ToString(service) : null;
+    let port = 0;
+    let serviceName = null;
+    if (serviceText !== null) {
+      port = /^[0-9]+$/.test(serviceText) ? Number(serviceText) : NaN;
+      if (Number.isNaN(port)) {
+        if (flags & {{{ cDefs.AI_NUMERICSERV }}}) return {{{ cDefs.EAI_NONAME }}};
+        serviceName = serviceText;
+      } else if (port > 65535) {
+        return {{{ cDefs.EAI_SERVICE }}};
+      }
+    }
     let addresses;
+    let hostName = null;
     if (node) {
       const name = UTF8ToString(node);
       if (inetPton4(name) !== null || inetPton6(name) !== null) addresses = [name];
       else if (flags & {{{ cDefs.AI_NUMERICHOST }}}) return {{{ cDefs.EAI_NONAME }}};
-      else addresses = Module['webnvimSock'].resolve(name);
+      else hostName = name;
     } else {
       addresses = flags & {{{ cDefs.AI_PASSIVE }}} ? ['0.0.0.0', '::'] : ['127.0.0.1', '::1'];
     }
-    const familyOf = (a) => (a.includes(':') ? {{{ cDefs.AF_INET6 }}} : {{{ cDefs.AF_INET }}});
-    const usable = addresses.filter((a) => !family || familyOf(a) === family);
-    const host = usable.find((a) => familyOf(a) === {{{ cDefs.AF_INET }}}) ?? usable[0];
-    if (!host) return {{{ cDefs.EAI_NONAME }}};
-    const ai = _malloc({{{ C_STRUCTS.addrinfo.__size__ }}});
-    HEAPU8.fill(0, ai, ai + {{{ C_STRUCTS.addrinfo.__size__ }}});
-    const sa = _malloc({{{ C_STRUCTS.sockaddr_in6.__size__ }}});
-    writeSockaddr(sa, familyOf(host), host, port, ai + {{{ C_STRUCTS.addrinfo.ai_addrlen }}});
-    HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_family }}}) >>> 2] = familyOf(host);
-    HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_socktype }}}) >>> 2] = socktype;
-    HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_protocol }}}) >>> 2] = {{{ cDefs.IPPROTO_TCP }}};
-    HEAPU32[(ai + {{{ C_STRUCTS.addrinfo.ai_addr }}}) >>> 2] = sa;
-    HEAPU32[out >>> 2] = ai;
+    // The daemon has the host names and the services of the host.
+    if (hostName !== null || serviceName !== null) {
+      const answer = Module['webnvimSock'].resolve(hostName, serviceName);
+      if (hostName !== null) addresses = answer.addresses;
+      if (serviceName !== null) {
+        if (answer.port === null) return {{{ cDefs.EAI_SERVICE }}};
+        port = answer.port;
+      }
+    }
+    const v6 = (a) => a.includes(':');
+    const usable = addresses
+      .filter((a) => !family || (v6(a) ? {{{ cDefs.AF_INET6 }}} : {{{ cDefs.AF_INET }}}) === family)
+      .sort((a, b) => v6(a) - v6(b));
+    if (usable.length === 0) return {{{ cDefs.EAI_NONAME }}};
+    let first = 0;
+    let last = 0;
+    for (const host of usable) {
+      const familyOf = v6(host) ? {{{ cDefs.AF_INET6 }}} : {{{ cDefs.AF_INET }}};
+      const ai = _malloc({{{ C_STRUCTS.addrinfo.__size__ }}});
+      HEAPU8.fill(0, ai, ai + {{{ C_STRUCTS.addrinfo.__size__ }}});
+      const sa = _malloc({{{ C_STRUCTS.sockaddr_in6.__size__ }}});
+      writeSockaddr(sa, familyOf, host, port, ai + {{{ C_STRUCTS.addrinfo.ai_addrlen }}});
+      HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_family }}}) >>> 2] = familyOf;
+      HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_socktype }}}) >>> 2] = socktype;
+      HEAP32[(ai + {{{ C_STRUCTS.addrinfo.ai_protocol }}}) >>> 2] = protocol;
+      HEAPU32[(ai + {{{ C_STRUCTS.addrinfo.ai_addr }}}) >>> 2] = sa;
+      if (last) HEAPU32[(last + {{{ C_STRUCTS.addrinfo.ai_next }}}) >>> 2] = ai;
+      else first = ai;
+      last = ai;
+    }
+    HEAPU32[out >>> 2] = first;
     return 0;
+  },
+  webnvim_freeaddrinfo__deps: ['free'],
+  webnvim_freeaddrinfo: (ai) => {
+    while (ai) {
+      const next = HEAPU32[(ai + {{{ C_STRUCTS.addrinfo.ai_next }}}) >>> 2];
+      _free(HEAPU32[(ai + {{{ C_STRUCTS.addrinfo.ai_addr }}}) >>> 2]);
+      _free(ai);
+      ai = next;
+    }
   },
 });

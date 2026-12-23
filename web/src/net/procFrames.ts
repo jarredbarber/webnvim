@@ -25,11 +25,20 @@ export const PROC_SOCK_ACCEPT = 9;
 /** Body: the bytes. An empty body is the end of the input. */
 export const PROC_SOCK_DATA = 10;
 export const PROC_SOCK_RESOLVED = 11;
+/** Body: JSON `{ from, data_b64 }`. One datagram of a UDP socket. */
+export const PROC_SOCK_DATAGRAM = 12;
 
 /** A process on a pseudoterminal stopped or continued. Body: one byte, 1 for a stop. */
 export const PROC_STATE = 12;
 
 export type SockAddr = { tcp: { host: string; port: number } } | { unix: { path: string } };
+export type SockKind = 'stream' | 'datagram';
+/** The values that `setsockopt` takes. Seconds for the times. */
+export type SockOption =
+  | { keep_alive: boolean }
+  | { keep_idle: number }
+  | { keep_interval: number }
+  | { keep_count: number };
 
 /** The results of a failed `webnvim_spawn`. See `scripts/nvim-wasm/libuv/`. */
 export const PROC_ENOENT = -1;
@@ -65,7 +74,9 @@ export type ProcMessage = { type: 'proc'; pid: number } & (
   /** Neovim has read this much output of a pseudoterminal. */
   | { op: 'consumed'; bytes: number }
   /** Sockets. `stdin` writes to a connection. */
-  | { op: 'listen' | 'connect'; addr: SockAddr }
+  | { op: 'bind' | 'listen' | 'connect'; addr: SockAddr; kind: SockKind }
+  | { op: 'send'; addr: SockAddr | null; data: Uint8Array }
+  | { op: 'setopt'; option: SockOption }
   | { op: 'sock_close' }
-  | { op: 'resolve'; host: string }
+  | { op: 'resolve'; host: string | null; service: string | null }
 );

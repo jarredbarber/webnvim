@@ -1,0 +1,23 @@
+--- a/src/unix/getaddrinfo.c
++++ b/src/unix/getaddrinfo.c
+@@ -221,10 +221,20 @@
+   }
+ }
+ 
++
++#ifdef __EMSCRIPTEN__
++/* webnvim: `getaddrinfo` (webnvim_proc.js) returns a list. The `freeaddrinfo` of
++ * Emscripten frees only its first entry. */
++extern void webnvim_freeaddrinfo(struct addrinfo* ai);
++#endif
+ 
+ void uv_freeaddrinfo(struct addrinfo* ai) {
+   if (ai)
++#ifdef __EMSCRIPTEN__
++    webnvim_freeaddrinfo(ai);
++#else
+     freeaddrinfo(ai);
++#endif
+ }
+ 
+ 

@@ -7,6 +7,8 @@ import {
   type PtySize,
   type RequestId,
   type SockAddr,
+  type SockKind,
+  type SockOption,
   type SpawnExit,
   type SpawnRequestParams,
   type SpawnSignal,
@@ -70,6 +72,8 @@ export interface SpawnHandle {
 
 export interface SockCallbacks {
   onData: (data: Uint8Array, eof: boolean) => void;
+  /** A datagram of a UDP socket. */
+  onDatagram?: (data: Uint8Array, from: SockAddr) => void;
   /** A listener accepted a connection. Returns the callbacks of the connection. */
   onAccept: (handle: SockHandle, local: SockAddr, peer: SockAddr) => SockCallbacks;
 }
@@ -77,6 +81,9 @@ export interface SockCallbacks {
 export interface SockHandle {
   readonly streamId: number;
   write: (data: Uint8Array, eof: boolean) => Promise<void>;
+  /** A datagram, to `addr` or to the address that the socket connected to. */
+  send: (data: Uint8Array, addr: SockAddr | null) => Promise<void>;
+  setOption: (option: SockOption) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -87,6 +94,11 @@ interface ActiveSpawnStream {
 }
 
 const textEncoder = new TextEncoder();
+
+/** The daemon of an earlier connection held the socket, and has closed it. */
+function lostConnection(): SystemProtocolError {
+  return new SystemProtocolError({ code: 'io_error', message: 'ECONNRESET', retryable: false });
+}
 
 function encodeStdinToBase64(data: Uint8Array | string): string {
   const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
@@ -366,17 +378,21 @@ export class SystemWsClient {
     };
   }
 
-  /** Listens on, or connects to, a socket of the host. */
+  /**
+   * Binds, listens on, or connects a socket of the host. With `streamId` of an earlier `bind`, it
+   * continues that socket.
+   */
   openSocket(
-    op: 'listen' | 'connect',
+    op: 'bind' | 'listen' | 'connect',
     addr: SockAddr,
     callbacks: SockCallbacks,
+    kind: SockKind = 'stream',
+    streamId = this.nextSockId++,
     // `opened` rejects with the errno name of the daemon as the message.
   ): SockHandle & { opened: Promise<{ local: SockAddr; peer: SockAddr | null }> } {
-    const streamId = this.nextSockId++;
     this.socks.set(streamId, callbacks);
     const opened = this.unaryRequest(
-      { method: `sock_${op}`, params: { stream_id: streamId, addr } },
+      { method: `sock_${op}`, params: { stream_id: streamId, addr, kind } },
       (env) => {
         if (env.kind === 'sock_opened') return env.result;
         if (env.kind === 'sock_failed') {
@@ -389,19 +405,34 @@ export class SystemWsClient {
     return { ...this.sockHandle(streamId), opened };
   }
 
-  async resolve(host: string): Promise<string[]> {
-    return this.unaryRequest({ method: 'sock_resolve', params: { host } }, (env) =>
-      env.kind === 'sock_resolved' ? env.result.addresses : [],
+  /** Every address of `host`, and the port of `service`. */
+  async resolve(
+    host: string | null,
+    service: string | null,
+  ): Promise<{ addresses: string[]; port: number | null }> {
+    return this.unaryRequest({ method: 'sock_resolve', params: { host, service } }, (env) =>
+      env.kind === 'sock_resolved' ? env.result : { addresses: [], port: null },
     );
   }
 
   private sockHandle(streamId: number): SockHandle {
     const generation = this.connectGeneration;
     // The daemon of a later connection can give this id to another socket.
-    const request = (req: SystemRequest): Promise<void> =>
+    const request = (req: SystemRequest, ignoreLost = false): Promise<void> =>
       generation === this.connectGeneration
-        ? this.unaryRequest(req, () => undefined)
-        : Promise.resolve();
+        ? this.unaryRequest(req, (env) => {
+            // The daemon reports an error of the socket, such as `EPIPE` for a write.
+            if (env.kind === 'sock_failed') {
+              throw new SystemProtocolError({
+                code: 'io_error',
+                message: env.result.errno,
+                retryable: false,
+              });
+            }
+          })
+        : ignoreLost
+          ? Promise.resolve()
+          : Promise.reject(lostConnection());
     return {
       streamId,
       write: (data, eof) =>
@@ -409,9 +440,16 @@ export class SystemWsClient {
           method: 'sock_write',
           params: { stream_id: streamId, data_b64: encodeStdinToBase64(data), eof },
         }),
+      send: (data, addr) =>
+        request({
+          method: 'sock_send',
+          params: { stream_id: streamId, addr, data_b64: encodeStdinToBase64(data) },
+        }),
+      setOption: (option) =>
+        request({ method: 'sock_set_opt', params: { stream_id: streamId, option } }, true),
       close: () => {
         if (generation === this.connectGeneration) this.socks.delete(streamId);
-        return request({ method: 'sock_close', params: { stream_id: streamId } });
+        return request({ method: 'sock_close', params: { stream_id: streamId } }, true);
       },
     };
   }
@@ -613,6 +651,12 @@ export class SystemWsClient {
     if (envelope.kind === 'sock_data') {
       const { stream_id: id, data_b64: data, eof } = envelope.result;
       this.socks.get(id)?.onData(decodeBase64(data), eof);
+      return;
+    }
+
+    if (envelope.kind === 'sock_datagram') {
+      const { stream_id: id, from, data_b64: data } = envelope.result;
+      this.socks.get(id)?.onDatagram?.(decodeBase64(data), from);
       return;
     }
 
