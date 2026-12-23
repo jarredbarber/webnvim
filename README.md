@@ -97,7 +97,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
 - **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files, so `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
 - **Process environment:** A process gets the environment of the daemon, plus the variables that you set in `vim.env` or in the job options.
-- **Large files:** A file over `WEBNVIM_MAX_FILE_BYTES` (16 MiB by default) does not open: Neovim reports `[File too big]`. Neovim cannot replace or truncate such a file.
+- **Large files:** A file over `WEBNVIM_MAX_FILE_BYTES` (16 MiB by default) does not open: Neovim reports `[File too big]`. Neovim cannot replace, truncate or rename such a file. Use a shell command such as `:!mv`.
 - **Root directory:** Files directly in `/` are not shown, and you cannot create an entry there. A new directory in `/` appears after a reload.
 
 ## macOS app

@@ -721,7 +721,7 @@ test('E2E: a file over the size limit fails to open and :w! keeps it', async ({ 
     await page.keyboard.type(':edit big.txt', { delay: 2 });
     await page.keyboard.press('Enter');
     await waitForCanvasText(page, '[File too big]');
-    for (const command of [':w!', ':set nobackup nowritebackup | w!', ':set backupcopy=yes | w!']) {
+    for (const command of [':w!', ':set nobackup nowritebackup | w!', ':set backupcopy=yes | w!', ':set backupcopy=no writebackup | w!']) {
       await page.keyboard.type('Ohello');
       await page.keyboard.press('Escape');
       await page.keyboard.type(command, { delay: 2 });

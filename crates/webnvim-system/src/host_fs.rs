@@ -1087,6 +1087,11 @@ impl HostFsService {
         if self.is_root(&new_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
         }
+        // Neovim can rename a file away as its backup, then write a new one and delete the backup.
+        let meta = std::fs::symlink_metadata(&old_resolved)?;
+        if meta.is_file() {
+            self.check_replaceable(&meta)?;
+        }
         if no_replace {
             rename_no_replace(&old_resolved, &new_resolved)?;
         } else {
@@ -1573,9 +1578,8 @@ mod tests {
         HostFsService::from_canon_roots(canon, Vec::new(), max_file_bytes)
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_file_over_the_limit_cannot_be_replaced_or_truncated() {
+    fn a_file_over_the_limit_cannot_be_replaced_truncated_or_renamed() {
         let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let file = root.path().join("big");
         std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
@@ -1585,9 +1589,12 @@ mod tests {
         assert_eq!(write.err().map(|e| e.errno), Some("EFBIG"));
         let truncate = svc.truncate(&file, 0).map(|_| ());
         assert_eq!(truncate.err().map(|e| e.errno), Some("EFBIG"));
+        let rename = svc.rename(&file, &root.path().join("big~"), false);
+        assert_eq!(rename.err().map(|e| e.errno), Some("EFBIG"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(&b"12345678"[..]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn revalidate_reports_only_what_changed() {
         let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
