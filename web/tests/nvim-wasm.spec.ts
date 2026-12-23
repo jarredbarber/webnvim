@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {
+  openEditor,
   runNvimLua,
   sampleCanvasUniqueColors,
   startDaemon,
@@ -255,6 +256,54 @@ test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and
     expect(stats.p50InputToRedrawMs).toBeLessThan(10);
 
     expect(errors).toEqual([]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('uv.new_work, uv.new_thread, and async getaddrinfo/random do not deadlock the editor', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    await openEditor(page, daemon.url);
+
+    await runNvimLua(
+      page,
+      `vim.uv.new_work(function(a, b, c) return a, b, c end, function(...)
+        print('work-fn', select('#', ...), ...)
+      end):queue(1, nil, nil)`,
+    );
+    await waitForCanvasText(page, 'work-fn 3 1 nil nil');
+
+    await runNvimLua(
+      page,
+      `local ok = vim.loop.new_work('return ... * 2', function(r) print('work-str', r) end):queue(21)
+      assert(ok == true)`,
+    );
+    await waitForCanvasText(page, 'work-str 42');
+
+    await runNvimLua(
+      page,
+      `local ok, err = pcall(vim.uv.new_thread, function() end)
+      print('thread', ok, err)`,
+    );
+    await waitForCanvasText(page, 'threads are not supported in webnvim');
+
+    await runNvimLua(
+      page,
+      `vim.uv.getaddrinfo('localhost', nil, nil, function(err, res) print('addr', err, type(res)) end)`,
+    );
+    await waitForCanvasText(page, 'addr nil table');
+
+    await runNvimLua(
+      page,
+      `vim.uv.random(8, 0, function(err, bytes) print('random', err, #bytes) end)`,
+    );
+    await waitForCanvasText(page, 'random nil 8');
+
+    await runNvimLua(page, `print('still-alive')`);
+    await waitForCanvasText(page, 'still-alive');
   } finally {
     await daemon.stop();
   }
