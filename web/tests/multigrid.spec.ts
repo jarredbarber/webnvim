@@ -1034,8 +1034,7 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
       })
       .toBe(true);
     const metrics1x = await readMetrics(p1);
-    // Wipe the buffer so Neovim removes its host swap file before closing ctx1x,
-    // and close ctx1x before opening ctxHalf so only one UI attaches cleanly.
+    // Wipe the buffer and close ctx1x before opening ctxHalf so only one UI attaches cleanly.
     await runNvimCommand(p1, ':bwipeout!');
     await ctx1x.close();
     ctx1x = null;
