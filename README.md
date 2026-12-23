@@ -123,6 +123,14 @@ To connect to a server, open **WebNvim > Settings…** (Cmd+,) and enter its URL
 
 Plain `http` to another machine is unencrypted: files, keystrokes and command execution can be read or changed on the network. The app asks "Are you sure?" when you save such a URL. WebKit does not run the editor on such an origin, so the app listens on `127.0.0.1:47813`, forwards the TCP connections to your server and loads the page from there. `https`, and `http` to `localhost`, `127.0.0.1` or `::1`, load directly.
 
+To reach a daemon through SSH, enter `ssh://[user@]host[:daemonPort]`. The port is the port of the daemon on the loopback of that host, 3000 by default. The daemon needs no `--origin` and no open network port. The app runs `/usr/bin/ssh`, so the SSH port, keys, agent, jump hosts and other options come from `~/.ssh/config`. It forwards `127.0.0.1:47815` to the daemon and loads the page from there.
+
+```bash
+ssh user@host true   # accept the host key once, then enter ssh://user@host in the app
+```
+
+ssh cannot ask questions, so the host key must be known and the login must work without a typed password. An error from ssh shows in the settings window. If the connection drops, select **Connect** there with the same URL. This restarts only the tunnel, and Neovim keeps its unsaved buffers.
+
 `macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated and Neovim is connected, and exits.
 
 Limits:
@@ -131,6 +139,8 @@ Limits:
 - When the proxy session expires, file and process requests fail until you reload and log in again. A reload restarts Neovim.
 - The local daemon has no authentication. Other users and processes on your Mac can connect to it and run commands as you while the app uses it.
 - Only one app at a time can run the local daemon.
+- An app started from Finder has a short `PATH`. Give a full path for a program in `ProxyCommand` or `Match exec` in `~/.ssh/config`.
+- While the SSH tunnel is open, other processes on your Mac can connect to port 47815. Only one app can use the tunnel at a time.
 - There is one window and one server. The app is signed ad hoc and is not notarized.
 - Over remote `http`, the server sees `Host: 127.0.0.1:47813`. A reverse proxy that routes by host name does not work.
 - While the app forwards, other processes on your Mac can connect to port 47813. Only one app can forward at a time.
