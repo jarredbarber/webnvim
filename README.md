@@ -11,7 +11,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host workspace and `$HOME` directly through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua modules for [configuration](#configuration).
 - **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
 - **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands and host language servers.
-- **Markdown and HTML preview (`:WebnvimPreview`):** Toggles a live preview of the current buffer beside the editor, including unsaved edits. See [Preview](#preview).
+- **Markdown preview (`:WebnvimPreview`):** Toggles a live preview of the current buffer beside the editor, including unsaved edits. See [Preview](#preview).
 - **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/api/fs/*` and `/ws`.
 
 ## Getting Started
@@ -111,19 +111,13 @@ webnvim also shows images that a plugin sends with the Kitty graphics protocol t
 
 ## Preview
 
-`:WebnvimPreview` opens or closes the pane for a `markdown` or `html` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim. For an HTML file, the pane then reloads and loses its scroll position.
+`:WebnvimPreview` opens or closes the pane for a `markdown` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim.
 
 The preview is a sandboxed frame. It cannot reach the daemon, the editor page or the network.
 
 - **Network:** Remote images, stylesheets, scripts and links do not load. There is no opt-in.
-- **Scripts:** Scripts in Markdown do not run. Inline scripts in an HTML file run inside the sandbox.
+- **Scripts:** Scripts in Markdown do not run.
 - **Local assets:** Only `<img src>` and `<link rel="stylesheet">` load local files. The reference must be relative and point into the directory of the document or below it. Hidden names, `..` and symlinks are refused. Allowed types are png, jpg, jpeg, gif, webp, avif, bmp, ico, svg and css. The limits are 10 MiB for each file and 25 MiB for each render. `url()` and `@import` in CSS are not followed.
-
-Some limits remain for HTML files with scripts:
-
-- While the pane has the keyboard, its script receives the keys that you type. After one click in the pane, the script can also take the keyboard by itself. A click on the editor gets it back. A script can disable `Escape`.
-- The Content Security Policy does not cover WebRTC or DNS hints that a script adds. Through them, a script can send the document, its inlined images and CSS, and the keys that it received.
-- A script with an endless loop may freeze the tab.
 
 ## Authentication
 

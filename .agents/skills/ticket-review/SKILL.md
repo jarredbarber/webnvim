@@ -16,7 +16,7 @@ Audit an open PR in its worktree before auto-merge into `main`.
    - **Correctness & edge cases**: Concurrency, WebSocket cleanup, resize/reconnect races, error paths, Neovim test isolation.
    - **DRY**: No duplicated schemas, path validation, RPC constants, input encoding, or UI helpers across files or crates.
    - **YAGNI & dead code**: No unused exports, speculative abstractions, or unrequested features.
-   - **Security**: Workspace root containment via `path_guard` on `/f/`, `/p/`, and `/api/images`; sandboxed `<iframe>` on HTML previews.
+   - **Security**: Workspace root containment via `path_guard` on `/f/`, `/p/`, and `/api/images`; sandboxed `<iframe>` on the Markdown preview.
 4. File separate `ready-for-agent` follow-up issues for any valid out-of-scope improvements discovered during review.
 5. Submit the GitHub PR review (`gh pr review <pr> --repo jarredbarber/webnvim --approve -b "..."` or `--request-changes -b "..."` with exact actionable defects).
 
