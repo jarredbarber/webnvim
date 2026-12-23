@@ -1115,6 +1115,8 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /ap
   const proxy = await startFsProxy(daemon.url);
   try {
     await openEditor(page, proxy.url, { openFile: false });
+    // `stdpath('run')` is in the daemon's runtime directory, so that host processes reach sockets.
+    const health = (await (await fetch(`${daemon.url}/api/health`)).json()) as { runtime_dir: string };
 
     await runNvimLua(
       page,
@@ -1136,7 +1138,7 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /ap
         "assert(vim.startswith(tmp, '/webnvim/tmp/'), 'tempname: ' .. tmp)",
         "assert(vim.fn.writefile({ 'x' }, tmp) == 0)",
         "local run = vim.fn.stdpath('run')",
-        "assert(vim.startswith(run, '/webnvim/tmp/'), 'stdpath(run): ' .. run)",
+        `assert(vim.startswith(run, ${JSON.stringify(`${health.runtime_dir}/`)}), 'stdpath(run): ' .. run)`,
         "vim.g._cache_check = env_cache .. '|' .. cache .. '|' .. data",
       ].join('; '),
     );
