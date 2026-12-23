@@ -1,11 +1,5 @@
 /** The `:WebnvimPreview` pane: a header and a sandboxed frame beside the canvas. */
 import type { PreviewColors, PreviewPayload } from '../net';
-import {
-  ESCAPE_MESSAGE,
-  buildPreviewContent,
-  buildSrcdoc,
-  documentDirectory,
-} from './previewDocument';
 
 type OpenPayload = Extract<PreviewPayload, { open: true }>;
 
@@ -21,6 +15,8 @@ const sameColors = (a: PreviewColors, b: PreviewColors): boolean =>
   JSON.stringify(a) === JSON.stringify(b);
 
 export class PreviewPane {
+  /** Loaded on first use: it has Vite-only imports, and Node tests load this file. */
+  private doc!: typeof import('./previewDocument');
   private pane: HTMLDivElement | null = null;
   private pathLabel: HTMLSpanElement | null = null;
   private frame: HTMLIFrameElement | null = null;
@@ -78,9 +74,10 @@ export class PreviewPane {
     const generation = ++this.generation;
     const isStale = (): boolean => generation !== this.generation;
     this.rendering = true;
-    const content = await buildPreviewContent(
+    this.doc = await import('./previewDocument');
+    const content = await this.doc.buildPreviewContent(
       text,
-      documentDirectory(path),
+      this.doc.documentDirectory(path),
       isStale,
     );
     if (isStale()) return;
@@ -105,7 +102,7 @@ export class PreviewPane {
     frame.title = 'Preview';
     // Exactly this: an opaque origin, so no access to this page or to the daemon.
     frame.setAttribute('sandbox', 'allow-scripts');
-    frame.srcdoc = buildSrcdoc(content, colors);
+    frame.srcdoc = this.doc.buildSrcdoc(content, colors);
     frame.addEventListener('load', () => {
       this.frameLoaded = true;
       this.post();
@@ -165,7 +162,7 @@ export class PreviewPane {
   /** The frame is untrusted. It can ask for focus on the editor, or to follow a link. */
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== this.frame?.contentWindow) return;
-    if (event.data === ESCAPE_MESSAGE) {
+    if (event.data === this.doc.ESCAPE_MESSAGE) {
       this.options.focusEditor();
       return;
     }
