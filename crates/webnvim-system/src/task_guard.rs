@@ -99,21 +99,6 @@ impl<Extra> TrackedTask<Extra> {
         }
     }
 
-    /// Requests cooperative cancellation and aborts the task synchronously.
-    pub fn cancel_and_abort(&self) {
-        let _ = self.cancel_tx.send(true);
-        self.abort_handle.abort();
-    }
-}
-
-/// Drains `tasks` and synchronously cancels + aborts every tracked task.
-pub fn cancel_all_tracked_sync<K, Extra>(tasks: &Mutex<HashMap<K, TrackedTask<Extra>>>) {
-    let mut guard = tasks
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (_, task) in guard.drain() {
-        task.cancel_and_abort();
-    }
 }
 
 #[cfg(test)]

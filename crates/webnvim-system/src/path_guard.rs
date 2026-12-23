@@ -128,13 +128,6 @@ fn canonicalize_within_roots(
     }
 }
 
-fn canonicalize_within_base(
-    canon_base: &Path,
-    clean_target: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    canonicalize_within_roots(&[canon_base.to_path_buf()], clean_target)
-}
-
 fn normalize_candidate_for_roots(
     canon_roots: &[PathBuf],
     candidate: &Path,
@@ -151,30 +144,6 @@ fn normalize_candidate_for_roots(
         return Ok(first_root.join(clean_rel));
     }
     ensure_safe_components(candidate, true)
-}
-
-/// Canonicalizes a workspace root directory once for repeated containment checks.
-pub fn canonicalize_root(base: &Path) -> Result<PathBuf, PathGuardError> {
-    std::fs::canonicalize(base).map_err(map_canonicalize_err)
-}
-
-/// Resolves `rel` against an already-canonicalized `canon_base` without re-canonicalizing `base`.
-pub fn resolve_within_canon_root(canon_base: &Path, rel: &Path) -> Result<PathBuf, PathGuardError> {
-    let clean_rel = ensure_safe_components(rel, false)?;
-    if clean_rel.as_os_str().is_empty() {
-        return Ok(canon_base.to_path_buf());
-    }
-    let joined = canon_base.join(&clean_rel);
-    canonicalize_within_base(canon_base, &joined)
-}
-
-/// Single source of truth for workspace-root containment.
-///
-/// Rejects NUL bytes, absolute `rel` paths, lexical `..` traversal, and symlinks that escape
-/// `base`, returning the canonicalized path inside `canonicalize(base)`.
-pub fn resolve_within_root(base: &Path, rel: &Path) -> Result<PathBuf, PathGuardError> {
-    let canon_base = canonicalize_root(base)?;
-    resolve_within_canon_root(&canon_base, rel)
 }
 
 /// Resolves a candidate path (relative or absolute) against multiple canonicalized roots,
@@ -282,50 +251,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    #[test]
-    fn resolve_within_root_allows_nested_paths_and_rejects_traversal_and_absolute() {
-        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let nested = root.path().join("assets").join("diagrams");
-        std::fs::create_dir_all(&nested).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        let file = nested.join("arch.png");
-        std::fs::write(&file, b"png").unwrap_or_else(|e| panic!("write: {e}"));
-
-        let resolved = resolve_within_root(root.path(), Path::new("assets/diagrams/arch.png"))
-            .unwrap_or_else(|e| panic!("valid nested path: {e}"));
-        assert_eq!(
-            resolved,
-            std::fs::canonicalize(&file).unwrap_or_else(|e| panic!("canon: {e}"))
-        );
-
-        let root_dot = resolve_within_root(root.path(), Path::new("."))
-            .unwrap_or_else(|e| panic!("dot resolves to root: {e}"));
-        assert_eq!(
-            root_dot,
-            std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon root: {e}"))
-        );
-
-        assert!(matches!(
-            resolve_within_root(root.path(), Path::new("../secret.png")),
-            Err(PathGuardError::Traversal)
-        ));
-        assert!(matches!(
-            resolve_within_root(root.path(), Path::new("assets/../../etc/passwd")),
-            Err(PathGuardError::Traversal)
-        ));
-        assert!(matches!(
-            resolve_within_root(root.path(), Path::new("/etc/passwd")),
-            Err(PathGuardError::OutsideRoot)
-        ));
-        assert!(matches!(
-            resolve_within_root(root.path(), Path::new("bad\0.png")),
-            Err(PathGuardError::InvalidPath)
-        ));
-        assert!(matches!(
-            resolve_within_root(root.path(), Path::new("assets/missing.png")),
-            Err(PathGuardError::NotFound)
-        ));
-    }
-
     #[cfg(unix)]
     #[test]
     fn multi_root_follow_nofollow_and_target_containment() {
@@ -334,10 +259,10 @@ mod tests {
         let root_a = TempDir::new().unwrap_or_else(|e| panic!("root_a: {e}"));
         let root_b = TempDir::new().unwrap_or_else(|e| panic!("root_b: {e}"));
         let outside = TempDir::new().unwrap_or_else(|e| panic!("outside: {e}"));
-        let canon_a = canonicalize_root(root_a.path()).unwrap_or_else(|e| panic!("canon_a: {e}"));
-        let canon_b = canonicalize_root(root_b.path()).unwrap_or_else(|e| panic!("canon_b: {e}"));
+        let canon_a = std::fs::canonicalize(root_a.path()).unwrap_or_else(|e| panic!("canon_a: {e}"));
+        let canon_b = std::fs::canonicalize(root_b.path()).unwrap_or_else(|e| panic!("canon_b: {e}"));
         let canon_out =
-            canonicalize_root(outside.path()).unwrap_or_else(|e| panic!("canon_out: {e}"));
+            std::fs::canonicalize(outside.path()).unwrap_or_else(|e| panic!("canon_out: {e}"));
         let roots = vec![canon_a.clone(), canon_b.clone()];
 
         let file_a = canon_a.join("alpha.txt");
@@ -366,6 +291,19 @@ mod tests {
             resolve_within_canon_roots(&roots, &canon_a.join("../escape")),
             Err(PathGuardError::Traversal)
         ));
+        assert!(matches!(
+            resolve_within_canon_roots(&roots, Path::new("/etc/passwd")),
+            Err(PathGuardError::OutsideRoot)
+        ));
+        assert!(matches!(
+            resolve_within_canon_roots(&roots, &canon_a.join("bad\0.png")),
+            Err(PathGuardError::InvalidPath)
+        ));
+        assert_eq!(
+            resolve_within_canon_roots(&roots, Path::new("."))
+                .unwrap_or_else(|e| panic!("dot resolves to the first root: {e}")),
+            canon_a
+        );
 
         // Symlink inside root_a -> root_b (cross-root allowed), symlink inside root_a -> outside (rejected on follow)
         let link_to_b = canon_a.join("link_b");
@@ -440,10 +378,10 @@ mod tests {
         let root_a = TempDir::new().unwrap_or_else(|e| panic!("root_a: {e}"));
         let root_b = TempDir::new().unwrap_or_else(|e| panic!("root_b: {e}"));
         let outside = TempDir::new().unwrap_or_else(|e| panic!("outside: {e}"));
-        let canon_a = canonicalize_root(root_a.path()).unwrap_or_else(|e| panic!("canon_a: {e}"));
-        let canon_b = canonicalize_root(root_b.path()).unwrap_or_else(|e| panic!("canon_b: {e}"));
+        let canon_a = std::fs::canonicalize(root_a.path()).unwrap_or_else(|e| panic!("canon_a: {e}"));
+        let canon_b = std::fs::canonicalize(root_b.path()).unwrap_or_else(|e| panic!("canon_b: {e}"));
         let canon_out =
-            canonicalize_root(outside.path()).unwrap_or_else(|e| panic!("canon_out: {e}"));
+            std::fs::canonicalize(outside.path()).unwrap_or_else(|e| panic!("canon_out: {e}"));
         let roots = vec![canon_a.clone(), canon_b.clone()];
 
         let file_a = canon_a.join("existing.txt");

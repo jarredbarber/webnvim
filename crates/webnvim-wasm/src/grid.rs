@@ -1,4 +1,4 @@
-use std::collections::{btree_map::Entry, BTreeMap, HashMap, HashSet};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 use webnvim_protocol::{DEFAULT_COLS, DEFAULT_ROWS};
 
 /// Default foreground color (Catppuccin Mocha text-like light gray).
@@ -407,7 +407,6 @@ impl Grid {
 pub struct GridEntry {
     pub grid: Grid,
     pub explicitly_resized: bool,
-    pub has_received_lines: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -545,12 +544,9 @@ pub struct EditorState {
     pub cursor_col: usize,
     pub cursor_style_enabled: bool,
     pub flush_count: u64,
-    pub pending_resync: bool,
     pub placement_seq: u64,
-    pub pending_placements: HashSet<u64>,
     pub batch_scroll: HashMap<u64, BatchScrollInfo>,
     pub removed_anim_grids: Vec<u64>,
-    pub pending_anim_reset: bool,
     next_grid_epoch: u64,
 }
 
@@ -564,7 +560,6 @@ impl Default for EditorState {
             GridEntry {
                 grid: root_grid,
                 explicitly_resized: true,
-                has_received_lines: true,
             },
         );
         let mut placements = BTreeMap::new();
@@ -592,12 +587,9 @@ impl Default for EditorState {
             cursor_col: 0,
             cursor_style_enabled: true,
             flush_count: 0,
-            pending_resync: false,
             placement_seq: 0,
-            pending_placements: HashSet::new(),
             batch_scroll: HashMap::new(),
             removed_anim_grids: Vec::new(),
-            pending_anim_reset: false,
             next_grid_epoch: 2,
         }
     }
@@ -613,12 +605,6 @@ static EMPTY_GRID: Grid = Grid {
 };
 
 impl EditorState {
-    fn alloc_grid_epoch(&mut self) -> u64 {
-        let epoch = self.next_grid_epoch;
-        self.next_grid_epoch = self.next_grid_epoch.wrapping_add(1);
-        epoch
-    }
-
     pub fn root_grid(&self) -> &Grid {
         self.grids.get(&1).map_or(&EMPTY_GRID, |e| &e.grid)
     }
@@ -641,7 +627,6 @@ impl EditorState {
                 entry.insert(GridEntry {
                     grid,
                     explicitly_resized: false,
-                    has_received_lines: grid_id == 1,
                 })
             }
         }
@@ -667,15 +652,10 @@ impl EditorState {
                 entry.insert(GridEntry {
                     grid,
                     explicitly_resized: true,
-                    has_received_lines: grid_id == 1,
                 });
             }
         }
         self.batch_scroll.entry(grid_id).or_default().had_resize = true;
-
-        if grid_id > 1 && !self.placements.contains_key(&grid_id) {
-            self.pending_placements.insert(grid_id);
-        }
 
         if grid_id == 1 {
             // Keep implicitly sized message grids matched to root dimensions.
@@ -700,86 +680,6 @@ impl EditorState {
     pub fn next_seq(&mut self) -> u64 {
         self.placement_seq = self.placement_seq.wrapping_add(1);
         self.placement_seq
-    }
-
-    /// Clears stale grid cells, subgrids, and highlight attributes when the first `redraw`
-    /// after re-attaching arrives.
-    pub fn reset_for_resync(&mut self) {
-        let root_cols = self.root_grid().cols;
-        let root_rows = self.root_grid().rows;
-        let mut root_grid = Grid::new(root_cols, root_rows);
-        root_grid.epoch = self.alloc_grid_epoch();
-        root_grid.clear();
-
-        self.grids.clear();
-        self.grids.insert(
-            1,
-            GridEntry {
-                grid: root_grid,
-                explicitly_resized: true,
-                has_received_lines: true,
-            },
-        );
-        self.placements.clear();
-        self.placements.insert(
-            1,
-            WindowPlacement {
-                kind: PlacementKind::Root,
-                hidden: false,
-            },
-        );
-        self.viewports.clear();
-        self.viewport_margins.clear();
-        self.hl_attrs.clear();
-        self.hl_version = self.hl_version.wrapping_add(1);
-        self.cursor_grid = 1;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
-        self.placement_seq = 0;
-        self.pending_placements.clear();
-        self.batch_scroll.clear();
-        self.removed_anim_grids.clear();
-        self.pending_anim_reset = true;
-        self.pending_resync = false;
-    }
-
-    pub fn has_unplaced_grids(&self) -> bool {
-        !self.pending_placements.is_empty()
-    }
-
-    pub fn needs_multigrid_resync(&self) -> bool {
-        if !self.pending_placements.is_empty() {
-            return true;
-        }
-        if self.cursor_grid > 1 {
-            let cursor_placed = self.placements.get(&self.cursor_grid).is_some_and(|p| {
-                !p.hidden
-                    && matches!(
-                        p.kind,
-                        PlacementKind::Split { .. }
-                            | PlacementKind::Float { .. }
-                            | PlacementKind::Message { .. }
-                    )
-            });
-            let cursor_has_lines = self
-                .grids
-                .get(&self.cursor_grid)
-                .is_some_and(|entry| entry.has_received_lines);
-            if !cursor_placed || !cursor_has_lines {
-                return true;
-            }
-        }
-        self.placements.iter().any(|(&gid, placement)| {
-            !placement.hidden
-                && matches!(
-                    placement.kind,
-                    PlacementKind::Split { .. } | PlacementKind::Float { .. }
-                )
-                && self
-                    .grids
-                    .get(&gid)
-                    .is_some_and(|entry| !entry.has_received_lines)
-        })
     }
 
     /// Resolves effective `(fg, bg)` 24-bit RGB colors for a highlight id.
@@ -1037,28 +937,6 @@ impl EditorState {
         layers
     }
 
-    /// Resolves the `ext_multigrid` `grid_id` currently hosting `win_id`.
-    pub fn grid_for_win(&self, win_id: u64) -> Option<u64> {
-        if win_id == 0 {
-            return None;
-        }
-        for (&gid, placement) in &self.placements {
-            match placement.kind {
-                PlacementKind::Split { win, .. }
-                | PlacementKind::Float { win, .. }
-                | PlacementKind::External { win }
-                    if win == win_id =>
-                {
-                    return Some(gid);
-                }
-                _ => {}
-            }
-        }
-        self.viewports
-            .iter()
-            .find_map(|(&gid, vp)| (vp.win == win_id).then_some(gid))
-    }
-
     /// Returns the composited visible text across all layers at root `row`.
     pub fn composited_row_text(&self, row: usize) -> String {
         let root_cols = self.root_grid().cols;
@@ -1250,47 +1128,6 @@ mod tests {
         assert_eq!(style3.fg, 0x11_22_33);
         assert_eq!(style3.bg, 0x99_88_77);
         assert_eq!(style3.sp, 0x44_55_66);
-    }
-
-    #[test]
-    fn resize_grid_only_marks_unplaced_subgrids_as_pending_placement() {
-        let mut state = EditorState::default();
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
-
-        // Root grid resize never populates pending_placements
-        state.resize_grid(1, 80, 24);
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
-
-        // Resizing an unplaced subgrid marks it pending until win_pos/win_float_pos places it
-        state.resize_grid(3, 40, 22);
-        assert!(state.has_unplaced_grids());
-        assert!(state.needs_multigrid_resync());
-        assert!(state.pending_placements.contains(&3));
-
-        // Once placed and lines received, subsequent resize_grid on that placed subgrid
-        // does not re-add it to pending_placements
-        state.pending_placements.remove(&3);
-        state.placements.insert(
-            3,
-            WindowPlacement {
-                kind: PlacementKind::Split {
-                    win: 1003,
-                    start_row: 0,
-                    start_col: 40,
-                    width: 40,
-                    height: 22,
-                },
-                hidden: false,
-            },
-        );
-        state.grids.get_mut(&3).unwrap().has_received_lines = true;
-        assert!(!state.needs_multigrid_resync());
-
-        state.resize_grid(3, 35, 22);
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
     }
 
     #[test]

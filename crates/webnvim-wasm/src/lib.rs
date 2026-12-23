@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::animation::AnimationState;
 use crate::atlas::GlyphAtlas;
-use crate::decoder::{decode_rpc_frame, is_redraw_notification, FrameKind};
+use crate::decoder::{decode_rpc_frame, FrameKind};
 use crate::grid::{CursorShape, EditorState};
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{
@@ -90,40 +90,14 @@ impl WebNvimCore {
         }
     }
 
-    /// Marks the editor state to clear any stale cells/highlights when the next `redraw`
-    /// arrives after UI re-attach, avoiding a blank flash while reconnecting.
-    pub fn prepare_reattach(&mut self) {
-        self.state.pending_resync = true;
-    }
-
-    /// Processes a single binary Msgpack-RPC frame.
-    /// Returns `true` if a `redraw` flush occurred. Instance buffer rebuilds are deferred until
-    /// `rebuild_if_dirty()` so multiple `redraw` frames within a single animation frame coalesce
-    /// into one rebuild pass.
-    pub fn process_rpc_frame(&mut self, data: &[u8]) -> bool {
-        match decode_rpc_frame(data, &mut self.state) {
-            Ok(FrameKind::Redraw { flushed }) => {
-                if flushed {
-                    self.anim.on_redraw_flush(
-                        &mut self.state,
-                        self.atlas.cell_width,
-                        self.atlas.cell_height,
-                    );
-                    self.buffers_dirty = true;
-                }
-                flushed
-            }
-            _ => false,
-        }
-    }
-
     /// Streams raw Msgpack-RPC stdout byte chunks through the frame-boundary slicer.
     /// Complete `redraw` frames are decoded in-place without JS heap allocations; any
     /// non-`redraw` frames (`Response`, `Request`, or custom `Notification`) are queued for
     /// retrieval via `pending_non_redraw_count()` / `pop_non_redraw_frame()`.
-    /// When `apply_redraw` is `false`, `redraw` frames are skipped while still slicing and
-    /// queuing control frames. Returns `true` if one or more `redraw` flushes occurred.
-    pub fn process_rpc_stream(&mut self, chunk: &[u8], apply_redraw: bool) -> bool {
+    /// Instance buffer rebuilds are deferred until `rebuild_if_dirty()`, so multiple flushes within
+    /// a single animation frame coalesce into one rebuild pass.
+    /// Returns `true` if one or more `redraw` flushes occurred.
+    pub fn process_rpc_stream(&mut self, chunk: &[u8]) -> bool {
         let mut any_flushed = false;
         let state = &mut self.state;
         let anim = &mut self.anim;
@@ -132,12 +106,6 @@ impl WebNvimCore {
         let non_redraw_frames = &mut self.non_redraw_frames;
 
         self.rpc_slicer.push_with(chunk, |frame| {
-            if !apply_redraw {
-                if !is_redraw_notification(frame) {
-                    non_redraw_frames.push_back(frame.to_vec());
-                }
-                return;
-            }
             match decode_rpc_frame(frame, state) {
                 Ok(FrameKind::Redraw { flushed }) => {
                     if flushed {
@@ -346,10 +314,6 @@ impl WebNvimCore {
         self.buffers.layers.len() as u32
     }
 
-    pub fn needs_multigrid_resync(&self) -> bool {
-        self.state.needs_multigrid_resync()
-    }
-
     fn layer(&self, idx: u32) -> Option<&RenderLayer> {
         self.buffers.layers.get(idx as usize)
     }
@@ -360,10 +324,6 @@ impl WebNvimCore {
 
     pub fn layer_win_id(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.win_id as u32)
-    }
-
-    pub fn grid_for_win(&self, win_id: u32) -> u32 {
-        self.state.grid_for_win(win_id as u64).unwrap_or(0) as u32
     }
 
     pub fn layer_kind(&self, idx: u32) -> u32 {
@@ -422,18 +382,6 @@ impl WebNvimCore {
         self.layer(idx).map_or(0.0, |l| l.clip_h)
     }
 
-    pub fn layer_origin_x(&self, idx: u32) -> f32 {
-        self.layer(idx).map_or(0.0, |l| l.origin_x)
-    }
-
-    pub fn layer_origin_y(&self, idx: u32) -> f32 {
-        self.layer(idx).map_or(0.0, |l| l.origin_y)
-    }
-
-    pub fn layer_has_viewport(&self, idx: u32) -> bool {
-        self.layer(idx).is_some_and(|l| l.has_viewport)
-    }
-
     pub fn layer_viewport_topline(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.viewport_topline as u32)
     }
@@ -452,10 +400,6 @@ impl WebNvimCore {
 
     pub fn layer_margin_right(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.margin_right as u32)
-    }
-
-    pub fn layer_scroll_offset_y(&self, idx: u32) -> f32 {
-        self.layer(idx).map_or(0.0, |l| l.scroll_offset_y)
     }
 
     pub fn layer_bg_start(&self, idx: u32) -> u32 {
@@ -524,18 +468,6 @@ impl WebNvimCore {
         self.atlas.dirty
     }
 
-    pub fn atlas_needs_full_upload(&self) -> bool {
-        self.atlas.needs_full_upload
-    }
-
-    pub fn atlas_dirty_y_min(&self) -> u32 {
-        self.atlas.dirty_y_min()
-    }
-
-    pub fn atlas_dirty_y_max(&self) -> u32 {
-        self.atlas.dirty_y_max()
-    }
-
     pub fn clear_atlas_dirty(&mut self) {
         self.atlas.clear_dirty();
     }
@@ -546,14 +478,6 @@ impl WebNvimCore {
 
     pub fn atlas_height(&self) -> u32 {
         self.atlas.height
-    }
-
-    pub fn atlas_ptr(&self) -> *const u8 {
-        self.atlas.page_ptr(0)
-    }
-
-    pub fn atlas_len(&self) -> usize {
-        self.atlas.page_len(0)
     }
 
     pub fn atlas_page_count(&self) -> u32 {
@@ -684,10 +608,6 @@ impl WebNvimCore {
     pub fn primitive_count(&self) -> u32 {
         (self.buffers.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32
     }
-
-    pub fn last_shaped_row_count(&self) -> u32 {
-        self.buffers.last_shaped_row_count
-    }
 }
 
 #[cfg(test)]
@@ -711,7 +631,7 @@ mod tests {
     }
 
     fn process_and_rebuild(core: &mut WebNvimCore, frame: &[u8]) -> bool {
-        let flushed = core.process_rpc_frame(frame);
+        let flushed = core.process_rpc_stream(frame);
         if flushed {
             core.rebuild_if_dirty();
         }
@@ -781,7 +701,7 @@ mod tests {
         assert!(core.glyph_count() >= 3);
         assert!(core.bg_count() >= 2);
         assert!(core.atlas_dirty());
-        assert!(core.atlas_len() > 0);
+        assert!(core.atlas_page_len(0) > 0);
         assert!(core.cell_width() > 4.0);
         assert!(core.cell_height() > 8.0);
     }
@@ -918,54 +838,6 @@ mod tests {
         let mut huge = WebNvimCore::new(3000.0, 1.25, 1.0);
         let entry = huge.atlas.get_or_rasterize('M');
         assert_eq!(entry.width, 0);
-    }
-
-    #[test]
-    fn prepare_reattach_preserves_grid_until_redraw_then_clears_stale_cells() {
-        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
-        let initial = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(30), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(3),
-                    Value::from(2),
-                    Value::Array(vec![Value::Array(vec![Value::from("OLD_GHOST")])]),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &initial));
-        assert!(core.row_text(3).contains("OLD_GHOST"));
-
-        // Preparing for re-attach must NOT blank out the current grid before fresh redraw arrives.
-        core.prepare_reattach();
-        assert!(core.row_text(3).contains("OLD_GHOST"));
-
-        // First incoming redraw after re-attach clears stale cells even without grid_clear.
-        let reattach_frame = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(30), Value::from(6)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(vec![Value::Array(vec![Value::from("NEW_LIVE")])]),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &reattach_frame));
-        assert!(core.row_text(0).starts_with("NEW_LIVE"));
-        assert!(!core.row_text(3).contains("OLD_GHOST"));
     }
 
     #[test]
@@ -1771,85 +1643,6 @@ mod tests {
         assert!(process_and_rebuild(&mut core, &close_destroy));
         assert_eq!(core.layer_count(), 3);
         assert!(core.state.grid(5).is_none());
-
-        // prepare_reattach preserves multi-grid layers until next redraw arrives, then clears stale subgrids
-        core.prepare_reattach();
-        assert_eq!(core.layer_count(), 3);
-        let reattach = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &reattach));
-        assert_eq!(core.layer_count(), 1);
-        assert!(core.state.grid(2).is_none());
-        assert!(core.state.grid(3).is_none());
-        assert!(!core.state.has_unplaced_grids());
-
-        // If reattach receives grid_resize for a subgrid without win_pos, flag unplaced grids
-        let reattach_missing_win_pos = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
-                Value::Array(vec![Value::from(4), Value::from(80), Value::from(11)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &reattach_missing_win_pos));
-        assert!(core.state.has_unplaced_grids());
-
-        // Once win_pos arrives, unplaced flag clears
-        let got_win_pos = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("win_pos"),
-                Value::Array(vec![
-                    Value::from(4),
-                    ext_win(1004),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::from(80),
-                    Value::from(11),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &got_win_pos));
-        assert!(!core.state.has_unplaced_grids());
-        // Still awaiting grid_line until initial cells arrive for grid 4
-        assert!(core.needs_multigrid_resync());
-        let got_lines = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(4),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(text_cells("OK")),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &got_lines));
-        assert!(!core.needs_multigrid_resync());
-
-        // Second concurrent UI client attaching may receive grid_resize + grid_cursor_goto
-        // for active window grid 2 before win_pos or grid_line arrive.
-        core.state.reset_for_resync();
-        let concurrent_attach = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_resize"),
-                Value::Array(vec![Value::from(2), Value::from(80), Value::from(23)]),
-            ]),
-            Value::Array(vec![
-                Value::from("grid_cursor_goto"),
-                Value::Array(vec![Value::from(2), Value::from(0), Value::from(0)]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        assert!(process_and_rebuild(&mut core, &concurrent_attach));
-        assert!(core.needs_multigrid_resync());
     }
 
     #[test]
@@ -1917,16 +1710,13 @@ mod tests {
         ]);
 
         assert!(process_and_rebuild(&mut core, &frame));
-        assert_eq!(core.grid_for_win(1000), 2);
-        assert_eq!(core.grid_for_win(1005), 5);
-        assert_eq!(core.grid_for_win(9999), 0);
 
         // Layer 1 is split grid 2
         assert_eq!(core.layer_grid_id(1), 2);
         assert_eq!(core.layer_win_id(1), 1000);
-        assert!((core.layer_origin_x(1) - 10.0 * cw).abs() < 0.01);
-        assert!((core.layer_origin_y(1) - 0.0).abs() < 0.01);
-        assert!(core.layer_has_viewport(1));
+        assert!((core.layer(1).unwrap().origin_x - 10.0 * cw).abs() < 0.01);
+        assert!((core.layer(1).unwrap().origin_y - 0.0).abs() < 0.01);
+        assert!(core.layer(1).unwrap().has_viewport);
         assert_eq!(core.layer_viewport_topline(1), 12);
         let vp = core.state.viewports.get(&2).expect("viewport stored for grid 2");
         assert_eq!(vp.botline, 34);
@@ -1936,9 +1726,9 @@ mod tests {
         // Layer 2 is float grid 5 at (3, 10 + 4 = 14) with 1-cell border margins
         assert_eq!(core.layer_grid_id(2), 5);
         assert_eq!(core.layer_win_id(2), 1005);
-        assert!((core.layer_origin_x(2) - 14.0 * cw).abs() < 0.01);
-        assert!((core.layer_origin_y(2) - 3.0 * ch).abs() < 0.01);
-        assert!(!core.layer_has_viewport(2));
+        assert!((core.layer(2).unwrap().origin_x - 14.0 * cw).abs() < 0.01);
+        assert!((core.layer(2).unwrap().origin_y - 3.0 * ch).abs() < 0.01);
+        assert!(!core.layer(2).unwrap().has_viewport);
         assert_eq!(core.layer_margin_top(2), 1);
         assert_eq!(core.layer_margin_bottom(2), 1);
         assert_eq!(core.layer_margin_left(2), 1);
@@ -2885,12 +2675,12 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &setup));
-        assert_eq!(core.last_shaped_row_count(), 10);
+        assert_eq!(core.buffers.last_shaped_row_count, 10);
 
         // No-op flush shapes 0 rows
         let noop_flush = encode_redraw(vec![Value::Array(vec![Value::from("flush")])]);
         assert!(process_and_rebuild(&mut core, &noop_flush));
-        assert_eq!(core.last_shaped_row_count(), 0);
+        assert_eq!(core.buffers.last_shaped_row_count, 0);
 
         // Single-cell edit on cursor row 3 shapes only 1 row
         let edit_row3 = encode_redraw(vec![
@@ -2906,7 +2696,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &edit_row3));
-        assert_eq!(core.last_shaped_row_count(), 1);
+        assert_eq!(core.buffers.last_shaped_row_count, 1);
         assert!(core.row_text(3).starts_with("row Xhree"));
 
         // Moving cursor from row 3 to row 4 shapes only 2 rows (old cursor row + new cursor row)
@@ -2918,7 +2708,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &move_cursor));
-        assert_eq!(core.last_shaped_row_count(), 2);
+        assert_eq!(core.buffers.last_shaped_row_count, 2);
 
         // Scroll animation stepping shifts y without re-shaping rows
         let scroll_frame = encode_redraw(vec![
@@ -2937,10 +2727,10 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &scroll_frame));
-        assert_eq!(core.last_shaped_row_count(), 10);
+        assert_eq!(core.buffers.last_shaped_row_count, 10);
         // Settle scroll to 0.0 -> rebuild runs with y shifted back, shape_grid_row still skipped
         assert!(core.step_animations(1.0));
-        assert_eq!(core.last_shaped_row_count(), 0);
+        assert_eq!(core.buffers.last_shaped_row_count, 0);
 
         // Highlight change invalidates all rows
         let hl_change = encode_redraw(vec![
@@ -2955,7 +2745,7 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &hl_change));
-        assert_eq!(core.last_shaped_row_count(), 10);
+        assert_eq!(core.buffers.last_shaped_row_count, 10);
     }
 
     #[test]
@@ -3078,7 +2868,7 @@ mod tests {
     }
 
     #[test]
-    fn process_rpc_frame_defers_buffer_rebuild_until_rebuild_if_dirty() {
+    fn process_rpc_stream_defers_buffer_rebuild_until_rebuild_if_dirty() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
         assert!(!core.buffers_dirty());
         assert!(!core.rebuild_if_dirty());
@@ -3113,11 +2903,11 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
-        assert!(core.process_rpc_frame(&frame1));
+        assert!(core.process_rpc_stream(&frame1));
         assert!(core.buffers_dirty());
         assert_eq!(core.glyph_count(), initial_glyphs);
 
-        assert!(core.process_rpc_frame(&frame2));
+        assert!(core.process_rpc_stream(&frame2));
         assert!(core.buffers_dirty());
         assert_eq!(core.glyph_count(), initial_glyphs);
 
@@ -3125,7 +2915,7 @@ mod tests {
         assert!(core.rebuild_if_dirty());
         assert!(!core.buffers_dirty());
         assert!(!core.rebuild_if_dirty());
-        assert_eq!(core.last_shaped_row_count(), 6);
+        assert_eq!(core.buffers.last_shaped_row_count, 6);
         assert!(core.glyph_count() >= 10);
         assert!(core.row_text(0).starts_with("hello"));
         assert!(core.row_text(1).starts_with("world"));
@@ -3145,7 +2935,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&same_mode));
+        assert!(core.process_rpc_stream(&same_mode));
         assert_eq!(core.mode_id(), initial_id);
 
         // Changing mode name increments mode_id even if numeric mode index repeats.
@@ -3156,7 +2946,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&to_insert));
+        assert!(core.process_rpc_stream(&to_insert));
         let insert_id = core.mode_id();
         assert_ne!(insert_id, initial_id);
         assert_eq!(core.mode_name(), "insert");
@@ -3168,7 +2958,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&to_cmdline));
+        assert!(core.process_rpc_stream(&to_cmdline));
         let cmd_id = core.mode_id();
         assert_ne!(cmd_id, insert_id);
         assert_eq!(core.mode_name(), "cmdline_normal");
@@ -3205,7 +2995,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&setup));
+        assert!(core.process_rpc_stream(&setup));
         assert!(core.buffers_dirty());
         assert!(core.step_animations(0.016));
         assert!(!core.buffers_dirty());
@@ -3327,7 +3117,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&frame));
+        assert!(core.process_rpc_stream(&frame));
         assert!(core.rebuild_if_dirty());
 
         assert_eq!(core.layer_count(), 3);
@@ -3370,7 +3160,7 @@ mod tests {
             ]),
             Value::Array(vec![Value::from("flush")]),
         ]);
-        assert!(core.process_rpc_frame(&unrelated_redraw));
+        assert!(core.process_rpc_stream(&unrelated_redraw));
         assert!(core.rebuild_if_dirty());
         assert!(core.layer_has_blend(2));
     }
@@ -3417,39 +3207,17 @@ mod tests {
 
         // Split mid-redraw so first chunk does not flush yet, then feed rest
         let split = response.len() + 7;
-        assert!(!core.process_rpc_stream(&stream[..split], true));
+        assert!(!core.process_rpc_stream(&stream[..split]));
         assert_eq!(core.pending_non_redraw_count(), 1);
         assert_eq!(core.pop_non_redraw_frame(), response);
         assert_eq!(core.pending_non_redraw_count(), 0);
 
-        assert!(core.process_rpc_stream(&stream[split..], true));
+        assert!(core.process_rpc_stream(&stream[split..]));
         assert_eq!(core.row_text(0).trim_end(), "Hi");
         assert_eq!(core.pending_non_redraw_count(), 1);
         assert_eq!(core.pop_non_redraw_frame(), custom_notif);
         assert_eq!(core.pending_non_redraw_count(), 0);
         assert!(core.pop_non_redraw_frame().is_empty());
-
-        // When apply_redraw=false (resync in flight), redraw is skipped but response is kept
-        let mut resync_stream = Vec::new();
-        let redraw_ignored = encode_redraw(vec![
-            Value::Array(vec![
-                Value::from("grid_line"),
-                Value::Array(vec![
-                    Value::from(1),
-                    Value::from(0),
-                    Value::from(0),
-                    Value::Array(vec![Value::Array(vec![Value::from("X")])]),
-                ]),
-            ]),
-            Value::Array(vec![Value::from("flush")]),
-        ]);
-        resync_stream.extend_from_slice(&redraw_ignored);
-        resync_stream.extend_from_slice(&response);
-
-        assert!(!core.process_rpc_stream(&resync_stream, false));
-        assert_eq!(core.row_text(0).trim_end(), "Hi");
-        assert_eq!(core.pending_non_redraw_count(), 1);
-        assert_eq!(core.pop_non_redraw_frame(), response);
 
         core.clear_rpc_stream();
         assert_eq!(core.pending_non_redraw_count(), 0);

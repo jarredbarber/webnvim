@@ -305,32 +305,6 @@ local function process_event(ev)
     return
   end
 
-  if ev.kind == "done" then
-    local exit_code
-    if type(ev.exit_code) == "number" then
-      exit_code = ev.exit_code
-    elseif job.signal and job.signal > 0 then
-      exit_code = 128 + job.signal
-    else
-      exit_code = 1
-    end
-    finalize_job(job, exit_code)
-    return
-  end
-
-  if ev.kind == "canceled" then
-    local exit_code
-    if job.timed_out then
-      exit_code = 124
-    elseif job.signal and job.signal > 0 then
-      exit_code = 128 + job.signal
-    else
-      exit_code = 143
-    end
-    finalize_job(job, exit_code)
-    return
-  end
-
   if ev.kind == "error" then
     job.error = type(ev.error) == "string" and ev.error or "spawn failed"
     local exit_code = map_error_code(ev.code)

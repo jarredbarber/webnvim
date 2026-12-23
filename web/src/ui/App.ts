@@ -8,7 +8,6 @@ import {
 import {
   SystemWsClient,
   type RpcTransport,
-  type SystemWsAuthConfig,
 } from '../net';
 import { normalizeDpr, WebGL2Renderer } from '../renderer';
 import {
@@ -18,19 +17,8 @@ import {
 } from './settingsStore';
 import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import { LoadingOverlay } from './loadingOverlay';
-import {
-  DEFAULT_RESYNC_SETTLE_DELAY_MS,
-  MultigridResyncController,
-  SessionLifecycle,
-  type MultigridResyncOptions,
-} from './sessionLifecycle';
+import { SessionLifecycle } from './sessionLifecycle';
 import { bindUnloadGuard } from './unloadGuard';
-
-export {
-  DEFAULT_RESYNC_SETTLE_DELAY_MS,
-  MultigridResyncController,
-  type MultigridResyncOptions,
-};
 
 export interface WebNvimLayerInfo {
   gridId: number;
@@ -216,9 +204,6 @@ export interface MountEditorOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   systemWsUrl?: string | false;
-  systemWsAuth?:
-    | SystemWsAuthConfig
-    | (() => SystemWsAuthConfig | Promise<SystemWsAuthConfig | null | undefined> | null | undefined);
   systemWsClient?: SystemWsClient;
   onModeChange?: (mode: string) => void;
   onNotification?: (method: string, params: unknown[]) => void;
@@ -347,7 +332,6 @@ export async function mountEditorView(
       workerUrl: options?.workerUrl,
       wasmBaseUrl: options?.wasmBaseUrl,
       systemWsUrl: options?.systemWsUrl,
-      systemWsAuth: options?.systemWsAuth,
       systemWsClient: options?.systemWsClient,
       onModeChange: options?.onModeChange,
       onNotification: options?.onNotification,

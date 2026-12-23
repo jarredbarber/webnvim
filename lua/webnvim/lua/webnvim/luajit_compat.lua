@@ -22,139 +22,6 @@ local function tobit(x)
   return v
 end
 
-local function band2(a, b)
-  a = u32(a)
-  b = u32(b)
-  local res = 0
-  local bitval = 1
-  while a > 0 and b > 0 do
-    local ra = a % 2
-    local rb = b % 2
-    if ra == 1 and rb == 1 then
-      res = res + bitval
-    end
-    a = (a - ra) / 2
-    b = (b - rb) / 2
-    bitval = bitval * 2
-  end
-  return res
-end
-
-local function bor2(a, b)
-  a = u32(a)
-  b = u32(b)
-  local res = 0
-  local bitval = 1
-  while a > 0 or b > 0 do
-    local ra = a % 2
-    local rb = b % 2
-    if ra == 1 or rb == 1 then
-      res = res + bitval
-    end
-    a = (a - ra) / 2
-    b = (b - rb) / 2
-    bitval = bitval * 2
-  end
-  return res
-end
-
-local function bxor2(a, b)
-  a = u32(a)
-  b = u32(b)
-  local res = 0
-  local bitval = 1
-  while a > 0 or b > 0 do
-    local ra = a % 2
-    local rb = b % 2
-    if ra ~= rb then
-      res = res + bitval
-    end
-    a = (a - ra) / 2
-    b = (b - rb) / 2
-    bitval = bitval * 2
-  end
-  return res
-end
-
-local function create_bit_shim()
-  local bit_shim = {}
-
-  bit_shim.tobit = tobit
-
-  function bit_shim.bnot(x)
-    return tobit(MOD - 1 - u32(x))
-  end
-
-  function bit_shim.band(...)
-    local n = select("#", ...)
-    if n == 0 then
-      return -1
-    end
-    local acc = u32((...))
-    for i = 2, n do
-      acc = band2(acc, select(i, ...))
-    end
-    return tobit(acc)
-  end
-
-  function bit_shim.bor(...)
-    local n = select("#", ...)
-    if n == 0 then
-      return 0
-    end
-    local acc = u32((...))
-    for i = 2, n do
-      acc = bor2(acc, select(i, ...))
-    end
-    return tobit(acc)
-  end
-
-  function bit_shim.bxor(...)
-    local n = select("#", ...)
-    if n == 0 then
-      return 0
-    end
-    local acc = u32((...))
-    for i = 2, n do
-      acc = bxor2(acc, select(i, ...))
-    end
-    return tobit(acc)
-  end
-
-  function bit_shim.lshift(x, n)
-    local shift = u32(n) % 32
-    return tobit((u32(x) * (2 ^ shift)) % MOD)
-  end
-
-  function bit_shim.rshift(x, n)
-    local shift = u32(n) % 32
-    return tobit(math.floor(u32(x) / (2 ^ shift)))
-  end
-
-  function bit_shim.arshift(x, n)
-    local shift = u32(n) % 32
-    return tobit(math.floor(tobit(x) / (2 ^ shift)))
-  end
-
-  function bit_shim.tohex(x, n)
-    local width = n == nil and 8 or trunc(tonumber(n) or 8)
-    local upper = false
-    if width < 0 then
-      upper = true
-      width = -width
-    end
-    if width > 8 then
-      width = 8
-    elseif width == 0 then
-      return ""
-    end
-    local fmt = string.format(upper and "%08X" or "%08x", u32(x))
-    return fmt:sub(9 - width)
-  end
-
-  return bit_shim
-end
-
 local function create_ffi_shim()
   return {
     os = "Linux",
@@ -406,7 +273,7 @@ local function install_uv_fs_async_shims()
   end
 end
 
---- Installs LuaJIT compatibility shims (`jit`, `ffi`, `bit`, Lua 5.2-style `env` loaders, and async `vim.uv.fs_*`) on Lua 5.1 WASM builds.
+--- Installs LuaJIT compatibility shims (`jit`, `ffi`, Lua 5.2-style `env` loaders, and async `vim.uv.fs_*`) on Lua 5.1 WASM builds.
 function M.setup()
   if _G.jit == nil then
     install_load_env_shims()
@@ -435,14 +302,6 @@ function M.setup()
 
   if _G.jit and _G.jit.version == "Lua 5.1 (webnvim)" then
     install_uv_fs_async_shims()
-  end
-
-  if _G.bit == nil then
-    local bit_shim = create_bit_shim()
-    _G.bit = bit_shim
-    if package.loaded["bit"] == nil then
-      package.loaded["bit"] = bit_shim
-    end
   end
 end
 

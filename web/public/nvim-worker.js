@@ -1035,23 +1035,6 @@ function popByte() {
   return b;
 }
 
-function pushBytes(bytes) {
-  if (!bytes || !bytes.length || !state) return;
-  let head = Atomics.load(state, 0);
-  for (let i = 0; i < bytes.length; i += 1) {
-    const tail = Atomics.load(state, 1);
-    const nextHead = (head + 1) % cap;
-    if (nextHead === tail) {
-      break;
-    }
-    ringData[head] = bytes[i];
-    head = nextHead;
-  }
-  Atomics.store(state, 0, head);
-  Atomics.notify(state, 0);
-  markReadable();
-}
-
 function flushStderr() {
   if (stderrBuffer.length === 0) return;
   const bytes = new Uint8Array(stderrBuffer);
@@ -1362,10 +1345,7 @@ self.onmessage = async (ev) => {
           ...validExtraRoots,
         ]);
         const hostFs = createHostFs(m);
-        const prefetchPaths = Array.isArray(msg.prefetchPaths)
-          ? msg.prefetchPaths.filter((p) => typeof p === 'string' && p.length > 0)
-          : getDefaultPrefetchPaths(homeDir);
-        await hostFs.prefetch(prefetchPaths);
+        await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));
         for (const mountRoot of mountRoots) {
           const isRequired = requiredRoots.some((req) => pathsOverlap(mountRoot, req));
           try {
@@ -1455,11 +1435,6 @@ self.onmessage = async (ev) => {
         message: (e && e.message) || String(e),
       });
     }
-    return;
-  }
-
-  if (msg.type === 'stdin') {
-    pushBytes(msg.bytes);
     return;
   }
 

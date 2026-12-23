@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::path_guard::{
-    PathGuardError, canonicalize_root, resolve_nofollow_target_within_canon_roots,
+    PathGuardError, resolve_nofollow_target_within_canon_roots,
     resolve_nofollow_within_canon_roots, resolve_target_within_canon_roots,
     resolve_within_canon_roots,
 };
@@ -113,30 +113,12 @@ impl From<PathGuardError> for HostFsError {
     }
 }
 
-enum AtomicWriteError {
-    Io(io::Error),
-}
-
-impl From<io::Error> for AtomicWriteError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-impl From<AtomicWriteError> for HostFsError {
-    fn from(err: AtomicWriteError) -> Self {
-        match err {
-            AtomicWriteError::Io(io_err) => Self::from_io(&io_err),
-        }
-    }
-}
-
 fn write_atomic_temp(
     parent_dir: &Path,
     target: &Path,
     bytes: &[u8],
     preserve_permissions: Option<std::fs::Permissions>,
-) -> Result<(), AtomicWriteError> {
+) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(parent_dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
@@ -145,18 +127,15 @@ fn write_atomic_temp(
         tmp.as_file().set_permissions(perms)?;
     }
     tmp.persist(target)
-        .map_err(|err| AtomicWriteError::Io(err.error))?;
+        .map_err(|err| err.error)?;
     Ok(())
 }
 
 /// Keeps the inode, so hard links and extended attributes survive, but a crash can leave a partial file.
-fn write_in_place(target: &Path, offset: u64, bytes: &[u8]) -> io::Result<()> {
+fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).open(target)?;
-    file.seek(SeekFrom::Start(offset))?;
     file.write_all(bytes)?;
-    if offset == 0 {
-        file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
-    }
+    file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     file.sync_all()
 }
 
@@ -401,29 +380,6 @@ pub struct HostFsService {
 }
 
 impl HostFsService {
-    pub fn new(
-        workspace_root: &Path,
-        extra_roots: &[PathBuf],
-        max_file_bytes: u64,
-    ) -> Result<Self, HostFsError> {
-        let canon_ws = canonicalize_root(workspace_root)?;
-        if !std::fs::metadata(&canon_ws)?.is_dir() {
-            return Err(HostFsError::new("ENOTDIR", "workspace root is not a directory"));
-        }
-        let mut canon_extra = Vec::with_capacity(extra_roots.len());
-        for root in extra_roots {
-            if root.as_os_str().is_empty() {
-                continue;
-            }
-            let canon = canonicalize_root(root)?;
-            if !std::fs::metadata(&canon)?.is_dir() {
-                return Err(HostFsError::new("ENOTDIR", "extra root is not a directory"));
-            }
-            canon_extra.push(canon);
-        }
-        Ok(Self::from_canon_roots(canon_ws, canon_extra, max_file_bytes))
-    }
-
     #[must_use]
     pub fn from_canon_roots(
         canon_workspace_root: PathBuf,
@@ -578,15 +534,10 @@ impl HostFsService {
     pub fn write(
         &self,
         path: &Path,
-        offset: u64,
         bytes: &[u8],
         allow_readonly_created: bool,
     ) -> Result<HostFsWriteResult, HostFsError> {
-        let payload_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let end_offset = offset.checked_add(payload_len).ok_or_else(|| {
-            HostFsError::new("EFBIG", "write offset overflows maximum file size")
-        })?;
-        if end_offset > self.max_file_bytes {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_file_bytes {
             return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
         }
 
@@ -598,55 +549,25 @@ impl HostFsService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (preserve_permissions, existing_bytes, hard_linked) = match std::fs::metadata(&target) {
+        let (preserve_permissions, hard_linked) = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                let existing = if offset > 0 {
-                    if meta.len() > self.max_file_bytes {
-                        return Err(HostFsError::new("EFBIG", "file exceeds max_file_bytes"));
-                    }
-                    Some(std::fs::read(&target)?)
-                } else {
-                    None
-                };
-                (Some(meta.permissions()), existing, metadata_to_stat(&meta).nlink > 1)
+                (Some(meta.permissions()), metadata_to_stat(&meta).nlink > 1)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, false),
             Err(err) => return Err(HostFsError::from_io(&err)),
         };
 
-        let final_bytes_owned;
-        let final_slice = if offset == 0 {
-            bytes
-        } else {
-            let offset_usize = usize::try_from(offset)
-                .map_err(|_| HostFsError::new("EFBIG", "offset exceeds addressable range"))?;
-            let end_usize = offset_usize
-                .checked_add(bytes.len())
-                .ok_or_else(|| HostFsError::new("EFBIG", "write size overflow"))?;
-            let mut merged = existing_bytes.unwrap_or_default();
-            if merged.len() < end_usize {
-                merged.resize(end_usize, 0);
-            }
-            if let Some(dst) = merged.get_mut(offset_usize..end_usize) {
-                dst.copy_from_slice(bytes);
-            } else {
-                return Err(HostFsError::new("EFBIG", "write range out of bounds"));
-            }
-            final_bytes_owned = merged;
-            &final_bytes_owned
-        };
-
         if hard_linked {
-            write_in_place(&target, offset, bytes)?;
+            write_in_place(&target, bytes)?;
         } else {
             let exists = preserve_permissions.is_some();
-            match write_atomic_temp(&parent_dir, &target, final_slice, preserve_permissions) {
+            match write_atomic_temp(&parent_dir, &target, bytes, preserve_permissions) {
                 // The directory does not allow a new file, but the target itself can be writable.
-                Err(AtomicWriteError::Io(err))
+                Err(err)
                     if exists && err.kind() == io::ErrorKind::PermissionDenied =>
                 {
-                    write_in_place(&target, offset, bytes)?;
+                    write_in_place(&target, bytes)?;
                 }
                 result => result?,
             }
@@ -1263,8 +1184,12 @@ mod tests {
     use tempfile::TempDir;
 
     fn make_service(root: &Path) -> HostFsService {
-        HostFsService::new(root, &[], 1024 * 1024)
-            .unwrap_or_else(|e| panic!("host fs service: {e}"))
+        service_with_limit(root, 1024 * 1024)
+    }
+
+    fn service_with_limit(root: &Path, max_file_bytes: u64) -> HostFsService {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|e| panic!("canon: {e}"));
+        HostFsService::from_canon_roots(canon, Vec::new(), max_file_bytes)
     }
 
     #[cfg(unix)]
@@ -1407,14 +1332,14 @@ mod tests {
         let ino = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.ino());
         let single_ino = ino(&single);
 
-        for (offset, bytes) in [(0, b"short".as_slice()), (5, b"+more".as_slice())] {
-            svc.write(&a, offset, bytes, false)
-                .unwrap_or_else(|e| panic!("write at {offset}: {e}"));
+        for bytes in [b"short".as_slice(), b"short+more".as_slice()] {
+            svc.write(&a, bytes, false)
+                .unwrap_or_else(|e| panic!("write: {e}"));
         }
         assert_eq!(ino(&a), ino(&b));
         assert_eq!(std::fs::read(&b).ok().as_deref(), Some(b"short+more".as_slice()));
 
-        svc.write(&single, 0, b"new", false)
+        svc.write(&single, b"new", false)
             .unwrap_or_else(|e| panic!("write single: {e}"));
         assert_ne!(ino(&single), single_ino, "single-link files use the atomic rename");
     }
@@ -1435,8 +1360,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("chmod: {e}"));
         };
         chmod(0o555);
-        let saved = svc.write(&file, 0, b"new", false);
-        let created = svc.write(&dir.join("other.txt"), 0, b"x", false);
+        let saved = svc.write(&file, b"new", false);
+        let created = svc.write(&dir.join("other.txt"), b"x", false);
         chmod(0o755);
 
         saved.unwrap_or_else(|e| panic!("save: {e}"));
@@ -1448,8 +1373,7 @@ mod tests {
     fn read_returns_whole_file_above_16_mib_when_limit_allows() {
         let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let len = 17 * 1024 * 1024;
-        let svc = HostFsService::new(root.path(), &[], 32 * 1024 * 1024)
-            .unwrap_or_else(|e| panic!("host fs service: {e}"));
+        let svc = service_with_limit(root.path(), 32 * 1024 * 1024);
         let file = root.path().join("big.bin");
         std::fs::write(&file, vec![b'x'; len]).unwrap_or_else(|e| panic!("write: {e}"));
 
@@ -1464,8 +1388,7 @@ mod tests {
     #[test]
     fn append_preserves_existing_bytes_and_enforces_limits_and_permissions() {
         let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let svc = HostFsService::new(root.path(), &[], 16)
-            .unwrap_or_else(|e| panic!("host fs service: {e}"));
+        let svc = service_with_limit(root.path(), 16);
         let file = root.path().join("log.txt");
 
         let res1 = svc

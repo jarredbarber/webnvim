@@ -44,8 +44,6 @@ struct ReadQuery {
 struct WriteQuery {
     path: String,
     #[serde(default)]
-    offset: u64,
-    #[serde(default)]
     created: Option<u8>,
     #[serde(default)]
     append: Option<u8>,
@@ -241,18 +239,12 @@ async fn write_handler(
     let fs = state.host_fs.clone();
     let path = PathBuf::from(q.path);
     let append = q.append.unwrap_or(0) != 0;
-    if append && q.offset != 0 {
-        return fs_err_response(HostFsError::new(
-            "EINVAL",
-            "append write requires offset=0",
-        ));
-    }
     let allow_readonly_created = q.created.unwrap_or(0) != 0;
     let res = run_fs_blocking(move || {
         if append {
             fs.append(&path, &bytes, allow_readonly_created)
         } else {
-            fs.write(&path, q.offset, &bytes, allow_readonly_created)
+            fs.write(&path, &bytes, allow_readonly_created)
         }
     })
     .await;

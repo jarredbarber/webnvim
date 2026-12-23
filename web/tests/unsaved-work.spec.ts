@@ -30,7 +30,6 @@ function createMockCore(): SessionCoreTarget {
     clear_rpc_stream() {
       controlFrames.length = 0;
     },
-    prepare_reattach() {},
     process_rpc_stream(chunk: Uint8Array) {
       if (chunk.length > 0) {
         controlFrames.push(chunk);
@@ -48,9 +47,6 @@ function createMockCore(): SessionCoreTarget {
     },
     mode_name() {
       return 'normal';
-    },
-    needs_multigrid_resync() {
-      return false;
     },
   };
 }

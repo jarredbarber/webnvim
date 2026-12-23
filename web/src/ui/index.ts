@@ -15,10 +15,7 @@ export {
   type WebNvimLayerInfo,
 } from './App';
 export {
-  DEFAULT_RESYNC_SETTLE_DELAY_MS,
-  MultigridResyncController,
   SessionLifecycle,
-  type MultigridResyncOptions,
   type SessionCoreTarget,
   type SessionHostProbes,
   type SessionLifecycleOptions,
@@ -37,7 +34,6 @@ export { LoadingOverlay } from './loadingOverlay';
 export {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
-  DeviceSettingsValidationError,
   MAX_FONT_SIZE,
   MAX_LINE_HEIGHT,
   MIN_FONT_SIZE,
@@ -46,12 +42,10 @@ export {
   clampLineHeight,
   createDefaultDeviceSettings,
   getDeviceSettings,
-  normalizeDeviceSettings,
   parseLuaSettingsNotification,
   resetDeviceSettings,
   saveDeviceSettings,
   subscribeDeviceSettings,
-  validateDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
 export {

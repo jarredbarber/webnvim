@@ -1171,7 +1171,7 @@ async fn api_fs_write_append_preserves_interleaved_host_appends_and_enforces_lim
         b"host-0\nclient-1\nhost-1\nclient-2\n"
     );
 
-    // 6. Directory target -> EISDIR, non-zero offset with append=1 -> EINVAL
+    // 6. Directory target -> EISDIR
     let sub = srv.canon_root.join("adir");
     std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
     let dir_resp = client
@@ -1187,27 +1187,6 @@ async fn api_fs_write_append_preserves_interleaved_host_appends_and_enforces_lim
         .await
         .unwrap_or_else(|e| panic!("dir json: {e}"));
     assert_eq!(dir_json.get("errno").and_then(Value::as_str), Some("EISDIR"));
-
-    let bad_offset = client
-        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
-        .query(&[
-            ("path", target.to_string_lossy().as_ref()),
-            ("append", "1"),
-            ("offset", "5"),
-        ])
-        .body("x")
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("append bad offset: {e}"));
-    assert_eq!(bad_offset.status(), reqwest::StatusCode::BAD_REQUEST);
-    let bad_offset_json: Value = bad_offset
-        .json()
-        .await
-        .unwrap_or_else(|e| panic!("bad offset json: {e}"));
-    assert_eq!(
-        bad_offset_json.get("errno").and_then(Value::as_str),
-        Some("EINVAL")
-    );
 
     // 7. Read-only file (0444) -> EACCES, intact
     #[cfg(unix)]

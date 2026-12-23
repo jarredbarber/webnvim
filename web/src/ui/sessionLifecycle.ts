@@ -11,157 +11,8 @@ import {
   type MouseAction,
   type MouseButton,
   type RpcTransport,
-  type SystemWsAuthConfig,
 } from '../net';
 import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
-
-export const DEFAULT_RESYNC_SETTLE_DELAY_MS = 150;
-
-export interface MultigridResyncOptions {
-  settleDelayMs?: number;
-}
-
-export class MultigridResyncController {
-  private attachGeneration = 0;
-  private settledGeneration = 0;
-  private resyncedGeneration = 0;
-  private resyncInFlight = false;
-  private settleTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly settleDelayMs: number;
-
-  constructor(options: MultigridResyncOptions = {}) {
-    this.settleDelayMs = options.settleDelayMs ?? DEFAULT_RESYNC_SETTLE_DELAY_MS;
-  }
-
-  private clearSettleTimer(): void {
-    if (this.settleTimer !== null) {
-      clearTimeout(this.settleTimer);
-      this.settleTimer = null;
-    }
-  }
-
-  onOpen(): number {
-    this.clearSettleTimer();
-    const gen = ++this.attachGeneration;
-    this.resyncInFlight = false;
-    return gen;
-  }
-
-  onClose(): void {
-    this.clearSettleTimer();
-    this.attachGeneration += 1;
-    this.resyncInFlight = false;
-  }
-
-  dispose(): void {
-    this.onClose();
-  }
-
-  isCurrentGeneration(gen: number): boolean {
-    return gen === this.attachGeneration;
-  }
-
-  isResyncInFlight(): boolean {
-    return this.resyncInFlight;
-  }
-
-  isSettled(): boolean {
-    return this.settledGeneration === this.attachGeneration;
-  }
-
-  hasPendingSettle(): boolean {
-    return this.settleTimer !== null;
-  }
-
-  private markSettled(): void {
-    this.clearSettleTimer();
-    this.settledGeneration = this.attachGeneration;
-  }
-
-  private isResyncBlocked(isOpen: boolean): boolean {
-    return (
-      !isOpen ||
-      this.settledGeneration === this.attachGeneration ||
-      this.resyncedGeneration === this.attachGeneration
-    );
-  }
-
-  clearInFlightForReattach(gen: number): boolean {
-    if (gen !== this.attachGeneration) {
-      return false;
-    }
-    this.resyncInFlight = false;
-    return true;
-  }
-
-  startIfNeeded(
-    needsResync: boolean,
-    isOpen: boolean,
-    run: (gen: number) => Promise<void>,
-  ): boolean {
-    if (this.isResyncBlocked(isOpen)) {
-      return false;
-    }
-    if (!needsResync) {
-      this.markSettled();
-      return false;
-    }
-    this.clearSettleTimer();
-    const gen = this.attachGeneration;
-    this.resyncedGeneration = gen;
-    this.resyncInFlight = true;
-    void (async () => {
-      try {
-        await run(gen);
-      } catch {
-        // Socket closed or request failed while resync was in flight
-      } finally {
-        if (gen === this.attachGeneration) {
-          this.resyncInFlight = false;
-        }
-      }
-    })();
-    return true;
-  }
-
-  onRedrawFlush(
-    needsResync: boolean,
-    isOpen: boolean,
-    run: (gen: number) => Promise<void>,
-    recheckNeedsResync?: () => boolean,
-    recheckIsOpen?: () => boolean,
-  ): boolean {
-    if (this.isResyncBlocked(isOpen)) {
-      this.clearSettleTimer();
-      return false;
-    }
-    if (!needsResync) {
-      this.markSettled();
-      return false;
-    }
-    if (this.settleDelayMs <= 0) {
-      return this.startIfNeeded(true, isOpen, run);
-    }
-    if (this.settleTimer === null) {
-      const gen = this.attachGeneration;
-      this.settleTimer = setTimeout(() => {
-        this.settleTimer = null;
-        if (
-          gen !== this.attachGeneration ||
-          this.settledGeneration === gen ||
-          this.resyncedGeneration === gen ||
-          this.resyncInFlight
-        ) {
-          return;
-        }
-        const stillOpen = recheckIsOpen ? recheckIsOpen() : true;
-        const stillNeedsResync = recheckNeedsResync ? recheckNeedsResync() : true;
-        this.startIfNeeded(stillNeedsResync, stillOpen, run);
-      }, this.settleDelayMs);
-    }
-    return false;
-  }
-}
 
 export type SessionStatus =
   | 'idle'
@@ -175,13 +26,11 @@ export type SessionStatus =
 
 export interface SessionCoreTarget {
   clear_rpc_stream(): void;
-  prepare_reattach(): void;
-  process_rpc_stream(chunk: Uint8Array, applyRedraw: boolean): boolean;
+  process_rpc_stream(chunk: Uint8Array): boolean;
   pending_non_redraw_count(): number;
   pop_non_redraw_frame(): Uint8Array;
   mode_id(): number;
   mode_name(): string;
-  needs_multigrid_resync(): boolean;
 }
 
 export interface SessionRuntime {
@@ -206,9 +55,6 @@ export interface SessionLifecycleOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   systemWsUrl?: string | false;
-  systemWsAuth?:
-    | SystemWsAuthConfig
-    | (() => SystemWsAuthConfig | Promise<SystemWsAuthConfig | null | undefined> | null | undefined);
   systemWsClient?: SystemWsClient;
   onModeChange?: (mode: string) => void;
   onNotification?: (method: string, params: unknown[]) => void;
@@ -218,13 +64,12 @@ export interface SessionLifecycleOptions {
   onError?: (message: string) => void;
   isClipboardSyncEnabled?: () => boolean;
   fetch?: typeof fetch;
-  resyncSettleDelayMs?: number;
 }
 
 /**
  * Owns the Neovim session lifecycle: host probes, `SystemWsClient`, `SystemBridge`,
- * `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, multigrid
- * resync orchestration, exit/close/error tracking, and teardown.
+ * `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, exit/close/error
+ * tracking, and teardown.
  */
 export class SessionLifecycle {
   private readonly options: SessionLifecycleOptions;
@@ -232,7 +77,6 @@ export class SessionLifecycle {
   private readonly systemWsEnabled: boolean;
   private readonly explicitSystemWsClient: boolean;
   private readonly systemWs: SystemWsClient | null;
-  private readonly resync: MultigridResyncController;
   private readonly fetchFn: typeof fetch | null;
   private readonly abortController = new AbortController();
 
@@ -254,6 +98,8 @@ export class SessionLifecycle {
   private disposed = false;
   private connected = false;
   private rpcClosed = false;
+  /** Advances when a session opens or ends, so a late `nvim_ui_attach` reply is ignored. */
+  private attachGeneration = 0;
   private lastModeId = 0;
   private status: SessionStatus = 'idle';
   private exitCode: number | null = null;
@@ -262,23 +108,17 @@ export class SessionLifecycle {
 
   constructor(options: SessionLifecycleOptions = {}) {
     this.options = options;
-    this.resync = new MultigridResyncController({
-      settleDelayMs: options.resyncSettleDelayMs,
-    });
     this.clipboardBridge = new ClipboardBridge({
       isClipboardSyncEnabled: options.isClipboardSyncEnabled ?? (() => true),
     });
 
     this.systemWsEnabled = options.systemWsUrl !== false;
     this.explicitSystemWsClient = Boolean(options.systemWsClient);
-    const authOption = options.systemWsAuth;
     this.systemWs =
       options.systemWsClient ??
       (this.systemWsEnabled
         ? new SystemWsClient({
             url: typeof options.systemWsUrl === 'string' ? options.systemWsUrl : undefined,
-            auth: typeof authOption === 'function' ? undefined : authOption,
-            getAuth: typeof authOption === 'function' ? authOption : undefined,
           })
         : null);
 
@@ -374,21 +214,19 @@ export class SessionLifecycle {
         this.unsavedWork = false;
         this.status = 'attaching';
         runtime.onBeforeOpen?.();
-        const gen = this.resync.onOpen();
+        const gen = ++this.attachGeneration;
         const { cols, rows } = runtime.prepareAttach();
-        runtime.core.clear_rpc_stream();
-        runtime.core.prepare_reattach();
         void this.rpc
           .attachUi(cols, rows)
           .then(() => {
-            if (!this.disposed && this.resync.isCurrentGeneration(gen) && this.rpc?.isOpen()) {
+            if (!this.disposed && gen === this.attachGeneration && this.rpc?.isOpen()) {
               this.connected = true;
               this.status = 'connected';
               this.options.onConnected?.();
             }
           })
           .catch((err) => {
-            if (this.resync.isCurrentGeneration(gen)) {
+            if (gen === this.attachGeneration) {
               this.connected = false;
               if (!this.disposed && this.status === 'attaching') {
                 const msg = err instanceof Error ? err.message : String(err);
@@ -404,9 +242,8 @@ export class SessionLifecycle {
       },
       onStreamBytes: (chunk) => {
         if (this.disposed || !this.rpc) return;
-        const resyncing = this.resync.isResyncInFlight();
         const wasmStartMs = performance.now();
-        const flushed = runtime.core.process_rpc_stream(chunk, !resyncing);
+        const flushed = runtime.core.process_rpc_stream(chunk);
         const wasmEndMs = performance.now();
 
         while (!this.disposed && runtime.core.pending_non_redraw_count() > 0) {
@@ -416,7 +253,7 @@ export class SessionLifecycle {
           }
         }
 
-        if (this.disposed || resyncing) return;
+        if (this.disposed) return;
 
         const nextModeId = runtime.core.mode_id();
         if (nextModeId !== this.lastModeId) {
@@ -425,41 +262,6 @@ export class SessionLifecycle {
         }
         if (flushed) {
           runtime.onRedrawFlush?.(wasmStartMs, wasmEndMs);
-          const activeRpc = this.rpc;
-          const started = this.resync.onRedrawFlush(
-            runtime.core.needs_multigrid_resync(),
-            activeRpc.isOpen(),
-            async (gen) => {
-              const { cols, rows } = runtime.getGridSize();
-              const tmpCols = cols > 11 ? cols - 1 : cols + 1;
-              await activeRpc.sendRequest('nvim_ui_detach', []);
-              if (this.disposed || !this.resync.isCurrentGeneration(gen) || !activeRpc.isOpen()) {
-                return;
-              }
-              await activeRpc.sendRequest('nvim_ui_attach', [
-                tmpCols,
-                rows,
-                { ext_linegrid: true, ext_multigrid: false, rgb: true },
-              ]);
-              if (this.disposed || !this.resync.isCurrentGeneration(gen) || !activeRpc.isOpen()) {
-                return;
-              }
-              await activeRpc.sendRequest('nvim_ui_detach', []);
-              if (this.disposed || !this.resync.isCurrentGeneration(gen) || !activeRpc.isOpen()) {
-                return;
-              }
-              runtime.core.clear_rpc_stream();
-              runtime.core.prepare_reattach();
-              this.resync.clearInFlightForReattach(gen);
-              const latestSize = runtime.getGridSize();
-              await activeRpc.attachUi(latestSize.cols, latestSize.rows);
-            },
-            () => runtime.core.needs_multigrid_resync(),
-            () => !this.disposed && activeRpc.isOpen(),
-          );
-          if (started) {
-            return;
-          }
           runtime.scheduleRender(wasmEndMs);
         }
       },
@@ -497,16 +299,6 @@ export class SessionLifecycle {
         }
         void (async () => {
           try {
-            const sysResult = await this.systemBridge?.handleRequest(method, params);
-            if (this.disposed) return;
-            if (sysResult?.handled) {
-              if (sysResult.error !== undefined) {
-                reply(sysResult.error, null);
-              } else {
-                reply(null, sysResult.result ?? null);
-              }
-              return;
-            }
             const result = await this.clipboardBridge.handleRequest(method, params);
             if (this.disposed) return;
             if (result !== null) {
@@ -530,7 +322,7 @@ export class SessionLifecycle {
         if (code !== 0 && !this.lastError) {
           this.lastError = `Neovim exited with code ${code}`;
         }
-        this.resync.onClose();
+        this.attachGeneration += 1;
         this.options.onExit?.(code);
       },
       onClose: () => {
@@ -687,7 +479,7 @@ export class SessionLifecycle {
       this.rpc = null;
     }
 
-    this.resync.dispose();
+    this.attachGeneration += 1;
     this.systemBridge = null;
     this.runtime = null;
   }
@@ -704,7 +496,7 @@ export class SessionLifecycle {
         this.status = 'closed';
       }
     }
-    this.resync.onClose();
+    this.attachGeneration += 1;
     runtime.onClose?.();
     this.connected = false;
     this.unsavedWork = false;

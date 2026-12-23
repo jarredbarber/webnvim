@@ -601,7 +601,7 @@ export async function installMockVisualViewport(
   }, initial);
 }
 
-import type { RpcTransport, WorkerLike } from '../src/net';
+import { RpcClient, type RpcClientOptions, type RpcTransport, type WorkerLike } from '../src/net';
 
 export class MockRpcTransport implements RpcTransport {
   readonly sent: Uint8Array[] = [];
@@ -707,4 +707,16 @@ export class MockWorker implements WorkerLike {
   terminate(): void {
     this.terminated = true;
   }
+}
+
+/**
+ * `RpcClient` over a mock transport. The mocks emit one whole frame per call, so each chunk goes
+ * straight to the control-frame dispatcher that production feeds from the Rust slicer.
+ */
+export function createMockRpcClient(options: Omit<RpcClientOptions, 'onStreamBytes'>): RpcClient {
+  const rpc: RpcClient = new RpcClient({
+    ...options,
+    onStreamBytes: (frame) => rpc.dispatchControlFrame(frame),
+  });
+  return rpc;
 }

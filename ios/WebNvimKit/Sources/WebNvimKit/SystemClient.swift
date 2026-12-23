@@ -540,7 +540,6 @@ public actor SystemClient {
             route: SystemProtocolConstants.fsWriteRoute,
             queryItems: [
                 URLQueryItem(name: "path", value: fsPath),
-                URLQueryItem(name: "offset", value: "0"),
             ]
         )
         let respData = try await performHTTPRequest(url: writeURL, method: "PUT", body: payload, timeout: 30)

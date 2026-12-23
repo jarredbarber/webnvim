@@ -43,7 +43,7 @@ impl DaemonConfig {
 }
 
 fn canonicalize_dir_root(label: &str, root: &Path) -> anyhow::Result<PathBuf> {
-    let canon = path_guard::canonicalize_root(root)
+    let canon = std::fs::canonicalize(root)
         .map_err(|err| anyhow::anyhow!("failed to canonicalize {label} {}: {err}", root.display()))?;
     let meta = std::fs::metadata(&canon)
         .map_err(|err| anyhow::anyhow!("failed to stat {label} {}: {err}", root.display()))?;

@@ -16,6 +16,7 @@ import {
   waitForAnimationsSettled,
   waitForCanvasText,
   waitForSystemConnected,
+  createMockRpcClient,
 } from './helpers';
 import {
   CanvasMetricsCache,
@@ -30,7 +31,7 @@ import {
 } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
-import { RpcClient, WorkerTransport } from '../src/net';
+import { WorkerTransport } from '../src/net';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import { InputLatencyTracker } from '../src/ui/App';
 import {
@@ -642,13 +643,9 @@ test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, queues
   expect(w.terminated).toBe(true);
 });
 
-test('RpcClient resolves/rejects sendRequest responses, splits partial/concatenated frames, and rejects on close', async () => {
+test('RpcClient resolves/rejects sendRequest responses and rejects on close', async () => {
   const transport = new MockRpcTransport();
-  const forwardedFrames: Uint8Array[] = [];
-  const rpc = new RpcClient({
-    transport,
-    onBinaryFrame: (bytes) => forwardedFrames.push(bytes.slice()),
-  });
+  const rpc = createMockRpcClient({ transport });
 
   // Rejects immediately when transport is not open
   await expect(rpc.sendRequest('nvim_eval', ['1'])).rejects.toThrow('Worker transport is not open');
@@ -656,31 +653,19 @@ test('RpcClient resolves/rejects sendRequest responses, splits partial/concatena
   rpc.connect();
   transport.emitReady();
 
-  // sendRequest resolves on [1, msgid, null, res] without forwarding to onBinaryFrame
+  // sendRequest resolves on [1, msgid, null, res]
   const okPromise = rpc.sendRequest('nvim_eval', ['1 + 1']);
   expect(transport.sent).toHaveLength(1);
   expect(decodeMsgpack(transport.sent[0])).toEqual([0, 1, 'nvim_eval', ['1 + 1']]);
-
-  // Split response across two chunks + concatenate trailing redraw notification
-  const respBytes = encodeMsgpack([1, 1, null, { answer: 2 }]);
-  const redrawBytes = encodeMsgpack([2, 'redraw', []]);
-  const combined = new Uint8Array(respBytes.length + redrawBytes.length);
-  combined.set(respBytes, 0);
-  combined.set(redrawBytes, respBytes.length);
-
-  transport.emitBytes(combined.subarray(0, 4));
-  transport.emitBytes(combined.subarray(4));
+  transport.emitBytes(encodeMsgpack([1, 1, null, { answer: 2 }]));
   await expect(okPromise).resolves.toEqual({ answer: 2 });
-  expect(forwardedFrames).toHaveLength(1);
-  expect(decodeMsgpack(forwardedFrames[0])).toEqual([2, 'redraw', []]);
 
-  // sendRequest rejects on [1, msgid, err, null] without forwarding to onBinaryFrame
+  // sendRequest rejects on [1, msgid, err, null]
   const errPromise = rpc.sendRequest('nvim_eval', ['bad()']);
   expect(transport.sent).toHaveLength(2);
   expect(decodeMsgpack(transport.sent[1])).toEqual([0, 2, 'nvim_eval', ['bad()']]);
   transport.emitBytes(encodeMsgpack([1, 2, [0, 'eval failed'], null]));
   await expect(errPromise).rejects.toEqual([0, 'eval failed']);
-  expect(forwardedFrames).toHaveLength(1);
 
   // Pending request rejects when worker exits
   const exitPending = rpc.sendRequest('nvim_eval', ['3']);
@@ -1067,12 +1052,10 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes 
   const transport = new MockRpcTransport();
   const notifications: Array<{ method: string; params: unknown[] }> = [];
   const requests: Array<{ msgid: number; method: string; params: unknown[] }> = [];
-  const redrawFrames: Uint8Array[] = [];
   let deferredReply: ((error: unknown, result: unknown) => void) | null = null;
 
-  const rpc = new RpcClient({
+  const rpc = createMockRpcClient({
     transport,
-    onBinaryFrame: (bytes) => redrawFrames.push(bytes.slice()),
     onNotification: (method, params) => notifications.push({ method, params }),
     onRequest: (msgid, method, params, reply) => {
       requests.push({ msgid, method, params });
@@ -1087,19 +1070,14 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes 
   rpc.connect();
   transport.emitReady();
 
-  // 1. redraw notification goes to onBinaryFrame fast-path, not onNotification
-  transport.emitBytes(encodeMsgpack([2, 'redraw', []]));
-  expect(redrawFrames).toHaveLength(1);
-  expect(notifications).toHaveLength(0);
-
-  // 2. custom notification goes to onNotification
+  // 1. custom notification goes to onNotification
   transport.emitBytes(
     encodeMsgpack([2, NOTIFY_CLIPBOARD_SET, [{ register: '+', lines: ['hi', ''], regtype: 'V' }]]),
   );
   expect(notifications).toHaveLength(1);
   expect(notifications[0].method).toBe(NOTIFY_CLIPBOARD_SET);
 
-  // 3. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
+  // 2. incoming RPC_REQUEST dispatches to onRequest and scoped reply writes [1, msgid, null, result]
   transport.emitBytes(encodeMsgpack([0, 99, REQUEST_CLIPBOARD_GET, [{ register: '*' }]]));
   expect(requests).toEqual([
     { msgid: 99, method: REQUEST_CLIPBOARD_GET, params: [{ register: '*' }] },
@@ -1108,7 +1086,7 @@ test('RpcClient dispatches incoming RPC_NOTIFICATION and RPC_REQUEST and scopes 
   const decodedResp = decodeMsgpack(transport.sent[0]) as unknown[];
   expect(decodedResp).toEqual([1, 99, null, [['from-mock'], 'v']]);
 
-  // 4. Generation race: async request in session 1 resolves after restart in session 2
+  // 3. Generation race: async request in session 1 resolves after restart in session 2
   transport.emitBytes(encodeMsgpack([0, 100, REQUEST_CLIPBOARD_GET, [{ register: '+' }]]));
   expect(deferredReply).not.toBeNull();
 
@@ -1160,10 +1138,7 @@ test('mouseEncode unit expectations and RpcClient ext_multigrid + nvim_input_mou
 
   // Verify RpcClient.attachUi sends ext_multigrid: true and sendMouseInput sends nvim_input_mouse
   const transport = new MockRpcTransport();
-  const rpc = new RpcClient({
-    transport,
-    onBinaryFrame: () => {},
-  });
+  const rpc = createMockRpcClient({ transport });
   rpc.connect();
   transport.emitReady();
   void rpc.attachUi(80, 24).catch(() => {});
