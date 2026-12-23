@@ -78,7 +78,27 @@ export type PreviewPayload =
       path: string;
       text: string;
       cursorLine: number | null;
+      colors: PreviewColors;
     };
+
+const PREVIEW_COLOR_NAMES = ['bg', 'fg', 'heading', 'link', 'code_bg', 'border', 'muted'] as const;
+
+/** Colorscheme colors as 0xRRGGBB numbers. A missing color takes the default of the preview. */
+export type PreviewColors = { dark: boolean } & {
+  [name in (typeof PREVIEW_COLOR_NAMES)[number]]?: number;
+};
+
+function parsePreviewColors(value: unknown): PreviewColors {
+  const record = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+  const colors: PreviewColors = { dark: record.dark !== false };
+  for (const name of PREVIEW_COLOR_NAMES) {
+    const color = record[name];
+    if (typeof color === 'number' && Number.isInteger(color) && color >= 0 && color <= 0xffffff) {
+      colors[name] = color;
+    }
+  }
+  return colors;
+}
 
 export function parsePreviewPayload(params: unknown[]): PreviewPayload | null {
   const first = params[0];
@@ -97,7 +117,13 @@ export function parsePreviewPayload(params: unknown[]): PreviewPayload | null {
   ) {
     return null;
   }
-  return { open: true, path, text, cursorLine: typeof line === 'number' ? line : null };
+  return {
+    open: true,
+    path,
+    text,
+    cursorLine: typeof line === 'number' ? line : null,
+    colors: parsePreviewColors(record.colors),
+  };
 }
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {

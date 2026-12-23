@@ -88,6 +88,7 @@ export {
   textToClipboardPasteResult,
   type ClipboardGetResult,
   type ClipboardSetPayload,
+  type PreviewColors,
   type PreviewPayload,
   type UnsavedStatePayload,
 } from './protocol';

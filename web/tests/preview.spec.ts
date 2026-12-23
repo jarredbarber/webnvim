@@ -6,6 +6,7 @@ import path from 'node:path';
 import { parsePreviewPayload } from '../src/net';
 import {
   openEditor,
+  readFileDuringSave,
   runNvimCommand,
   startDaemon,
   waitForAnimationsSettled,
@@ -110,6 +111,7 @@ test('the preview payload parser rejects malformed notifications', () => {
     path: '/a.md',
     text: 'x',
     cursorLine: 3,
+    colors: { dark: true },
   });
   expect(parsePreviewPayload([{ open: false }])).toEqual({ open: false });
   for (const bad of [
@@ -121,6 +123,147 @@ test('the preview payload parser rejects malformed notifications', () => {
     { ...valid, path: undefined },
   ]) {
     expect(parsePreviewPayload([bad])).toBeNull();
+  }
+});
+
+test('the preview payload parser keeps only integer colors and a boolean dark', () => {
+  const colorsOf = (colors: unknown) => {
+    const parsed = parsePreviewPayload([{ open: true, path: '', text: '', colors }]);
+    return parsed?.open ? parsed.colors : null;
+  };
+  expect(colorsOf({ dark: false, bg: 0, fg: 0xffffff, link: 5 })).toEqual({
+    dark: false,
+    bg: 0,
+    fg: 0xffffff,
+    link: 5,
+  });
+  const bad = { dark: 'no', bg: -1, fg: 0x1000000, heading: 1.5, link: '#fff', border: null };
+  expect(colorsOf({ ...bad, muted: NaN, code_bg: '1;}body{', other: 1 })).toEqual({ dark: true });
+  expect(colorsOf(undefined)).toEqual({ dark: true });
+  expect(colorsOf('red')).toEqual({ dark: true });
+});
+
+/** The `Normal` highlight of Neovim, as CSS colors. */
+async function normalColors(page: Page): Promise<{ color: string; background: string }> {
+  const name = `hl-${Math.random().toString(36).slice(2)}.txt`;
+  await runNvimCommand(
+    page,
+    `:lua local h = vim.api.nvim_get_hl(0, {name='Normal'}); vim.fn.writefile({h.fg .. ' ' .. h.bg .. ' end'}, '${name}')`,
+  );
+  const file = path.join(daemon.workdir, name);
+  await expect.poll(() => readFileDuringSave(file)).toContain('end');
+  const [color, background] = fs
+    .readFileSync(file, 'utf8')
+    .split(' ', 2)
+    .map((n) => `rgb(${Number(n) >> 16}, ${(Number(n) >> 8) & 255}, ${Number(n) & 255})`);
+  return { color, background };
+}
+
+async function expectBodyColors(
+  page: Page,
+  colors: { color: string; background: string },
+): Promise<void> {
+  await expect(inFrame(page, 'body')).toHaveCSS('color', colors.color);
+  await expect(inFrame(page, 'body')).toHaveCSS('background-color', colors.background);
+}
+
+test('the preview takes its colors from the colorscheme', async ({ page }) => {
+  write('doc.md', '# Title\n');
+  write('other.txt', 'not markdown\n');
+  await open(page, 'doc.md');
+  await openPreview(page);
+  const initial = await normalColors(page);
+  await expectBodyColors(page, initial);
+
+  await runNvimCommand(page, ':colorscheme morning');
+  const morning = await normalColors(page);
+  expect(morning).not.toEqual(initial);
+  await expectBodyColors(page, morning);
+
+  await runNvimCommand(page, ':edit other.txt');
+  await waitForCanvasText(page, 'not markdown');
+  await runNvimCommand(page, ':colorscheme blue');
+  const blue = await normalColors(page);
+  expect(blue).not.toEqual(morning);
+  await expectBodyColors(page, blue);
+  await expect(inFrame(page, 'h1')).toHaveText('Title');
+});
+
+test('frontmatter renders as metadata', async ({ page }) => {
+  write('doc.md', '---\ntitle: <b>x</b>\ntags: [a]\n---\n\nbody\n\n---\n');
+  await open(page, 'doc.md');
+  await openPreview(page);
+  await expect(inFrame(page, '.frontmatter')).toHaveText('title: <b>x</b>\ntags: [a]\n');
+  await expect(inFrame(page, '.frontmatter')).toHaveAttribute('data-line', '0');
+  await expect(inFrame(page, 'b, h1, h2')).toHaveCount(0);
+  await expect(inFrame(page, 'hr')).toHaveCount(1);
+
+  // Without a closing line, the first line is a rule again.
+  await runNvimCommand(page, ':%s/^---$/text/');
+  await runNvimCommand(page, ':1s/.*/---/');
+  await expect(inFrame(page, '.frontmatter')).toHaveCount(0);
+  await expect(inFrame(page, 'hr')).toHaveCount(1);
+});
+
+test('math renders with KaTeX fonts from data URLs, also after a live edit', async ({ page }) => {
+  const fontRequests: string[] = [];
+  page.on('request', (request) => {
+    const url = request.url();
+    if (!url.startsWith('data:') && /KaTeX|\.(woff2?|ttf)\b/i.test(url)) fontRequests.push(url);
+  });
+  write('doc.md', 'plain\n');
+  await open(page, 'doc.md');
+  await openPreview(page);
+  await expect(inFrame(page, 'p')).toHaveText('plain');
+  const srcdoc = await page.locator(PANE).getAttribute('srcdoc');
+
+  await keys(page, 'ccinline $a^2$ here');
+  await keys(page, 'o\n$$\n\\sum_{i=1}^n i\n$$');
+  await expect(inFrame(page, '.katex')).toHaveCount(2);
+  await expect(inFrame(page, '.katex-display')).toHaveCount(1);
+  const frame = await previewFrame(page);
+  await expect
+    .poll(() =>
+      frame.evaluate(() =>
+        [...document.fonts].some((f) => f.family.includes('KaTeX') && f.status === 'loaded'),
+      ),
+    )
+    .toBe(true);
+  expect(await page.locator(PANE).getAttribute('srcdoc')).toBe(srcdoc);
+  expect(fontRequests).toEqual([]);
+});
+
+test('security: hostile TeX makes no link, image or request', async ({ page }) => {
+  const sink = await startSink();
+  try {
+    const u = sink.url;
+    write(
+      'doc.md',
+      [
+        `$\\href{${u}/href}{x}$`,
+        `$\\url{${u}/url}$`,
+        `$\\includegraphics{${u}/img.png}$`,
+        `$\\htmlData{x=y}{z} \\htmlClass{c}{z} \\htmlStyle{background:url(${u}/s)}{z}$`,
+        `$$\\href{javascript:window.__p=1}{y}$$`,
+        `$\\frac{$ and $\\notacommand <img src=x onerror=window.__p=1>$`,
+        `$\\def\\a{\\a}\\a$`,
+        'end',
+      ].join('\n\n'),
+    );
+    await open(page, 'doc.md');
+    await expectSinkReachable(page, sink);
+    const before = sink.connections();
+    await openPreview(page);
+    await expect(inFrame(page, 'p').last()).toHaveText('end');
+    await expect(inFrame(page, '.katex').first()).toBeAttached();
+    await page.waitForTimeout(500);
+    await expect(inFrame(page, 'a, img, [data-x], .c')).toHaveCount(0);
+    const frame = await previewFrame(page);
+    expect(await frame.evaluate(() => (window as unknown as { __p?: number }).__p ?? null)).toBeNull();
+    expect(sink.requests).toEqual([]);
+    expect(sink.connections()).toBe(before);
+  } finally {
+    await sink.close();
   }
 });
 
