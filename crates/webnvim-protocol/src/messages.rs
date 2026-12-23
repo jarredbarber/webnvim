@@ -14,6 +14,13 @@ pub enum SpawnSignal {
     Name(String),
 }
 
+/// Size of a terminal in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 /// Request to spawn a host process with streaming stdin/stdout/stderr.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnStart {
@@ -33,6 +40,28 @@ pub struct SpawnStart {
     pub close_stdin: bool,
     #[serde(default)]
     pub stdin_b64: Option<String>,
+    /// Run the process as the leader of a new session on a new pseudoterminal. All output is
+    /// `stdout`, and stdin `eof` hangs the terminal up. The daemon stops reading after
+    /// [`PTY_WINDOW_BYTES`] of output until `spawn_consumed` reports what the client has used.
+    #[serde(default)]
+    pub pty: Option<PtySize>,
+}
+
+/// Output of a pseudoterminal that can be unconsumed, apart from one last chunk.
+pub const PTY_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Request to change the size of the pseudoterminal of a process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnResize {
+    pub stream_id: u64,
+    pub size: PtySize,
+}
+
+/// Output bytes of a pseudoterminal that the client has used.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnConsumed {
+    pub stream_id: u64,
+    pub bytes: u32,
 }
 
 /// Stdin write and/or EOF payload for an active spawned process.
@@ -107,6 +136,8 @@ pub enum SystemRequest {
     SpawnStart(SpawnStart),
     SpawnStdin(SpawnStdin),
     SpawnKill(SpawnKill),
+    SpawnResize(SpawnResize),
+    SpawnConsumed(SpawnConsumed),
 }
 
 /// Responses and streamed events sent from `webnvim-daemon` to client.
@@ -118,6 +149,8 @@ pub enum SystemResponse {
     SpawnOutput(SpawnOutput),
     SpawnKillAck { stream_id: u64 },
     SpawnExit(SpawnExit),
+    SpawnResizeAck { stream_id: u64 },
+    SpawnConsumedAck { stream_id: u64 },
     Error(ProtocolError),
 }
 
