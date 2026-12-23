@@ -1,13 +1,16 @@
 import {
   API_HEALTH_ROUTE,
   ClipboardBridge,
+  NOTIFY_IMAGE,
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   RpcClient,
   SystemBridge,
   SystemWsClient,
+  parseImagePayload,
   parseUnsavedStatePayload,
   type DaemonHealthInfo,
+  type ImagePayload,
   type MouseAction,
   type MouseButton,
   type RpcTransport,
@@ -38,6 +41,8 @@ export interface SessionRuntime {
   prepareAttach: () => { cols: number; rows: number };
   getGridSize: () => { cols: number; rows: number };
   scheduleRender: (triggerMs?: number) => void;
+  /** Loads an inline image and resolves with its size in cells. */
+  loadImage?: (request: ImagePayload) => Promise<{ cols: number; rows: number } | null>;
   onBeforeOpen?: () => void;
   onRedrawFlush?: (wasmStartMs: number, wasmEndMs: number) => void;
   onInputRecorded?: (sentAtMs: number) => void;
@@ -267,6 +272,15 @@ export class SessionLifecycle {
       },
       onNotification: (method, params) => {
         if (this.disposed) return;
+        if (method === NOTIFY_IMAGE) {
+          const request = parseImagePayload(params);
+          if (request) {
+            void this.showImage(runtime, request).catch((err) => {
+              console.warn('[webnvim] image failed:', err);
+            });
+          }
+          return;
+        }
         if (method === NOTIFY_SETTINGS) {
           const parsed = parseLuaSettingsNotification(params);
           if (parsed) {
@@ -406,6 +420,17 @@ export class SessionLifecycle {
         this.systemWs.connect();
       }
     }
+  }
+
+  private async showImage(runtime: SessionRuntime, request: ImagePayload): Promise<void> {
+    const size = await runtime.loadImage?.(request);
+    const rpc = this.rpc;
+    if (!size || this.disposed || !rpc?.isOpen()) return;
+    runtime.scheduleRender();
+    await rpc.sendRequest('nvim_exec_lua', [
+      "require('webnvim.image').resize(...)",
+      [request.id, size.cols, size.rows],
+    ]);
   }
 
   sendInput(keys: string): void {

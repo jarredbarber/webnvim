@@ -9,7 +9,7 @@ import {
   SystemWsClient,
   type RpcTransport,
 } from '../net';
-import { normalizeDpr, WebGL2Renderer } from '../renderer';
+import { normalizeDpr, WebGL2Renderer, type ImageInfo } from '../renderer';
 import {
   getDeviceSettings,
   subscribeDeviceSettings,
@@ -92,6 +92,8 @@ export interface WebNvimDebugApi {
   glyphCount: () => number;
   bgCount: () => number;
   primitiveCount: () => number;
+  imageCount: () => number;
+  images: () => ImageInfo[];
   atlasPageCount?: () => number;
   fontSize: () => number;
   lineHeight: () => number;
@@ -402,6 +404,7 @@ export async function mountEditorView(
       renderer = new WebGL2Renderer(canvas, wasmExports.memory, {
         onContextRestored: () => scheduleRender(),
         onDprChange: () => applyCanvasMetrics(true),
+        onImageLoad: () => scheduleRender(),
       });
     } catch (err) {
       if (!outerDisposed && generation === sessionGeneration) {
@@ -668,6 +671,11 @@ export async function mountEditorView(
         core.rebuild_if_dirty();
         return core.primitive_count();
       },
+      imageCount: () => {
+        core.rebuild_if_dirty();
+        return core.image_count();
+      },
+      images: () => renderer.imageInfo(),
       atlasPageCount: () => core.atlas_page_count(),
       fontSize: () => activeFontSize,
       lineHeight: () => activeLineHeight,
@@ -732,6 +740,7 @@ export async function mountEditorView(
       },
       getGridSize: () => ({ cols: lastCols, rows: lastRows }),
       scheduleRender,
+      loadImage: (request) => renderer.loadImage(core, request),
       onBeforeOpen: () => {
         latencyTracker.clearPending();
       },

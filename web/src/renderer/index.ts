@@ -5,3 +5,4 @@ export {
   type GridDimensions,
   type WebGL2RendererOptions,
 } from './webgl2';
+export type { ImageInfo } from './imageStore';

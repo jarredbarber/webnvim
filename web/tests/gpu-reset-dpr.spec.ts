@@ -282,6 +282,8 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
     glyph_len: () => 0,
     primitive_ptr: () => 0,
     primitive_len: () => 0,
+    image_ptr: () => 0,
+    image_len: () => 0,
     overlay_ptr: () => 0,
     overlay_len: () => 0,
     is_cursor_animating: () => false,
@@ -300,6 +302,8 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
     layer_glyph_count: () => 0,
     layer_primitive_start: () => 0,
     layer_primitive_count: () => 0,
+    layer_image_start: () => 0,
+    layer_image_count: () => 0,
     layer_overlay_start: () => 0,
     layer_overlay_count: () => 0,
   } as unknown as Parameters<WebGL2Renderer['render']>[0];
@@ -347,9 +351,9 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
   harness.setContextLost(false);
   harness.dispatchCanvasEvent('webglcontextrestored');
   expect(restoredCount).toBe(1);
-  expect(harness.counts().createdPrograms).toBe(10);
-  expect(harness.counts().createdVaos).toBe(8);
-  expect(harness.counts().createdBuffers).toBe(8);
+  expect(harness.counts().createdPrograms).toBe(12);
+  expect(harness.counts().createdVaos).toBe(10);
+  expect(harness.counts().createdBuffers).toBe(10);
   expect(harness.counts().createdTextures).toBe(2);
 
   // Next render() must force full atlas upload even though core.atlas_dirty() is false,
@@ -368,9 +372,9 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
   renderer.dispose();
   expect(harness.canvasListeners.get('webglcontextlost')?.size ?? 0).toBe(0);
   expect(harness.canvasListeners.get('webglcontextrestored')?.size ?? 0).toBe(0);
-  expect(harness.counts().deletedPrograms).toBe(5);
-  expect(harness.counts().deletedVaos).toBe(4);
-  expect(harness.counts().deletedBuffers).toBe(4);
+  expect(harness.counts().deletedPrograms).toBe(6);
+  expect(harness.counts().deletedVaos).toBe(5);
+  expect(harness.counts().deletedBuffers).toBe(5);
   expect(harness.counts().deletedTextures).toBe(1);
 });
 
@@ -408,6 +412,8 @@ test('WebGL2Renderer rebuilds blur FBOs after context loss and skips gl.delete* 
     glyph_len: () => 0,
     primitive_ptr: () => 0,
     primitive_len: () => 0,
+    image_ptr: () => 0,
+    image_len: () => 0,
     overlay_ptr: () => 0,
     overlay_len: () => 0,
     is_cursor_animating: () => false,
@@ -426,6 +432,8 @@ test('WebGL2Renderer rebuilds blur FBOs after context loss and skips gl.delete* 
     layer_glyph_count: () => 0,
     layer_primitive_start: () => 0,
     layer_primitive_count: () => 0,
+    layer_image_start: () => 0,
+    layer_image_count: () => 0,
     layer_overlay_start: () => 0,
     layer_overlay_count: () => 0,
   } as unknown as Parameters<WebGL2Renderer['render']>[0];

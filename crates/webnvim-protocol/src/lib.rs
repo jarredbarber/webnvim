@@ -62,6 +62,7 @@ pub const REDRAW_METHOD: &str = "redraw";
 
 /// Custom webnvim RPC notification identifiers (shared contract with Lua companion).
 pub const NOTIFY_CLIPBOARD_SET: &str = "webnvim_clipboard_set";
+pub const NOTIFY_IMAGE: &str = "webnvim_image";
 
 /// Custom webnvim RPC request identifiers (shared contract with Lua companion).
 pub const REQUEST_CLIPBOARD_GET: &str = "webnvim_clipboard_get";
@@ -79,6 +80,7 @@ export const NVIM_PASTE = '{NVIM_PASTE}';\n\
 export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
 export const FS_ROUTE_PREFIX = '{FS_ROUTE_PREFIX}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
+export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"
     )
 }
@@ -106,6 +108,7 @@ mod tests {
         let expected_entries = [
             ("clipboard_set", NOTIFY_CLIPBOARD_SET),
             ("clipboard_get", REQUEST_CLIPBOARD_GET),
+            ("image", NOTIFY_IMAGE),
         ];
         for (key, value) in expected_entries {
             let needle = format!("{key} = \"{value}\"");
@@ -117,7 +120,6 @@ mod tests {
         }
 
         for removed in [
-            "webnvim_image",
             "webnvim_preview",
             "webnvim_mode",
             "webnvim_split_zoom",

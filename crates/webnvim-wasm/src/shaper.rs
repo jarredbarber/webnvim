@@ -2,6 +2,7 @@ use rustybuzz::UnicodeBuffer;
 
 use crate::atlas::{GlyphAtlas, FONT_FALLBACK, FONT_PRIMARY};
 use crate::grid::{Cell, ResolvedStyle};
+use crate::placeholder::PLACEHOLDER;
 use crate::primitives::is_box_or_block;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,7 +22,7 @@ fn is_non_text_cell(text: &str) -> bool {
     let Some(first) = text.chars().next() else {
         return true;
     };
-    first == ' ' || first == '\0' || is_box_or_block(first)
+    first == ' ' || first == '\0' || first == PLACEHOLDER || is_box_or_block(first)
 }
 
 #[cold]

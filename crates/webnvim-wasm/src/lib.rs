@@ -5,6 +5,7 @@ pub mod animation;
 pub mod atlas;
 pub mod decoder;
 pub mod grid;
+pub mod placeholder;
 pub mod primitives;
 pub mod renderer_data;
 pub mod shaper;
@@ -17,6 +18,7 @@ use crate::animation::AnimationState;
 use crate::atlas::GlyphAtlas;
 use crate::decoder::{decode_rpc_frame, FrameKind};
 use crate::grid::{CursorShape, EditorState};
+use crate::placeholder::IMAGE_STRIDE_FLOATS;
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{
     rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
@@ -426,6 +428,14 @@ impl WebNvimCore {
         self.layer(idx).map_or(0, |l| l.glyph_count)
     }
 
+    pub fn layer_image_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.image_start)
+    }
+
+    pub fn layer_image_count(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.image_count)
+    }
+
     pub fn layer_overlay_start(&self, idx: u32) -> u32 {
         self.layer(idx).map_or(0, |l| l.overlay_start)
     }
@@ -583,6 +593,18 @@ impl WebNvimCore {
 
     pub fn glyph_count(&self) -> u32 {
         (self.buffers.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32
+    }
+
+    pub fn image_ptr(&self) -> *const f32 {
+        self.buffers.image_instances.as_ptr()
+    }
+
+    pub fn image_len(&self) -> usize {
+        self.buffers.image_instances.len()
+    }
+
+    pub fn image_count(&self) -> u32 {
+        (self.buffers.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32
     }
 
     pub fn overlay_ptr(&self) -> *const f32 {
