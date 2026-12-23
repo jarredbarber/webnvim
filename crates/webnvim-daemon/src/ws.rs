@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
@@ -239,9 +239,12 @@ pub(crate) async fn ws_upgrade_handler(
 
     let limit = ws_payload_limit(state.config.max_file_bytes);
 
+    // Before the upgrade, so that a shutdown also waits for a connection that is not open yet.
+    let shutdown = state.shutdown.subscribe();
+
     ws.max_message_size(limit)
         .max_frame_size(limit)
-        .on_upgrade(move |socket| serve_ws(socket, state))
+        .on_upgrade(move |socket| serve_ws(socket, state, shutdown))
         .into_response()
 }
 
@@ -284,7 +287,7 @@ fn reply_later(
     });
 }
 
-async fn serve_ws(socket: WebSocket, state: AppState) {
+async fn serve_ws(socket: WebSocket, state: AppState, mut shutdown: watch::Receiver<bool>) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
@@ -314,174 +317,182 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     // Dropping the set on disconnect aborts the replies that are still pending.
     let mut replies = JoinSet::new();
 
-    while let Some(msg_res) = ws_receiver.next().await {
-        while replies.try_join_next().is_some() {}
-        let msg = match msg_res {
-            Ok(m) => m,
-            Err(err) => {
-                debug!("websocket receive error on conn {conn_id}: {err}");
-                break;
-            }
-        };
+    let requests = async {
+        while let Some(msg_res) = ws_receiver.next().await {
+            while replies.try_join_next().is_some() {}
+            let msg = match msg_res {
+                Ok(m) => m,
+                Err(err) => {
+                    debug!("websocket receive error on conn {conn_id}: {err}");
+                    break;
+                }
+            };
 
-        match msg {
-            Message::Text(text) => {
-                let envelope: SystemRequestEnvelope = match serde_json::from_str(&text) {
-                    Ok(env) => env,
-                    Err(err) => {
+            match msg {
+                Message::Text(text) => {
+                    let envelope: SystemRequestEnvelope = match serde_json::from_str(&text) {
+                        Ok(env) => env,
+                        Err(err) => {
+                            let _ = outbound_tx
+                                .send(SystemResponseEnvelope::new(
+                                    None,
+                                    SystemResponse::Error(ProtocolError {
+                                        code: ErrorCode::InvalidRequest,
+                                        message: format!("invalid request JSON: {err}"),
+                                        retryable: false,
+                                    }),
+                                ))
+                                .await;
+                            continue;
+                        }
+                    };
+
+                    if envelope.jsonrpc != JSONRPC_VERSION {
                         let _ = outbound_tx
                             .send(SystemResponseEnvelope::new(
-                                None,
+                                Some(envelope.id),
                                 SystemResponse::Error(ProtocolError {
                                     code: ErrorCode::InvalidRequest,
-                                    message: format!("invalid request JSON: {err}"),
+                                    message: format!(
+                                        "unsupported jsonrpc version: {}",
+                                        envelope.jsonrpc
+                                    ),
                                     retryable: false,
                                 }),
                             ))
                             .await;
                         continue;
                     }
-                };
 
-                if envelope.jsonrpc != JSONRPC_VERSION {
-                    let _ = outbound_tx
-                        .send(SystemResponseEnvelope::new(
-                            Some(envelope.id),
-                            SystemResponse::Error(ProtocolError {
-                                code: ErrorCode::InvalidRequest,
-                                message: format!(
-                                    "unsupported jsonrpc version: {}",
-                                    envelope.jsonrpc
-                                ),
-                                retryable: false,
-                            }),
-                        ))
-                        .await;
-                    continue;
-                }
-
-                let req_id = envelope.id;
-                match envelope.request {
-                    SystemRequest::SpawnStart(start) => {
-                        match spawn_manager.start_gated(start).await {
-                            Ok((stream_id, ready_tx)) => {
-                                let _ = outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id),
-                                        SystemResponse::SpawnStarted { stream_id },
-                                    ))
-                                    .await;
-                                let _ = ready_tx.send(());
-                            }
-                            Err(err) => {
-                                let _ = outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id),
-                                        SystemResponse::Error(err.to_protocol_error()),
-                                    ))
-                                    .await;
-                            }
-                        }
-                    }
-                    SystemRequest::SpawnStdin(stdin_req) => {
-                        match spawn_manager.enqueue_stdin(stdin_req) {
-                            Ok((stream_id, reply_rx)) => {
-                                let outbound_clone = outbound_tx.clone();
-                                replies.spawn(async move {
-                                    let response = match reply_rx.await {
-                                        Ok(Ok(())) => SystemResponse::SpawnStdinAck { stream_id },
-                                        Ok(Err(err)) => {
-                                            SystemResponse::Error(err.to_protocol_error())
-                                        }
-                                        Err(_) => SystemResponse::Error(ProtocolError {
-                                            code: ErrorCode::IoError,
-                                            message: format!(
-                                                "spawn stream {stream_id} stdin is closed"
-                                            ),
-                                            retryable: false,
-                                        }),
-                                    };
-                                    let _ = outbound_clone
+                    let req_id = envelope.id;
+                    match envelope.request {
+                        SystemRequest::SpawnStart(start) => {
+                            match spawn_manager.start_gated(start).await {
+                                Ok((stream_id, ready_tx)) => {
+                                    let _ = outbound_tx
                                         .send(SystemResponseEnvelope::new(
                                             Some(req_id),
-                                            response,
+                                            SystemResponse::SpawnStarted { stream_id },
                                         ))
                                         .await;
-                                });
-                            }
-                            Err(err) => {
-                                let _ = outbound_tx
-                                    .send(SystemResponseEnvelope::new(
-                                        Some(req_id),
-                                        SystemResponse::Error(err.to_protocol_error()),
-                                    ))
-                                    .await;
+                                    let _ = ready_tx.send(());
+                                }
+                                Err(err) => {
+                                    let _ = outbound_tx
+                                        .send(SystemResponseEnvelope::new(
+                                            Some(req_id),
+                                            SystemResponse::Error(err.to_protocol_error()),
+                                        ))
+                                        .await;
+                                }
                             }
                         }
-                    }
-                    SystemRequest::SpawnKill(kill_req) => {
-                        let manager = spawn_manager.clone();
-                        reply_later(&mut replies, &outbound_tx, req_id, async move {
-                            let result = manager.kill(kill_req).await;
-                            result.map(|stream_id| SystemResponse::SpawnKillAck { stream_id })
-                        });
-                    }
-                    SystemRequest::SpawnResize(resize_req) => {
-                        // Not from a task, so that resizes apply in the order of the requests.
-                        let response = match spawn_manager.resize(resize_req).await {
-                            Ok(stream_id) => SystemResponse::SpawnResizeAck { stream_id },
-                            Err(err) => SystemResponse::Error(err.to_protocol_error()),
-                        };
-                        let _ = outbound_tx
-                            .send(SystemResponseEnvelope::new(Some(req_id), response))
-                            .await;
-                    }
-                    SystemRequest::SpawnConsumed(consumed_req) => {
-                        let manager = spawn_manager.clone();
-                        reply_later(&mut replies, &outbound_tx, req_id, async move {
-                            let result = manager.consumed(consumed_req).await;
-                            result.map(|stream_id| SystemResponse::SpawnConsumedAck { stream_id })
-                        });
-                    }
-                    SystemRequest::SpawnCloseOutput(close_req) => {
-                        let spawn_clone = spawn_manager.clone();
-                        let outbound_clone = outbound_tx.clone();
-                        replies.spawn(async move {
-                            let response = match spawn_clone.close_output(close_req).await {
-                                Ok(stream_id) => {
-                                    SystemResponse::SpawnCloseOutputAck { stream_id }
+                        SystemRequest::SpawnStdin(stdin_req) => {
+                            match spawn_manager.enqueue_stdin(stdin_req) {
+                                Ok((stream_id, reply_rx)) => {
+                                    let outbound_clone = outbound_tx.clone();
+                                    replies.spawn(async move {
+                                        let response = match reply_rx.await {
+                                            Ok(Ok(())) => SystemResponse::SpawnStdinAck { stream_id },
+                                            Ok(Err(err)) => {
+                                                SystemResponse::Error(err.to_protocol_error())
+                                            }
+                                            Err(_) => SystemResponse::Error(ProtocolError {
+                                                code: ErrorCode::IoError,
+                                                message: format!(
+                                                    "spawn stream {stream_id} stdin is closed"
+                                                ),
+                                                retryable: false,
+                                            }),
+                                        };
+                                        let _ = outbound_clone
+                                            .send(SystemResponseEnvelope::new(
+                                                Some(req_id),
+                                                response,
+                                            ))
+                                            .await;
+                                    });
                                 }
+                                Err(err) => {
+                                    let _ = outbound_tx
+                                        .send(SystemResponseEnvelope::new(
+                                            Some(req_id),
+                                            SystemResponse::Error(err.to_protocol_error()),
+                                        ))
+                                        .await;
+                                }
+                            }
+                        }
+                        SystemRequest::SpawnKill(kill_req) => {
+                            let manager = spawn_manager.clone();
+                            reply_later(&mut replies, &outbound_tx, req_id, async move {
+                                let result = manager.kill(kill_req).await;
+                                result.map(|stream_id| SystemResponse::SpawnKillAck { stream_id })
+                            });
+                        }
+                        SystemRequest::SpawnResize(resize_req) => {
+                            // Not from a task, so that resizes apply in the order of the requests.
+                            let response = match spawn_manager.resize(resize_req).await {
+                                Ok(stream_id) => SystemResponse::SpawnResizeAck { stream_id },
                                 Err(err) => SystemResponse::Error(err.to_protocol_error()),
                             };
-                            let _ = outbound_clone
+                            let _ = outbound_tx
                                 .send(SystemResponseEnvelope::new(Some(req_id), response))
                                 .await;
-                        });
-                    }
-                    sock_req @ (SystemRequest::SockListen(_)
-                    | SystemRequest::SockConnect(_)
-                    | SystemRequest::SockWrite(_)
-                    | SystemRequest::SockClose { .. }
-                    | SystemRequest::SockResolve { .. }) => {
-                        // `request` applies in the order of the requests. Only the reply waits.
-                        if let Some(reply) = socks.request(sock_req) {
+                        }
+                        SystemRequest::SpawnConsumed(consumed_req) => {
+                            let manager = spawn_manager.clone();
                             reply_later(&mut replies, &outbound_tx, req_id, async move {
-                                Ok(reply.await)
+                                let result = manager.consumed(consumed_req).await;
+                                result.map(|stream_id| SystemResponse::SpawnConsumedAck { stream_id })
                             });
+                        }
+                        SystemRequest::SpawnCloseOutput(close_req) => {
+                            let spawn_clone = spawn_manager.clone();
+                            let outbound_clone = outbound_tx.clone();
+                            replies.spawn(async move {
+                                let response = match spawn_clone.close_output(close_req).await {
+                                    Ok(stream_id) => {
+                                        SystemResponse::SpawnCloseOutputAck { stream_id }
+                                    }
+                                    Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                                };
+                                let _ = outbound_clone
+                                    .send(SystemResponseEnvelope::new(Some(req_id), response))
+                                    .await;
+                            });
+                        }
+                        sock_req @ (SystemRequest::SockListen(_)
+                        | SystemRequest::SockConnect(_)
+                        | SystemRequest::SockWrite(_)
+                        | SystemRequest::SockClose { .. }
+                        | SystemRequest::SockResolve { .. }) => {
+                            // `request` applies in the order of the requests. Only the reply waits.
+                            if let Some(reply) = socks.request(sock_req) {
+                                reply_later(&mut replies, &outbound_tx, req_id, async move {
+                                    Ok(reply.await)
+                                });
+                            }
                         }
                     }
                 }
+                Message::Close(_) => break,
+                Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
             }
-            Message::Close(_) => break,
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
         }
+    };
+    // All of the loop, not only the read: a request can wait for a full channel.
+    tokio::select! {
+        () = requests => {}
+        _ = shutdown.wait_for(|&stop| stop) => {}
     }
 
+    // First, so that a process that waits to send its output to a stalled client gets an error.
+    spawn_forwarder.abort();
+    writer_task.abort();
     spawn_manager.shutdown_all().await;
     socks.shutdown_all();
     drop(replies);
-    spawn_forwarder.abort();
-    writer_task.abort();
 }
 
 #[cfg(test)]

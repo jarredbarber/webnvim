@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
+use tokio::sync::watch;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::ws::{validate_host, ws_upgrade_handler};
@@ -79,6 +80,9 @@ pub struct AppState {
     /// `$XDG_RUNTIME_DIR` of the editor, so that host processes reach its sockets. Private to the
     /// user, short enough for a socket path, and removed when the daemon exits.
     pub runtime_dir: Option<Arc<tempfile::TempDir>>,
+    /// Send `true` to make each `/ws` connection clean up. Each one holds a receiver until it has
+    /// done so, so `closed()` then waits for all of them.
+    pub shutdown: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -102,6 +106,7 @@ impl AppState {
             canon_home_dir,
             host_fs,
             runtime_dir: create_runtime_dir(),
+            shutdown: watch::Sender::new(false),
         })
     }
 }
