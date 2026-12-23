@@ -230,14 +230,6 @@ pub fn resolve_nofollow_within_canon_roots(
     Ok(joined)
 }
 
-/// Resolves a candidate path (relative or absolute) against an already-canonicalized `canon_base`.
-pub fn resolve_candidate_within_canon_root(
-    canon_base: &Path,
-    candidate: &Path,
-) -> Result<PathBuf, PathGuardError> {
-    resolve_within_canon_roots(&[canon_base.to_path_buf()], candidate)
-}
-
 /// Resolves a target path for creation or rename destination across multiple canonicalized roots
 /// where the leaf file may not yet exist, while rejecting escaping symlinks and traversal.
 pub fn resolve_target_within_canon_roots(

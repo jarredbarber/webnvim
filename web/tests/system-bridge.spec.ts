@@ -85,8 +85,8 @@ test('SystemWsClient correlates spawn requests, auth, protocol errors, and recon
     id: req1.id,
     kind: 'error',
     result: {
-      code: 'path_outside_root',
-      message: 'outside root',
+      code: 'not_found',
+      message: 'no such directory',
       retryable: false,
     },
   });

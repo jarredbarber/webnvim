@@ -1,5 +1,4 @@
 local rpc = require("webnvim.rpc")
-local vfs = require("webnvim.vfs")
 
 local M = {}
 
@@ -83,15 +82,12 @@ local function normalize_cmd(cmd, allow_string)
   return command, args
 end
 
+--- Returns the `file://` URI of `cwd`. A relative or missing `cwd` starts at `getcwd()`.
 local function resolve_cwd(cwd)
   if type(cwd) ~= "string" or cwd == "" then
-    return vim.NIL, nil
+    cwd = vim.fn.getcwd()
   end
-  local uri, err = vfs.resolve_uri(cwd)
-  if not uri then
-    return nil, err or ("invalid cwd: " .. cwd)
-  end
-  return uri, nil
+  return "file://" .. vim.fn.fnamemodify(cwd, ":p")
 end
 
 local function normalize_env(env)
@@ -367,7 +363,7 @@ function M._on_event(ev)
   end
 end
 
-local function create_job(kind, command, args, cwd_uri, opts, on_exit, stdin_cfg)
+local function create_job(kind, command, args, opts, on_exit, stdin_cfg)
   local job_id = M._next_job_id
   M._next_job_id = M._next_job_id + 1
 
@@ -405,6 +401,7 @@ local function create_job(kind, command, args, cwd_uri, opts, on_exit, stdin_cfg
     result = nil,
   }
 
+  local cwd_uri = resolve_cwd(opts.cwd)
   M._jobs[job_id] = job
   rpc.notify(rpc.methods.sys_spawn_start, {
     job_id = job_id,
@@ -493,13 +490,8 @@ function M.system(cmd, opts, on_exit)
     error(args_or_err)
   end
 
-  local cwd_uri, cwd_err = resolve_cwd(opts.cwd)
-  if cwd_uri == nil and cwd_err then
-    error(cwd_err)
-  end
-
   local stdin_cfg = resolve_system_stdin(opts.stdin)
-  local job = create_job("system", command, args_or_err, cwd_uri, opts, on_exit, stdin_cfg)
+  local job = create_job("system", command, args_or_err, opts, on_exit, stdin_cfg)
 
   local obj = {
     pid = job.id,
@@ -582,7 +574,6 @@ local function exec_sync_for_fn(cmd, input)
     "system",
     command,
     args_or_err,
-    vim.NIL,
     { collect_combined = true },
     nil,
     { stdin_open = false, close_stdin = true, stdin_b64 = stdin_b64 }
@@ -650,17 +641,11 @@ function M.jobstart(cmd, opts)
     return 0
   end
 
-  local cwd_uri, cwd_err = resolve_cwd(opts.cwd)
-  if cwd_uri == nil and cwd_err then
-    return -1
-  end
-
   local close_stdin = opts.stdin == "null"
   local job = create_job(
     "job",
     command,
     args_or_err,
-    cwd_uri,
     opts,
     nil,
     { stdin_open = not close_stdin, close_stdin = close_stdin, stdin_b64 = nil }
@@ -836,7 +821,8 @@ local function append_run_line(buf, line)
 end
 
 --- Runs a shell command on `webnvim-daemon` and streams output into a scratch split buffer.
-function M.run(cmd_str)
+--- `stdin` is an optional string that the command reads.
+function M.run(cmd_str, stdin)
   local trimmed = type(cmd_str) == "string" and vim.trim(cmd_str) or ""
   if trimmed == "" then
     vim.notify("Usage: :Run <cmd>", vim.log.levels.WARN)
@@ -849,6 +835,7 @@ function M.run(cmd_str)
 
   M.system({ "sh", "-c", trimmed }, {
     text = true,
+    stdin = stdin,
     stdout = function(_err, data)
       if data then
         append_run_text(buf, out_ref, data)
@@ -866,6 +853,10 @@ function M.run(cmd_str)
       end
     end,
   }, function(res)
+    M._shell_error = res.code
+    if res.error then
+      append_run_line(buf, res.error)
+    end
     append_run_line(buf, "[exit " .. tostring(res.code or 0) .. "]")
   end)
 end
@@ -934,22 +925,6 @@ function M.setup()
   vim.api.nvim_create_user_command("Run", function(opts)
     M.run(opts.args)
   end, { nargs = "+" })
-
-  local ctrl_u = vim.api.nvim_replace_termcodes("<C-u>", true, false, true)
-  local cr = vim.api.nvim_replace_termcodes("<CR>", true, false, true)
-  vim.keymap.set("c", "<CR>", function()
-    if vim.fn.getcmdtype() == ":" then
-      local line = vim.fn.getcmdline()
-      local cmd = line:match("^%s*!([^!].*)$")
-      if cmd then
-        local trimmed = vim.trim(cmd)
-        if trimmed ~= "" then
-          return ctrl_u .. "Run " .. trimmed .. cr
-        end
-      end
-    end
-    return cr
-  end, { expr = true, silent = true, desc = "Webnvim: rewrite :!<cmd> to :Run <cmd>" })
 end
 
 return M
