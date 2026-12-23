@@ -34,6 +34,11 @@ export interface SpawnKill {
   signal: SpawnSignal | null;
 }
 
+export interface SpawnCloseOutput {
+  stream_id: number;
+  is_stderr: boolean;
+}
+
 export interface SpawnOutput {
   stream_id: number;
   is_stderr: boolean;
@@ -67,7 +72,8 @@ export type SystemRequest =
   | { method: 'spawn_stdin'; params: SpawnStdin }
   | { method: 'spawn_kill'; params: SpawnKill }
   | { method: 'spawn_resize'; params: { stream_id: number; size: PtySize } }
-  | { method: 'spawn_consumed'; params: { stream_id: number; bytes: number } };
+  | { method: 'spawn_consumed'; params: { stream_id: number; bytes: number } }
+  | { method: 'spawn_close_output'; params: SpawnCloseOutput };
 
 export type SystemRequestEnvelope = SystemRequest & {
   jsonrpc: typeof JSONRPC_VERSION;
@@ -79,6 +85,8 @@ export type SystemResponse =
   | { kind: 'spawn_stdin_ack'; result: { stream_id: number } }
   | { kind: 'spawn_output'; result: SpawnOutput }
   | { kind: 'spawn_kill_ack'; result: { stream_id: number } }
+  | { kind: 'spawn_close_output_ack'; result: { stream_id: number } }
+  | { kind: 'spawn_process_exit'; result: SpawnExit }
   | { kind: 'spawn_exit'; result: SpawnExit }
   | { kind: 'spawn_resize_ack'; result: { stream_id: number } }
   | { kind: 'spawn_consumed_ack'; result: { stream_id: number } }

@@ -13,6 +13,8 @@ export const PROC_EXIT = 3;
 export const PROC_STARTED = 4;
 /** Body: `PROC_ENOENT`, `PROC_EACCES` or `PROC_EIO` (i32). */
 export const PROC_FAILED = 5;
+/** As `PROC_EXIT`, but the output is still open. `PROC_EXIT` follows. */
+export const PROC_PROCESS_EXIT = 6;
 
 /** The results of a failed `webnvim_spawn`. See `scripts/nvim-wasm/libuv/`. */
 export const PROC_ENOENT = -1;
@@ -41,6 +43,8 @@ export type ProcMessage = { type: 'proc'; pid: number } & (
   | { op: 'stdin'; data: Uint8Array; eof: boolean }
   | { op: 'kill'; signal: number | string }
   | { op: 'resize'; size: PtySize }
+  /** Closes the read end of an output. */
+  | { op: 'close'; stderr: boolean }
   /** Closes the pseudoterminal. */
   | { op: 'hangup' }
   /** Neovim has read this much output of a pseudoterminal. */

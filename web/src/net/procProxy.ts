@@ -6,6 +6,7 @@ import {
   PROC_EXIT,
   PROC_FAILED,
   PROC_FRAME_HEADER_BYTES,
+  PROC_PROCESS_EXIT,
   PROC_RING_HEADER_BYTES,
   PROC_STARTED,
   PROC_STDERR,
@@ -68,6 +69,10 @@ export class ProcProxy {
     // The process can exit first. There is then nothing to do.
     if (msg.op === 'kill') {
       void proc.handle?.kill(msg.signal).catch(() => {});
+      return;
+    }
+    if (msg.op === 'close') {
+      void proc.handle?.closeOutput(msg.stderr).catch(() => {});
       return;
     }
     if (msg.op === 'resize') {
@@ -143,6 +148,8 @@ export class ProcProxy {
         {
           onStdout: (data) => this.push(PROC_STDOUT, pid, data),
           onStderr: (data) => this.push(PROC_STDERR, pid, data),
+          onProcessExit: (e) =>
+            this.push(PROC_PROCESS_EXIT, pid, int32Body(e.exit_code ?? 0, e.signal ?? 0)),
           onExit: (e) => exit(e.exit_code ?? 0, e.signal ?? 0),
           // Before the start, `started` rejects. After it, the connection is lost, and the daemon
           // kills the process.

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use webnvim_protocol::{
-    ErrorCode, ProtocolError, RequestId, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal,
+    ErrorCode, ProtocolError, RequestId, SpawnCloseOutput, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal,
     SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse,
     SystemResponseEnvelope, Uri, UriScheme,
 };
@@ -118,6 +118,10 @@ fn system_request_and_response_envelopes_roundtrip() {
             data_b64: "aGk=".to_owned(),
             eof: true,
         }),
+        SystemRequest::SpawnCloseOutput(SpawnCloseOutput {
+            stream_id: 2,
+            is_stderr: true,
+        }),
         SystemRequest::SpawnKill(SpawnKill {
             stream_id: 2,
             signal: Some(SpawnSignal::Number(15)),
@@ -138,6 +142,13 @@ fn system_request_and_response_envelopes_roundtrip() {
             data_b64: "aGk=".to_owned(),
         }),
         SystemResponse::SpawnKillAck { stream_id: 2 },
+        SystemResponse::SpawnCloseOutputAck { stream_id: 2 },
+        SystemResponse::SpawnProcessExit(SpawnExit {
+            stream_id: 2,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        }),
         SystemResponse::SpawnExit(SpawnExit {
             stream_id: 2,
             exit_code: Some(0),

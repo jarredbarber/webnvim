@@ -44,6 +44,8 @@ export interface SystemWsClientOptions {
 export interface SpawnCallbacks {
   onStdout?: (data: Uint8Array) => void;
   onStderr?: (data: Uint8Array) => void;
+  /** The process has exited, and its output is still open. `onExit` follows. */
+  onProcessExit?: (result: SpawnExit) => void;
   onExit?: (result: SpawnExit) => void;
   onError?: (err: Error) => void;
 }
@@ -58,6 +60,8 @@ export interface SpawnHandle {
   resize: (size: PtySize) => Promise<void>;
   /** Lets the daemon read this much more output of a pseudoterminal. */
   consumed: (bytes: number) => Promise<void>;
+  /** Closes the read end of an output. */
+  closeOutput: (isStderr: boolean) => Promise<void>;
 }
 
 interface ActiveSpawnStream {
@@ -336,6 +340,11 @@ export class SystemWsClient {
       resize: (size) => acked({ method: 'spawn_resize', params: { stream_id: streamId, size } }),
       consumed: (bytes) =>
         acked({ method: 'spawn_consumed', params: { stream_id: streamId, bytes } }),
+      closeOutput: (isStderr) =>
+        acked({
+          method: 'spawn_close_output',
+          params: { stream_id: streamId, is_stderr: isStderr },
+        }),
     };
   }
 
@@ -510,6 +519,11 @@ export class SystemWsClient {
           stream.callbacks?.onStdout?.(bytes);
         }
       }
+      return;
+    }
+
+    if (envelope.kind === 'spawn_process_exit') {
+      this.spawnStreams.get(envelope.result.stream_id)?.callbacks?.onProcessExit?.(envelope.result);
       return;
     }
 
