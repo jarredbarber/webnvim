@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { build as esbuild } from 'esbuild';
 import { defineConfig, type Plugin } from 'vite';
 
 function fsAllowPaths(): string[] {
@@ -26,6 +27,40 @@ function readNvimWasmSha(): string {
   } catch (cause) {
     throw new Error('public/nvim-wasm/.sha256 is missing; run scripts/fetch-nvim-wasm.sh', { cause });
   }
+}
+
+async function bundleNvimWorker(): Promise<string> {
+  const result = await esbuild({
+    entryPoints: [path.resolve('src/worker/index.ts')],
+    bundle: true,
+    write: false,
+    // The worker is a classic script, because it loads `nvim.js` with `importScripts`.
+    format: 'iife',
+    target: 'esnext',
+  });
+  return result.outputFiles[0].text;
+}
+
+/** Serves and emits `src/worker/` as `/nvim-worker.js`, a path that the daemon does not cache. */
+function nvimWorker(): Plugin {
+  return {
+    name: 'webnvim-nvim-worker',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (req.url?.split('?')[0] !== '/nvim-worker.js') return next();
+        bundleNvimWorker().then((code) => {
+          // The page requires COEP, so the worker script needs these headers too.
+          for (const [name, value] of Object.entries(coopCoepHeaders)) res.setHeader(name, value);
+          res.setHeader('Content-Type', 'text/javascript');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.end(code);
+        }, next);
+      });
+    },
+    async generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'nvim-worker.js', source: await bundleNvimWorker() });
+    },
+  };
 }
 
 /**
@@ -77,7 +112,7 @@ function compressAndVersionAssets(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [compressAndVersionAssets()],
+  plugins: [nvimWorker(), compressAndVersionAssets()],
   define: {
     __WEBNVIM_BUILD_ID__: JSON.stringify(String(Date.now())),
   },
