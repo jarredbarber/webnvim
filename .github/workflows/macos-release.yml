@@ -1,0 +1,31 @@
+name: macOS release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal app
+        run: ./macos/bundle.sh --arch arm64 --arch x86_64
+
+      - name: Zip
+        run: |
+          lipo macos/build/WebNvim.app/Contents/MacOS/WebNvim -verify_arch arm64 x86_64
+          ditto -c -k --keepParent macos/build/WebNvim.app WebNvim.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "macos-build-$GITHUB_RUN_NUMBER" WebNvim.zip \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "WebNvim for macOS, build $GITHUB_RUN_NUMBER" \
+            --notes "Universal (arm64 and x86_64) app built from $GITHUB_SHA. It is not notarized. See the macOS app section of the README to open it."

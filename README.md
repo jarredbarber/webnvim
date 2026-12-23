@@ -90,6 +90,15 @@ To run all Rust, WASM, and Playwright E2E checks:
 open macos/build/WebNvim.app
 ```
 
+To use a released build instead, download `WebNvim.zip` from a `macos-build-*` [release](https://github.com/jarredbarber/webnvim/releases) and unzip it. The app is signed ad hoc and is not notarized, so macOS blocks a downloaded copy. Remove the quarantine mark, then open the app:
+
+```bash
+xattr -dr com.apple.quarantine WebNvim.app
+open WebNvim.app
+```
+
+You can also try to open the app once, then select **Open Anyway** in **System Settings > Privacy & Security**.
+
 At first launch, enter the server URL, such as `https://webnvim.example.com` or `http://127.0.0.1:3000`. Plain `http` works only for `localhost`, `127.0.0.1` and `::1`. Change the URL with **WebNvim > Change Server…** (Cmd+,). If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
 
 `macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated and Neovim is connected, and exits.
