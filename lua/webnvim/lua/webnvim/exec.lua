@@ -1,4 +1,5 @@
 local rpc = require("webnvim.rpc")
+local vfs = require("webnvim.vfs")
 
 local M = {}
 
