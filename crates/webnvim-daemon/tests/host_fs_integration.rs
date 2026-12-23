@@ -586,6 +586,54 @@ async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_a
     assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn api_fs_read_rejects_no_cors_requests_from_other_local_ports() {
+    let srv = spawn_daemon(|cfg| {
+        cfg.allowed_origins = vec!["http://localhost:5173".to_owned()];
+    })
+    .await;
+    let file = srv.canon_root.join("secret.js");
+    std::fs::write(&file, "var secret = 1;").unwrap_or_else(|e| panic!("write secret.js: {e}"));
+
+    let client = reqwest::Client::new();
+    let configured = Some("http://localhost:5173");
+    for (site, origin, expected) in [
+        (Some("same-site"), None, 403),
+        (Some("same-origin"), None, 200),
+        (Some("none"), None, 200),
+        (None, None, 200),
+        (Some("same-site"), configured, 200),
+    ] {
+        let mut req = client
+            .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+            .query(&[("path", file.to_string_lossy())]);
+        if let Some(site) = site {
+            req = req.header("Sec-Fetch-Site", site);
+        }
+        if let Some(origin) = origin {
+            req = req.header("Origin", origin);
+        }
+        let resp = req
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("read site={site:?} origin={origin:?}: {e}"));
+        assert_eq!(
+            resp.status().as_u16(),
+            expected,
+            "site={site:?} origin={origin:?}"
+        );
+        if expected == 200 {
+            assert_eq!(
+                resp.headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff"),
+                "site={site:?} origin={origin:?}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symlinks() {

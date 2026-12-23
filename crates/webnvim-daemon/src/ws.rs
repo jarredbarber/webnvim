@@ -147,16 +147,12 @@ fn parse_host_authority(raw_host: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
-fn is_cross_site_fetch(headers: &HeaderMap) -> bool {
-    for raw in headers.get_all("sec-fetch-site") {
-        let Ok(value) = raw.to_str() else {
-            return true;
-        };
-        if value.trim().eq_ignore_ascii_case("cross-site") {
-            return true;
-        }
-    }
-    false
+/// True if every `Sec-Fetch-Site` value satisfies `accept`, or if the header is absent.
+fn all_fetch_sites(headers: &HeaderMap, accept: impl Fn(&str) -> bool) -> bool {
+    headers
+        .get_all("sec-fetch-site")
+        .iter()
+        .all(|raw| raw.to_str().is_ok_and(|value| accept(value.trim())))
 }
 
 /// Validates the request `Host` against loopback, IP literals, and hosts in `allowed_origins`.
@@ -201,20 +197,25 @@ pub fn validate_host(
 ///
 /// Rejects `Sec-Fetch-Site: cross-site` (unless explicitly matched by `allowed_origins`),
 /// opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
-/// requests with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
-/// same-origin `Host` matches, and explicitly configured `allowed_origins`. Loopback origins
-/// get no exception: a page on another local port must not reach this daemon.
+/// requests with `403 Forbidden`, while allowing same-origin `Host` matches and explicitly
+/// configured `allowed_origins`. Loopback origins get no exception: a page on another local
+/// port must not reach this daemon.
+///
+/// Browsers omit `Origin` on same-origin and `no-cors` GET requests. Without `Origin`, only
+/// `Sec-Fetch-Site: same-origin` or `none`, or no such header (non-browser clients), is allowed.
 pub fn validate_request_origin(
     headers: &HeaderMap,
     allowed_origins: &[String],
 ) -> Result<(), StatusCode> {
-    let cross_site = is_cross_site_fetch(headers);
     let mut origin_iter = headers.get_all(header::ORIGIN).iter();
     let Some(raw_origin) = origin_iter.next() else {
-        return if cross_site {
-            Err(StatusCode::FORBIDDEN)
-        } else {
+        let trusted = all_fetch_sites(headers, |site| {
+            site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")
+        });
+        return if trusted {
             Ok(())
+        } else {
+            Err(StatusCode::FORBIDDEN)
         };
     };
     if origin_iter.next().is_some() {
@@ -238,7 +239,7 @@ pub fn validate_request_origin(
         return Ok(());
     }
 
-    if cross_site {
+    if !all_fetch_sites(headers, |site| !site.eq_ignore_ascii_case("cross-site")) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -624,6 +625,53 @@ mod tests {
         );
         same_origin_hdr.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
         assert_eq!(validate_ws_origin(&same_origin_hdr, &allowed), Ok(()));
+    }
+
+    #[test]
+    fn validate_request_origin_checks_sec_fetch_site() {
+        type Case = (
+            Option<&'static str>,
+            &'static [&'static [u8]],
+            Result<(), StatusCode>,
+        );
+        const FORBIDDEN: Result<(), StatusCode> = Err(StatusCode::FORBIDDEN);
+        let allowed = vec!["http://localhost:5173".to_owned()];
+        let listed = Some("http://localhost:5173");
+        let unlisted = Some("http://localhost:9999");
+        let cases: [Case; 14] = [
+            (None, &[], Ok(())),
+            (None, &[b"same-origin"], Ok(())),
+            (None, &[b"none"], Ok(())),
+            (None, &[b" Same-Origin "], Ok(())),
+            (None, &[b"same-origin", b"none"], Ok(())),
+            (None, &[b"same-site"], FORBIDDEN),
+            (None, &[b"cross-site"], FORBIDDEN),
+            (None, &[b"unknown"], FORBIDDEN),
+            (None, &[b""], FORBIDDEN),
+            (None, &[b"\xff"], FORBIDDEN),
+            (None, &[b"same-origin", b"same-site"], FORBIDDEN),
+            (listed, &[b"same-site"], Ok(())),
+            (listed, &[b"cross-site"], Ok(())),
+            (unlisted, &[b"same-site"], FORBIDDEN),
+        ];
+
+        for (origin, sites, expected) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("localhost:3000"));
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            }
+            for site in sites {
+                let value = HeaderValue::from_bytes(site)
+                    .unwrap_or_else(|e| panic!("sec-fetch-site {site:?}: {e}"));
+                headers.append("sec-fetch-site", value);
+            }
+            assert_eq!(
+                validate_request_origin(&headers, &allowed),
+                expected,
+                "origin={origin:?} sec-fetch-site={sites:?}"
+            );
+        }
     }
 
     #[test]
