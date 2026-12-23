@@ -428,14 +428,16 @@ test('loading overlay is visible at startup, hides on first redraw flush without
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
   let holdWorkerBoot = true;
+  let heldBoots = 0;
   const pendingReleases: Array<() => void> = [];
   const releasePendingBoot = (): void => {
     while (pendingReleases.length > 0) {
       pendingReleases.shift()?.();
     }
   };
-  await page.route('**/nvim-wasm/nvim.js', async (route) => {
+  await page.route('**/nvim-wasm*/nvim.js', async (route) => {
     if (holdWorkerBoot) {
+      heldBoots += 1;
       await new Promise<void>((resolve) => {
         pendingReleases.push(resolve);
       });
@@ -456,6 +458,7 @@ test('loading overlay is visible at startup, hides on first redraw flush without
     await expect(exitOverlay).toBeHidden();
 
     // Release boot gate and wait for Neovim's first redraw flush + connection
+    await expect.poll(() => heldBoots).toBe(1);
     holdWorkerBoot = false;
     releasePendingBoot();
 
@@ -483,6 +486,7 @@ test('loading overlay is visible at startup, hides on first redraw flush without
     await expect(loadingOverlay).toBeVisible({ timeout: 5_000 });
     await expect(loadingOverlay).toContainText('Loading Neovim...');
 
+    await expect.poll(() => heldBoots).toBe(2);
     holdWorkerBoot = false;
     releasePendingBoot();
 

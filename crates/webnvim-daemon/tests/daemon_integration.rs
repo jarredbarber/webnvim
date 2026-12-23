@@ -421,7 +421,7 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
         .unwrap_or_else(|e| panic!("GET /assets/app-deadbeef.js: {e}"));
     assert_eq!(asset_resp.status().as_u16(), 200);
     assert_coop_coep_headers(asset_resp.headers());
-    assert!(asset_resp.headers().get("cache-control").is_none());
+    assert_eq!(header(&asset_resp, "cache-control"), Some(IMMUTABLE));
 
     let wasm_resp = reqwest::get(format!("http://{}/nvim-wasm/nvim.wasm", srv.addr))
         .await
@@ -446,6 +446,101 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
         .unwrap_or_else(|e| panic!("GET manifest: {e}"));
     assert_eq!(manifest.status().as_u16(), 200);
     assert_coop_coep_headers(manifest.headers());
+}
+
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+fn header<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+/// The `.gz` files hold marker text, not gzip data, so a test can tell which file was sent.
+#[tokio::test]
+async fn static_assets_are_precompressed_and_cached_by_path() {
+    let static_tmp = TempDir::new().unwrap_or_else(|e| panic!("static tempdir: {e}"));
+    let root = static_tmp.path().to_path_buf();
+    std::fs::create_dir_all(root.join("assets/nvim-wasm-abc"))
+        .unwrap_or_else(|e| panic!("mkdir assets: {e}"));
+    for (name, contents) in [
+        ("index.html", "index"),
+        ("index.html.gz", "index gz"),
+        ("nvim-worker.js", "worker"),
+        ("nvim-worker.js.gz", "worker gz"),
+        ("assets/plain.js", "plain"),
+        ("assets/nvim-wasm-abc/nvim.wasm", "wasm"),
+        ("assets/nvim-wasm-abc/nvim.wasm.gz", "wasm gz"),
+    ] {
+        std::fs::write(root.join(name), contents).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    }
+    let srv = spawn_daemon(|cfg| cfg.static_dir = Some(root)).await;
+    let client = reqwest::Client::new();
+    let get = async |path: &str, headers: &[(&str, &str)]| {
+        let mut req = client.get(format!("http://{}{path}", srv.addr));
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let resp = req.send().await.unwrap_or_else(|e| panic!("GET {path}: {e}"));
+        assert_coop_coep_headers(resp.headers());
+        resp
+    };
+    const GZIP: (&str, &str) = ("accept-encoding", "gzip");
+    const WASM: &str = "/assets/nvim-wasm-abc/nvim.wasm";
+
+    // (path, request headers, content-encoding, cache-control, body)
+    for (path, headers, encoding, cache, body) in [
+        (WASM, &[GZIP][..], Some("gzip"), IMMUTABLE, "wasm gz"),
+        (WASM, &[], None, IMMUTABLE, "wasm"),
+        ("/assets/plain.js", &[GZIP], None, IMMUTABLE, "plain"),
+        ("/", &[GZIP], Some("gzip"), "no-cache", "index gz"),
+        ("/", &[], None, "no-cache", "index"),
+        ("/index.html", &[GZIP], Some("gzip"), "no-cache", "index gz"),
+        ("/index.html", &[], None, "no-cache", "index"),
+        ("/nvim-worker.js", &[GZIP], Some("gzip"), "no-cache", "worker gz"),
+        ("/nvim-worker.js", &[], None, "no-cache", "worker"),
+    ] {
+        let resp = get(path, headers).await;
+        let ctx = format!("{path} {headers:?}");
+        assert_eq!(resp.status().as_u16(), 200, "{ctx}");
+        assert_eq!(header(&resp, "content-encoding"), encoding, "{ctx}");
+        assert_eq!(header(&resp, "cache-control"), Some(cache), "{ctx}");
+        assert_eq!(header(&resp, "vary"), Some("accept-encoding"), "{ctx}");
+        if path == WASM {
+            assert_eq!(header(&resp, "content-type"), Some("application/wasm"), "{ctx}");
+        }
+
+        let modified = header(&resp, "last-modified")
+            .unwrap_or_else(|| panic!("{ctx}: no Last-Modified"))
+            .to_string();
+        assert_eq!(resp.text().await.unwrap_or_else(|e| panic!("{ctx}: {e}")), body, "{ctx}");
+
+        let conditional = [headers, &[("if-modified-since", modified.as_str())]].concat();
+        let not_modified = get(path, &conditional).await;
+        assert_eq!(not_modified.status().as_u16(), 304, "{ctx}");
+        assert_eq!(header(&not_modified, "cache-control"), Some(cache), "{ctx}");
+        assert_eq!(header(&not_modified, "vary"), Some("accept-encoding"), "{ctx}");
+    }
+
+    for (headers, encoding, body) in
+        [(&[GZIP][..], Some("gzip"), "index gz"), (&[], None, "index")]
+    {
+        let resp = get("/some/spa/route", headers).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(header(&resp, "content-encoding"), encoding);
+        assert_eq!(header(&resp, "vary"), Some("accept-encoding"));
+        assert_eq!(resp.text().await.unwrap_or_else(|e| panic!("spa body: {e}")), body);
+    }
+
+    // A missing asset must not return `index.html`, which a browser could then keep for a year.
+    for path in ["/assets/x.js", "/assets/nvim-wasm-abc", "/assets/"] {
+        let resp = get(path, &[GZIP]).await;
+        assert_eq!(resp.status().as_u16(), 404, "{path}");
+        assert_eq!(header(&resp, "cache-control"), Some("no-cache"), "{path}");
+        assert_eq!(resp.text().await.unwrap_or_else(|e| panic!("{path}: {e}")), "", "{path}");
+    }
+
+    let health = get(API_HEALTH_ROUTE, &[GZIP]).await;
+    assert_eq!(header(&health, "cache-control"), Some("no-cache"));
+    assert_eq!(header(&health, "vary"), None);
 }
 
 #[tokio::test]
