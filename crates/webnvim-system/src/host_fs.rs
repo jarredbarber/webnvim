@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{FileTimes, OpenOptions};
+use std::hash::{DefaultHasher, Hasher as _};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -65,7 +66,52 @@ pub struct HostFsPrefetchResult {
     pub symlinks: HashMap<String, String>,
     pub dirs: HashMap<String, Vec<HostFsDirEntry>>,
     pub files: HashMap<String, String>,
+    /// The content hash of each entry of `files`.
+    pub hashes: HashMap<String, String>,
     pub missing: Vec<String>,
+}
+
+/// A cached `stat` result: the stat, or the errno of a path that is absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HostFsStatClaim {
+    Stat(HostFsStat),
+    Errno(String),
+}
+
+/// What a client has cached for one path. An absent field means that nothing is cached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsClaim {
+    pub path: String,
+    /// The followed stat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<HostFsStatClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lstat: Option<HostFsStatClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// Name and mode of each directory entry, in `readdir` order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<Vec<(String, u32)>>,
+    /// The hash of the cached file contents, as `prefetch` sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// The claims about one path that are no longer true. A stat carries its new value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFsChange {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<HostFsStatClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lstat: Option<HostFsStatClaim>,
+    #[serde(default)]
+    pub link: bool,
+    #[serde(default)]
+    pub listing: bool,
+    #[serde(default)]
+    pub content: bool,
 }
 
 #[derive(Debug)]
@@ -288,6 +334,14 @@ fn ms_to_system_time(ms: i64) -> SystemTime {
     } else {
         UNIX_EPOCH - Duration::from_millis(ms.unsigned_abs())
     }
+}
+
+/// Detects changed file contents without a timestamp. A different hasher in a later build only
+/// makes clients read the file again.
+fn content_hash(bytes: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    format!("{:016x}", hasher.finish())
 }
 
 fn metadata_to_stat(meta: &std::fs::Metadata) -> HostFsStat {
@@ -870,6 +924,77 @@ impl HostFsService {
         Ok(metadata_to_stat(&lmeta))
     }
 
+    /// Returns the claims that do not match the host now.
+    #[must_use]
+    pub fn revalidate(&self, claims: &[HostFsClaim]) -> Vec<HostFsChange> {
+        claims
+            .iter()
+            .filter_map(|claim| {
+                let path = Path::new(&claim.path);
+                let change = HostFsChange {
+                    path: claim.path.clone(),
+                    stat: self.changed_stat(path, true, claim.stat.as_ref()),
+                    lstat: self.changed_stat(path, false, claim.lstat.as_ref()),
+                    link: claim.link.as_ref().is_some_and(|target| {
+                        self.readlink(path).ok().as_ref() != Some(target)
+                    }),
+                    listing: claim.listing.as_ref().is_some_and(|listing| {
+                        !self.readdir(path).is_ok_and(|entries| {
+                            entries
+                                .iter()
+                                .map(|e| (e.name.as_str(), e.mode))
+                                .eq(listing.iter().map(|(name, mode)| (name.as_str(), *mode)))
+                        })
+                    }),
+                    content: claim
+                        .hash
+                        .as_ref()
+                        .is_some_and(|hash| self.hash_file(path).as_ref() != Some(hash)),
+                };
+                let changed = change.stat.is_some()
+                    || change.lstat.is_some()
+                    || change.link
+                    || change.listing
+                    || change.content;
+                changed.then_some(change)
+            })
+            .collect()
+    }
+
+    /// The current result, if it differs from the claim. Reads change `atime`, so it is ignored.
+    fn changed_stat(
+        &self,
+        path: &Path,
+        follow: bool,
+        claim: Option<&HostFsStatClaim>,
+    ) -> Option<HostFsStatClaim> {
+        let claim = claim?;
+        let now = match self.stat(path, follow) {
+            Ok(stat) => HostFsStatClaim::Stat(stat),
+            Err(err) => HostFsStatClaim::Errno(err.errno.to_string()),
+        };
+        let same = match (claim, &now) {
+            (HostFsStatClaim::Stat(old), HostFsStatClaim::Stat(new)) => {
+                HostFsStat {
+                    atime_ms: old.atime_ms,
+                    ..new.clone()
+                } == *old
+            }
+            _ => *claim == now,
+        };
+        (!same).then_some(now)
+    }
+
+    /// `None` if the path is not a file that `prefetch` could have sent.
+    fn hash_file(&self, path: &Path) -> Option<String> {
+        let canon = resolve_within_canon_roots(&self.canon_roots, path).ok()?;
+        let meta = std::fs::metadata(&canon).ok()?;
+        if !meta.is_file() || meta.len() > PREFETCH_MAX_FILE_BYTES {
+            return None;
+        }
+        std::fs::read(&canon).ok().map(|bytes| content_hash(&bytes))
+    }
+
     #[must_use]
     pub fn prefetch(&self, paths: &[String]) -> HostFsPrefetchResult {
         let mut walker = PrefetchWalker::new(&self.canon_roots);
@@ -1109,6 +1234,7 @@ impl<'a> PrefetchWalker<'a> {
         }
         self.total_file_bytes = self.total_file_bytes.saturating_add(bytes.len());
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        self.result.hashes.insert(key.clone(), content_hash(&bytes));
         self.result.files.insert(key, encoded);
     }
 
@@ -1215,6 +1341,78 @@ mod tests {
     fn service_with_limit(root: &Path, max_file_bytes: u64) -> HostFsService {
         let canon = std::fs::canonicalize(root).unwrap_or_else(|e| panic!("canon: {e}"));
         HostFsService::from_canon_roots(canon, Vec::new(), max_file_bytes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revalidate_reports_only_what_changed() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let at = |name: &str| canon.join(name).to_string_lossy().into_owned();
+        std::fs::write(canon.join("a"), "before").unwrap_or_else(|e| panic!("write: {e}"));
+        std::os::unix::fs::symlink("a", canon.join("l")).unwrap_or_else(|e| panic!("link: {e}"));
+
+        let prefetched = svc.prefetch(&[canon.to_string_lossy().into_owned()]);
+        let claim = |name: &str| {
+            let path = at(name);
+            let stat = |follow| match svc.stat(Path::new(&path), follow) {
+                Ok(stat) => Some(HostFsStatClaim::Stat(stat)),
+                Err(err) => Some(HostFsStatClaim::Errno(err.errno.to_string())),
+            };
+            HostFsClaim {
+                stat: stat(true),
+                lstat: stat(false),
+                link: svc.readlink(Path::new(&path)).ok(),
+                listing: svc.readdir(&canon.join(name)).ok().map(|entries| {
+                    entries.into_iter().map(|e| (e.name, e.mode)).collect()
+                }),
+                hash: prefetched.hashes.get(&path).cloned(),
+                path,
+            }
+        };
+        let dir = HostFsClaim {
+            path: canon.to_string_lossy().into_owned(),
+            ..claim("")
+        };
+        let mut claims = [claim("a"), claim("l"), claim("new"), dir];
+        let hash = claims.first().and_then(|a| a.hash.clone());
+        assert!(hash.is_some());
+        assert_eq!(svc.revalidate(&claims), Vec::new());
+
+        // A read changes only atime.
+        if let Some(HostFsStatClaim::Stat(stat)) = claims.first_mut().and_then(|a| a.stat.as_mut()) {
+            stat.atime_ms -= 1000;
+        }
+        assert_eq!(svc.revalidate(&claims), Vec::new());
+
+        // Same size, and every timestamp claim matches: only the hash can tell.
+        std::fs::write(canon.join("a"), "after!").unwrap_or_else(|e| panic!("write: {e}"));
+        let mut same_stat = claim("a");
+        same_stat.hash = hash;
+        let changes = svc.revalidate(&[same_stat]);
+        assert!(matches!(
+            changes.as_slice(),
+            [HostFsChange { content: true, stat: None, .. }]
+        ));
+
+        std::fs::write(canon.join("new"), "n").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::remove_file(canon.join("l")).unwrap_or_else(|e| panic!("rm: {e}"));
+        let changes = svc.revalidate(&claims);
+        let change = |path: &str| {
+            changes
+                .iter()
+                .find(|c| c.path == path)
+                .unwrap_or_else(|| panic!("no change for {path}"))
+        };
+        assert!(matches!(
+            change(&at("new")).stat,
+            Some(HostFsStatClaim::Stat(_))
+        ));
+        let link = change(&at("l"));
+        assert!(link.link);
+        assert_eq!(link.lstat, Some(HostFsStatClaim::Errno("ENOENT".into())));
+        assert!(change(&canon.to_string_lossy()).listing);
     }
 
     #[cfg(unix)]

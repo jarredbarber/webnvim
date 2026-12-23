@@ -12,10 +12,10 @@ use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use webnvim_protocol::{
     FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_PREFETCH_ROUTE, FS_READ_ROUTE,
-    FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_RMDIR_ROUTE, FS_STAT_ROUTE,
-    FS_SYMLINK_ROUTE, FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
+    FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_REVALIDATE_ROUTE, FS_RMDIR_ROUTE,
+    FS_STAT_ROUTE, FS_SYMLINK_ROUTE, FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
 };
-use webnvim_system::HostFsError;
+use webnvim_system::{HostFsClaim, HostFsError};
 
 use crate::AppState;
 use crate::ws::validate_request_origin;
@@ -90,6 +90,14 @@ struct PrefetchBody {
     paths: Vec<String>,
 }
 
+/// A claim is about 300 bytes, and a session can cache some tens of thousands of paths.
+const MAX_REVALIDATE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct RevalidateBody {
+    claims: Vec<HostFsClaim>,
+}
+
 fn errno_status(errno: &str) -> StatusCode {
     match errno {
         "ENOENT" => StatusCode::NOT_FOUND,
@@ -160,6 +168,12 @@ pub(crate) fn fs_router(state: AppState) -> Router<AppState> {
         .route(
             FS_PREFETCH_ROUTE,
             post(prefetch_handler).layer(CompressionLayer::new()),
+        )
+        .route(
+            FS_REVALIDATE_ROUTE,
+            post(revalidate_handler)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(MAX_REVALIDATE_BYTES))
+                .layer(CompressionLayer::new()),
         )
         .layer(middleware::from_fn_with_state(state, require_allowed_origin))
 }
@@ -363,6 +377,17 @@ async fn prefetch_handler(
     let fs = state.host_fs.clone();
     match run_fs_blocking(move || Ok(fs.prefetch(&body.paths))).await {
         Ok(result) => Json(result).into_response(),
+        Err(err) => fs_err_response(err),
+    }
+}
+
+async fn revalidate_handler(
+    State(state): State<AppState>,
+    Json(body): Json<RevalidateBody>,
+) -> Response {
+    let fs = state.host_fs.clone();
+    match run_fs_blocking(move || Ok(fs.revalidate(&body.claims))).await {
+        Ok(changed) => Json(json!({ "changed": changed })).into_response(),
         Err(err) => fs_err_response(err),
     }
 }

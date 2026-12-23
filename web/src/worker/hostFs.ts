@@ -8,15 +8,16 @@ import {
   namedEntries,
   parentDirOf,
   type HostDirEntry,
+  type CacheChange,
+  type CacheClaim,
   type HostStat,
   type PrefetchData,
 } from './hostFsCache';
 import { HostFsClient } from './hostFsClient';
 
 // Lua clears HOSTFS caches with `uv.fs_lstat(HOSTFS_CLEAR_MARKER .. suffix)`. The suffix is empty
-// (clear everything), HOSTFS_CLEAR_KEEP_PREFETCHED, or the absolute path to clear.
+// (clear everything) or the absolute path to clear.
 const HOSTFS_CLEAR_MARKER = '/.webnvim-clear';
-const HOSTFS_CLEAR_KEEP_PREFETCHED = ':keep-prefetched';
 
 const READ_AHEAD_BYTES = 1024 * 1024;
 // The daemon returns at most this many bytes per read.
@@ -64,9 +65,18 @@ export function createHostFs(m: EmscriptenModule) {
   let pendingOpenTruncNode: HostNode | null = null;
   let pendingCreatedNode: HostNode | null = null;
 
-  const cache = new HostFsCache();
   const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
+  const cache = new HostFsCache(revalidate);
   const mountedRoots = new Set<HostNode>();
+
+  function revalidate(claims: CacheClaim[]): CacheChange[] | null {
+    try {
+      const res = client.json<{ changed?: CacheChange[] }>('POST', '/api/fs/revalidate', { claims });
+      return Array.isArray(res.changed) ? res.changed : null;
+    } catch {
+      return null;
+    }
+  }
 
   function collectOpenNodeAncestors(): Set<HostNode> {
     const keep = new Set<HostNode>();
@@ -91,8 +101,8 @@ export function createHostFs(m: EmscriptenModule) {
     }
   }
 
-  function clearAll(keepPrefetched = false): void {
-    cache.clear(keepPrefetched);
+  function clearAll(): void {
+    cache.clear();
     const keepNodes = collectOpenNodeAncestors();
     for (const rootNode of mountedRoots) {
       for (const child of Array.from(rootNode._hostChildren!.values())) {
@@ -149,7 +159,7 @@ export function createHostFs(m: EmscriptenModule) {
       if (suffix.startsWith('/')) {
         clearPath(suffix);
       } else {
-        clearAll(suffix === HOSTFS_CLEAR_KEEP_PREFETCHED);
+        clearAll();
       }
       throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
     };
