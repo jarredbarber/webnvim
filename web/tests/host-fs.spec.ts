@@ -1809,6 +1809,14 @@ test('E2E: reads are complete after the host grows a file whose stat was cached'
       'c',
     ]);
 
+    // Reads that cross a window border are full, so a loop that stops on a short read gets every byte
+    const looped = `(function()
+      local fd = assert(vim.uv.fs_open('${big}', 'r', 0)); local n = 0
+      repeat local d = vim.uv.fs_read(fd, 65000); n = n + #d until #d < 65000
+      vim.uv.fs_close(fd); return n
+    end)()`;
+    expect(await evalLua(page, daemon, looped)).toBe(2_650_000);
+
     // Opening the file in a buffer after growth
     fs.appendFileSync(big, 'd'.repeat(10));
     await runNvimCommand(page, ':e big.txt');
@@ -1840,6 +1848,30 @@ test('E2E: a stream that polls at EOF sees host appends, and a small file costs 
     expect(await evalLua(page, daemon, 'vim.uv.fs_read(LOG, 4096)')).toBe('two\n');
   } finally {
     await proxy.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: an open read stream sees a local write and a host edit after a clear', async ({ page }) => {
+  const daemon = await startDaemon();
+  try {
+    const file = path.join(daemon.workdir, 'reread.txt');
+    fs.writeFileSync(file, 'old', 'utf8');
+    fs.symlinkSync('self/x', path.join(daemon.workdir, 'self'));
+    await openEditor(page, daemon.url, { openFile: false });
+    const reread = 'vim.uv.fs_read(RFD, 100, 0)';
+    await runNvimLua(page, `RFD = assert(vim.uv.fs_open('${file}', 'r', 0))`);
+    expect(await evalLua(page, daemon, reread)).toBe('old');
+    await runNvimLua(page, `local f = assert(io.open('${file}', 'w')); f:write('local'); f:close()`);
+    expect(await evalLua(page, daemon, reread)).toBe('local');
+    fs.writeFileSync(file, 'host', 'utf8');
+    await runNvimLua(page, "vim.system({ 'true' }):wait()");
+    expect(await evalLua(page, daemon, reread)).toBe('host');
+
+    // A symlink through itself must not block the editor
+    await runNvimCommand(page, ':silent! e self/file');
+    expect(await evalLua(page, daemon, '1 + 1')).toBe(2);
+  } finally {
     await daemon.stop();
   }
 });

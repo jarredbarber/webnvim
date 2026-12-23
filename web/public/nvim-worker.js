@@ -106,6 +106,8 @@ function createHostFs(m) {
   const pathCaches = [statCache, lstatCache, readlinkCache, readdirCache, readCache, prefetched];
   const mountedRoots = new Set();
   const READ_AHEAD_BYTES = 1024 * 1024;
+  // Changes on every clear or local mutation, so that open streams drop their read-ahead window.
+  let windowGen = 0;
   // The daemon returns at most this many bytes per read.
   const LOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 
@@ -127,6 +129,7 @@ function createHostFs(m) {
   }
 
   function dropEntries(path, includeDescendants = false) {
+    windowGen += 1;
     for (const cache of pathCaches) {
       cache.delete(path);
       if (!includeDescendants) continue;
@@ -165,6 +168,7 @@ function createHostFs(m) {
   }
 
   function clearAll(keepPrefetched = false) {
+    windowGen += 1;
     for (const cache of pathCaches) {
       for (const path of cache.keys()) {
         if (!keepPrefetched || !prefetched.has(path)) cache.delete(path);
@@ -178,7 +182,7 @@ function createHostFs(m) {
     }
   }
 
-  function lookupDir(dir) {
+  function lookupDir(dir, budget) {
     const lookup = () => m.FS.lookupPath(dir, { follow: true }).node;
     try {
       return lookup();
@@ -186,7 +190,7 @@ function createHostFs(m) {
       if (dir === '/') return null;
     }
     // A cached ENOENT for an ancestor hides everything below it, so clear from the top down.
-    clearPath(dir);
+    clearPath(dir, budget);
     try {
       return lookup();
     } catch {
@@ -195,12 +199,14 @@ function createHostFs(m) {
   }
 
   // Clears `path` and, when it is a symlink, every hop to its final target.
-  function clearPath(path) {
+  // `budget` is shared with the recursion through lookupDir, so symlink loops end.
+  function clearPath(path, budget = { steps: 40 }) {
     let next = path;
-    for (let hops = 0; hops < 40 && next !== undefined; hops += 1) {
+    while (next !== undefined && budget.steps > 0) {
+      budget.steps -= 1;
       const current = next.replace(/\/+$/, '');
       if (current === '') return;
-      const parent = lookupDir(parentDirOf(current));
+      const parent = lookupDir(parentDirOf(current), budget);
       if (!parent) return;
       const name = current.slice(current.lastIndexOf('/') + 1);
       const canonical = childPath(parent, name);
@@ -707,9 +713,9 @@ function createHostFs(m) {
       },
       read(stream, buffer, offset, length, position) {
         if (length <= 0) return 0;
-        const copyFrom = (bytes, start, end) => {
-          const size = Math.max(0, Math.min(end - start, length));
-          buffer.set(bytes.subarray(start, start + size), offset);
+        const copyFrom = (bytes, start, end, done = 0) => {
+          const size = Math.max(0, Math.min(end - start, length - done));
+          buffer.set(bytes.subarray(start, start + size), offset + done);
           return size;
         };
         if (stream._hostLoaded) {
@@ -720,20 +726,34 @@ function createHostFs(m) {
         if (prefetchedBytes !== undefined) {
           return copyFrom(prefetchedBytes, position, prefetchedBytes.length);
         }
-        let window = stream._hostReadWindow;
-        const windowEnd = window ? window.start + window.bytes.length : 0;
-        if (window?.atEof && position === windowEnd) {
-          // Report EOF once from the short read. The next read asks the daemon for appended bytes.
-          stream._hostReadWindow = null;
-          return 0;
+        let done = 0;
+        // Callers take a short read as EOF, so continue across window borders.
+        while (done < length) {
+          const pos = position + done;
+          let window = stream._hostReadWindow;
+          if (window && window.gen !== windowGen) window = null;
+          const windowEnd = window ? window.start + window.bytes.length : 0;
+          if (window?.atEof && pos === windowEnd) {
+            // Report EOF once from the short read. The next read asks the daemon for appended bytes.
+            if (done === 0) stream._hostReadWindow = null;
+            break;
+          }
+          if (!window || pos < window.start || pos >= windowEnd) {
+            const wanted = Math.min(Math.max(length - done, READ_AHEAD_BYTES), LOAD_CHUNK_BYTES);
+            const bytes = fetchHostBytes(path, pos, wanted);
+            window = {
+              start: pos,
+              bytes,
+              atEof: bytes.length > 0 && bytes.length < wanted,
+              gen: windowGen,
+            };
+            stream._hostReadWindow = window;
+          }
+          const size = copyFrom(window.bytes, pos - window.start, window.bytes.length, done);
+          if (size === 0) break;
+          done += size;
         }
-        if (!window || position < window.start || position >= windowEnd) {
-          const wanted = Math.min(Math.max(length, READ_AHEAD_BYTES), LOAD_CHUNK_BYTES);
-          const bytes = fetchHostBytes(path, position, wanted);
-          window = { start: position, bytes, atEof: bytes.length > 0 && bytes.length < wanted };
-          stream._hostReadWindow = window;
-        }
-        return copyFrom(window.bytes, position - window.start, window.bytes.length);
+        return done;
       },
       write(stream, buffer, offset, length, position) {
         ensureHostStreamLoaded(stream);
