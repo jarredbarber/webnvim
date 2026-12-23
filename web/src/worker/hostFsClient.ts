@@ -45,15 +45,46 @@ function errnoOfStatus(status: number): number {
   return HOSTFS_ERRNO.EIO;
 }
 
+interface WriteOptions {
+  append?: boolean;
+  created?: boolean;
+  /** The daemon copies the current file there before it writes. */
+  backup?: string;
+}
+
+/** `free`: no entry, and one can be created. `absent`: no entry. `present`: there is one, or unknown. */
+export type SiblingState = 'free' | 'absent' | 'present';
+
+interface WriteResult {
+  mtimeMs?: number;
+  /** The name of the backup that the daemon made. */
+  backupName?: string;
+}
+
 export class HostFsClient {
   /** `errnoError` makes the error that Emscripten expects from a filesystem. */
   constructor(private readonly errnoError: (errno: number) => Error) {}
 
-  /** `onParentListing` gets the listing that can come with an ENOENT. */
-  stat(path: string, follow: boolean, onParentListing: (entries: HostDirEntry[]) => void): HostStat {
-    const url = `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`;
+  /**
+   * `onParentListing` gets the listing that can come with an ENOENT. `onSibling` gets what the
+   * host has at `path` plus `sibling`, unless `path` is a directory.
+   */
+  stat(
+    path: string,
+    follow: boolean,
+    sibling: string,
+    onParentListing: (entries: HostDirEntry[]) => void,
+    onSibling: (state: SiblingState) => void,
+  ): HostStat {
+    const url =
+      `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}` +
+      `&sibling=${encodeURIComponent(sibling)}`;
     const xhr = this.send('GET', url, null, '', onParentListing);
-    return JSON.parse(xhr.responseText) as HostStat;
+    const { sibling: state, ...stat } = JSON.parse(xhr.responseText) as HostStat & {
+      sibling?: 'free' | 'absent';
+    };
+    if ((stat.mode & 0o170000) !== 0o040000) onSibling(state ?? 'present');
+    return stat;
   }
 
   json<T = object>(method: string, url: string, payload?: unknown): T {
@@ -74,24 +105,27 @@ export class HostFsClient {
     return xhr.response instanceof ArrayBuffer ? new Uint8Array(xhr.response) : new Uint8Array(0);
   }
 
-  /** Returns the new mtime, when the daemon sends one. */
   write(
     path: string,
     payload: Uint8Array | Int8Array,
-    { append = false, created = false }: { append?: boolean; created?: boolean },
-  ): number | undefined {
+    { append = false, created = false, backup }: WriteOptions,
+  ): WriteResult {
     const xhr = this.send(
       'PUT',
-      `/api/fs/write?path=${encodeURIComponent(path)}${append ? '&append=1' : ''}${created ? '&created=1' : ''}`,
+      `/api/fs/write?path=${encodeURIComponent(path)}${append ? '&append=1' : ''}${created ? '&created=1' : ''}` +
+        (backup === undefined ? '' : `&backup=${encodeURIComponent(backup)}`),
       payload,
       '',
     );
     try {
       const res = JSON.parse(xhr.responseText || '{}');
-      return typeof res.mtime_ms === 'number' ? res.mtime_ms : undefined;
+      return {
+        mtimeMs: typeof res.mtime_ms === 'number' ? res.mtime_ms : undefined,
+        backupName: typeof res.backup_name === 'string' ? res.backup_name : undefined,
+      };
     } catch {
       // The write succeeded. Only its metadata is unreadable.
-      return undefined;
+      return {};
     }
   }
 

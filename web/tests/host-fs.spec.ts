@@ -1165,8 +1165,8 @@ test('E2E: swap files live in MEMFS /tmp/nvim-swap with zero /api/fs/* swap requ
 }) => {
   const daemon = await startDaemon({ initialContent: 'swap test\n' });
   const proxy = await startFsProxy(daemon.url);
-  // `:w` creates and deletes `.4913.swp` beside the file to test directory permissions
-  // ('backupcopy=auto'). It is not a buffer swap file and does not use 'directory'.
+  // With 'backupcopy=auto', `:w` creates and deletes `.4913.swp` beside the file to test directory
+  // permissions. It is not a buffer swap file and does not use 'directory'.
   const isSwapRequest = (entry: { url: string; body: string }): boolean =>
     /\.sw[a-p]\b|nvim\/swap|nvim-swap/.test(
       `${decodeURIComponent(entry.url)}\n${entry.body}`.replaceAll('/.4913.swp', ''),

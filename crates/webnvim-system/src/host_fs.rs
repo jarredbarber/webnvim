@@ -18,6 +18,7 @@ use crate::path_guard::{
 
 const MAX_READDIR_ENTRIES: usize = 50_000;
 const MAX_PARENT_LISTING_ENTRIES: usize = 500;
+const MAX_BACKUP_NAMES: usize = 8;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
@@ -58,6 +59,9 @@ pub struct HostFsWriteResult {
     pub written: usize,
     pub size: u64,
     pub mtime_ms: i64,
+    /// The name of the backup that this write made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,26 +174,116 @@ fn write_atomic_temp(
     parent_dir: &Path,
     target: &Path,
     bytes: &[u8],
-    preserve_permissions: Option<std::fs::Permissions>,
+    original: Option<&std::fs::Metadata>,
 ) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(parent_dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    if let Some(perms) = preserve_permissions {
-        tmp.as_file().set_permissions(perms)?;
+    if let Some(meta) = original {
+        // The owner goes first, because a change of owner clears the setuid and setgid bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let new = tmp.as_file().metadata()?;
+            if (new.uid(), new.gid()) != (meta.uid(), meta.gid()) {
+                std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()))?;
+            }
+        }
+        tmp.as_file().set_permissions(meta.permissions())?;
     }
+    tmp.as_file().sync_all()?;
     tmp.persist(target)
         .map_err(|err| err.error)?;
     Ok(())
 }
 
-/// Keeps the inode, so hard links and extended attributes survive, but a crash can leave a partial file.
-fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).open(target)?;
+/// Copies the content that `target` has now to a new file and returns its name. That is `backup`,
+/// or `backup` with more `~` if something exists there: no entry is ever replaced. The copy keeps
+/// the mode and the mtime.
+fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::Result<String> {
+    let parent = backup
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    io::copy(&mut std::fs::File::open(target)?, &mut tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut mode = meta.mode() & 0o777;
+        // As Neovim does: if the group cannot be kept, it gets no more access than others.
+        if std::os::unix::fs::fchown(tmp.as_file(), None, Some(meta.gid())).is_err() {
+            mode = (mode & 0o707) | ((mode & 0o007) << 3);
+        }
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    if let Ok(modified) = meta.modified() {
+        tmp.as_file().set_modified(modified)?;
+    }
+    tmp.as_file().sync_all()?;
+    // Not `persist_noclobber`, which fails on exFAT. A failed or unused temporary file is removed
+    // on drop.
+    let tmp = tmp.into_temp_path();
+    let mut free = backup.as_os_str().to_os_string();
+    for _ in 0..MAX_BACKUP_NAMES {
+        match rename_no_replace(&tmp, Path::new(&free)) {
+            Ok(()) => {
+                return Ok(Path::new(&free)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        free.push("~");
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn can_create_in(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the pointer is a NUL-terminated string that outlives the call.
+        unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|meta| !meta.permissions().readonly())
+    }
+}
+
+fn overwrite(mut file: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(bytes)?;
     file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     file.sync_all()
+}
+
+/// Keeps the inode, so hard links and extended attributes survive. A failed write restores the old
+/// bytes, but a crash during the write can leave a partial file.
+fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_in_place_with(target, bytes, overwrite)
+}
+
+fn write_in_place_with(
+    target: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&std::fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(target)?;
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    write(&file, bytes).inspect_err(|_| {
+        // Free the added length first, so that a full disk has room for the old bytes.
+        let _ = file.set_len(u64::try_from(old.len()).unwrap_or(u64::MAX));
+        let _ = overwrite(&file, &old);
+    })
 }
 
 fn append_to_file(target: &Path, bytes: &[u8]) -> io::Result<std::fs::Metadata> {
@@ -597,6 +691,16 @@ impl HostFsService {
         Ok(entries)
     }
 
+    /// `None` if something exists at `path`, or if that cannot be told. Otherwise whether the
+    /// daemon can create it.
+    pub fn absent_entry_is_creatable(&self, path: &Path) -> Option<bool> {
+        if self.stat(path, false).err()?.errno != "ENOENT" {
+            return None;
+        }
+        let parent = resolve_within_canon_roots(&self.canon_roots, path.parent()?).ok()?;
+        Some(can_create_in(&parent))
+    }
+
     /// The complete listing of the parent of `path`, unless it has too many entries to send
     /// along with a failed `stat`.
     pub fn parent_listing(&self, path: &Path) -> Option<Vec<HostFsDirEntry>> {
@@ -679,11 +783,14 @@ impl HostFsService {
         Ok(())
     }
 
+    /// With `backup`, an existing file is copied there before it changes. If the copy fails, the
+    /// file is not written.
     pub fn write(
         &self,
         path: &Path,
         bytes: &[u8],
         allow_readonly_created: bool,
+        backup: Option<&Path>,
     ) -> Result<HostFsWriteResult, HostFsError> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_file_bytes {
             return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
@@ -697,21 +804,34 @@ impl HostFsService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (preserve_permissions, hard_linked) = match std::fs::metadata(&target) {
+        let original = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                (Some(meta.permissions()), metadata_to_stat(&meta).nlink > 1)
+                Some(meta)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(HostFsError::from_io(&err)),
         };
+        let hard_linked = original
+            .as_ref()
+            .is_some_and(|meta| metadata_to_stat(meta).nlink > 1);
+
+        let mut backup_name = None;
+        if let (Some(backup), Some(meta)) = (backup, original.as_ref()) {
+            let backup = resolve_nofollow_target_within_canon_roots(&self.canon_roots, backup)?;
+            if backup == target {
+                return Err(HostFsError::new("EINVAL", "backup is the file itself"));
+            }
+            backup_name = Some(write_backup(&target, &backup, meta)?);
+        }
 
         if hard_linked {
             write_in_place(&target, bytes)?;
         } else {
-            let exists = preserve_permissions.is_some();
-            match write_atomic_temp(&parent_dir, &target, bytes, preserve_permissions) {
-                // The directory does not allow a new file, but the target itself can be writable.
+            let exists = original.is_some();
+            match write_atomic_temp(&parent_dir, &target, bytes, original.as_ref()) {
+                // The directory does not allow a new file, or the new file cannot get the owner of
+                // the target, but the target itself can be writable.
                 Err(err)
                     if exists && err.kind() == io::ErrorKind::PermissionDenied =>
                 {
@@ -727,6 +847,7 @@ impl HostFsService {
             written: bytes.len(),
             size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
+            backup_name,
         })
     }
 
@@ -781,6 +902,7 @@ impl HostFsService {
             written: bytes.len(),
             size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
+            backup_name: None,
         })
     }
 
@@ -870,7 +992,7 @@ impl HostFsService {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(mode & 0o777))?;
+            std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(mode & 0o7777))?;
         }
         #[cfg(not(unix))]
         {
@@ -1701,13 +1823,13 @@ mod tests {
         let single_ino = ino(&single);
 
         for bytes in [b"short".as_slice(), b"short+more".as_slice()] {
-            svc.write(&a, bytes, false)
+            svc.write(&a, bytes, false, None)
                 .unwrap_or_else(|e| panic!("write: {e}"));
         }
         assert_eq!(ino(&a), ino(&b));
         assert_eq!(std::fs::read(&b).ok().as_deref(), Some(b"short+more".as_slice()));
 
-        svc.write(&single, b"new", false)
+        svc.write(&single, b"new", false, None)
             .unwrap_or_else(|e| panic!("write single: {e}"));
         assert_ne!(ino(&single), single_ino, "single-link files use the atomic rename");
     }
@@ -1728,13 +1850,171 @@ mod tests {
                 .unwrap_or_else(|e| panic!("chmod: {e}"));
         };
         chmod(0o555);
-        let saved = svc.write(&file, b"new", false);
-        let created = svc.write(&dir.join("other.txt"), b"x", false);
+        let saved = svc.write(&file, b"new", false, None);
+        let created = svc.write(&dir.join("other.txt"), b"x", false, None);
         chmod(0o755);
 
         saved.unwrap_or_else(|e| panic!("save: {e}"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"new".as_slice()));
         assert_eq!(created.err().map(|e| e.errno), Some("EACCES"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_preserves_mode_and_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.sh");
+        std::fs::write(&file, b"old").unwrap_or_else(|e| panic!("write: {e}"));
+        let inherited = std::fs::metadata(&file).map_or(0, |m| m.gid());
+        let groups = std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .unwrap_or_else(|e| panic!("id: {e}"));
+        let Some(gid) = String::from_utf8_lossy(&groups.stdout)
+            .split_whitespace()
+            .filter_map(|g| g.parse::<u32>().ok())
+            .find(|&g| g != inherited && std::os::unix::fs::chown(&file, None, Some(g)).is_ok())
+        else {
+            return; // No supplementary group.
+        };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o2750))
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+
+        svc.write(&file, b"new", false, None)
+            .unwrap_or_else(|e| panic!("save: {e}"));
+        let meta = std::fs::metadata(&file).unwrap_or_else(|e| panic!("stat: {e}"));
+        assert_eq!((meta.gid(), meta.mode() & 0o7777), (gid, 0o2750));
+
+        let stat = svc
+            .chmod(&file, 0o4755, true)
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+        assert_eq!(stat.mode & 0o7777, 0o4755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_before_rename_keeps_the_original_and_no_temp_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"old content").unwrap_or_else(|e| panic!("write: {e}"));
+        // A file of root as the original: only root can give the temp file that owner.
+        let foreign = std::fs::metadata("/").unwrap_or_else(|e| panic!("stat: {e}"));
+        if std::fs::metadata(&file).map_or(0, |m| m.uid()) == foreign.uid() {
+            return;
+        }
+
+        let err = write_atomic_temp(root.path(), &file, b"new", Some(&foreign))
+            .err()
+            .unwrap_or_else(|| panic!("expected EPERM"));
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"old content".as_slice()));
+        assert_eq!(std::fs::read_dir(root.path()).map_or(0, Iterator::count), 1);
+    }
+
+    #[test]
+    fn failed_in_place_write_restores_the_old_content() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"old content").unwrap_or_else(|e| panic!("write: {e}"));
+
+        // One failure after the file got longer, one after it got shorter.
+        for partial in [b"NEW BYTES THAT GO PAST THE OLD END".as_slice(), b"x"] {
+            let err = write_in_place_with(&file, partial, |f, bytes| {
+                overwrite(f, bytes)?;
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected the simulated failure"));
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"old content".as_slice()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_backup_keeps_the_original_and_guards_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let outside = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.sh");
+        let backup = root.path().join("f.sh.bak~");
+        let victim = root.path().join("victim");
+        let read = |p: &Path| std::fs::read(p).ok();
+        std::fs::write(&file, b"original").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::write(&victim, b"keep").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750))
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+
+        let link = root.path().join("link~");
+        std::os::unix::fs::symlink(&victim, &link).unwrap_or_else(|e| panic!("link: {e}"));
+        let via_link = svc
+            .write(&file, b"original", false, Some(&link))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(via_link.backup_name.as_deref(), Some("link~~"));
+        assert_eq!(read(&victim).as_deref(), Some(b"keep".as_slice()));
+
+        svc.write(&file, b"new", false, Some(&backup))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(read(&file).as_deref(), Some(b"new".as_slice()));
+        assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
+        assert_eq!(read(&victim).as_deref(), Some(b"keep".as_slice()));
+        let mode = std::fs::symlink_metadata(&backup).map_or(0, |m| m.permissions().mode());
+        assert_eq!(mode & 0o170_777, 0o100_750);
+
+        // A second write leaves the first backup, and takes another name.
+        let second = svc
+            .write(&file, b"newer", false, Some(&backup))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(second.backup_name.as_deref(), Some("f.sh.bak~~"));
+        assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
+        assert_eq!(read(&root.path().join("f.sh.bak~~")).as_deref(), Some(b"new".as_slice()));
+
+        // A backup that cannot be written leaves the file as it was.
+        let missing = root.path().join("no-dir").join("f~");
+        for bad in [missing, outside.path().join("o~"), file.clone()] {
+            let res = svc.write(&file, b"lost", false, Some(&bad));
+            assert!(res.is_err(), "{bad:?}");
+            assert_eq!(read(&file).as_deref(), Some(b"newer".as_slice()), "{bad:?}");
+        }
+        assert!(!outside.path().join("o~").exists());
+    }
+
+    /// Set `WEBNVIM_TEST_FS_DIR` to run this on another file system. exFAT has neither an
+    /// exclusive rename nor hard links.
+    #[test]
+    fn write_backup_places_new_files_and_replaces_none() {
+        let root = std::env::var_os("WEBNVIM_TEST_FS_DIR")
+            .map_or_else(TempDir::new, TempDir::new_in)
+            .unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.txt");
+        let backup = root.path().join("f.txt.bak~");
+        let read = |name: &str| std::fs::read(root.path().join(name)).ok();
+        std::fs::write(&file, b"one").unwrap_or_else(|e| panic!("write: {e}"));
+
+        for (bytes, name) in [(b"two", "f.txt.bak~"), (b"six", "f.txt.bak~~")] {
+            let res = svc
+                .write(&file, bytes, false, Some(&backup))
+                .unwrap_or_else(|e| panic!("write: {e}"));
+            assert_eq!(res.backup_name.as_deref(), Some(name));
+        }
+        assert_eq!(read("f.txt").as_deref(), Some(b"six".as_slice()));
+        assert_eq!(read("f.txt.bak~").as_deref(), Some(b"one".as_slice()));
+        assert_eq!(read("f.txt.bak~~").as_deref(), Some(b"two".as_slice()));
+        // No temporary file stays. macOS adds `._` files on exFAT.
+        let left = std::fs::read_dir(root.path()).map_or(0, |dir| {
+            dir.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with("._"))
+                .count()
+        });
+        assert_eq!(left, 3);
     }
 
     #[test]
