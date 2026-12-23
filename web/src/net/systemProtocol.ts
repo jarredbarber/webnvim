@@ -48,7 +48,6 @@ export type ErrorCode =
   | 'not_found'
   | 'permission_denied'
   | 'conflict'
-  | 'path_outside_root'
   | 'binary_file'
   | 'file_too_large'
   | 'canceled'

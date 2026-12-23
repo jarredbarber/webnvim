@@ -750,7 +750,6 @@ public enum ErrorCode: String, Codable, Sendable, Equatable {
     case notFound = "not_found"
     case permissionDenied = "permission_denied"
     case conflict
-    case pathOutsideRoot = "path_outside_root"
     case binaryFile = "binary_file"
     case fileTooLarge = "file_too_large"
     case canceled

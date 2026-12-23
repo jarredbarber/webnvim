@@ -87,7 +87,6 @@ pub enum ErrorCode {
     NotFound,
     PermissionDenied,
     Conflict,
-    PathOutsideRoot,
     BinaryFile,
     FileTooLarge,
     Canceled,

@@ -238,15 +238,15 @@ struct SystemProtocolTests {
           "id": 5,
           "kind": "error",
           "result": {
-            "code": "path_outside_root",
-            "message": "path resolves outside workspace root",
+            "code": "not_found",
+            "message": "no such directory",
             "retryable": false
           }
         }
         """
         let errorEnv = try decoder.decode(SystemResponseEnvelope.self, from: Data(errorJSON.utf8))
         if case .error(let err) = errorEnv.response {
-            #expect(err.code == .pathOutsideRoot)
+            #expect(err.code == .notFound)
             #expect(err.retryable == false)
         } else {
             Issue.record("Expected .error")

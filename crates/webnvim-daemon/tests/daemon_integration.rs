@@ -782,6 +782,20 @@ while True:
     );
 }
 
+fn cwd_spawn(stream_id: u64, cwd: &std::path::Path, script: &str) -> SystemRequest {
+    SystemRequest::SpawnStart(SpawnStart {
+        stream_id,
+        command: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        cwd: Some(file_uri(cwd)),
+        env: BTreeMap::new(),
+        clear_env: false,
+        timeout_ms: None,
+        close_stdin: true,
+        stdin_b64: None,
+    })
+}
+
 #[tokio::test]
 async fn spawn_cwd_env_timeout_and_kill_signals() {
     let srv = spawn_daemon(|_| {}).await;
@@ -792,26 +806,48 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
         .await
         .unwrap_or_else(|code| panic!("ws connect: {code}"));
 
-    // Outside-root cwd must be rejected with ErrorCode::PathOutsideRoot
+    // Any existing directory is a valid cwd, also outside every root.
+    let outside_dir =
+        std::fs::canonicalize(outside.path()).unwrap_or_else(|e| panic!("canon outside: {e}"));
+    let out_file = outside_dir.join("pwd.txt");
     match rpc_call(
         &mut ws,
         9,
-        SystemRequest::SpawnStart(SpawnStart {
-            stream_id: 600,
-            command: "pwd".to_owned(),
-            args: Vec::new(),
-            cwd: Some(file_uri(outside.path())),
-            env: BTreeMap::new(),
-            clear_env: false,
-            timeout_ms: None,
-            close_stdin: true,
-            stdin_b64: None,
-        }),
+        cwd_spawn(600, &outside_dir, "pwd > pwd.txt"),
     )
     .await
     {
-        SystemResponse::Error(err) => assert_eq!(err.code, ErrorCode::PathOutsideRoot),
-        other => panic!("expected PathOutsideRoot error, got {other:?}"),
+        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 600),
+        other => panic!("expected SpawnStarted outside the workspace, got {other:?}"),
+    }
+    loop {
+        let env = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnExit(exit) = env.response {
+            assert_eq!((exit.stream_id, exit.exit_code), (600, Some(0)));
+            break;
+        }
+    }
+    let printed =
+        std::fs::read_to_string(&out_file).unwrap_or_else(|e| panic!("read pwd.txt: {e}"));
+    assert_eq!(printed.trim_end(), outside_dir.to_string_lossy());
+
+    // A missing directory and a regular file are errors that name the path.
+    let missing = outside_dir.join("missing");
+    for (id, cwd, code) in [
+        (7, &missing, ErrorCode::NotFound),
+        (8, &out_file, ErrorCode::InvalidRequest),
+    ] {
+        match rpc_call(&mut ws, id, cwd_spawn(600 + id, cwd, "true")).await {
+            SystemResponse::Error(err) => {
+                assert_eq!(err.code, code);
+                assert!(
+                    err.message.contains(&*cwd.to_string_lossy()),
+                    "message must name the cwd: {}",
+                    err.message
+                );
+            }
+            other => panic!("expected an error for {}, got {other:?}", cwd.display()),
+        }
     }
 
     // 1. cwd + env + clear_env

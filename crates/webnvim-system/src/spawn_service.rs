@@ -16,7 +16,7 @@ use webnvim_protocol::{
     SpawnStdin, SystemResponse,
 };
 
-use crate::process_guard::{map_spawn_error, resolve_cwd_within_canon_root, validate_command};
+use crate::process_guard::{map_spawn_error, resolve_cwd, validate_command};
 use crate::provider::SystemError;
 use crate::task_guard::{CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, TrackedTask};
 use crate::utf8_stream::{DEFAULT_STREAM_CHUNK_SIZE, read_stream};
@@ -57,7 +57,7 @@ struct ActiveSpawnHandles {
 
 type ActiveSpawnTask = TrackedTask<ActiveSpawnHandles>;
 
-/// Manages interactive and batch host child processes within a canonical workspace root.
+/// Manages interactive and batch host child processes. The workspace root is the default cwd.
 #[derive(Clone)]
 pub struct SpawnManager {
     canon_root: PathBuf,
@@ -95,7 +95,7 @@ impl SpawnManager {
             Some(_) | None => None,
         };
 
-        let resolved_cwd = resolve_cwd_within_canon_root(&self.canon_root, req.cwd.as_ref())
+        let resolved_cwd = resolve_cwd(&self.canon_root, req.cwd.as_ref())
             .map_err(SystemError::from_protocol)?;
 
         {

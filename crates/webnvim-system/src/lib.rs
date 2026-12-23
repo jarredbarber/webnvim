@@ -28,10 +28,9 @@ pub use host_fs::{
     HostFsWriteResult, PREFETCH_MAX_ENTRIES, PREFETCH_MAX_FILE_BYTES, PREFETCH_MAX_TOTAL_BYTES,
 };
 pub use path_guard::{
-    PathGuardError, canonicalize_root, resolve_candidate_within_canon_root,
-    resolve_nofollow_target_within_canon_roots, resolve_nofollow_within_canon_roots,
-    resolve_target_within_canon_roots, resolve_within_canon_root, resolve_within_canon_roots,
-    resolve_within_root,
+    PathGuardError, canonicalize_root, resolve_nofollow_target_within_canon_roots,
+    resolve_nofollow_within_canon_roots, resolve_target_within_canon_roots,
+    resolve_within_canon_root, resolve_within_canon_roots, resolve_within_root,
 };
 pub use provider::SystemError;
 pub use spawn_service::{SpawnEvent, SpawnManager};
