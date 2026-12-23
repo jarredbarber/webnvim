@@ -298,6 +298,18 @@ impl WebNvimCore {
         self.state.mode_version
     }
 
+    pub fn title_id(&self) -> u32 {
+        self.state.title_version
+    }
+
+    pub fn title(&self) -> String {
+        self.state.title.clone()
+    }
+
+    pub fn bell_count(&self) -> u32 {
+        self.state.bell_count
+    }
+
     pub fn mode_name(&self) -> String {
         self.state.current_mode_name.clone()
     }

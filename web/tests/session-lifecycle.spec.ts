@@ -91,6 +91,15 @@ function createMockCore(): SessionCoreTarget & {
     mode_name() {
       return 'normal';
     },
+    title_id() {
+      return 0;
+    },
+    title() {
+      return '';
+    },
+    bell_count() {
+      return 0;
+    },
   };
 }
 

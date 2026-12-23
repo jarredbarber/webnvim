@@ -592,6 +592,15 @@ fn apply_redraw_event(
             }
             consumed = 2;
         }
+        "set_title" if args_len >= 1 => {
+            state.title.clear();
+            state.title.push_str(c.read_str()?.unwrap_or_default());
+            state.title_version = state.title_version.wrapping_add(1);
+            consumed = 1;
+        }
+        "bell" | "visual_bell" => {
+            state.bell_count = state.bell_count.wrapping_add(1);
+        }
         _ => {}
     }
     c.skip_values(args_len - consumed)
@@ -739,6 +748,27 @@ mod tests {
         assert_eq!(state.flush_count, 0);
         assert_eq!(state.grid(1).unwrap().cols, 12);
         assert_eq!(state.grid(1).unwrap().rows, 4);
+    }
+
+    #[test]
+    fn decode_rpc_frame_records_title_and_bells() {
+        let mut state = EditorState::default();
+        let frame = encode_val(&Value::Array(vec![
+            Value::from(RPC_NOTIFICATION),
+            Value::from(REDRAW_METHOD),
+            Value::Array(vec![
+                Value::Array(vec![
+                    Value::from("set_title"),
+                    Value::Array(vec![Value::from("a.txt - NVIM")]),
+                ]),
+                Value::Array(vec![Value::from("bell"), Value::Array(vec![])]),
+                Value::Array(vec![Value::from("visual_bell"), Value::Array(vec![])]),
+            ]),
+        ]));
+        decode_rpc_frame(&frame, &mut state).unwrap();
+        assert_eq!(state.title, "a.txt - NVIM");
+        assert_eq!(state.title_version, 1);
+        assert_eq!(state.bell_count, 2);
     }
 
     #[test]

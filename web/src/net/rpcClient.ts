@@ -59,6 +59,8 @@ export interface RpcClientOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
+  /** Files and options for `nvim`, after the arguments that webnvim sets. */
+  startupArgs?: string[];
   homeDir?: string | null;
   hostPath?: string | null;
   hostShell?: string | null;
@@ -102,6 +104,7 @@ export class RpcClient {
         workerUrl: options.workerUrl,
         wasmBaseUrl: options.wasmBaseUrl,
         workspaceRoot: options.workspaceRoot,
+        startupArgs: options.startupArgs,
         homeDir: options.homeDir,
         hostPath: options.hostPath,
         hostShell: options.hostShell,

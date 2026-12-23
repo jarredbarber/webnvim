@@ -74,6 +74,14 @@ local function merge_layer(target, source)
   end
 end
 
+--- Takes the size of `'guifont'` (`Name:h14`) as `font_size`. The family stays the page font.
+function M.apply_guifont()
+  local size = tonumber(vim.o.guifont:match(":h([%d.]+)"))
+  if size then
+    merge_layer(M._configured, { font_size = size })
+  end
+end
+
 --- Resolves settings in priority order:
 --- 1. Defaults
 --- 2. `vim.g.webnvim` table
@@ -117,6 +125,16 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "VimEnter", "UIEnter" }, {
     group = group,
     callback = function()
+      M.apply_guifont()
+      M.apply()
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("OptionSet", {
+    group = group,
+    pattern = "guifont",
+    callback = function()
+      M.apply_guifont()
       M.apply()
     end,
   })
