@@ -221,9 +221,12 @@ async fn health_endpoint_returns_ok_and_workspace_metadata() {
 }
 
 #[tokio::test]
-async fn ws_origin_guard_rejects_null_and_evil_and_allows_localhost_and_configured() {
+async fn ws_origin_guard_rejects_null_evil_and_other_loopback_ports_and_allows_same_host_and_configured() {
     let srv = spawn_daemon(|cfg| {
-        cfg.allowed_origins = vec!["https://webnvim.jbarb.io".to_owned()];
+        cfg.allowed_origins = vec![
+            "https://webnvim.jbarb.io".to_owned(),
+            "http://localhost:4173".to_owned(),
+        ];
     })
     .await;
 
@@ -248,9 +251,37 @@ async fn ws_origin_guard_rejects_null_and_evil_and_allows_localhost_and_configur
         Some(403)
     );
 
-    let local_origin = format!("http://127.0.0.1:{}", srv.addr.port());
-    assert!(connect_ws(srv.addr, Some(&local_origin)).await.is_ok());
-    assert!(connect_ws(srv.addr, Some("http://localhost:5173")).await.is_ok());
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        let host = format!("{name}:{}", srv.addr.port());
+        let same = format!("http://{host}");
+        assert!(
+            connect_ws_with_headers(srv.addr, Some(&same), Some(&host))
+                .await
+                .is_ok(),
+            "{same}"
+        );
+        // The OS never assigns port 1 to the test daemon.
+        let other_port = format!("http://{name}:1");
+        assert_eq!(
+            connect_ws_with_headers(srv.addr, Some(&other_port), Some(&host))
+                .await
+                .err(),
+            Some(403),
+            "{other_port}"
+        );
+    }
+    assert_eq!(
+        connect_ws(srv.addr, Some("http://localhost:5173"))
+            .await
+            .err(),
+        Some(403)
+    );
+    assert!(
+        connect_ws_with_headers(srv.addr, Some("https://localhost"), Some("localhost"))
+            .await
+            .is_ok()
+    );
+    assert!(connect_ws(srv.addr, Some("http://localhost:4173")).await.is_ok());
     assert!(
         connect_ws(srv.addr, Some("https://webnvim.jbarb.io"))
             .await
@@ -475,7 +506,7 @@ async fn ws_origin_guard_rejects_sec_fetch_site_cross_site() {
         connect_ws_with_all_headers(
             srv.addr,
             Some("http://localhost:5173"),
-            None,
+            Some("localhost:5173"),
             Some("cross-site"),
         )
         .await
