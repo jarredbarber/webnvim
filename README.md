@@ -61,6 +61,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
 - **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. They run on the host.
 - **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host.
+- **Remote plugins:** The Python and Node providers run on the host. Install [`pynvim`](https://pypi.org/project/pynvim/) so that `pynvim-python` is on the `PATH` of the daemon (for example `uv tool install pynvim`), or set `g:python3_host_prog`. For Node, run `npm install -g neovim`. Then run `:UpdateRemotePlugins`.
 - **LSP:** The built-in client, with language servers that are installed on the host.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
@@ -72,7 +73,7 @@ webnvim runs Neovim 0.14.0-dev.
 
 - **`:terminal`:** It does not work. A job with `pty` or `term` does not start a terminal.
 - **Plugin managers:** `vim.pack` and other managers are not tested. Install plugins with Neovim on the host, in the same `$HOME`.
-- **Remote plugins:** The Python, Node and Ruby providers are not tested.
+- **Remote plugins:** The Ruby and Perl providers are not tested.
 - **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host. Each process stops when the page closes.
 - **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
