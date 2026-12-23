@@ -129,6 +129,9 @@ for (const mode of ['preview', 'dev'] as const) {
       expect(stats!.sampleCount).toBeGreaterThan(0);
       expect(stats!.lastWasmMs).toBeLessThan(20);
 
+      // Without a daemon, temp files stay in MEMFS.
+      await runNvimLua(page, "assert(vim.startswith(vim.fn.tempname(), '/webnvim/tmp/'), vim.fn.tempname())");
+
       // Open an ext_multigrid floating window and verify floating layer renders
       await runNvimLua(
         page,

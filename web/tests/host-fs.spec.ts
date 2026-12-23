@@ -1112,6 +1112,27 @@ test('E2E: webnvim adds no file or search commands and no leader mappings', asyn
   }
 });
 
+test('E2E: tempname() files are host files that a host process runs', async ({ page }) => {
+  const daemon = await startDaemon({ initialContent: 'tmp test\n' });
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimLua(
+      page,
+      [
+        "local tmp = vim.fn.tempname()",
+        "assert(vim.fn.writefile({ '#!/bin/sh', 'echo host-ran' }, tmp) == 0)",
+        "local out = vim.fn.system({ 'sh', tmp })",
+        "assert(vim.v.shell_error == 0, 'sh failed: ' .. out)",
+        "vim.g._tmp_check = vim.trim(out)",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_tmp_check');
+    await waitForCanvasText(page, 'host-ran');
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /api/fs/* requests for .cache/nvim', async ({
   page,
 }) => {
@@ -1139,7 +1160,7 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /ap
         'rf:close()',
         "assert(data == 'cached-payload', 'unexpected cache read: ' .. tostring(data))",
         "local tmp = vim.fn.tempname()",
-        "assert(vim.startswith(tmp, '/webnvim/tmp/'), 'tempname: ' .. tmp)",
+        `assert(vim.startswith(tmp, ${JSON.stringify(`${health.runtime_dir}/`)}), 'tempname: ' .. tmp)`,
         "assert(vim.fn.writefile({ 'x' }, tmp) == 0)",
         "local run = vim.fn.stdpath('run')",
         `assert(vim.startswith(run, ${JSON.stringify(`${health.runtime_dir}/`)}), 'stdpath(run): ' .. run)`,
