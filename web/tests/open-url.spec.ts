@@ -85,6 +85,21 @@ test('without user activation a notice links the URLs', async ({ page, context }
   await expect(page.locator('textarea:focus')).toHaveCount(1);
 });
 
+for (const isMacApp of [false, true]) {
+  const name = isMacApp ? 'the macOS app opens the URL' : 'Safari lists the URL in the notice';
+  test(name, async ({ page }) => {
+    await stubOpen(page, true);
+    await page.addInitScript((app) => {
+      Object.defineProperty(navigator, 'vendor', { value: 'Apple Computer, Inc.' });
+      if (app) Object.assign(window, { webkit: { messageHandlers: { clipboard: {} } } });
+    }, isMacApp);
+    await openEditor(page, daemon.url);
+    await runNvimLua(page, `vim.ui.open('${URL_A}')`);
+    await expect.poll(async () => (await openCalls(page)).length).toBe(isMacApp ? 1 : 0);
+    await expect(page.locator(`${NOTICE} a`)).toHaveText(isMacApp ? [] : [URL_A]);
+  });
+}
+
 test('only http and https URLs reach window.open', async ({ page }) => {
   const config = path.join(daemon.workdir, '.config', 'nvim');
   fs.mkdirSync(config, { recursive: true });

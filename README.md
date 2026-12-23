@@ -66,7 +66,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
 - **Mouse:** Click, drag and scroll.
-- **Opening URLs:** `gx` and `vim.ui.open()` open `http` and `https` URLs in a new browser tab, and in your default browser from the macOS app. If the browser does not allow a new tab, a notice shows the link. Paths and other schemes behave as over ssh.
+- **Opening URLs:** `gx` and `vim.ui.open()` open `http` and `https` URLs in a new browser tab, and in your default browser from the macOS app. In Safari, or when a URL opens without a recent key press or click, a notice shows the link instead. Paths and other schemes behave as over ssh.
 
 ### Not supported
 

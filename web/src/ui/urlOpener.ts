@@ -1,3 +1,13 @@
+/**
+ * Safari needs a user gesture in the current call stack, which a worker message does not have,
+ * although `userActivation` is still active. The macOS app allows the call: it is the one with
+ * the `clipboard` message handler.
+ */
+function blocksWorkerPopups(): boolean {
+  const { webkit } = window as { webkit?: { messageHandlers?: { clipboard?: unknown } } };
+  return navigator.vendor.startsWith('Apple') && !webkit?.messageHandlers?.clipboard;
+}
+
 /** Opens a URL from Neovim in a new tab, or lists it in a notice if the browser would block that. */
 export class UrlOpener {
   private notice: HTMLDivElement | null = null;
@@ -18,7 +28,7 @@ export class UrlOpener {
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
     // The return value of `window.open` cannot show a block: it is always null with `noopener`.
-    if (navigator.userActivation?.isActive) {
+    if (navigator.userActivation?.isActive && !blocksWorkerPopups()) {
       window.open(url.href, '_blank', 'noopener,noreferrer');
     } else {
       this.addLink(url.href);
