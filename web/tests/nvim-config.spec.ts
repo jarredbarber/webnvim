@@ -263,6 +263,42 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
     });
     expect(defaults.settings).not.toHaveProperty('fontFamily');
 
+    // The system preference applies until the user sets backdrop_blur.
+    const blurEnabled = (): Promise<boolean | undefined> =>
+      page.evaluate(() => window.__webnvim?.isBackdropBlurEnabled());
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect.poll(blurEnabled).toBe(false);
+    await runNvimLua(page, `require('webnvim').configure({ backdrop_blur = true })`);
+    await expect.poll(blurEnabled).toBe(true);
+    await runNvimLua(
+      page,
+      `local s = require('webnvim.settings'); s._configured = {}; s.apply()`,
+    );
+    await expect.poll(blurEnabled).toBe(false);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await expect.poll(blurEnabled).toBe(true);
+
+    // A <C-S-x> mapping fires, and without a mapping the key acts as <C-x>, mapped or not.
+    await runNvimCommand(page, `:nnoremap <C-g> :echo 'ctrl-' . 'g'<CR>`);
+    await page.keyboard.press('Control+Shift+G');
+    await waitForCanvasText(page, 'ctrl-g');
+    await runNvimCommand(page, `:new | call setline(1, ['one', 'two words']) | normal! G$`);
+    await page.keyboard.press('Control+Shift+P');
+    await page.keyboard.type('A');
+    await page.keyboard.press('Control+Shift+E');
+    await page.keyboard.type('X');
+    await waitForCanvasText(page, 'one X');
+    await page.keyboard.press('Escape');
+    await runNvimCommand(page, `:bwipeout!`);
+    await runNvimCommand(page, `:nnoremap <C-S-p> :echo 'ctrl-shift-' . 'p'<CR>`);
+    await page.keyboard.press('Control+Shift+P');
+    await waitForCanvasText(page, 'ctrl-shift-p');
+    await page.keyboard.type(':echo "keep dropped');
+    await page.keyboard.press('Control+Shift+W');
+    await page.keyboard.type('word"');
+    await waitForCanvasText(page, ':echo "keep word"');
+    await page.keyboard.press('Escape');
+
     // 2. :WebnvimSettings populates starter template without font_family, and :w with deprecated font_family persists + live-reloads cleanly
     await runNvimCommand(page, `:WebnvimSettings`);
     await waitForCanvasText(page, 'clipboard_sync');

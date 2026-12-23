@@ -68,7 +68,14 @@ test('keyEncode unit expectations', () => {
   ).toBe('<C-w>');
   expect(
     encodeKeyboardEvent({ key: 'W', ctrlKey: true, altKey: false, shiftKey: true, metaKey: false }),
+  ).toBe('<C-S-w>');
+  // Caps Lock gives an uppercase key without Shift.
+  expect(
+    encodeKeyboardEvent({ key: 'W', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
   ).toBe('<C-w>');
+  expect(
+    encodeKeyboardEvent({ key: '?', ctrlKey: true, altKey: false, shiftKey: true, metaKey: false }),
+  ).toBe('<C-?>');
   expect(
     encodeKeyboardEvent({ key: ' ', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
   ).toBe('<C-Space>');
@@ -304,7 +311,7 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
       lineHeight: DEFAULT_LINE_HEIGHT,
       smoothScroll: true,
       cursorAnimation: false,
-      backdropBlur: true,
+      backdropBlur: undefined,
     });
 
     expect(parseLuaSettingsNotification([])).toBeNull();
@@ -350,7 +357,7 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
       lineHeight: MAX_LINE_HEIGHT,
       smoothScroll: true,
       cursorAnimation: false,
-      backdropBlur: true,
+      backdropBlur: undefined,
     });
 
     expect(clampFontSize(MIN_FONT_SIZE - 5)).toBe(MIN_FONT_SIZE);
