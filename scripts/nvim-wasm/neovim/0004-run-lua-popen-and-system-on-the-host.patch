@@ -1,0 +1,131 @@
+--- a/src/wasm/wasm_stubs.c	2026-12-23 10:20:56
++++ b/src/wasm/wasm_stubs.c	2026-12-23 10:20:56
+@@ -1,9 +1,11 @@
+ #include <emscripten.h>
+ #include <emscripten/threading.h>
++#include <errno.h>
+ #include <math.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -11,6 +13,7 @@
+ #include <string.h>
+ #include <sys/time.h>
+ #include <time.h>
++#include <unistd.h>
+ #include <uv.h>
+ 
+ void uv__io_cb(uv_loop_t *loop, uv__io_t *w, unsigned events);
+@@ -323,4 +326,108 @@
+ {
+   (void)thread; (void)policy; (void)param;
+   return 0;
++}
++
++// Lua calls `popen`, `pclose` and `system` from C, and needs each answer before it returns. These
++// replace the ones of Emscripten, which cannot start a process. They do not use a libuv loop, so
++// they also work in a callback of the event loop.
++
++extern char **environ;
++extern int webnvim_open_stream(void);
++extern int webnvim_spawn(const char *file, char **args, char **env, const char *cwd, int in, int out,
++                         int err);
++extern int webnvim_exit_status(int pid, int *code, int *sig);
++extern void webnvim_wait(void);
++
++// Returns a pid, or a negative value if the shell did not start.
++static int webnvim_shell(const char *cmd, int in, int out, int err)
++{
++  char *args[] = { "sh", "-c", (char *)cmd, NULL };
++  return webnvim_spawn("sh", args, environ, NULL, in, out, err);
+ }
++
++// The status of `wait()`.
++static int webnvim_wait_exit(int pid)
++{
++  int code;
++  int sig;
++  while (!webnvim_exit_status(pid, &code, &sig)) {
++    webnvim_wait();
++  }
++  return sig ? sig : code << 8;
++}
++
++int system(const char *cmd)
++{
++  if (cmd == NULL) {
++    return 1;
++  }
++  // As in Neovim, the command has no input, and its output goes to stderr.
++  int pid = webnvim_shell(cmd, -1, STDERR_FILENO, STDERR_FILENO);
++  return pid < 0 ? -1 : webnvim_wait_exit(pid);
++}
++
++typedef struct {
++  int fd;
++  int pid;
++} WebnvimPipe;
++
++static ssize_t webnvim_pipe_read(void *cookie, char *buf, size_t size)
++{
++  WebnvimPipe *p = cookie;
++  for (;;) {
++    ssize_t n = read(p->fd, buf, size);
++    if (n >= 0 || errno != EAGAIN) {
++      return n;
++    }
++    webnvim_wait();
++  }
++}
++
++static ssize_t webnvim_pipe_write(void *cookie, const char *buf, size_t size)
++{
++  WebnvimPipe *p = cookie;
++  return write(p->fd, buf, size);
++}
++
++static int webnvim_pipe_close(void *cookie)
++{
++  WebnvimPipe *p = cookie;
++  close(p->fd);
++  int status = webnvim_wait_exit(p->pid);
++  free(p);
++  return status;
++}
++
++FILE *popen(const char *cmd, const char *mode)
++{
++  bool reading = strcmp(mode, "r") == 0;
++  if (!reading && strcmp(mode, "w") != 0) {
++    errno = EINVAL;
++    return NULL;
++  }
++  int fd = webnvim_open_stream();
++  int pid = webnvim_shell(cmd,
++                          reading ? -1 : fd,
++                          reading ? fd : STDERR_FILENO,
++                          STDERR_FILENO);
++  if (pid < 0) {
++    close(fd);
++    errno = pid == -2 ? EACCES : ENOENT;
++    return NULL;
++  }
++  WebnvimPipe *p = malloc(sizeof(*p));
++  *p = (WebnvimPipe){ .fd = fd, .pid = pid };
++  cookie_io_functions_t functions = {
++    .read = webnvim_pipe_read,
++    .write = webnvim_pipe_write,
++    .close = webnvim_pipe_close,
++  };
++  return fopencookie(p, mode, functions);
++}
++
++// `fclose` returns what `webnvim_pipe_close` returns.
++int pclose(FILE *file)
++{
++  return fclose(file);
++}

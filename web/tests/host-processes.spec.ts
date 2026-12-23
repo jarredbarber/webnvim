@@ -167,6 +167,8 @@ test('io.popen and os.execute run on the host with Lua 5.1 return values', async
   const initLua = `
 local f = io.popen('echo startup')
 vim.g.startup = { f and f:read('*a'), os.execute('exit 2') }`;
+  const logged: string[] = [];
+  page.on('console', (message) => logged.push(message.text()));
   await withEditor(page, { initLua }, async (daemon) => {
     const res = await runChunk(
       page,
@@ -196,22 +198,41 @@ res.bad_args = { io.popen('true', 'z') == nil, { pcall(io.popen) }, { pcall(os.e
 local w = io.popen('cat > written.txt; exit 2', 'w')
 res.write = w:write('one ', 2, '\\n')
 w:write('three\\n')
-res.before_close = vim.uv.fs_stat('written.txt') == nil
 res.w_close = { w:close() }
-require('webnvim.vfs').clear_all()
 res.written = io.open('written.txt'):read('*a')
 res.w_closed = { pcall(w.write, w, 'x') }
 w = io.popen('cat > io_close.txt', 'w')
 w:write('via io.close')
 res.w_io_close = io.close(w)
-require('webnvim.vfs').clear_all()
 res.io_closed = io.open('io_close.txt'):read('*a')
+
+-- Output arrives while the command runs: the command ends only after the file \`go\` exists.
+local r = io.popen('echo first; while [ ! -e go ]; do sleep 0.1; done; echo second')
+res.streamed = { r:read() }
+os.execute('touch go')
+res.streamed[2] = r:read()
+r:close()
+
+-- Written data arrives before \`close\`.
+w = io.popen('cat > early.txt', 'w')
+w:write('early\\n')
+w:flush()
+res.flushed = os.execute('i=0; until grep -q early early.txt; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done')
+w:close()
+
+-- SIGPIPE ends a command that still writes after \`close\`.
+local yes = io.popen('yes')
+res.yes = { yes:read(), yes:close() }
+res.big = #io.popen('head -c 3000000 /dev/zero'):read('*a')
+
+io.popen('echo to-stderr-of-w >&1', 'w'):close()
+os.execute('echo from-execute')
 
 local timer, done = vim.uv.new_timer(), nil
 timer:start(0, 0, function()
   local ok, err = pcall(function()
-    local handle, message = io.popen('true')
-    return { vim.in_fast_event(), os.execute('true'), handle == nil, message }
+    local handle = io.popen('echo fast')
+    return { vim.in_fast_event(), os.execute('exit 1'), handle:read('*a') }
   end)
   done = { ok, err }
   timer:close()
@@ -234,18 +255,27 @@ return res
       io_close: true,
       bad_args: [
         true,
-        [false, "bad argument #1 to 'popen' (string expected, got nil)"],
-        [false, "bad argument #1 to 'execute' (string expected, got table)"],
+        [false, "bad argument #1 to '?' (string expected, got no value)"],
+        [false, "bad argument #1 to '?' (string expected, got table)"],
       ],
       write: true,
-      before_close: true,
       w_close: [true],
       written: 'one 2\nthree\n',
       w_closed: [false, 'attempt to use a closed file'],
       w_io_close: true,
       io_closed: 'via io.close',
-      fast: [true, [true, -1, true, 'true: cannot run a command in a fast event context']],
+      streamed: ['first', 'second'],
+      flushed: 0,
+      yes: ['y', true],
+      big: 3000000,
+      fast: [true, [true, 256, 'fast\n']],
     });
+    // The output that no pipe captures goes to the stderr of Neovim: the browser console.
+    await expect
+      .poll(() => logged.join(''))
+      .toEqual(expect.stringContaining('from-execute'));
+    expect(logged.join('')).toContain('err\n');
+    expect(logged.join('')).toContain('to-stderr-of-w');
   });
 });
 
