@@ -17,6 +17,8 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
   - `crates/webnvim-protocol` — **Single source of truth** for wire constants, `/api/fs/*` routes, `spawn_*` RPC contracts, and shared protocol types across the daemon and web frontend.
   - `crates/webnvim-system` — Stateless multi-root `HostFsService` backing `/api/fs/*` with `path_guard` containment, and streaming `SpawnManager` (`spawn_*`) primitives that run in any existing directory.
   - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws` (`spawn_*`), `/api/fs/*` (`HOSTFS`), a health check (`/api/health`), and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_canon_roots`).
+- **macOS app**:
+  - `macos/` — SwiftPM executable and `bundle.sh`, with no Xcode project or dependencies. A `WKWebView` host for the served web editor. Keys stay in `web/src/input`. The app adds only menus, the server URL, the unsaved-work prompt and an `NSPasteboard` route for `navigator.clipboard`.
 - **Companion Lua Bridge**:
   - `lua/webnvim/` — Companion Lua modules for `HOSTFS` cache invalidation, host process spawning (`vim.system` / `job*` / `:Run` / Ex shell commands such as `:!` over `spawn_*`), clipboard sync, inline images (`image.lua`), unsaved-buffer tracking, renderer settings (`vim.g.webnvim`), `:WebnvimPreview`, and LuaJIT compatibility shims.
 - `scripts/` — `test-all.sh` (full-stack local verification across Rust, WASM, web build, and Playwright E2E).
