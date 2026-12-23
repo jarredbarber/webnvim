@@ -13,13 +13,10 @@ import {
 } from '../net/procFrames';
 import type { EmscriptenModule } from './emscripten';
 import { HOSTFS_ERRNO as ERRNO } from './errno';
-import { newStream, type Stream } from './proc';
+import { MAX_POLL_FD, newStream, type Stream } from './proc';
 
 const AF_UNIX = 1;
 const SHUT_WR = 1;
-/** `UV_BROWSER_MAX_FD`: libuv does not poll a higher fd. */
-const MAX_POLL_FD = 256;
-
 interface Sock {
   id: number;
   unix: boolean;

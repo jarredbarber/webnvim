@@ -25,6 +25,10 @@ import { createSock } from './sock';
 
 /** Larger than any pid that Emscripten uses. `uv_kill` sends these pids to this module. */
 const PID_BASE = 1_000_000;
+/** `UV_BROWSER_MAX_FD`: libuv does not poll a higher fd. */
+export const MAX_POLL_FD = 256;
+/** A failed spawn that libuv reports as `EIO`. */
+const PROC_EIO = -3;
 const O_RDWR = 2;
 const O_NONBLOCK = 0o4000;
 const EAGAIN = 6;
@@ -121,7 +125,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const shared = (): Int32Array =>
     new Int32Array(m.HEAPU8.buffer, m.ccall('uv_browser_get_shared_state_ptr', 'number', [], []), 513);
   const setReadable = (s: Stream): void => {
-    if (s.fd >= 0) Atomics.store(shared(), 1 + s.fd, s.queued || (s.eof ? 1 : 0));
+    if (s.fd >= 0 && s.fd < MAX_POLL_FD) Atomics.store(shared(), 1 + s.fd, s.queued || (s.eof ? 1 : 0));
   };
   const enqueue = (s: Stream, data: Uint8Array): void => {
     if (s.sink) return s.sink(data);
@@ -133,7 +137,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     postMessage({ type: 'proc', pid, ...message } as ProcMessage, { transfer });
   };
   const setWritable = (s: Stream, writable: boolean): void => {
-    if (s.fd >= 0) Atomics.store(shared(), 257 + s.fd, writable ? 1 : 0);
+    if (s.fd >= 0 && s.fd < MAX_POLL_FD) Atomics.store(shared(), 257 + s.fd, writable ? 1 : 0);
   };
   const sendStdin = (pid: number, data: Uint8Array, eof: boolean): void => {
     send(pid, { op: 'stdin', data, eof }, [data.buffer]);
@@ -334,6 +338,11 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     },
     spawn(spawn: ProcSpawn, fin: number, fout: number, ferr: number): number {
       if (!options.enabled) return PROC_ENOENT;
+      // libuv would never poll the end that Neovim keeps. It closes the pipes after a failure.
+      if ([fin, fout, ferr].some((fd) => Math.max(fd, streams.get(fd)?.peer?.fd ?? -1) >= MAX_POLL_FD)) {
+        console.warn(`webnvim: cannot run ${spawn.command}: too many open files`);
+        return PROC_EIO;
+      }
       // A stream from `uv_pipe` is the end of the child. Neovim keeps the other end.
       const target = (fd: number): Stream | undefined =>
         streams.get(fd)?.peer ?? streams.get(fd) ?? (fd === 1 || fd === 2 ? inherited : undefined);

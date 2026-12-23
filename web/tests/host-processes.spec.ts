@@ -109,6 +109,30 @@ return res
   });
 });
 
+// libuv polls only fds below 256.
+test('a process whose pipes would not be polled fails to start', async ({ page }) => {
+  await withEditor(page, {}, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local function echo()
+  local ok, job = pcall(vim.system, { 'echo', 'hi' })
+  if not ok then return tostring(job):match('EIO') end
+  return job:wait(5000).stdout
+end
+local res, fds = {}, {}
+repeat fds[#fds + 1] = assert(vim.uv.fs_open('/dev/null', 'r', 0)) until fds[#fds] >= 255
+res.full = echo()
+for _, fd in ipairs(fds) do vim.uv.fs_close(fd) end
+res.freed = echo()
+return res
+`,
+    );
+    expect(res).toEqual({ full: 'EIO', freed: 'hi\n' });
+  });
+});
+
 test('programs are found on the host, and a missing one fails at once', async ({ page }) => {
   await withEditor(page, {}, async (daemon) => {
     const res = await runChunk(
