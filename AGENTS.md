@@ -41,3 +41,13 @@ Project-local workflows live in `.agents/skills/`:
 - `ticket-execute`: Implement a ticket with TDD inside a dedicated git worktree and open a PR.
 - `ticket-review`: Audit a PR diff + tests for correctness, DRY, YAGNI, and security.
 - `epic-review`: Audit `main` holistically at the end of an epic and file cleanup/refactor tickets.
+- 
+## Rules
+
+- This is a greenfield project with no users. Backward compatibility is a non-issue. Radical design changes are ok if they improve the code/design.
+- Complexity must be earned.
+- When draining the ticket DAG, maximize parallelism via subagents
+- Maximize velocity: 
+  - don't wait for CI before approving/merging work; occasional breakages become follow-up tickets.
+  - don't run unnecessary builds/tests, which are slow in Rust
+- Don't overindex on my personal neovim config
