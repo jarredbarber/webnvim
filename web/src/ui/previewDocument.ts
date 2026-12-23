@@ -5,8 +5,10 @@
  * The frame CSP stops scripts and loads. Sanitizing is for what CSP does not stop: DNS and
  * connection hints, and navigation.
  */
+import markdownItKatex from '@vscode/markdown-it-katex';
+import katexCss from 'katex/dist/katex.min.css?raw';
 import MarkdownIt from 'markdown-it';
-import { FS_ROUTE_PREFIX, encodeBase64 } from '../net';
+import { FS_ROUTE_PREFIX, encodeBase64, type PreviewColors } from '../net';
 
 export const ESCAPE_MESSAGE = 'webnvim-preview:escape';
 
@@ -27,6 +29,23 @@ const IMAGE_TYPES = new Map([
 const STYLE_TYPES = new Map([['css', 'text/css']]);
 
 const markdown = new MarkdownIt({ html: true });
+// KaTeX runs here, in the parent. Its output is sanitized like all other markup.
+markdown.use(markdownItKatex, { throwOnError: false, trust: false, maxSize: 50 });
+// YAML frontmatter, shown as text.
+markdown.block.ruler.before('table', 'webnvim_frontmatter', (state, start, end, silent) => {
+  const line = (n: number): string => state.src.slice(state.bMarks[n], state.eMarks[n]).trimEnd();
+  if (start !== 0 || state.level !== 0 || line(0) !== '---') return false;
+  let close = 1;
+  while (close < end && line(close) !== '---' && line(close) !== '...') close += 1;
+  if (close === end) return false;
+  if (silent) return true;
+  const token = state.push('code_block', 'code', 0);
+  token.content = state.getLines(1, close, 0, true);
+  token.map = [0, close + 1];
+  token.attrSet('class', 'frontmatter');
+  state.line = close + 1;
+  return true;
+});
 // Source line numbers, so the preview can follow the cursor.
 markdown.core.ruler.push('webnvim_source_lines', (state) => {
   for (const token of state.tokens) {
@@ -231,22 +250,43 @@ addEventListener('message', async (e) => {
 })();`;
 
 const MARKDOWN_STYLE = `<style>
-:root { color-scheme: dark; }
-body { background: #1e1e2e; color: #cdd6f4; font: 15px/1.55 system-ui, sans-serif; margin: 0 auto; max-width: 52em; padding: 16px 24px; overflow-wrap: break-word; }
-a { color: #89b4fa; }
+body { background: var(--bg, #1e1e2e); color: var(--fg, #cdd6f4); font: 15px/1.55 system-ui, sans-serif; margin: 0 auto; max-width: 52em; padding: 16px 24px; overflow-wrap: break-word; }
+h1, h2, h3, h4, h5, h6 { color: var(--heading, inherit); }
+a { color: var(--link, #89b4fa); }
 img { max-width: 100%; }
-pre, code { background: #181825; font-family: ui-monospace, monospace; }
+pre, code { background: var(--code_bg, #181825); font-family: ui-monospace, monospace; }
 pre { padding: 10px; overflow-x: auto; }
+.frontmatter { border: 1px solid var(--border, #45475a); color: var(--muted, inherit); }
 table { border-collapse: collapse; }
-th, td { border: 1px solid #45475a; padding: 4px 8px; }
-blockquote { border-left: 3px solid #45475a; margin-left: 0; padding-left: 12px; }
+th, td { border: 1px solid var(--border, #45475a); padding: 4px 8px; }
+blockquote { border-left: 3px solid var(--border, #45475a); color: var(--muted, inherit); margin-left: 0; padding-left: 12px; }
 </style>`;
+
+const KATEX_FONTS = import.meta.glob<string>('../../node_modules/katex/dist/fonts/*.woff2', {
+  query: '?inline',
+  import: 'default',
+  eager: true,
+});
+// The frame has no access to the app files: each font goes into the style as a `data:` URL.
+const KATEX_STYLE = `<style>${katexCss.replace(
+  /url\(fonts\/([\w-]+\.woff2)\)[^;}]*/g,
+  (_, name: string) =>
+    `url(${KATEX_FONTS[`../../node_modules/katex/dist/fonts/${name}`]}) format("woff2")`,
+)}</style>`;
+
+/** Only numbers go into the CSS, never a string from Neovim. */
+function colorStyle({ dark, ...colors }: PreviewColors): string {
+  const variables = Object.entries(colors).map(
+    ([name, color]) => `--${name}: #${color.toString(16).padStart(6, '0')};`,
+  );
+  return `<style>:root { color-scheme: ${dark ? 'dark' : 'light'}; ${variables.join(' ')} }</style>`;
+}
 
 /**
  * The full `srcdoc` string. The CSP comes first, before any byte of source markup: a `<head>` in
  * the source cannot move it.
  */
-export function buildSrcdoc(content: string): string {
+export function buildSrcdoc(content: string, colors: PreviewColors): string {
   const nonce = encodeBase64(crypto.getRandomValues(new Uint8Array(16)));
   const csp = [
     "default-src 'none'",
@@ -262,7 +302,9 @@ export function buildSrcdoc(content: string): string {
     '<!doctype html>' +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
     '<meta http-equiv="x-dns-prefetch-control" content="off">' +
+    colorStyle(colors) +
     MARKDOWN_STYLE +
+    KATEX_STYLE +
     `<script nonce="${nonce}">${BOOTSTRAP}</script>` +
     `<body>${content}`
   );

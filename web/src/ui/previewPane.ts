@@ -1,5 +1,5 @@
 /** The `:WebnvimPreview` pane: a sandboxed frame beside the canvas. */
-import type { PreviewPayload } from '../net';
+import type { PreviewColors, PreviewPayload } from '../net';
 import {
   ESCAPE_MESSAGE,
   buildPreviewContent,
@@ -16,13 +16,17 @@ export interface PreviewPaneOptions {
   focusEditor: () => void;
 }
 
+/** The parser builds each object with the same key order. */
+const sameColors = (a: PreviewColors, b: PreviewColors): boolean =>
+  JSON.stringify(a) === JSON.stringify(b);
+
 export class PreviewPane {
   private frame: HTMLIFrameElement | null = null;
   private frameLoaded = false;
   /** The newest buffer state that was received. */
   private latest: OpenPayload | null = null;
   /** What the frame shows, or will show when it loads. */
-  private shown: { path: string; content: string } | null = null;
+  private shown: { path: string; content: string; colors: PreviewColors } | null = null;
   private sentContent = '';
   private sentLine: number | null = null;
   /** Makes a finished render stale after a newer one starts or the pane closes. */
@@ -40,7 +44,12 @@ export class PreviewPane {
     }
     const previous = this.latest;
     this.latest = payload;
-    if (previous && previous.text === payload.text && previous.path === payload.path) {
+    if (
+      previous &&
+      previous.text === payload.text &&
+      previous.path === payload.path &&
+      sameColors(previous.colors, payload.colors)
+    ) {
       this.post();
       return;
     }
@@ -61,7 +70,7 @@ export class PreviewPane {
     window.removeEventListener('message', this.onMessage);
   }
 
-  private async render({ path, text }: OpenPayload): Promise<void> {
+  private async render({ path, text, colors }: OpenPayload): Promise<void> {
     const generation = ++this.generation;
     const isStale = (): boolean => generation !== this.generation;
     this.rendering = true;
@@ -72,10 +81,11 @@ export class PreviewPane {
     );
     if (isStale()) return;
     this.rendering = false;
-    const reload = this.shown?.path !== path;
-    this.shown = { path, content };
+    // New colors need a new `srcdoc`: the frame has no message for them.
+    const reload = this.shown?.path !== path || !sameColors(this.shown.colors, colors);
+    this.shown = { path, content, colors };
     if (reload) {
-      this.load(content);
+      this.load(content, colors);
     } else {
       this.post();
     }
@@ -85,13 +95,13 @@ export class PreviewPane {
    * Uses a new element for each document: a new `srcdoc` on a live frame adds a history entry,
    * and a frame that tried to navigate is left on an error page.
    */
-  private load(content: string): void {
+  private load(content: string, colors: PreviewColors): void {
     const frame = document.createElement('iframe');
     frame.className = 'editor-preview';
     frame.title = 'Preview';
     // Exactly this: an opaque origin, so no access to this page or to the daemon.
     frame.setAttribute('sandbox', 'allow-scripts');
-    frame.srcdoc = buildSrcdoc(content);
+    frame.srcdoc = buildSrcdoc(content, colors);
     frame.addEventListener('load', () => {
       this.frameLoaded = true;
       this.post();
