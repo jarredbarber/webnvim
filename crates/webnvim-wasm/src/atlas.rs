@@ -1112,4 +1112,43 @@ mod tests {
         assert_eq!(entry.width, 0);
         assert_eq!(entry.height, 0);
     }
+
+    fn ink(atlas: &mut GlyphAtlas, ch: char, bold: bool, italic: bool) -> u32 {
+        let (font_id, glyph_id) = atlas.resolve_char_glyph(ch);
+        let e = atlas.get_or_rasterize_glyph(GlyphKey {
+            font_id,
+            glyph_id: glyph_id as u32,
+            bold,
+            italic,
+        });
+        let x0 = (e.u0 * atlas.width as f32).round() as u32;
+        let y0 = (e.v0 * atlas.height as f32).round() as u32;
+        let (width, pixels) = (atlas.width, &atlas.pages[e.page as usize].pixels);
+        (y0..y0 + e.height)
+            .flat_map(|y| (x0..x0 + e.width).map(move |x| (y * width + x) * 4 + 3))
+            .map(|i| pixels[i as usize] as u32)
+            .sum()
+    }
+
+    // swash 0.1 shrank the contours of glyphs such as `i` when it made them bold (#327).
+    #[test]
+    fn test_bold_glyphs_keep_all_their_ink() {
+        for dpr in [1.0, 1.5, 2.0] {
+            let mut atlas = GlyphAtlas::new(14.0, 1.25, dpr);
+            for ch in ['i', 'l', 'j', '!', ':'] {
+                let regular = ink(&mut atlas, ch, false, false);
+                for italic in [false, true] {
+                    let bold = ink(&mut atlas, ch, true, italic);
+                    assert!(bold >= regular, "dpr {dpr} {ch:?} italic={italic}: {bold} < {regular}");
+                }
+            }
+            for ch in '!'..='~' {
+                for italic in [false, true] {
+                    let plain = ink(&mut atlas, ch, false, italic);
+                    let bold = ink(&mut atlas, ch, true, italic);
+                    assert!(bold > plain, "dpr {dpr} {ch:?} italic={italic}: {bold} <= {plain}");
+                }
+            }
+        }
+    }
 }
