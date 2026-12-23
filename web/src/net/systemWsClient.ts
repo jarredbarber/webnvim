@@ -6,6 +6,7 @@ import {
   type ProtocolError,
   type PtySize,
   type RequestId,
+  type SockAddr,
   type SpawnExit,
   type SpawnRequestParams,
   type SpawnSignal,
@@ -62,6 +63,18 @@ export interface SpawnHandle {
   consumed: (bytes: number) => Promise<void>;
   /** Closes the read end of an output. */
   closeOutput: (isStderr: boolean) => Promise<void>;
+}
+
+export interface SockCallbacks {
+  onData: (data: Uint8Array, eof: boolean) => void;
+  /** A listener accepted a connection. Returns the callbacks of the connection. */
+  onAccept: (handle: SockHandle, local: SockAddr, peer: SockAddr) => SockCallbacks;
+}
+
+export interface SockHandle {
+  readonly streamId: number;
+  write: (data: Uint8Array, eof: boolean) => Promise<void>;
+  close: () => Promise<void>;
 }
 
 interface ActiveSpawnStream {
@@ -138,9 +151,11 @@ export class SystemWsClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private nextRequestId = 1;
   private nextSpawnStreamId = 1;
+  private nextSockId = 1;
 
   private readonly pending = new Map<RequestId, PendingRequest>();
   private readonly spawnStreams = new Map<number, ActiveSpawnStream>();
+  private readonly socks = new Map<number, SockCallbacks>();
   private readonly openWaiters = new Set<OpenWaiter>();
   private readonly openHandlers = new Set<() => void>();
   private readonly closeHandlers = new Set<(ev: { code: number; reason: string }) => void>();
@@ -348,6 +363,56 @@ export class SystemWsClient {
     };
   }
 
+  /** Listens on, or connects to, a socket of the host. */
+  openSocket(
+    op: 'listen' | 'connect',
+    addr: SockAddr,
+    callbacks: SockCallbacks,
+    // `opened` rejects with the errno name of the daemon as the message.
+  ): SockHandle & { opened: Promise<{ local: SockAddr; peer: SockAddr | null }> } {
+    const streamId = this.nextSockId++;
+    this.socks.set(streamId, callbacks);
+    const opened = this.unaryRequest(
+      { method: `sock_${op}`, params: { stream_id: streamId, addr } },
+      (env) => {
+        if (env.kind === 'sock_opened') return env.result;
+        if (env.kind === 'sock_failed') {
+          throw new SystemProtocolError({ code: 'io_error', message: env.result.errno, retryable: false });
+        }
+        throw new Error(`Unexpected response kind for sock_${op}: ${env.kind}`);
+      },
+    );
+    opened.catch(() => this.socks.delete(streamId));
+    return { ...this.sockHandle(streamId), opened };
+  }
+
+  async resolve(host: string): Promise<string[]> {
+    return this.unaryRequest({ method: 'sock_resolve', params: { host } }, (env) =>
+      env.kind === 'sock_resolved' ? env.result.addresses : [],
+    );
+  }
+
+  private sockHandle(streamId: number): SockHandle {
+    const generation = this.connectGeneration;
+    // The daemon of a later connection can give this id to another socket.
+    const request = (req: SystemRequest): Promise<void> =>
+      generation === this.connectGeneration
+        ? this.unaryRequest(req, () => undefined)
+        : Promise.resolve();
+    return {
+      streamId,
+      write: (data, eof) =>
+        request({
+          method: 'sock_write',
+          params: { stream_id: streamId, data_b64: encodeStdinToBase64(data), eof },
+        }),
+      close: () => {
+        if (generation === this.connectGeneration) this.socks.delete(streamId);
+        return request({ method: 'sock_close', params: { stream_id: streamId } });
+      },
+    };
+  }
+
   private unaryRequest<T>(
     req: SystemRequest,
     extract: (env: SystemResponseEnvelope) => T,
@@ -537,6 +602,21 @@ export class SystemWsClient {
       return;
     }
 
+    if (envelope.kind === 'sock_data') {
+      const { stream_id: id, data_b64: data, eof } = envelope.result;
+      this.socks.get(id)?.onData(decodeBase64(data), eof);
+      return;
+    }
+
+    if (envelope.kind === 'sock_accept') {
+      const { listener_id: listenerId, stream_id: id, local, peer } = envelope.result;
+      const listener = this.socks.get(listenerId);
+      // Without a listener, it was closed while this connection was on its way.
+      if (listener) this.socks.set(id, listener.onAccept(this.sockHandle(id), local, peer));
+      else void this.sockHandle(id).close().catch(() => {});
+      return;
+    }
+
     if (envelope.id !== null && envelope.id !== undefined) {
       const pending = this.pending.get(envelope.id);
       if (pending) {
@@ -599,6 +679,10 @@ export class SystemWsClient {
       stream.rejectExit(err);
     }
     this.spawnStreams.clear();
+
+    // The daemon closes the sockets of a lost connection.
+    for (const callbacks of this.socks.values()) callbacks.onData(new Uint8Array(0), true);
+    this.socks.clear();
   }
 
   private rejectAllOpenWaiters(err: Error): void {

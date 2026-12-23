@@ -4,6 +4,7 @@ pub mod host_fs;
 pub mod path_guard;
 mod process_guard;
 pub mod provider;
+pub mod sock_service;
 pub mod spawn_service;
 pub mod task_guard;
 pub mod utf8_stream;
@@ -33,6 +34,7 @@ pub use path_guard::{
     resolve_within_canon_roots,
 };
 pub use provider::SystemError;
+pub use sock_service::SockManager;
 pub use spawn_service::{SpawnEvent, SpawnManager};
 
 #[cfg(test)]

@@ -8,23 +8,51 @@ import {
   PROC_FRAME_HEADER_BYTES,
   PROC_PROCESS_EXIT,
   PROC_RING_HEADER_BYTES,
+  PROC_SOCK_ACCEPT,
+  PROC_SOCK_DATA,
+  PROC_SOCK_FAILED,
+  PROC_SOCK_OPENED,
+  PROC_SOCK_RESOLVED,
   PROC_STARTED,
   PROC_STDERR,
   PROC_STDOUT,
   type ProcMessage,
+  type SockAddr,
 } from './procFrames';
-import { SystemProtocolError, type SpawnHandle, type SystemWsClient } from './systemWsClient';
+import {
+  SystemProtocolError,
+  type SockCallbacks,
+  type SockHandle,
+  type SpawnHandle,
+  type SystemWsClient,
+} from './systemWsClient';
 
 const RING_BYTES = 4 << 20;
+const FIRST_ACCEPTED_SOCK_ID = 2 ** 31;
 /** Output is split into frames of this size, so that each fits in the ring. */
 const MAX_BODY_BYTES = 1 << 20;
 
-interface Proc {
-  handle: SpawnHandle | null;
+/** Where the writes for a process or a socket go. */
+interface Input {
+  handle: { write: (data: Uint8Array, eof: boolean) => Promise<void> } | null;
   stdin: Uint8Array[];
   eof: boolean;
   writing: boolean;
+}
+
+interface Proc extends Input {
+  handle: SpawnHandle | null;
   pty: boolean;
+}
+
+interface Sock extends Input {
+  handle: SockHandle | null;
+  /** Close after the writes that wait. */
+  closing?: boolean;
+}
+
+function jsonBody(value: object): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
 }
 
 function int32Body(...values: number[]): Uint8Array {
@@ -49,6 +77,9 @@ export class ProcProxy {
   private readonly head = new Int32Array(this.sab, 0, 2);
   private readonly ring = new Uint8Array(this.sab, PROC_RING_HEADER_BYTES);
   private readonly procs = new Map<number, Proc>();
+  private readonly socks = new Map<number, Sock>();
+  /** Ids of accepted connections. The worker chooses lower ids for its own sockets. */
+  private nextConn = FIRST_ACCEPTED_SOCK_ID;
   private readonly pending: Uint8Array[] = [];
   private pumping = false;
   private disposed = false;
@@ -62,6 +93,26 @@ export class ProcProxy {
   handle(msg: ProcMessage): void {
     if (msg.op === 'spawn') {
       void this.spawn(msg);
+      return;
+    }
+    if (msg.op === 'listen' || msg.op === 'connect') {
+      void this.open(msg.pid, msg.op, msg.addr);
+      return;
+    }
+    if (msg.op === 'resolve') {
+      void this.resolve(msg.pid, msg.host);
+      return;
+    }
+    const sock = this.socks.get(msg.pid);
+    if (sock) {
+      if (msg.op === 'sock_close') {
+        this.socks.delete(msg.pid);
+        sock.closing = true;
+      } else if (msg.op === 'stdin') {
+        if (msg.data.length > 0) sock.stdin.push(msg.data);
+        sock.eof ||= msg.eof;
+      }
+      void this.writeStdin(sock);
       return;
     }
     const proc = this.procs.get(msg.pid);
@@ -87,6 +138,7 @@ export class ProcProxy {
       this.hangup(proc);
       return;
     }
+    if (msg.op !== 'stdin') return;
     if (msg.data.length > 0) proc.stdin.push(msg.data);
     proc.eof ||= msg.eof;
     void this.writeStdin(proc);
@@ -101,6 +153,8 @@ export class ProcProxy {
   dispose(): void {
     this.disposed = true;
     this.pending.length = 0;
+    for (const sock of this.socks.values()) void sock.handle?.close().catch(() => {});
+    this.socks.clear();
     for (const proc of this.procs.values()) {
       const { handle } = proc;
       if (!handle) continue;
@@ -111,6 +165,53 @@ export class ProcProxy {
       setTimeout(() => void handle.kill(9).catch(() => {}), 500);
     }
     this.procs.clear();
+  }
+
+  private sockCallbacks(id: number): SockCallbacks {
+    return {
+      // An empty frame is the end of the input.
+      onData: (data, eof) => {
+        if (data.length > 0) this.push(PROC_SOCK_DATA, id, data);
+        if (eof) this.push(PROC_SOCK_DATA, id, new Uint8Array(0));
+      },
+      onAccept: (handle, local, peer) => {
+        // Not the id of the daemon, which starts again after a lost connection.
+        const conn = this.nextConn++;
+        this.socks.set(conn, { handle, stdin: [], eof: false, writing: false });
+        this.push(PROC_SOCK_ACCEPT, conn, jsonBody({ listener: id, local, peer }));
+        return this.sockCallbacks(conn);
+      },
+    };
+  }
+
+  private async open(id: number, op: 'listen' | 'connect', addr: SockAddr): Promise<void> {
+    const sock: Sock = { handle: null, stdin: [], eof: false, writing: false };
+    this.socks.set(id, sock);
+    try {
+      if (!this.client) throw new Error('no host connection');
+      await this.client.waitUntilOpen();
+      if (this.disposed || sock.closing) return;
+      const handle = this.client.openSocket(op, addr, this.sockCallbacks(id));
+      sock.handle = handle;
+      // Writes go in order behind the `connect`, which the daemon applies at once.
+      void this.writeStdin(sock);
+      const { local, peer } = await handle.opened;
+      this.push(PROC_SOCK_OPENED, id, jsonBody({ local, peer }));
+    } catch (err) {
+      const errno = err instanceof SystemProtocolError ? err.message : 'EIO';
+      this.push(PROC_SOCK_FAILED, id, jsonBody({ errno }));
+    }
+  }
+
+  private async resolve(id: number, host: string): Promise<void> {
+    let addresses: string[] = [];
+    try {
+      await this.client?.waitUntilOpen();
+      addresses = (await this.client?.resolve(host)) ?? [];
+    } catch {
+      // No answer is the same as no address.
+    }
+    this.push(PROC_SOCK_RESOLVED, id, jsonBody({ addresses }));
   }
 
   /** Not through the stdin queue, which waits while the process does not read. */
@@ -174,7 +275,7 @@ export class ProcProxy {
   }
 
   /** One write is in flight at a time, because the stdin queue of the daemon is bounded. */
-  private async writeStdin(proc: Proc): Promise<void> {
+  private async writeStdin(proc: Proc | Sock): Promise<void> {
     if (proc.writing || !proc.handle) return;
     proc.writing = true;
     let closed = false;
@@ -197,6 +298,7 @@ export class ProcProxy {
       } while (at < data.length);
     }
     proc.writing = false;
+    if ('closing' in proc && proc.closing) void proc.handle.close().catch(() => {});
   }
 
   private push(type: number, pid: number, body: Uint8Array): void {

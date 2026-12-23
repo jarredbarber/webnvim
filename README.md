@@ -66,6 +66,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host. A terminal shows the stderr of `io.popen()` and `os.execute()` commands over the screen. In webnvim, that output goes to the browser console.
 - **Remote plugins:** The Python and Node providers run on the host. Install [`pynvim`](https://pypi.org/project/pynvim/) so that `pynvim-python` is on the `PATH` of the daemon (for example `uv tool install pynvim`), or set `g:python3_host_prog`. For Node, run `npm install -g neovim`. Then run `:UpdateRemotePlugins`.
 - **Terminal:** `:terminal`, `:terminal {cmd}`, and jobs with `term` or `pty`, such as those of `toggleterm.nvim`. They run on a pseudoterminal of the host, with resize, signals and exit status. `'shell'` starts as the `$SHELL` of the daemon.
+- **Sockets:** `serverstart()`, `sockconnect()` and `vim.uv` TCP and pipes (Unix sockets) use the host. `v:servername` and `$NVIM` are real addresses, so `nvim --server "$NVIM" --remote {file}` and `--remote-expr` work from a terminal or a job, and other programs on the host can connect to Neovim. A socket is closed when the page closes or the connection is lost.
 - **LSP:** The built-in client, with language servers that are installed on the host.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
@@ -79,8 +80,8 @@ webnvim runs Neovim 0.14.0-dev.
 - **Plugin managers:** `vim.pack` and other managers are not tested. Install plugins with Neovim on the host, in the same `$HOME`.
 - **Remote plugins:** The Ruby and Perl providers are not tested.
 - **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host, also not in a terminal. Each process stops when the page closes or the connection is lost, and a reload cannot attach to it again.
-- **Terminal details:** `nvim_get_chan_info()` reports an empty `pty` name. A terminal process that receives `SIGSTOP` is not shown as suspended. `$NVIM` in a terminal does not connect to Neovim.
-- **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
+- **Terminal details:** `nvim_get_chan_info()` reports an empty `pty` name. A terminal process that receives `SIGSTOP` is not shown as suspended.
+- **Sockets:** No UDP. A host name resolves to one address, IPv4 if it has one. Port names such as `http` do not resolve. `bind` also listens, and a socket that you bind cannot then connect. Socket options such as `keepalive` have no effect, and a write to a closed connection reports no error. A Unix socket cannot be in `/dev`, `/proc`, `/runtime` or `/webnvim`. Sockets need a Unix host for `serverstart()` with a path.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
 - **GUI options:** `guifont`, `title` and the bell have no effect. Set the font size in [Configuration](#configuration).
 - **Command line:** You cannot pass files or options to `nvim`. Use `:edit`.

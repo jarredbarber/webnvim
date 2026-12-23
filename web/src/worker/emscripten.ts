@@ -52,7 +52,7 @@ interface EmscriptenFs {
   lookupPath(path: string, opts: { follow: boolean }): { node: FsNode };
   chmod(path: FsNode | string, mode: number): void;
   chdir(path: string): void;
-  mkdirTree(path: string): void;
+  mkdirTree(path: string, mode?: number): void;
   rmdir(path: string): void;
   symlink(target: string, path: string): void;
   writeFile(path: string, data: string): void;

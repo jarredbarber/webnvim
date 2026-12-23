@@ -16,6 +16,17 @@ export const PROC_FAILED = 5;
 /** As `PROC_EXIT`, but the output is still open. `PROC_EXIT` follows. */
 export const PROC_PROCESS_EXIT = 6;
 
+/** Frames of sockets. The pid is the id of the socket. The bodies are JSON, apart from data. */
+export const PROC_SOCK_OPENED = 7;
+export const PROC_SOCK_FAILED = 8;
+/** The pid is the id of the new connection. */
+export const PROC_SOCK_ACCEPT = 9;
+/** Body: the bytes. An empty body is the end of the input. */
+export const PROC_SOCK_DATA = 10;
+export const PROC_SOCK_RESOLVED = 11;
+
+export type SockAddr = { tcp: { host: string; port: number } } | { unix: { path: string } };
+
 /** The results of a failed `webnvim_spawn`. See `scripts/nvim-wasm/libuv/`. */
 export const PROC_ENOENT = -1;
 export const PROC_EACCES = -2;
@@ -49,4 +60,8 @@ export type ProcMessage = { type: 'proc'; pid: number } & (
   | { op: 'hangup' }
   /** Neovim has read this much output of a pseudoterminal. */
   | { op: 'consumed'; bytes: number }
+  /** Sockets. `stdin` writes to a connection. */
+  | { op: 'listen' | 'connect'; addr: SockAddr }
+  | { op: 'sock_close' }
+  | { op: 'resolve'; host: string }
 );

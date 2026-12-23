@@ -6,9 +6,9 @@ export type RequestId = number | string;
 
 export type SpawnSignal = number | string;
 
-import type { PtySize } from './procFrames';
+import type { PtySize, SockAddr } from './procFrames';
 
-export type { PtySize };
+export type { PtySize, SockAddr };
 
 export interface SpawnStart {
   stream_id: number;
@@ -73,7 +73,11 @@ export type SystemRequest =
   | { method: 'spawn_kill'; params: SpawnKill }
   | { method: 'spawn_resize'; params: { stream_id: number; size: PtySize } }
   | { method: 'spawn_consumed'; params: { stream_id: number; bytes: number } }
-  | { method: 'spawn_close_output'; params: SpawnCloseOutput };
+  | { method: 'spawn_close_output'; params: SpawnCloseOutput }
+  | { method: 'sock_listen' | 'sock_connect'; params: { stream_id: number; addr: SockAddr } }
+  | { method: 'sock_write'; params: { stream_id: number; data_b64: string; eof: boolean } }
+  | { method: 'sock_close'; params: { stream_id: number } }
+  | { method: 'sock_resolve'; params: { host: string } };
 
 export type SystemRequestEnvelope = SystemRequest & {
   jsonrpc: typeof JSONRPC_VERSION;
@@ -90,6 +94,16 @@ export type SystemResponse =
   | { kind: 'spawn_exit'; result: SpawnExit }
   | { kind: 'spawn_resize_ack'; result: { stream_id: number } }
   | { kind: 'spawn_consumed_ack'; result: { stream_id: number } }
+  | { kind: 'sock_opened'; result: { stream_id: number; local: SockAddr; peer: SockAddr | null } }
+  | { kind: 'sock_failed'; result: { stream_id: number; errno: string } }
+  | {
+      kind: 'sock_accept';
+      result: { listener_id: number; stream_id: number; local: SockAddr; peer: SockAddr };
+    }
+  | { kind: 'sock_data'; result: { stream_id: number; data_b64: string; eof: boolean } }
+  | { kind: 'sock_write_ack'; result: { stream_id: number } }
+  | { kind: 'sock_close_ack'; result: { stream_id: number } }
+  | { kind: 'sock_resolved'; result: { addresses: string[] } }
   | { kind: 'error'; result: ProtocolError };
 
 export type SystemResponseEnvelope = SystemResponse & {
@@ -116,6 +130,8 @@ export interface DaemonHealthInfo {
   home_dir?: string | null;
   path?: string | null;
   shell?: string | null;
+  /** A host directory for the sockets of this daemon. */
+  runtime_dir?: string | null;
 }
 
 export function resolveDefaultSystemWsUrl(route = SYSTEM_WS_ROUTE): string {
