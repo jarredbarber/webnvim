@@ -63,7 +63,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Host files:** `:edit`, `:write`, netrw, completion of paths, undo files and ShaDa. Paths are the same as on the host.
 - **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
 - **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. They run on the host.
-- **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host.
+- **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host. A terminal shows the stderr of `io.popen()` and `os.execute()` commands over the screen. In webnvim, that output goes to the browser console.
 - **Remote plugins:** The Python and Node providers run on the host. Install [`pynvim`](https://pypi.org/project/pynvim/) so that `pynvim-python` is on the `PATH` of the daemon (for example `uv tool install pynvim`), or set `g:python3_host_prog`. For Node, run `npm install -g neovim`. Then run `:UpdateRemotePlugins`.
 - **LSP:** The built-in client, with language servers that are installed on the host.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).

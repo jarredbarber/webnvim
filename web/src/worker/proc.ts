@@ -23,6 +23,7 @@ const O_RDWR = 2;
 const O_NONBLOCK = 0o4000;
 const EAGAIN = 6;
 const ESRCH = 71;
+const SIGPIPE = 13;
 /** The page waits for the connection and for the daemon. This is only a last resort. */
 const BLOCK_TIMEOUT_MS = 40_000;
 
@@ -38,8 +39,12 @@ interface Stream {
   queue: Uint8Array[];
   queued: number;
   eof: boolean;
+  /** Neovim closed its end while the process still wrote to it. */
+  closed?: boolean;
   /** The other end of `uv_pipe`. */
   peer?: Stream;
+  /** Takes the bytes in place of the queue. */
+  sink?: (data: Uint8Array) => void;
 }
 
 interface Proc {
@@ -60,6 +65,15 @@ export interface ProcOptions {
   onExit: () => void;
 }
 
+/**
+ * The stderr of Neovim, which a host process inherits for the output that `io.popen` and
+ * `os.execute` do not capture. A terminal shows it over the screen. The browser has its console.
+ */
+function inheritedStream(): Stream {
+  const decoder = new TextDecoder();
+  return { ...newStream(-1), sink: (data) => console.warn(decoder.decode(data, { stream: true })) };
+}
+
 function newStream(fd: number): Stream {
   return { fd, pid: 0, queue: [], queued: 0, eof: false };
 }
@@ -71,6 +85,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const ring = new Uint8Array(options.sab, PROC_RING_HEADER_BYTES);
   const streams = new Map<number, Stream>();
   const procs = new Map<number, Proc>();
+  const inherited = inheritedStream();
   let nextPid = PID_BASE;
   let nextDevice = 1;
   const major: number = FS.makedev(80, 0);
@@ -82,6 +97,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     if (s.fd >= 0) Atomics.store(shared(), 1 + s.fd, s.queued || (s.eof ? 1 : 0));
   };
   const enqueue = (s: Stream, data: Uint8Array): void => {
+    if (s.sink) return s.sink(data);
     s.queue.push(data);
     s.queued += data.length;
     setReadable(s);
@@ -122,6 +138,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       if (!s) return;
       streams.delete(stream.fd);
       s.fd = -1;
+      s.closed = true;
       // Closing the stream that feeds stdin of a process is the end of its input.
       const proc = procs.get(s.pid);
       if (proc && proc.out !== s && proc.err !== s) sendStdin(s.pid, new Uint8Array(0), true);
@@ -174,11 +191,19 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
         if (!proc.internal) options.onExit();
       } else {
         const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
-        if (s) enqueue(s, body);
+        // SIGPIPE, as for a process that writes to a closed pipe.
+        if (s?.closed) send(header.getUint32(5, true), { op: 'kill', signal: SIGPIPE });
+        else if (s) enqueue(s, body);
       }
     }
     Atomics.store(head, 1, tail);
     return end;
+  }
+
+  /** Sleeps until the page sends a frame, then reads it. For C code that reads a pipe. */
+  function wait(): void {
+    Atomics.wait(head, 0, Atomics.load(head, 1), 100);
+    poll();
   }
 
   /** C callers need the answer before they return. */
@@ -211,6 +236,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
 
   m.webnvimProc = {
     openStream,
+    wait,
     pipe(): [number, number] {
       const r = streams.get(openStream())!;
       const w = streams.get(openStream())!;
@@ -222,7 +248,8 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     spawn(spawn: ProcSpawn, fin: number, fout: number, ferr: number): number {
       if (!options.enabled) return PROC_ENOENT;
       // A stream from `uv_pipe` is the end of the child. Neovim keeps the other end.
-      const target = (fd: number): Stream | undefined => streams.get(fd)?.peer ?? streams.get(fd);
+      const target = (fd: number): Stream | undefined =>
+        streams.get(fd)?.peer ?? streams.get(fd) ?? (fd === 1 || fd === 2 ? inherited : undefined);
       const stdin = target(fin);
       const proc: Proc = { out: target(fout), err: target(ferr), started: false };
       const pid = start(spawn, !stdin, proc);

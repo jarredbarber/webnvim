@@ -41,6 +41,7 @@ addToLibrary({
     return path.length;
   },
   webnvim_poll: () => Module['webnvimProc'].poll(),
+  webnvim_wait: () => Module['webnvimProc'].wait(),
   webnvim_exit_status: (pid, codePtr, sigPtr) => {
     const exit = Module['webnvimProc'].takeExit(pid);
     if (!exit) return 0;
