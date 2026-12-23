@@ -4,7 +4,7 @@ import path from 'node:path';
 import { runChunk } from '../helpers';
 import { pluginTest } from './pins';
 
-pluginTest('telescope.nvim finds a file with rg and opens it', { pins: ['telescope.nvim', 'plenary.nvim'], fixme: 'finders fail: yield across a C-call boundary in Lua 5.1, see #431' }, async (ctx) => {
+pluginTest('telescope.nvim finds a file with rg and opens it', { pins: ['telescope.nvim', 'plenary.nvim'], fixme: 'the finder returns no entry (first seen as a Lua 5.1 yield failure; still fails after #430), see #431' }, async (ctx) => {
   ctx.installStart('plenary.nvim');
   ctx.installStart('telescope.nvim');
   ctx.writeInit(`require('telescope').setup({})
