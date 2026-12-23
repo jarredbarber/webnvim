@@ -128,7 +128,7 @@ private func loginEnvironment() -> [String: String] {
     if done.wait(timeout: .now() + 10) == .timedOut { kill(shell.processIdentifier, SIGKILL) }
     guard let data = try? Data(contentsOf: file) else { return own }
     var environment: [String: String] = [:]
-    for entry in data.split(separator: 0).dropFirst() {
+    for entry in data.split(separator: 0, omittingEmptySubsequences: false).dropFirst() {
         let pair = String(decoding: entry, as: UTF8.self).split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         if pair.count == 2 { environment[String(pair[0])] = String(pair[1]) }
     }
