@@ -61,7 +61,7 @@ webnvim runs Neovim 0.14.0-dev.
 
 - **Editing:** Modes, motions, registers, macros, splits, tabs, floating windows, folds, spell check, `:help` and `:Tutor`.
 - **Host files:** `:edit`, `:write`, netrw, completion of paths, undo files and ShaDa. Paths are the same as on the host.
-- **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
+- **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed. `vim.pack` and `lazy.nvim` (for plugins on disk) work. The [plugin smoke suite](web/tests/plugins/README.md) checks `which-key.nvim`, `lualine.nvim`, `mini.nvim` (`mini.surround`, `mini.ai`), `conform.nvim` with a host formatter, and `oil.nvim`, each at a pinned commit.
 - **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. They run on the host.
 - **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host. A terminal shows the stderr of `io.popen()` and `os.execute()` commands over the screen. In webnvim, that output goes to the browser console.
 - **Remote plugins:** The Python and Node providers run on the host. Install [`pynvim`](https://pypi.org/project/pynvim/) so that `pynvim-python` is on the `PATH` of the daemon (for example `uv tool install pynvim`), or set `g:python3_host_prog`. For Node, run `npm install -g neovim`. Then run `:UpdateRemotePlugins`.
@@ -77,8 +77,8 @@ webnvim runs Neovim 0.14.0-dev.
 ### Not supported
 
 - **Windows hosts:** `:terminal` and `pty` jobs need a Unix host.
-- **Plugin managers:** `vim.pack` and other managers are not tested. Install plugins with Neovim on the host, in the same `$HOME`.
-- **Remote plugins:** The Ruby and Perl providers are not tested.
+- **Plugin managers:** `lazy.nvim` cannot install or update plugins ([#417](https://github.com/jarredbarber/webnvim/issues/417)). Install plugins with Neovim on the host, in the same `$HOME`. Other managers are not tested.
+- **Remote plugins:** The Ruby and Perl providers have tests ([`remote-providers-extra.spec.ts`](web/tests/remote-providers-extra.spec.ts)) that have not run on a host with the `neovim` gem or `Neovim::Ext` yet ([#423](https://github.com/jarredbarber/webnvim/issues/423)). Treat them as untested.
 - **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host, also not in a terminal. Each process stops when the page closes, the connection is lost or the daemon stops, and a reload cannot attach to it again. A process that detaches, for example with `setsid` or with `nohup` in a terminal, keeps running. With about 250 open files, pipes and sockets, a new process or socket fails.
 - **Sockets:** No UDP. A host name resolves to one address, IPv4 if it has one. Port names such as `http` do not resolve. `bind` also listens, and a socket that you bind cannot then connect. Socket options such as `keepalive` have no effect, and a write to a closed connection reports no error. A Unix socket cannot be in `/dev`, `/proc`, `/runtime` or `/webnvim`. Sockets need a Unix host for `serverstart()` with a path.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
