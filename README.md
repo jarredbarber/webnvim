@@ -59,8 +59,8 @@ webnvim runs Neovim 0.14.0-dev.
 - **Editing:** Modes, motions, registers, macros, splits, tabs, floating windows, folds, spell check, `:help` and `:Tutor`.
 - **Host files:** `:edit`, `:write`, netrw, completion of paths, undo files and ShaDa. Paths are the same as on the host.
 - **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
-- **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. Also `system()`, `vim.system()`, `jobstart()`, `io.popen()` and `os.execute()`. They run on the host. `:Run {cmd}` streams the output of a command into a split.
-- **LSP:** The built-in client, with language servers that are installed on the host.
+- **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. In Lua, also `vim.system()`, `vim.fn.system()`, `vim.fn.jobstart()`, `io.popen()` and `os.execute()`. They run on the host. `:Run {cmd}` streams the output of a command into a split.
+- **LSP:** The built-in client, with language servers that are installed on the host. With `vim.lsp.enable()`, give the program in `cmd` as an absolute path. `vim.lsp.start()` also accepts a bare name.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
@@ -71,8 +71,9 @@ webnvim runs Neovim 0.14.0-dev.
 - **`:terminal`:** It does nothing. A job with `pty` or `term` gets no terminal.
 - **Plugin managers:** `vim.pack` and other managers cannot install or update plugins. Install them with Neovim on the host, in the same `$HOME`.
 - **`vim.uv.spawn()`:** The process never starts and the callback never runs. Plugins that use it do not work.
-- **Finding programs:** `executable()` returns 0 and `exepath()` returns nothing, also for programs on the host. Plugins that check for a program can refuse to run. `:Man` does not work.
+- **Finding programs:** `executable()` and `exepath()` do not search the `PATH` of the host, so they report a bare name as missing. Plugins that check for a program can refuse to run, and `vim.lsp.enable()` does not start a server that is named this way. `:Man` does not work.
 - **Shell commands from scripts:** `:!` and its relatives work when you type them, and in `vim.cmd()` with one line. From a Vimscript file, `:execute` or a `<Cmd>` mapping they stop with an error. `:!!` does not work. Commands cannot ask for input.
+- **Processes from Vimscript:** `system()`, `jobstart()` and the related functions do not run programs when Vimscript calls them, as in many Vim plugins.
 - **Remote plugins:** There is no Python, Node or Ruby provider.
 - **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
