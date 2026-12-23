@@ -119,16 +119,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
-    /// `token` is the one of the local daemon, and nil for each server URL.
+    /// `token` is the one of the local daemon. An SSH URL takes it from the tunnel. Else it is nil.
     private func show(_ url: URL, token: String? = nil) {
         guard let host = url.host else { return }
         loadingURL = url
         var target = url
+        var token = token
         if isSSH(url) {
             // Loads again when the tunnel is ready.
             guard let tunnel, tunnel.url == url, tunnel.isReady, tunnel.isRunning
             else { return startTunnel(url) { self.load() } }
             target = SSHTunnel.page
+            token = tunnel.token
         }
         if isRemoteHTTP(url) {
             do {
@@ -177,7 +179,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func startTunnel(_ url: URL, then ready: @escaping () -> Void = {}) {
         tunnel?.stop()
         do {
-            tunnel = try SSHTunnel(url: url, ready: ready) { self.openSettings($0) }
+            tunnel = try SSHTunnel(
+                url: url, copying: { self.window.subtitle = "Copying webnvim to \(url.host ?? "the host")…" },
+                ready: ready
+            ) { self.openSettings($0) }
         } catch {
             openSettings("Cannot run ssh: \(error.localizedDescription)")
         }
@@ -232,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     private func openSettings(_ error: String = "") {
+        window.subtitle = ""
         if selfCheck {
             print(error.isEmpty ? "no server URL" : error)
             exit(1)
@@ -250,7 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if url == pageURL {
             save(url)
             // Only the tunnel starts again. A new load of the page would restart Neovim.
-            if isSSH(url), tunnel?.isRunning != true { startTunnel(url) }
+            // The new daemon has a new token.
+            if isSSH(url), tunnel?.isRunning != true { startTunnel(url) { self.setToken(self.tunnel?.token) } }
             return
         }
         let replace = {
@@ -386,6 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func webView(_: WKWebView, didCommit _: WKNavigation!) {
         pageURL = loadingURL
+        window.subtitle = ""
     }
 
     func webView(_: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error) {

@@ -11,6 +11,11 @@ for arch in ${archs:-$(uname -m)}; do
     cargo build --release -p webnvim-daemon --target "$target"
     daemons="$daemons ../target/$target/release/webnvim-daemon"
 done
+# For an SSH host. `rust-lld` and the Rust target are enough to link a static binary, with no C toolchain.
+for arch in x86_64 aarch64; do
+    target=$arch-unknown-linux-musl
+    cargo build --release -p webnvim-daemon --target "$target" --config "target.$target.linker='rust-lld'"
+done
 swift build -c release "$@"
 app=build/WebNvim.app
 rm -rf "$app"
@@ -22,6 +27,13 @@ mkdir -p "$app/Contents/Resources"
 cp -R ../web/dist "$app/Contents/Resources/web"
 # Compression gains nothing on loopback. The daemon serves the plain files.
 find "$app/Contents/Resources/web" -name '*.gz' -delete
+for arch in x86_64 aarch64; do
+    mkdir -p "$app/Contents/Resources/linux/$arch"
+    cp "../target/$arch-unknown-linux-musl/release/webnvim-daemon" "$app/Contents/Resources/linux/$arch/"
+done
+# A host keeps one copy for each content. See `SSHTunnel.swift`.
+(cd "$app/Contents/Resources" && find web linux -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256) |
+    shasum -a 256 | cut -c1-16 >"$app/Contents/Resources/remote-version"
 codesign --force --sign - "$app/Contents/MacOS/webnvim-daemon"
 codesign --force --sign - "$app"
 echo "Built $PWD/$app"

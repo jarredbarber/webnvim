@@ -95,7 +95,7 @@ final class LocalDaemon {
         }
         // Not argv, which `ps` shows, and not the environment, which Neovim jobs get. Written before `run`, while
         // this process still has the read end, so a daemon that dies early cannot cause `SIGPIPE`.
-        token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+        token = newToken()
         do {
             try input.fileHandleForWriting.write(contentsOf: Data("\(token)\n".utf8))
             try process.run()
@@ -114,6 +114,10 @@ final class LocalDaemon {
         let message = "The local daemon stopped. \(output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(200))"
         if wasReady { onExit(message) } else { finish(nil, message) }
     }
+}
+
+func newToken() -> String {
+    (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
 }
 
 /// The environment of a login shell. An app that starts from Finder has a minimal `PATH`.

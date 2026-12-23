@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Rust targets
-        run: rustup target add wasm32-unknown-unknown aarch64-apple-darwin x86_64-apple-darwin
+        run: rustup target add wasm32-unknown-unknown aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
       - name: Install wasm-pack
         uses: taiki-e/install-action@v2
@@ -38,6 +38,10 @@ jobs:
         run: |
           for binary in WebNvim webnvim-daemon; do
             lipo "macos/build/WebNvim.app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          done
+          for arch in x86_64 aarch64; do
+            file "macos/build/WebNvim.app/Contents/Resources/linux/$arch/webnvim-daemon" |
+              tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           done
           ditto -c -k --keepParent macos/build/WebNvim.app WebNvim.zip
 

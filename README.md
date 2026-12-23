@@ -101,6 +101,7 @@ webnvim runs Neovim 0.14.0-dev.
 `macos/` holds a small native window (`WKWebView`) for the editor. The app contains `webnvim-daemon` and the editor files, so it works as a standalone Neovim app for the files of your Mac. It can also connect to a server that you run. It needs macOS 13. To build it, you need the [build tools](#requirements) and the Xcode command line tools.
 
 ```bash
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl   # the daemons for SSH hosts
 ./scripts/fetch-nvim-wasm.sh
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
 (cd web && npm ci && npm run build)
@@ -123,13 +124,17 @@ To connect to a server, open **WebNvim > Settings…** (Cmd+,) and enter its URL
 
 Plain `http` to another machine is unencrypted: files, keystrokes and command execution can be read or changed on the network. The app asks "Are you sure?" when you save such a URL. WebKit does not run the editor on such an origin, so the app listens on `127.0.0.1:47813`, forwards the TCP connections to your server and loads the page from there. `https`, and `http` to `localhost`, `127.0.0.1` or `::1`, load directly.
 
-To reach a daemon through SSH, enter `ssh://[user@]host[:daemonPort]`. The port is the port of the daemon on the loopback of that host, 3000 by default. The daemon needs no `--origin` and no open network port. The app runs `/usr/bin/ssh`, so the SSH port, keys, agent, jump hosts and other options come from `~/.ssh/config`. It forwards `127.0.0.1:47815` to the daemon and loads the page from there.
+To edit on a Linux x86_64 or aarch64 host through SSH, enter `ssh://[user@]host`. Nothing needs to be installed there, not even Neovim. The app copies `webnvim-daemon` and the editor files to `~/.cache/webnvim/<version>` on the host if that version is missing, and runs the daemon there until the connection ends. The daemon listens on the loopback of the host and accepts only requests with a random token, so other users of the host cannot use it. It gets the environment of your login shell.
+
+To reach a daemon that you run on the host, enter `ssh://[user@]host:daemonPort`, with the port of the daemon on the loopback of that host. Such a daemon needs no `--origin` and no open network port.
+
+In both cases the app runs `/usr/bin/ssh`, so the SSH port, keys, agent, jump hosts and other options come from `~/.ssh/config`. It forwards `127.0.0.1:47815` to the daemon and loads the page from there.
 
 ```bash
 ssh user@host true   # accept the host key once, then enter ssh://user@host in the app
 ```
 
-ssh cannot ask questions, so the host key must be known and the login must work without a typed password. An error from ssh shows in the settings window. If the connection drops, select **Connect** there with the same URL. This restarts only the tunnel, and Neovim keeps its unsaved buffers.
+ssh cannot ask questions, so the host key must be known and the login must work without a typed password. An error from ssh shows in the settings window. If the connection drops, select **Connect** there with the same URL. This restarts only the tunnel, or the tunnel and its daemon, and Neovim keeps its unsaved buffers.
 
 `macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated, whether Neovim and `/ws` are connected, the status of a file request and whether page scripts cannot read the token cookie, and exits.
 
@@ -141,6 +146,9 @@ Limits:
 - Only one app at a time can run the local daemon.
 - An app started from Finder has a short `PATH`. Give a full path for a program in `ProxyCommand` or `Match exec` in `~/.ssh/config`.
 - While the SSH tunnel is open, other processes on your Mac can connect to port 47815. Only one app can use the tunnel at a time.
+- The host needs `sh`, `tar`, `gzip`, `head` and `env`. A login shell of the `csh` family is not supported.
+- Old versions stay in `~/.cache/webnvim` on the host. You can delete them.
+- If the network drops, the daemon on the host can run until `sshd` sees that the connection is gone.
 - A forward that `~/.ssh/config` sets for the same host, such as `LocalForward`, also starts. If it fails, the tunnel fails.
 - There is one window and one server. The app is signed ad hoc and is not notarized.
 - Over remote `http`, the server sees `Host: 127.0.0.1:47813`. A reverse proxy that routes by host name does not work.
