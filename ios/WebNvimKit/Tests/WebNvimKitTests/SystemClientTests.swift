@@ -468,6 +468,82 @@ struct SystemClientTests {
         #expect(await mockWS.sentMessages.isEmpty)
     }
 
+    @Test("listDir uses readdir target_stat and sends /api/fs/stat only for symlinks without it")
+    func listDirUsesTargetStat() async throws {
+        let recorder = RecordedHTTPRequests()
+        let (session, sessionID) = MockHTTPURLProtocol.makeSession { request, body in
+            recorder.record(request, body: body)
+            let url = request.url!
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+            let path = comps.queryItems?.first(where: { $0.name == "path" })?.value ?? ""
+
+            func statObject(mode: Int, size: Int, mtime: Int) -> [String: Any] {
+                [
+                    "mode": mode, "size": size, "ino": 9, "rdev": 0, "nlink": 1,
+                    "uid": 0, "gid": 0, "atime_ms": 0, "mtime_ms": mtime, "ctime_ms": 0,
+                    "blksize": 4096, "blocks": 1,
+                ]
+            }
+            func link(_ name: String, extra: [String: Any]) -> [String: Any] {
+                ["name": name, "mode": 0o120_777, "rdev": 0, "ino": 3, "size": 7]
+                    .merging(extra) { _, new in new }
+            }
+
+            if comps.path == "/api/fs/readdir" {
+                return try jsonResponse(url: url, object: [
+                    "entries": [
+                        ["name": "a.txt", "mode": 0o100_644, "rdev": 0, "ino": 1, "size": 10],
+                        link("link_broken", extra: ["link_target": "missing"]),
+                        link("link_dir", extra: [
+                            "link_target": "dir",
+                            "target_stat": statObject(mode: 0o040_755, size: 4096, mtime: 1_000),
+                        ]),
+                        link("link_file", extra: [
+                            "link_target": "a.txt",
+                            "target_stat": statObject(mode: 0o100_444, size: 1234, mtime: 2_000),
+                        ]),
+                        link("link_plain", extra: [:]),
+                    ],
+                ])
+            }
+            if path == "/repo/link_plain" {
+                return try jsonResponse(url: url, object: statObject(mode: 0o100_644, size: 55, mtime: 3_000))
+            }
+            return try jsonResponse(url: url, statusCode: 404, object: [
+                "errno": "ENOENT",
+                "error": "no such file or directory",
+            ])
+        }
+        defer { MockHTTPURLProtocol.unregister(sessionID: sessionID) }
+
+        let client = try SystemClient(
+            url: URL(string: "http://127.0.0.1:3000/ws")!,
+            autoReconnect: false,
+            urlSession: session,
+            transportFactory: { _, _ in MockWebSocketTransport() }
+        )
+
+        let listed = try await client.listDir(uri: "file:///repo")
+
+        let statPaths = recorder.requests
+            .filter { $0.path == "/api/fs/stat" }
+            .compactMap { $0.queryItems["path"] }
+        #expect(statPaths.sorted() == ["/repo/link_broken", "/repo/link_plain"])
+        #expect(listed.entries == [
+            FileMetadata(uri: "file:///repo/link_dir", byteLen: 0, modifiedUnixMs: 1_000, isDir: true),
+            FileMetadata(uri: "file:///repo/a.txt", byteLen: 10, isDir: false),
+            FileMetadata(uri: "file:///repo/link_broken", byteLen: 7, isDir: false),
+            FileMetadata(
+                uri: "file:///repo/link_file",
+                byteLen: 1234,
+                modifiedUnixMs: 2_000,
+                isDir: false,
+                readonly: true
+            ),
+            FileMetadata(uri: "file:///repo/link_plain", byteLen: 55, modifiedUnixMs: 3_000, isDir: false),
+        ])
+    }
+
     @Test("HTTP /api/fs/* encodes '+' in path query parameters as %2B")
     func httpFsEncodesPlusAsPercent2B() async throws {
         let recorder = RecordedHTTPRequests()

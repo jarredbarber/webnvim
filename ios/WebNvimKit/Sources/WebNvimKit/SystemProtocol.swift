@@ -206,13 +206,28 @@ public struct HostFsDirEntry: Codable, Sendable, Equatable {
     public var rdev: UInt64
     public var ino: UInt64
     public var size: UInt64
+    /// Stat of a symlink's target. Absent for non-symlinks, unresolvable links, and older daemons.
+    public var targetStat: HostFsStat?
 
-    public init(name: String, mode: UInt32, rdev: UInt64, ino: UInt64, size: UInt64) {
+    enum CodingKeys: String, CodingKey {
+        case name, mode, rdev, ino, size
+        case targetStat = "target_stat"
+    }
+
+    public init(
+        name: String,
+        mode: UInt32,
+        rdev: UInt64,
+        ino: UInt64,
+        size: UInt64,
+        targetStat: HostFsStat? = nil
+    ) {
         self.name = name
         self.mode = mode
         self.rdev = rdev
         self.ino = ino
         self.size = size
+        self.targetStat = targetStat
     }
 
     public var isDirectory: Bool {
