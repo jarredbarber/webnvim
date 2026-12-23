@@ -1292,3 +1292,38 @@ async fn pty_output_stops_at_the_window_until_the_client_consumes_it() {
     assert_eq!(exit.exit_code, Some(0));
     assert_eq!(total + rest, 2_000_000 + "done\n".len());
 }
+
+#[tokio::test]
+async fn pty_output_left_at_exit_is_kept_for_a_late_consumer() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+    // The window is exactly full, so the last bytes stay in the kernel while the process exits.
+    // macOS does not let the process exit before they are read, so only Linux can lose them.
+    let window = PTY_WINDOW_BYTES as usize;
+    let script = format!("stty -opost; head -c {window} /dev/zero; sleep 0.3; printf END");
+    rpc_call(&mut ws, 1, pty_spawn(730, &srv.canon_root, &script)).await;
+
+    let mut total = 0_usize;
+    while total < window {
+        let env = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnOutput(o) = env.response {
+            total += BASE64_STANDARD
+                .decode(&o.data_b64)
+                .unwrap_or_else(|e| panic!("b64: {e}"))
+                .len();
+        }
+    }
+    // Much later than the drain time after the exit.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let consumed = SystemRequest::SpawnConsumed(SpawnConsumed {
+        stream_id: 730,
+        bytes: PTY_WINDOW_BYTES,
+    });
+    send_request(&mut ws, 2, consumed).await;
+    let mut rest = Vec::new();
+    let exit = read_pty(&mut ws, &mut rest, None).await;
+    assert_eq!(exit.and_then(|e| e.exit_code), Some(0));
+    assert_eq!(String::from_utf8_lossy(&rest), "END");
+}

@@ -426,11 +426,14 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                         });
                     }
                     SystemRequest::SpawnResize(resize_req) => {
-                        let manager = spawn_manager.clone();
-                        reply_later(&mut replies, &outbound_tx, req_id, async move {
-                            let result = manager.resize(resize_req).await;
-                            result.map(|stream_id| SystemResponse::SpawnResizeAck { stream_id })
-                        });
+                        // Not from a task, so that resizes apply in the order of the requests.
+                        let response = match spawn_manager.resize(resize_req).await {
+                            Ok(stream_id) => SystemResponse::SpawnResizeAck { stream_id },
+                            Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                        };
+                        let _ = outbound_tx
+                            .send(SystemResponseEnvelope::new(Some(req_id), response))
+                            .await;
                     }
                     SystemRequest::SpawnConsumed(consumed_req) => {
                         let manager = spawn_manager.clone();

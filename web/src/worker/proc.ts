@@ -27,6 +27,8 @@ const ESRCH = 71;
 const SIGPIPE = 13;
 /** Output of a pseudoterminal that is read before the daemon hears of it. */
 const CONSUMED_REPORT_BYTES = 32 * 1024;
+/** A terminal that prints all the time must not keep the HOSTFS cache empty. */
+const TERMINAL_CHANGE_INTERVAL_MS = 250;
 /** Signal numbers differ between hosts, so send the name. These are the numbers of Emscripten. */
 const SIGNAL_NAMES: Record<number, string> = {
   1: 'HUP', 2: 'INT', 3: 'QUIT', 9: 'KILL', 10: 'USR1', 12: 'USR2', 15: 'TERM', 18: 'CONT',
@@ -98,6 +100,9 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const inherited = inheritedStream();
   let nextPid = PID_BASE;
   let nextDevice = 1;
+  /** Terminal output that `onHostChange` has not been called for, and the time of the last call. */
+  let terminalOutput = false;
+  let lastChange = 0;
   const major: number = FS.makedev(80, 0);
 
   // `uv_browser_shared_state_t` of libuv: generation, readable[256], writable[256].
@@ -221,11 +226,16 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
           }
         } else if (s) enqueue(s, body);
         // A command in a shell that still runs can have changed files.
-        changed ||= proc.consumed !== undefined;
+        terminalOutput ||= proc.consumed !== undefined;
       }
     }
     Atomics.store(head, 1, tail);
-    if (changed) options.onHostChange();
+    // Neovim polls before it handles input, so a later call sees output that waits here.
+    if (changed || (terminalOutput && Date.now() - lastChange >= TERMINAL_CHANGE_INTERVAL_MS)) {
+      terminalOutput = false;
+      lastChange = Date.now();
+      options.onHostChange();
+    }
     return end;
   }
 

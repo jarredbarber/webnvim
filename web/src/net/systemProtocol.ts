@@ -6,10 +6,9 @@ export type RequestId = number | string;
 
 export type SpawnSignal = number | string;
 
-export interface PtySize {
-  cols: number;
-  rows: number;
-}
+import type { PtySize } from './procFrames';
+
+export type { PtySize };
 
 export interface SpawnStart {
   stream_id: number;

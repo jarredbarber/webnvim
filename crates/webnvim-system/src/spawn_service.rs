@@ -735,7 +735,6 @@ impl ProcessLoop {
         let mut canceled = *self.cancel_rx.borrow();
         let mut status: Option<ExitStatus> = None;
         let mut exited = false;
-        let mut drain_deadline: Option<tokio::time::Instant> = None;
         let mut drain_budget = i64::from(PTY_WINDOW_BYTES);
 
         // A process with pipes ends when they close. A PTY ends when its leader exits.
@@ -766,12 +765,10 @@ impl ProcessLoop {
                 res = self.child.wait(), if !exited && (is_pty || !pipes_open) => {
                     exited = true;
                     status = res.ok();
-                    if is_pty {
-                        drain_deadline = Some(tokio::time::Instant::now() + PTY_DRAIN_IDLE);
-                    }
                 }
-                () = sleep_until_opt(drain_deadline), if readable && drain_deadline.is_some() => {
-                    drain_deadline = None;
+                // A new sleep for each turn of the loop, so it counts only idle time in which
+                // the output can be read.
+                () = tokio::time::sleep(PTY_DRAIN_IDLE), if exited && is_pty && readable => {
                     self.stdout.close();
                 }
                 chunk = self.stdout.next_chunk(), if readable && self.stdout.is_open() => {
@@ -780,7 +777,6 @@ impl ProcessLoop {
                         self.credit = self.credit.saturating_sub(used);
                         if exited && is_pty {
                             drain_budget = drain_budget.saturating_sub(used);
-                            drain_deadline = Some(tokio::time::Instant::now() + PTY_DRAIN_IDLE);
                             if drain_budget <= 0 {
                                 self.stdout.close();
                             }
