@@ -246,7 +246,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     @objc private func useThisMac(_: Any?) {
         guard !confirming else { return }
-        if serverURL == nil && pageURL != nil { return window.endSheet(settings) }
+        if serverURL == nil && pageURL != nil {
+            window.endSheet(settings)
+            // Restarts a daemon that stopped. The port is the same, so the page reconnects and keeps its buffers.
+            return daemon.start { url, error in
+                if url == nil { self.openSettings(error) }
+            }
+        }
         confirmDiscard("Changing the server") { proceed in
             guard proceed else { return }
             UserDefaults.standard.removeObject(forKey: "serverURL")
