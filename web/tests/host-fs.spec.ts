@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { test, expect, type Page } from '@playwright/test';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -17,10 +17,11 @@ import {
   waitForCanvasText,
   waitForEditorConnected,
   waitForSystemConnected,
+  type DaemonHandle,
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport allocates hostFsSab when workspaceRoot is set, forwards fsRoots and homeDir, and leaves standalone without hostFsSab', () => {
+test('WorkerTransport forwards workspaceRoot, fsRoots, and homeDir, and leaves them empty in standalone mode', () => {
   const standaloneWorker = new MockWorker();
   const standaloneTransport = new WorkerTransport({
     createWorker: () => standaloneWorker,
@@ -29,11 +30,9 @@ test('WorkerTransport allocates hostFsSab when workspaceRoot is set, forwards fs
   const standaloneInitMsg = standaloneWorker.posted[0] as {
     workspaceRoot?: string | null;
     fsRoots?: string[];
-    hostFsSab?: SharedArrayBuffer | null;
   };
   expect(standaloneInitMsg.workspaceRoot).toBeNull();
   expect(standaloneInitMsg.fsRoots).toEqual([]);
-  expect(standaloneInitMsg.hostFsSab).toBeNull();
   standaloneTransport.close();
 
   const enabledWorker = new MockWorker();
@@ -48,18 +47,10 @@ test('WorkerTransport allocates hostFsSab when workspaceRoot is set, forwards fs
     workspaceRoot?: string | null;
     fsRoots?: string[];
     homeDir?: string | null;
-    hostFsSab?: SharedArrayBuffer | null;
   };
   expect(initMsg.workspaceRoot).toBe('/tmp/ws');
   expect(initMsg.fsRoots).toEqual(['/tmp/ws', '/tmp/ext']);
   expect(initMsg.homeDir).toBe('/tmp/home');
-  expect(initMsg.hostFsSab).toBeInstanceOf(SharedArrayBuffer);
-  const control = new Int32Array(initMsg.hostFsSab!, 0, 1);
-  expect(Atomics.load(control, 0)).toBe(0);
-  enabledTransport.invalidateHostFsCache();
-  expect(Atomics.load(control, 0)).toBe(1);
-  enabledTransport.invalidateHostFsCache();
-  expect(Atomics.load(control, 0)).toBe(2);
   enabledTransport.close();
 });
 
@@ -989,7 +980,7 @@ test('E2E: default host_fs caches stat/ENOENT/readlink/readdir, invalidates on m
     await runNvimCommand(page, ":echo 'FCS:' . g:_fcs_count");
     await waitForCanvasText(page, 'FCS:1');
 
-    // 4. Browser focus invalidates SAB cache generation & triggers :checktime (reloading when autoread is set)
+    // 4. Browser focus clears caches & triggers :checktime (reloading when autoread is set)
     await runNvimCommand(page, ':set autoread');
     await runNvimLua(page, "assert(vim.uv.fs_stat(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/ext_check.txt'))");
 
@@ -1002,7 +993,7 @@ test('E2E: default host_fs caches stat/ENOENT/readlink/readdir, invalidates on m
     });
     await waitForCanvasText(page, 'ext-v3-via-focus');
 
-    // 5. Browser visibilitychange (visible) also invalidates SAB cache generation & reloads via :checktime
+    // 5. Browser visibilitychange (visible) also clears caches & reloads via :checktime
     fs.writeFileSync(extFile, 'ext-v4-via-visibility\n', 'utf8');
     const t4 = new Date(Date.now() + 30_000);
     fs.utimesSync(extFile, t4, t4);
@@ -1474,7 +1465,7 @@ out:close()
   }
 });
 
-test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero startup XHRs and invalidates readCache/completeDirs on local writes and focus/:checktime', async ({
+test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero startup XHRs and invalidates readCache/listings on local writes and focus/:checktime', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'prefetch test\n' });
@@ -1557,7 +1548,7 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     });
     expect(configOrPluginXhrs.length).toBe(0);
 
-    // Missing lookup inside prefetched complete dir uses completeDirs (0 RTT)
+    // Missing lookup inside prefetched complete dir uses its listing (0 RTT)
     proxy.stats.reset();
     await runNvimLua(
       page,
@@ -1573,7 +1564,7 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     await waitForCanvasText(page, 'BOOT_OK');
     expect(proxy.stats.totalRequests).toBe(0);
 
-    // 2. Local write invalidates readCache & completeDirs cleanly
+    // 2. Local write invalidates readCache & the listing cleanly
     await runNvimLua(
       page,
       [
@@ -1688,3 +1679,395 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     await daemon.stop();
   }
 });
+
+/** Reads a host file, or '' while it is missing: Neovim renames a file away during a save. */
+const readIfExists = (file: string): string =>
+  fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+
+/** Evaluates a Lua expression in the session and returns its JSON-encoded value. */
+async function evalLua<T>(page: Page, daemon: DaemonHandle, expr: string): Promise<T> {
+  const out = path.join(daemon.workdir, 'eval_out.json');
+  fs.rmSync(out, { force: true });
+  await runNvimLua(
+    page,
+    `local r = vim.json.encode(${expr}); local f = assert(io.open('${out}', 'w')); f:write(r); f:close()`,
+  );
+  await expect.poll(() => readIfExists(out)).not.toBe('');
+  return JSON.parse(fs.readFileSync(out, 'utf8')) as T;
+}
+
+const BUFFER_LINES = 'vim.api.nvim_buf_get_lines(0, 0, -1, false)';
+
+/** Rewrites a file from the host and moves its mtime forward, as a later host edit would. */
+let hostEditClock = Date.now();
+function hostEdit(file: string, content: string): void {
+  fs.writeFileSync(file, content, 'utf8');
+  hostEditClock += 10_000;
+  const t = new Date(hostEditClock);
+  fs.utimesSync(file, t, t);
+}
+
+for (const symlinked of [false, true]) {
+  test(`E2E: :e! and :w see host edits of a prefetched file (~/.config/nvim ${symlinked ? 'symlink' : 'directory'}) and keep other prefetched files cached`, async ({
+    page,
+  }) => {
+    const daemon = await startDaemon();
+    const proxy = await startFsProxy(daemon.url);
+    try {
+      const configLink = path.join(daemon.workdir, '.config', 'nvim');
+      const configDir = symlinked ? path.join(daemon.workdir, 'dotfiles', 'nvim') : configLink;
+      fs.mkdirSync(configDir, { recursive: true });
+      if (symlinked) {
+        fs.mkdirSync(path.dirname(configLink), { recursive: true });
+        fs.symlinkSync('../dotfiles/nvim', configLink);
+      }
+      const ext = path.join(configDir, 'ext.txt');
+      fs.writeFileSync(ext, 'v1\n', 'utf8');
+      fs.writeFileSync(path.join(configDir, 'other.txt'), 'other\n', 'utf8');
+
+      await openEditor(page, proxy.url, { openFile: false });
+      await runNvimCommand(page, `:e ${configLink}/ext.txt`);
+      expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['v1']);
+
+      hostEdit(ext, 'v2-host\n');
+      await runNvimCommand(page, ':e!');
+      expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['v2-host']);
+
+      // The reload stored the new mtime, so this write must not warn.
+      await runNvimLua(page, "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v3-local' })");
+      await runNvimCommand(page, ':w');
+      await expect.poll(() => readIfExists(ext)).toBe('v3-local\n');
+      // The contents arrive before Neovim removes its backup file, so wait for the end of `:w`.
+      await runNvimCommand(page, ":echo 'SAVE_DONE'");
+      await waitForCanvasText(page, 'SAVE_DONE');
+
+      proxy.stats.reset();
+      await runNvimLua(
+        page,
+        `vim.g.other = vim.fn.readfile('${configLink}/other.txt')[1]; vim.cmd('echo g:other')`,
+      );
+      await waitForCanvasText(page, 'other');
+      expect(proxy.stats.requests.map((r) => r.url)).toEqual([]);
+
+      hostEdit(ext, 'v4-host\n');
+      await runNvimLua(page, "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v5-local' })");
+      await page.keyboard.type(':w', { delay: 5 });
+      await page.keyboard.press('Enter');
+      await waitForCanvasText(page, 'changed since reading');
+      await page.keyboard.type('n');
+      expect(fs.readFileSync(ext, 'utf8')).toBe('v4-host\n');
+    } finally {
+      await proxy.close();
+      await daemon.stop();
+    }
+  });
+}
+
+test('E2E: appending to a file keeps bytes that a host process appended after its stat was cached', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const root = daemon.workdir;
+    await openEditor(page, daemon.url, { openFile: false });
+    for (const name of ['writefile.txt', 'ioopen.txt']) {
+      fs.writeFileSync(path.join(root, name), 'aaaa\n', 'utf8');
+      await runNvimLua(page, `assert(vim.uv.fs_stat('${root}/${name}').size == 5)`);
+      fs.appendFileSync(path.join(root, name), 'bbbbbbbbb\n');
+    }
+    await runNvimLua(page, `vim.fn.writefile({ 'local' }, '${root}/writefile.txt', 'a')`);
+    await runNvimLua(
+      page,
+      `local f = assert(io.open('${root}/ioopen.txt', 'a')); f:write('local\\n'); f:close()`,
+    );
+    for (const name of ['writefile.txt', 'ioopen.txt']) {
+      await expect.poll(() => readIfExists(path.join(root, name))).toBe('aaaa\nbbbbbbbbb\nlocal\n');
+    }
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: reads are complete after the host grows a file whose stat was cached', async ({ page }) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const big = path.join(daemon.workdir, 'big.txt');
+    fs.writeFileSync(big, 'a'.repeat(100_000), 'utf8');
+    await openEditor(page, proxy.url, { openFile: false });
+    const sizes = `(function()
+      local f = assert(io.open('${big}', 'rb')); local all = f:read('*a'); f:close()
+      return { vim.uv.fs_stat('${big}').size, #vim.fn.readfile('${big}', 'b')[1], #all, all:sub(-1) }
+    end)()`;
+    expect(await evalLua(page, daemon, sizes)).toEqual([100_000, 100_000, 100_000, 'a']);
+
+    fs.appendFileSync(big, 'b'.repeat(50_000));
+    expect((await evalLua<unknown[]>(page, daemon, sizes)).slice(1)).toEqual([150_000, 150_000, 'b']);
+
+    // Longer than one read-ahead window
+    fs.appendFileSync(big, 'c'.repeat(2_500_000));
+    expect((await evalLua<unknown[]>(page, daemon, sizes)).slice(1)).toEqual([
+      2_650_000,
+      2_650_000,
+      'c',
+    ]);
+
+    // Reads that cross a window border are full, so a loop that stops on a short read gets every byte
+    const looped = `(function()
+      local fd = assert(vim.uv.fs_open('${big}', 'r', 0)); local n = 0
+      repeat local d = vim.uv.fs_read(fd, 65000); n = n + #d until #d < 65000
+      vim.uv.fs_close(fd); return n
+    end)()`;
+    expect(await evalLua(page, daemon, looped)).toBe(2_650_000);
+
+    // Opening the file in a buffer after growth
+    fs.appendFileSync(big, 'd'.repeat(10));
+    await runNvimCommand(page, ':e big.txt');
+    expect(await evalLua(page, daemon, `#${BUFFER_LINES}[1]`)).toBe(2_650_010);
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: a stream that polls at EOF sees host appends, and a small file costs one read request', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const log = path.join(daemon.workdir, 'tail.log');
+    fs.writeFileSync(log, 'one\n'.repeat(10_000), 'utf8');
+    await openEditor(page, proxy.url, { openFile: false });
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      `LOG = assert(vim.uv.fs_open('${log}', 'r', 0)); vim.g.n = 0; repeat local d = vim.uv.fs_read(LOG, 4096); vim.g.n = vim.g.n + #d until d == ''; vim.cmd("echo 'READ:' . g:n")`,
+    );
+    await waitForCanvasText(page, 'READ:40000');
+    expect(proxy.stats.byRoute['/api/fs/read']).toBe(1);
+
+    fs.appendFileSync(log, 'two\n');
+    expect(await evalLua(page, daemon, 'vim.uv.fs_read(LOG, 4096)')).toBe('two\n');
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
+
+test('E2E: an open read stream sees a local write and a host edit after a clear', async ({ page }) => {
+  const daemon = await startDaemon();
+  try {
+    const file = path.join(daemon.workdir, 'reread.txt');
+    fs.writeFileSync(file, 'old', 'utf8');
+    fs.symlinkSync('self/x', path.join(daemon.workdir, 'self'));
+    await openEditor(page, daemon.url, { openFile: false });
+    const reread = 'vim.uv.fs_read(RFD, 100, 0)';
+    await runNvimLua(page, `RFD = assert(vim.uv.fs_open('${file}', 'r', 0))`);
+    expect(await evalLua(page, daemon, reread)).toBe('old');
+    await runNvimLua(page, `local f = assert(io.open('${file}', 'w')); f:write('local'); f:close()`);
+    expect(await evalLua(page, daemon, reread)).toBe('local');
+    fs.writeFileSync(file, 'host', 'utf8');
+    await runNvimLua(page, "vim.system({ 'true' }):wait()");
+    expect(await evalLua(page, daemon, reread)).toBe('host');
+
+    // A symlink through itself must not block the editor
+    await runNvimCommand(page, ':silent! e self/file');
+    expect(await evalLua(page, daemon, '1 + 1')).toBe(2);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: files created by a host process are visible after it exits, including inside its callbacks', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const root = daemon.workdir;
+    await openEditor(page, daemon.url, { openFile: false });
+
+    expect(
+      await evalLua(
+        page,
+        daemon,
+        `(function()
+          local before = vim.uv.fs_stat('${root}/made/a.txt') ~= nil
+          vim.system({ 'sh', '-c', 'mkdir ${root}/made && echo hi > ${root}/made/a.txt' }):wait()
+          return { before, vim.uv.fs_stat('${root}/made/a.txt') ~= nil }
+        end)()`,
+      ),
+    ).toEqual([false, true]);
+
+    await runNvimLua(
+      page,
+      `SEEN = {}; local function see(k, n) SEEN[k] = vim.uv.fs_stat('${root}/' .. n) ~= nil end;
+      see('before', 'b.txt'); see('before', 'c.txt');
+      vim.system({ 'touch', '${root}/b.txt' }, { stdout = function(_, d) if d == nil then see('stdout', 'b.txt') end end }, function() see('exit', 'b.txt') end);
+      vim.fn.jobstart({ 'touch', '${root}/c.txt' }, { on_exit = function() see('job', 'c.txt') end })`,
+    );
+    await expect
+      .poll(() => evalLua(page, daemon, 'SEEN'))
+      .toEqual({ before: false, stdout: true, exit: true, job: true });
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: :e shows a file that the host created after a cached ENOENT, also in a new parent directory', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const root = daemon.workdir;
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimLua(
+      page,
+      `assert(not vim.uv.fs_stat('${root}/new.txt')); assert(not vim.uv.fs_stat('${root}/p/q/new.txt'))`,
+    );
+    fs.writeFileSync(path.join(root, 'new.txt'), 'from host\n', 'utf8');
+    fs.mkdirSync(path.join(root, 'p', 'q'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'p', 'q', 'new.txt'), 'nested\n', 'utf8');
+
+    await runNvimCommand(page, ':e new.txt');
+    expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['from host']);
+    await runNvimCommand(page, ':e p/q/new.txt');
+    expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['nested']);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: :w in a new-file buffer does not overwrite a file that the host created since', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const target = path.join(daemon.workdir, 'new.txt');
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimCommand(page, ':e new.txt');
+    await runNvimLua(page, "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'mine' })");
+    fs.writeFileSync(target, 'from host\n', 'utf8');
+
+    const tryWrite = (cmd: string): Promise<[boolean, string]> =>
+      evalLua(page, daemon, `{ pcall(vim.cmd, 'silent ${cmd}') }`);
+    expect((await tryWrite('w'))[0]).toBe(false);
+    expect(fs.readFileSync(target, 'utf8')).toBe('from host\n');
+    const second = await tryWrite('w');
+    expect(second[0]).toBe(false);
+    expect(second[1]).toContain('E13');
+    expect(fs.readFileSync(target, 'utf8')).toBe('from host\n');
+
+    expect((await tryWrite('w!'))[0]).toBe(true);
+    await expect.poll(() => readIfExists(target)).toBe('mine\n');
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: :e! on a symlink reads the current target, also after the host retargets the link', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const root = daemon.workdir;
+    const link = path.join(root, 'link.txt');
+    fs.writeFileSync(path.join(root, 'one.txt'), 'one-v1\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'two.txt'), 'two\n', 'utf8');
+    fs.symlinkSync('one.txt', link);
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimCommand(page, ':e link.txt');
+    expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['one-v1']);
+
+    hostEdit(path.join(root, 'one.txt'), 'one-v2\n');
+    await runNvimCommand(page, ':e!');
+    expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['one-v2']);
+
+    fs.rmSync(link);
+    fs.symlinkSync('two.txt', link);
+    await runNvimCommand(page, ':e!');
+    expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['two']);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: browser focus refreshes open buffers and local edits, and keeps other prefetched files at 0 requests', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const configDir = path.join(daemon.workdir, '.config', 'nvim');
+    fs.mkdirSync(configDir, { recursive: true });
+    const file = (name: string): string => path.join(configDir, name);
+    for (const name of ['open.txt', 'closed.txt', 'written.txt', 'untouched.txt']) {
+      fs.writeFileSync(file(name), `${name}-v1\n`, 'utf8');
+    }
+    await openEditor(page, proxy.url, { openFile: false });
+    await runNvimCommand(page, ':set autoread');
+    await runNvimCommand(page, `:e ${file('closed.txt')}`);
+    await runNvimCommand(page, `:e ${file('open.txt')}`);
+    await runNvimCommand(page, ':bwipeout closed.txt');
+    await runNvimLua(page, `vim.fn.writefile({ 'local' }, '${file('written.txt')}')`);
+    await runNvimLua(page, `assert(vim.fn.readfile('${file('written.txt')}')[1] == 'local')`);
+    await expect.poll(() => readIfExists(file('written.txt'))).toBe('local\n');
+
+    hostEdit(file('open.txt'), 'open-v2\n');
+    hostEdit(file('written.txt'), 'written-v2-longer\n');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await waitForCanvasText(page, 'open-v2');
+
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      `vim.g.u = vim.fn.readfile('${file('untouched.txt')}')[1]; vim.cmd('echo g:u')`,
+    );
+    await waitForCanvasText(page, 'untouched.txt-v1');
+    expect(proxy.stats.requests.map((r) => r.url)).toEqual([]);
+
+    expect(await evalLua(page, daemon, `vim.fn.readfile('${file('written.txt')}')`)).toEqual([
+      'written-v2-longer',
+    ]);
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
+
+for (const write of [':wshada', ':qa!']) {
+  test(`E2E: shada entries that a host Neovim wrote during the session survive ${write}`, async ({
+    page,
+  }) => {
+    test.skip(spawnSync('nvim', ['--version']).status !== 0, 'needs a host nvim');
+    const daemon = await startDaemon();
+    try {
+      const shada = path.join(daemon.workdir, '.local', 'state', 'nvim', 'shada', 'main.shada');
+      fs.mkdirSync(path.dirname(shada), { recursive: true });
+      const hostNvim = (...cmds: string[]): string => {
+        const res = spawnSync(
+          'nvim',
+          ['--clean', '--headless', '-i', shada, ...cmds.flatMap((c) => ['-c', c]), '-c', 'qa!'],
+          { encoding: 'utf8', timeout: 15_000 },
+        );
+        expect(res.status).toBe(0);
+        return res.stderr;
+      };
+      hostNvim("call setreg('a', 'before')", 'wshada!');
+
+      await openEditor(page, daemon.url, { openFile: false });
+      await runNvimLua(page, "assert(vim.fn.getreg('a') == 'before'); vim.fn.setreg('b', 'from-browser')");
+      hostNvim("call setreg('c', 'from-host')", 'wshada');
+
+      const mtimeBefore = fs.statSync(shada).mtimeMs;
+      await page.keyboard.type(write, { delay: 5 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => fs.statSync(shada).mtimeMs).not.toBe(mtimeBefore);
+      await expect
+        .poll(() => hostNvim("echo getreg('a') .. '|' .. getreg('b') .. '|' .. getreg('c')"))
+        .toContain('before|from-browser|from-host');
+    } finally {
+      await daemon.stop();
+    }
+  });
+}

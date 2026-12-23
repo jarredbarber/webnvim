@@ -722,13 +722,9 @@ export class SessionLifecycle {
       if (this.disposed) {
         return;
       }
-      this.rpc?.getTransport().invalidateHostFsCache?.();
       if (this.connected && this.rpc?.isOpen()) {
         void this.rpc
-          .sendRequest('nvim_exec_lua', [
-            "vim.schedule(function() pcall(vim.cmd, 'checktime') end)",
-            [],
-          ])
+          .sendRequest('nvim_exec_lua', ['require("webnvim.vfs").focus_checktime()', []])
           .catch(() => {});
       }
     };
