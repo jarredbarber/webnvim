@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_DIR="$ROOT_DIR/web/public/nvim-wasm"
 
-# Pinned Neovim nightly wasm32-emscripten-musl build (v0.14.0-dev)
-DEFAULT_URL="https://github.com/jarredbarber/webnvim/releases/download/nvim-wasm-v0.14.0-dev-3d8c5cbb/nvim-wasm-emscripten.zip"
-DEFAULT_SHA256="3d8c5cbb29154a2cc7f6c27002d114f00dc0e54c23760c6f0414bbabc5fea1dc"
+# Pinned Neovim wasm32-emscripten build (v0.14.0-dev), built by `scripts/nvim-wasm/build.sh`
+DEFAULT_URL="https://github.com/jarredbarber/webnvim/releases/download/nvim-wasm-v0.14.0-dev-1dd87260/nvim-wasm-emscripten.zip"
+DEFAULT_SHA256="1dd872607f0b6fae0369eda2c46bb2b4d24660f893564f067f79fe128152a46f"
 
 NVIM_WASM_URL="${NVIM_WASM_URL:-$DEFAULT_URL}"
 NVIM_WASM_SHA256="${NVIM_WASM_SHA256:-$DEFAULT_SHA256}"
