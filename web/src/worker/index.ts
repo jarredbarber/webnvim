@@ -237,7 +237,8 @@ self.onmessage = async (ev: MessageEvent) => {
             mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
             // A host directory, so that host processes reach `v:servername`.
             if (runtimeDir) mod.ENV.XDG_RUNTIME_DIR = runtimeDir;
-            mod.ENV.TMPDIR = MEMFS_TMP_DIR;
+            // Host processes must see tempname() files, so a connected session uses its host directory.
+            mod.ENV.TMPDIR = runtimeDir ?? MEMFS_TMP_DIR;
             mod.ENV.VIMRUNTIME = '/runtime';
             mod.ENV.WEBNVIM = '1';
             if (hasWorkspace) {

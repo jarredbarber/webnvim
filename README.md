@@ -95,7 +95,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
 - **Command key:** `Cmd` and `Super` keys arrive as `<D-...>`, except `Cmd+C`, `Cmd+V` and `Cmd+X`, which the browser keeps for the clipboard. A browser can keep other shortcuts, such as `Cmd+T` and `Cmd+W`.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
-- **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files, so `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
+- **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. With a daemon, `tempname()` files are in the host directory of the session, so host commands can read them. Without a daemon, they are in `/webnvim/tmp`. `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
 - **Process environment:** A process gets the environment of the daemon, plus the variables that you set in `vim.env` or in the job options.
 - **Large files:** A write of more than `WEBNVIM_MAX_FILE_BYTES` (128 MiB by default) fails with an error, and the file on the host stays as it was. Neovim holds the whole file in the memory of the tab, so a very large file can also fail to open for lack of memory.
 
