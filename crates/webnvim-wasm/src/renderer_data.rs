@@ -5,6 +5,7 @@ use rustybuzz::UnicodeBuffer;
 use crate::animation::AnimationState;
 use crate::atlas::{GlyphAtlas, GlyphKey, FONT_FALLBACK};
 use crate::grid::{CursorShape, EditorState, LayerKind, ResolvedStyle, UnderlineStyle};
+use crate::placeholder::{self, IMAGE_STRIDE_FLOATS};
 use crate::primitives::{
     emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
     PRIMITIVE_STRIDE_FLOATS,
@@ -60,6 +61,10 @@ pub struct RenderLayer {
     pub glyph_count: u32,
     pub overlay_start: u32,
     pub overlay_count: u32,
+    pub image_start: u32,
+    pub image_count: u32,
+    pub image_scroll_start: u32,
+    pub image_scroll_end: u32,
     pub bg_scroll_start: u32,
     pub bg_scroll_end: u32,
     pub primitive_scroll_start: u32,
@@ -109,6 +114,7 @@ struct CachedRow {
     primitives: Vec<f32>,
     overlays: Vec<f32>,
     glyphs: Vec<f32>,
+    images: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -117,6 +123,7 @@ pub struct InstanceBuffers {
     pub glyph_instances: Vec<f32>,
     pub primitive_instances: Vec<f32>,
     pub overlay_instances: Vec<f32>,
+    pub image_instances: Vec<f32>,
     pub layers: Vec<RenderLayer>,
     pub last_shaped_row_count: u32,
     anim_cursor_overlay_index: Option<usize>,
@@ -162,6 +169,7 @@ impl InstanceBuffers {
             self.glyph_instances.clear();
             self.primitive_instances.clear();
             self.overlay_instances.clear();
+            self.image_instances.clear();
             self.layers.clear();
             self.anim_cursor_overlay_index = None;
             self.last_shaped_row_count = 0;
@@ -214,6 +222,9 @@ impl InstanceBuffers {
                 }
                 for idx in layer.glyph_scroll_start..layer.glyph_scroll_end {
                     self.glyph_instances[idx as usize * GLYPH_STRIDE_FLOATS + 1] += delta_y;
+                }
+                for idx in layer.image_scroll_start..layer.image_scroll_end {
+                    self.image_instances[idx as usize * IMAGE_STRIDE_FLOATS + 1] += delta_y;
                 }
                 layer.applied_scroll_y = target_scroll;
                 layer.scroll_offset_y = target_scroll;
@@ -398,6 +409,7 @@ impl InstanceBuffers {
                     .extend_from_slice(&cached.primitives);
                 self.overlay_instances.extend_from_slice(&cached.overlays);
                 self.glyph_instances.extend_from_slice(&cached.glyphs);
+                self.image_instances.extend_from_slice(&cached.images);
                 #[cfg(test)]
                 self.shaped_glyphs.extend_from_slice(&cached.placements);
                 return true;
@@ -408,6 +420,7 @@ impl InstanceBuffers {
         let prim_start = self.primitive_instances.len();
         let ovl_start = self.overlay_instances.len();
         let glyph_start = self.glyph_instances.len();
+        let image_start = self.image_instances.len();
 
         let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
         let mut strike_span: Option<(u32, usize, usize)> = None;
@@ -453,6 +466,26 @@ impl InstanceBuffers {
                         fc,
                         &mut self.primitive_instances,
                     );
+                }
+            }
+
+            if let Some((image_row, image_col)) = placeholder::decode(cell.as_str()) {
+                // The raw foreground is the image ID: `reverse` must not change it.
+                let id = state.hl_attrs.get(&cell.hl_id).and_then(|a| a.fg);
+                if let Some(id) = id.filter(|&id| id != 0) {
+                    // With `ambiwidth=double` an empty cell follows, and the part covers both.
+                    let wide = row_cells.get(col + 1).is_some_and(|c| c.as_str().is_empty());
+                    let w = if wide { 2.0 * cw } else { cw };
+                    self.image_instances.extend_from_slice(&[
+                        x,
+                        y,
+                        w,
+                        ch,
+                        f32::from(image_col),
+                        f32::from(image_row),
+                        id as f32,
+                        0.0,
+                    ]);
                 }
             }
 
@@ -599,6 +632,10 @@ impl InstanceBuffers {
         cached
             .glyphs
             .extend_from_slice(&self.glyph_instances[glyph_start..]);
+        cached.images.clear();
+        cached
+            .images
+            .extend_from_slice(&self.image_instances[image_start..]);
         cached.geom_key = if row_has_pending_fallback {
             None
         } else {
@@ -649,6 +686,7 @@ impl InstanceBuffers {
             let bg_start = (self.bg_instances.len() / QUAD_STRIDE_FLOATS) as u32;
             let primitive_start = (self.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32;
             let glyph_start = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
+            let image_start = (self.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32;
             let overlay_start = (self.overlay_instances.len() / QUAD_STRIDE_FLOATS) as u32;
 
             let origin_x = layer.col * cw;
@@ -701,6 +739,7 @@ impl InstanceBuffers {
             let primitive_scroll_start =
                 (self.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32;
             let glyph_scroll_start = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
+            let image_scroll_start = (self.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32;
             scratch.has_blend = false;
 
             if has_margins {
@@ -729,6 +768,7 @@ impl InstanceBuffers {
             let primitive_scroll_end =
                 (self.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32;
             let glyph_scroll_end = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
+            let image_scroll_end = (self.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32;
 
             if has_margins
                 && !self.emit_rows(
@@ -762,6 +802,7 @@ impl InstanceBuffers {
             let primitive_end = (self.primitive_instances.len() / PRIMITIVE_STRIDE_FLOATS) as u32;
             let glyph_end = (self.glyph_instances.len() / GLYPH_STRIDE_FLOATS) as u32;
             let overlay_end = (self.overlay_instances.len() / QUAD_STRIDE_FLOATS) as u32;
+            let image_end = (self.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32;
 
             let vp = state.viewports.get(&layer.grid_id);
             let margins = state.viewport_margins.get(&layer.grid_id);
@@ -800,6 +841,10 @@ impl InstanceBuffers {
                 glyph_count: glyph_end - glyph_start,
                 overlay_start,
                 overlay_count: overlay_end - overlay_start,
+                image_start,
+                image_count: image_end - image_start,
+                image_scroll_start,
+                image_scroll_end,
                 bg_scroll_start,
                 bg_scroll_end,
                 primitive_scroll_start,
@@ -1009,5 +1054,90 @@ mod tests {
         let y_row0 = buffers.glyph_instances[2 * GLYPH_STRIDE_FLOATS + 1];
         assert!(y_row1 > ch);
         assert!(y_row0 < ch);
+    }
+
+    /// A grid of `cols` x 2 whose row 0 holds image cells with highlight 7.
+    fn image_state(cells: &[&str]) -> EditorState {
+        let mut state = EditorState::default();
+        state.hl_attrs.insert(
+            7,
+            HlAttr {
+                fg: Some(0x112233),
+                bg: Some(0x445566),
+                reverse: true,
+                ..Default::default()
+            },
+        );
+        state.resize_grid(1, cells.len(), 2);
+        state.cursor_row = 1;
+        let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+        for (col, text) in cells.iter().enumerate() {
+            grid.set_cell(0, col, *text, 7);
+        }
+        state
+    }
+
+    #[test]
+    fn placeholder_cells_become_image_instances_with_the_raw_foreground_as_id() {
+        let state = image_state(&["\u{10EEEE}\u{030D}\u{0305}", "\u{10EEEE}\u{030D}\u{030D}"]);
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &AnimationState::default());
+
+        let (cw, ch) = (atlas.cell_width, atlas.cell_height);
+        let id = 0x112233 as f32;
+        let expected = [
+            [0.0, 0.0, cw, ch, 0.0, 1.0, id, 0.0],
+            [cw, 0.0, cw, ch, 1.0, 1.0, id, 0.0],
+        ];
+        assert_eq!(buffers.image_instances, expected.concat());
+        assert_eq!(buffers.layers[0].image_count, 2);
+        assert!(buffers.glyph_instances.is_empty());
+        assert!(buffers.shaped_glyphs.is_empty());
+
+        // A cached row emits the same instances.
+        buffers.rebuild(&state, &mut atlas, &AnimationState::default());
+        assert_eq!(buffers.image_instances, expected.concat());
+    }
+
+    #[test]
+    fn placeholder_followed_by_an_empty_cell_is_two_cells_wide() {
+        let state = image_state(&["\u{10EEEE}\u{0305}\u{0305}", ""]);
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &AnimationState::default());
+
+        assert_eq!(buffers.image_instances.len(), IMAGE_STRIDE_FLOATS);
+        assert_eq!(buffers.image_instances[2], 2.0 * atlas.cell_width);
+    }
+
+    #[test]
+    fn image_instances_move_with_smooth_scroll() {
+        let mut state = image_state(&["\u{10EEEE}\u{0305}\u{0305}"]);
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: 1,
+                has_grid_scroll: true,
+                grid_scroll_top: 0,
+                grid_scroll_bot: 2,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut anim = AnimationState::default();
+        anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+        let before = buffers.image_instances[1];
+        assert!(before > 0.0);
+
+        anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0 / 60.0);
+        let delta = anim.grid_scroll_offset_px(1) - buffers.layers[0].applied_scroll_y;
+        assert!(delta != 0.0);
+        assert!(buffers.apply_animation_deltas(1, &anim));
+        assert_eq!(buffers.image_instances[1], before + delta);
     }
 }

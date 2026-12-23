@@ -3,6 +3,7 @@ luajit_compat.setup()
 
 local clipboard = require("webnvim.clipboard")
 local exec = require("webnvim.exec")
+local image = require("webnvim.image")
 local modified = require("webnvim.modified")
 local rpc = require("webnvim.rpc")
 local settings = require("webnvim.settings")
@@ -15,6 +16,7 @@ M.luajit_compat = luajit_compat
 M.rpc = rpc
 M.clipboard = clipboard
 M.exec = exec
+M.image = image
 M.modified = modified
 M.settings = settings
 M.vfs = vfs
@@ -63,6 +65,7 @@ function M.setup()
   exec.setup()
   shell.setup()
   modified.setup()
+  image.setup()
   settings.setup()
   setup_fallback_ux()
 end

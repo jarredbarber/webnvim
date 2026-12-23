@@ -1,6 +1,7 @@
 export {
   FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
+  NOTIFY_IMAGE,
   NVIM_INPUT_MOUSE,
   NVIM_PASTE,
   REDRAW_METHOD,
@@ -40,6 +41,33 @@ export function parseUnsavedStatePayload(params: unknown[]): UnsavedStatePayload
     return null;
   }
   return { hasUnsaved: raw };
+}
+
+export interface ImagePayload {
+  id: number;
+  path: string;
+  maxCols: number;
+  maxRows: number;
+  /** Cells that one placeholder covers: 2 with `ambiwidth=double`. */
+  cellSpan: number;
+}
+
+export function parseImagePayload(params: unknown[]): ImagePayload | null {
+  const first = params[0];
+  if (!first || typeof first !== 'object') {
+    return null;
+  }
+  const { id, path, max_cols, max_rows, cell_span } = first as Record<string, unknown>;
+  if (
+    typeof id !== 'number' ||
+    typeof path !== 'string' ||
+    typeof max_cols !== 'number' ||
+    typeof max_rows !== 'number' ||
+    typeof cell_span !== 'number'
+  ) {
+    return null;
+  }
+  return { id, path, maxCols: max_cols, maxRows: max_rows, cellSpan: cell_span };
 }
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {

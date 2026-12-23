@@ -13,6 +13,7 @@ local DEFAULTS = {
   smooth_scroll = true,
   cursor_animation = false,
   clipboard_sync = true,
+  markdown_images = true,
   -- No backdrop_blur: when the user does not set it, the browser follows prefers-reduced-transparency.
 }
 
@@ -21,6 +22,7 @@ local BOOLEAN_KEYS = {
   "cursor_animation",
   "clipboard_sync",
   "backdrop_blur",
+  "markdown_images",
 }
 
 M._configured = {}
@@ -48,6 +50,7 @@ local function copy_defaults()
     smooth_scroll = DEFAULTS.smooth_scroll,
     cursor_animation = DEFAULTS.cursor_animation,
     clipboard_sync = DEFAULTS.clipboard_sync,
+    markdown_images = DEFAULTS.markdown_images,
   }
 end
 
@@ -87,6 +90,7 @@ function M.apply()
   local resolved = M.resolve()
   M._last_resolved = resolved
   rpc.notify(rpc.methods.settings, resolved)
+  vim.api.nvim_exec_autocmds("User", { pattern = "WebnvimSettings", modeline = false })
   return resolved
 end
 

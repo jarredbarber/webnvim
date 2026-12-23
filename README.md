@@ -85,6 +85,7 @@ vim.g.webnvim = {
   smooth_scroll = true,     -- animate window scroll
   cursor_animation = false, -- animate cursor movement
   clipboard_sync = true,    -- sync the + and * registers with the browser clipboard
+  markdown_images = true,   -- show the images of Markdown links below their line
   -- backdrop_blur = true,  -- blur behind translucent floating windows
 }
 ```
@@ -92,6 +93,18 @@ vim.g.webnvim = {
 `backdrop_blur` has no default value. When you do not set it, blur is on unless the system asks for reduced transparency or reduced motion.
 
 To change settings while Neovim runs, call `require("webnvim").configure({ font_size = 16 })`. These values override `vim.g.webnvim` until you reload the page.
+
+## Inline images
+
+webnvim shows PNG, JPEG, WebP, and SVG files below a line of the buffer. It does this for local image links in Markdown buffers. Lua code can show an image too:
+
+```lua
+local image = require("webnvim.image")
+local id = image.place("diagram.png", { line = 10 }) -- also: buf, max_cols, max_rows
+image.clear(id) -- clear() removes all images of the current buffer
+```
+
+The file must be in a directory that the daemon serves. The limits are 20 MiB for each file and 4096 × 4096 pixels. Images use virtual lines, so they do not wrap: a narrower split cuts an image off. An image keeps its size in cells when the window or the font size changes. Remote URLs and animations are not supported.
 
 ## Authentication
 

@@ -1,5 +1,11 @@
 import type { WebNvimCore } from '../wasm-pkg/webnvim_wasm';
+import type { ImagePayload } from '../net/protocol';
 import { FallbackRasterizer } from './fallbackRasterizer';
+import {
+  ImageStore,
+  type ImageInfo,
+  type ImageSize,
+} from './imageStore';
 
 const QUAD_VS = `#version 300 es
 layout(location = 0) in vec2 a_pos;
@@ -64,6 +70,43 @@ void main() {
   vec4 tex = texture(u_atlas, vec3(v_uv, floor(v_page + 0.5)));
   vec3 rgb = mix(v_color.rgb, tex.rgb, v_is_color);
   outColor = vec4(rgb, v_color.a * tex.a);
+}
+`;
+
+const IMAGE_VS = `#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_rect;
+layout(location = 2) in vec4 a_cell;
+
+uniform vec2 u_resolution;
+uniform vec2 u_cells;
+uniform vec2 u_size;
+uniform float u_dpr;
+out vec2 v_uv;
+
+void main() {
+  vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  vec2 clip = (px / u_resolution) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  // Fit the image into its box of cells without distortion, at most at its natural size.
+  vec2 box = u_cells * a_rect.zw;
+  float scale = min(u_dpr, min(box.x / u_size.x, box.y / u_size.y));
+  v_uv = (a_cell.xy + a_pos) * a_rect.zw / (u_size * scale);
+}
+`;
+
+const IMAGE_FS = `#version 300 es
+precision mediump float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 outColor;
+
+void main() {
+  if (v_uv.x > 1.0 || v_uv.y > 1.0) {
+    discard;
+  }
+  vec4 tex = texture(u_tex, v_uv);
+  outColor = vec4(tex.rgb / max(tex.a, 0.001), tex.a);
 }
 `;
 
@@ -327,6 +370,8 @@ export interface WebGL2RendererOptions {
   onContextLost?: () => void;
   onContextRestored?: () => void;
   onDprChange?: (dpr: number) => void;
+  /** An image texture was loaded again, so the frame must be drawn again. */
+  onImageLoad?: () => void;
 }
 
 export const MIN_DPR = 0.25;
@@ -370,6 +415,16 @@ export class WebGL2Renderer {
   private primitiveVao: WebGLVertexArrayObject | null = null;
   private primitiveInstanceVbo: WebGLBuffer | null = null;
   private primitiveVboCapacityBytes = 0;
+
+  private imageProgram: WebGLProgram | null = null;
+  private imageResolutionLoc: WebGLUniformLocation | null = null;
+  private imageCellsLoc: WebGLUniformLocation | null = null;
+  private imageSizeLoc: WebGLUniformLocation | null = null;
+  private imageDprLoc: WebGLUniformLocation | null = null;
+  private imageVao: WebGLVertexArrayObject | null = null;
+  private imageInstanceVbo: WebGLBuffer | null = null;
+  private imageVboCapacityBytes = 0;
+  private readonly images: ImageStore;
 
   private blurProgram: WebGLProgram | null = null;
   private blurTexLoc: WebGLUniformLocation | null = null;
@@ -442,6 +497,7 @@ export class WebGL2Renderer {
       throw new Error('WebGL2 context unavailable');
     }
     this.gl = gl;
+    this.images = new ImageStore(gl, () => options.onImageLoad?.());
     this.contextLost = Boolean(gl.isContextLost?.());
     if (!this.contextLost) {
       this.initGlResources();
@@ -482,6 +538,12 @@ export class WebGL2Renderer {
     this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
     this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
 
+    this.imageProgram = createProgram(gl, IMAGE_VS, IMAGE_FS);
+    this.imageResolutionLoc = gl.getUniformLocation(this.imageProgram, 'u_resolution');
+    this.imageCellsLoc = gl.getUniformLocation(this.imageProgram, 'u_cells');
+    this.imageSizeLoc = gl.getUniformLocation(this.imageProgram, 'u_size');
+    this.imageDprLoc = gl.getUniformLocation(this.imageProgram, 'u_dpr');
+
     this.blurProgram = createProgram(gl, FULLSCREEN_VS, BLUR_FS);
     this.blurTexLoc = gl.getUniformLocation(this.blurProgram, 'u_tex');
     this.blurTexelDirLoc = gl.getUniformLocation(this.blurProgram, 'u_texel_dir');
@@ -515,6 +577,11 @@ export class WebGL2Renderer {
     this.primitiveInstanceVbo = gl.createBuffer()!;
     this.primitiveVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.primitiveInstanceVbo, 3);
     this.primitiveVboCapacityBytes = 0;
+
+    // Image VAO (image instances: 8 floats = 2 vec4)
+    this.imageInstanceVbo = gl.createBuffer()!;
+    this.imageVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.imageInstanceVbo, 2);
+    this.imageVboCapacityBytes = 0;
 
     gl.bindVertexArray(null);
 
@@ -566,6 +633,16 @@ export class WebGL2Renderer {
     this.primitiveVao = null;
     this.primitiveInstanceVbo = null;
     this.primitiveVboCapacityBytes = 0;
+
+    this.imageProgram = null;
+    this.imageResolutionLoc = null;
+    this.imageCellsLoc = null;
+    this.imageSizeLoc = null;
+    this.imageDprLoc = null;
+    this.imageVao = null;
+    this.imageInstanceVbo = null;
+    this.imageVboCapacityBytes = 0;
+    this.images.contextLost();
 
     this.blurProgram = null;
     this.blurTexLoc = null;
@@ -970,6 +1047,48 @@ export class WebGL2Renderer {
     );
   }
 
+  /** Draws `[x, y, w, h, column, row, id, 0]` instances, one call per run of one image. */
+  private drawImages(data: Float32Array, w: number, h: number): void {
+    if (!this.imageProgram || !this.imageVao || !this.imageInstanceVbo) return;
+    for (let start = 0, end = 0; start < data.length; start = end) {
+      const id = data[start + 6];
+      while (end < data.length && data[end + 6] === id) end += 8;
+      const image = this.images.get(id);
+      if (!image) continue;
+      this.imageVboCapacityBytes = this.drawInstancedPass(
+        this.imageProgram,
+        this.imageResolutionLoc,
+        this.imageVao,
+        this.imageInstanceVbo,
+        this.imageVboCapacityBytes,
+        data.subarray(start, end),
+        w,
+        h,
+        (end - start) / 8,
+        (gl) => {
+          gl.uniform2f(this.imageCellsLoc, image.cols, image.rows);
+          gl.uniform2f(this.imageSizeLoc, image.width, image.height);
+          gl.uniform1f(this.imageDprLoc, this.currentDpr);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, image.texture);
+        },
+      );
+    }
+  }
+
+  /** Loads an inline image and returns its size in cells. */
+  loadImage(core: WebNvimCore, request: ImagePayload): Promise<ImageSize | null> {
+    return this.images.register(request, {
+      cellWidth: core.cell_width(),
+      cellHeight: core.cell_height(),
+      dpr: this.currentDpr,
+    });
+  }
+
+  imageInfo(): ImageInfo[] {
+    return this.images.info();
+  }
+
   private writeScratchQuad(
     buf: Float32Array,
     quadIdx: number,
@@ -1048,6 +1167,7 @@ export class WebGL2Renderer {
     glyphAll: Float32Array,
     primitiveAll: Float32Array,
     overlayAll: Float32Array,
+    imageAll: Float32Array,
     w: number,
     h: number,
     deferCursorOverlay = false,
@@ -1063,6 +1183,12 @@ export class WebGL2Renderer {
     const bgCount = core.layer_bg_count(idx);
     if (bgCount > 0) {
       this.drawQuads(bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8), w, h, bgCount);
+    }
+
+    const imageStart = core.layer_image_start(idx);
+    const imageCount = core.layer_image_count(idx);
+    if (imageCount > 0) {
+      this.drawImages(imageAll.subarray(imageStart * 8, (imageStart + imageCount) * 8), w, h);
     }
 
     const glyphStart = core.layer_glyph_start(idx);
@@ -1227,6 +1353,7 @@ export class WebGL2Renderer {
     const glyphAll = this.wasmFloatSlice(core.glyph_ptr(), core.glyph_len());
     const primitiveAll = this.wasmFloatSlice(core.primitive_ptr(), core.primitive_len());
     const overlayAll = this.wasmFloatSlice(core.overlay_ptr(), core.overlay_len());
+    const imageAll = this.wasmFloatSlice(core.image_ptr(), core.image_len());
 
     const isTranslucentFloat = (i: number): boolean =>
       core.layer_kind(i) === LAYER_KIND_FLOAT && core.layer_has_blend(i);
@@ -1293,6 +1420,7 @@ export class WebGL2Renderer {
         glyphAll,
         primitiveAll,
         overlayAll,
+        imageAll,
         w,
         h,
         deferOverlay,
@@ -1309,6 +1437,7 @@ export class WebGL2Renderer {
 
     gl.disable(gl.SCISSOR_TEST);
     gl.bindVertexArray(null);
+    this.images.endFrame();
   }
 
   dispose(): void {
@@ -1334,6 +1463,8 @@ export class WebGL2Renderer {
       this.dprResizeListening = false;
     }
 
+    this.images.dispose();
+
     const canDeleteGl = !this.contextLost && !this.gl.isContextLost?.();
     if (canDeleteGl) {
       const gl = this.gl;
@@ -1350,6 +1481,7 @@ export class WebGL2Renderer {
         this.quadVao,
         this.glyphVao,
         this.primitiveVao,
+        this.imageVao,
         this.screenQuadVao,
       ]) {
         if (vao) gl.deleteVertexArray(vao);
@@ -1358,6 +1490,7 @@ export class WebGL2Renderer {
         this.unitQuadVbo,
         this.quadInstanceVbo,
         this.glyphInstanceVbo,
+        this.imageInstanceVbo,
         this.primitiveInstanceVbo,
       ]) {
         if (buffer) gl.deleteBuffer(buffer);
@@ -1367,6 +1500,7 @@ export class WebGL2Renderer {
         this.quadProgram,
         this.glyphProgram,
         this.primitiveProgram,
+        this.imageProgram,
         this.blurProgram,
         this.blitProgram,
       ]) {
