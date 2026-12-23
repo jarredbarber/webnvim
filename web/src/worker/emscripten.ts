@@ -38,6 +38,7 @@ export interface FsAttr {
 }
 
 interface EmscriptenFs {
+  root: FsNode;
   streams: (FsStream | null)[];
   ErrnoError: new (errno: number) => Error & { errno: number };
   isDir(mode: number): boolean;

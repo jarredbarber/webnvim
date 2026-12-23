@@ -51,7 +51,7 @@ Each variable also has a CLI flag, see `webnvim-daemon --help`. The flag `--toke
 | `WEBNVIM_HOME` | the workspace | `$HOME` of Neovim |
 | `WEBNVIM_STATIC_DIR` | | Path to `web/dist` |
 | `WEBNVIM_ORIGINS` | | Allowed origins, comma-separated. Required when you open the daemon through a domain name. The flag is `--origin`. |
-| `WEBNVIM_MAX_FILE_BYTES` | `16777216` | Maximum file size in bytes |
+| `WEBNVIM_MAX_FILE_BYTES` | `134217728` | Maximum size in bytes of one write. A larger file can be read |
 
 ## What works
 
@@ -90,14 +90,13 @@ webnvim runs Neovim 0.14.0-dev.
 
 - **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes or a terminal job runs.
 - **Crash recovery:** Swap files are in `~/.local/state/nvim/swap` on the host, so Neovim offers recovery after a reload or a crash. Each swap write goes through the connection. Processes and the session do not survive a reload.
-- **Changes on disk:** webnvim checks for them when the tab gets focus. `autoread` is off at startup; set it in `init.lua` to reload changed files.
+- **Changes on disk:** webnvim checks for them when the tab gets focus. `autoread` is on, so Neovim reloads a changed buffer that you did not edit.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
 - **Command key:** `Cmd` and `Super` keys arrive as `<D-...>`, except `Cmd+C`, `Cmd+V` and `Cmd+X`, which the browser keeps for the clipboard. A browser can keep other shortcuts, such as `Cmd+T` and `Cmd+W`.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
 - **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files, so `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
 - **Process environment:** A process gets the environment of the daemon, plus the variables that you set in `vim.env` or in the job options.
-- **Large files:** A file over `WEBNVIM_MAX_FILE_BYTES` (16 MiB by default) does not open: Neovim reports `[File too big]`. Neovim cannot replace, truncate or rename such a file. Use a shell command such as `:!mv`.
-- **Root directory:** Files directly in `/` are not shown, and you cannot create an entry there. A new directory in `/` appears after a reload.
+- **Large files:** A write of more than `WEBNVIM_MAX_FILE_BYTES` (128 MiB by default) fails with an error, and the file on the host stays as it was. Neovim holds the whole file in the memory of the tab, so a very large file can also fail to open for lack of memory.
 
 ## macOS app
 

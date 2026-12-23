@@ -996,14 +996,14 @@ async fn api_fs_write_append_preserves_interleaved_host_appends_and_enforces_lim
         b"first\n"
     );
 
-    // 5. EFBIG when existing_len + payload_len > max_file_bytes preserves file intact
+    // 5. EFBIG when payload_len > max_file_bytes preserves file intact
     let big_resp = client
         .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
         .query(&[
             ("path", target.to_string_lossy().as_ref()),
             ("append", "1"),
         ])
-        .body(vec![b'z'; 40])
+        .body(vec![b'z'; 65])
         .send()
         .await
         .unwrap_or_else(|e| panic!("append efbig: {e}"));

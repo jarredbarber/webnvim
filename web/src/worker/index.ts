@@ -130,7 +130,7 @@ self.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
 
 /**
  * Puts the host filesystem at the same absolute paths. Emscripten cannot mount at `/`, so each
- * directory in `/` is a mount of its own. Files in `/` are not shown.
+ * directory in `/` is a mount of its own, and the root node shows the other entries of the host.
  */
 function mountHost(m: EmscriptenModule, hostFs: ReturnType<typeof createHostFs>): void {
   const entries = hostFs.listRoot();
@@ -155,8 +155,7 @@ function mountHost(m: EmscriptenModule, hostFs: ReturnType<typeof createHostFs>)
       if (m.FS.isDir(mode)) m.FS.rmdir(path);
     }
   }
-  // A new file in `/` must fail, not stay in memory.
-  m.FS.chmod('/', 0o555);
+  hostFs.overlayRoot(GUEST_ROOT_NAMES);
 }
 
 function makeArgv(m: EmscriptenModule, args: string[]) {
@@ -289,8 +288,6 @@ self.onmessage = async (ev: MessageEvent) => {
           : [
               'nvim',
               '--embed',
-              '--cmd',
-              'set noautoread',
               // Neovim restores its backup when a write fails or Ctrl-C stops it half way. A copy
               // keeps the target in place, where the default for a plain file renames it away.
               '--cmd',

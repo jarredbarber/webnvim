@@ -943,6 +943,10 @@ test('E2E: default host_fs caches stat/ENOENT/readlink/readdir, invalidates on m
     await waitForCanvasText(page, 'MUT_OK');
 
     // 3. :checktime detects external host modification despite cached stat (autoread off -> FileChangedShell / W11)
+    await runNvimLua(page, "vim.g._ar = vim.o.autoread and 'AUTOREAD_ON' or 'AUTOREAD_OFF'");
+    await runNvimCommand(page, ':echo g:_ar');
+    await waitForCanvasText(page, 'AUTOREAD_ON');
+    await runNvimCommand(page, ':set noautoread');
     await runNvimCommand(page, ':e ext_check.txt');
     await waitForCanvasText(page, 'ext-v1');
     // Populate statCache for ext_check.txt

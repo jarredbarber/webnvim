@@ -45,6 +45,16 @@ interface MemoryBackup {
   hostPath?: string;
 }
 
+/** The operations of the root node of MEMFS, which `overlayRoot` falls back to. */
+interface RootOps {
+  getattr(node: FsNode): unknown;
+  setattr(node: FsNode, attr: FsAttr): void;
+  readdir(node: FsNode): string[];
+  unlink(parent: FsNode, name: string): void;
+  rmdir(parent: FsNode, name: string): void;
+  rename(oldNode: FsNode, newDir: FsNode, newName: string): void;
+}
+
 interface ReadWindow {
   start: number;
   bytes: Uint8Array;
@@ -992,6 +1002,45 @@ export function createHostFs(m: EmscriptenModule) {
       },
     },
     clearAll,
+    /**
+     * Shows the host entries of `/` that no mount covers: files, symlinks and directories that
+     * are new. Emscripten cannot mount at `/`, so the root node of MEMFS gets the host operations,
+     * and keeps its own for the entries that it holds (the mounts and the browser directories).
+     */
+    overlayRoot(hidden: ReadonlySet<string>): void {
+      const root = m.FS.root as HostNode;
+      const memfs = root.node_ops as RootOps;
+      const isHost = (parent: HostNode, name: string) => parent._hostChildren?.has(name) === true;
+      root._hostChildren = new Map();
+      mountedRoots.add(root);
+      root.node_ops = {
+        ...HOSTFS.node_ops,
+        getattr: memfs.getattr,
+        setattr: memfs.setattr,
+        lookup(parent: HostNode, name: string) {
+          if (hidden.has(name)) throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
+          return HOSTFS.node_ops.lookup(parent, name);
+        },
+        readdir(node: HostNode): string[] {
+          const names = new Set(memfs.readdir(node));
+          const entries = cache.listing('/')?.entries ?? fetchListing('/');
+          for (const { name } of entries) {
+            if (!hidden.has(name)) names.add(name);
+          }
+          return [...names];
+        },
+        unlink: (parent: HostNode, name: string) =>
+          (isHost(parent, name) ? HOSTFS.node_ops : memfs).unlink(parent, name),
+        rmdir: (parent: HostNode, name: string) =>
+          (isHost(parent, name) ? HOSTFS.node_ops : memfs).rmdir(parent, name),
+        rename: (oldNode: HostNode, newDir: HostNode, newName: string) =>
+          (oldNode.node_ops === HOSTFS.node_ops ? HOSTFS.node_ops : memfs).rename(
+            oldNode,
+            newDir,
+            newName,
+          ),
+      };
+    },
     async prefetch(paths: string[]): Promise<void> {
       if (!Array.isArray(paths) || paths.length === 0) {
         return;

@@ -712,27 +712,73 @@ test('E2E: backupcopy set in init.lua takes effect', async ({ page }) => {
   );
 });
 
-// An empty buffer for a file that never loaded must not be able to replace it (#390).
-test('E2E: a file over the size limit fails to open and :w! keeps it', async ({ page }) => {
+// A file over the size limit opens in ranges. Only a write over the limit fails (#401).
+test('E2E: a file over the size limit opens in full, keeps a failed write, and can be replaced', async ({ page }) => {
   const daemon = await startDaemon({ extraArgs: ['--max-file-bytes', '1000'] });
   const big = path.join(daemon.workdir, 'big.txt');
-  const content = 'x'.repeat(4000);
+  const content = 'abcdefghi\n'.repeat(400);
   fs.writeFileSync(big, content);
   try {
     await openEditor(page, daemon.url, { openFile: false });
-    await page.keyboard.type(':edit big.txt', { delay: 2 });
-    await page.keyboard.press('Enter');
-    await waitForCanvasText(page, '[File too big]');
-    for (const command of [':w!', ':set nobackup nowritebackup | w!', ':set backupcopy=yes | w!', ':set backupcopy=no writebackup | w!']) {
-      await page.keyboard.type('Ohello');
-      await page.keyboard.press('Escape');
-      await page.keyboard.type(command, { delay: 2 });
-      await page.keyboard.press('Enter');
-      await page.waitForTimeout(1000);
-      await page.keyboard.press('Escape');
+    await runNvimCommand(page, ':edit big.txt');
+    await expectLua(page, `return #vim.api.nvim_buf_get_lines(0, 0, -1, false) .. ''`, '400');
+    for (const command of ['write', 'write!', 'set nobackup nowritebackup | write!', 'set backupcopy=no writebackup | write!']) {
+      await expectLua(page, `local ok = pcall(vim.cmd, 'silent ${command}'); return ok and 'ok' or 'fail'`, 'fail');
       expect(fs.readFileSync(big, 'utf8')).toBe(content);
     }
+    // A write within the limit replaces the large file.
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'small' })`);
+    await expectLua(page, WRITE('write'), 'ok|false');
+    expect(read(big)).toBe('small\n');
   } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: a file over the size limit can be truncated and renamed', async ({ page }) => {
+  const daemon = await startDaemon({ extraArgs: ['--max-file-bytes', '1000'] });
+  const big = path.join(daemon.workdir, 'big.txt');
+  fs.writeFileSync(big, 'x'.repeat(4000));
+  fs.writeFileSync(`${big}.2`, 'y'.repeat(4000));
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    const root = 'local root = vim.env.WEBNVIM_WORKSPACE_ROOT; ';
+    await expectLua(page, `${root}local fd = assert(vim.uv.fs_open(root .. '/big.txt', 'r+', 420)); assert(vim.uv.fs_ftruncate(fd, 10)); vim.uv.fs_close(fd); return 'ok'`, 'ok');
+    expect(fs.statSync(big).size).toBe(10);
+    await expectLua(page, `${root}assert(vim.uv.fs_rename(root .. '/big.txt.2', root .. '/moved.txt')); return 'ok'`, 'ok');
+    expect(fs.statSync(path.join(daemon.workdir, 'moved.txt')).size).toBe(4000);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+// Files directly in `/` are shown, and the host decides whether an entry can be created there.
+test('E2E: files in the root directory are shown and a new entry there follows the host', async ({ page }) => {
+  const rootFiles = fs
+    .readdirSync('/')
+    .filter((name) => fs.lstatSync(`/${name}`).isFile() && !['dev', 'proc', 'runtime', 'webnvim'].includes(name));
+  const daemon = await startDaemon();
+  const name = `webnvim-e2e-${process.pid}`;
+  const writable = process.getuid?.() === 0;
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    if (rootFiles.length > 0) {
+      const file = rootFiles[0];
+      await expectLua(
+        page,
+        `local st = vim.uv.fs_lstat('/${file}'); return (st and st.type or 'none') .. '|' .. tostring(vim.tbl_contains(vim.fn.readdir('/'), '${file}'))`,
+        'file|true',
+      );
+    }
+    // A user that may write `/` gets the file on the host. Any other user gets a permission error.
+    await expectLua(
+      page,
+      `local fd, err = vim.uv.fs_open('/${name}', 'w', 420); if fd then vim.uv.fs_write(fd, 'hi'); vim.uv.fs_close(fd) end; return fd and 'created' or (tostring(err):match('^E[ACPR]%u+') and 'denied' or tostring(err))`,
+      writable ? 'created' : 'denied',
+    );
+    expect(fs.existsSync(`/${name}`)).toBe(writable);
+  } finally {
+    fs.rmSync(`/${name}`, { force: true });
     await daemon.stop();
   }
 });

@@ -9,8 +9,9 @@ pub mod spawn_service;
 pub mod task_guard;
 pub mod utf8_stream;
 
-/// Default maximum editable file size in bytes (16 MiB).
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default maximum size in bytes of one write, append or truncate target (128 MiB). A file that
+/// is larger can be read in ranges.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Minimum WebSocket message/frame limit in bytes (32 MiB).
 pub const MIN_WS_PAYLOAD_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -45,7 +46,7 @@ mod tests {
     fn ws_payload_limit_respects_floor_and_doubling() {
         assert_eq!(ws_payload_limit(0), MIN_WS_PAYLOAD_LIMIT);
         assert_eq!(ws_payload_limit(1024), MIN_WS_PAYLOAD_LIMIT);
-        assert_eq!(ws_payload_limit(DEFAULT_MAX_FILE_BYTES), 32 * 1024 * 1024);
+        assert_eq!(ws_payload_limit(DEFAULT_MAX_FILE_BYTES), 256 * 1024 * 1024);
         assert_eq!(ws_payload_limit(64 * 1024 * 1024), 128 * 1024 * 1024);
         assert_eq!(ws_payload_limit(u64::MAX), usize::MAX);
     }
