@@ -1218,3 +1218,187 @@ async fn api_fs_write_append_preserves_interleaved_host_appends_and_enforces_lim
         );
     }
 }
+
+#[tokio::test]
+async fn api_fs_readdir_returns_metadata_and_read_routes_negotiate_gzip() {
+    let srv = spawn_daemon(|_| {}).await;
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let outside_secret = outside.path().join("secret.txt");
+    std::fs::write(&outside_secret, b"top-secret").unwrap_or_else(|e| panic!("write secret: {e}"));
+
+    let dir = srv.canon_root.join("listing");
+    let subdir = dir.join("subdir");
+    std::fs::create_dir_all(&subdir).unwrap_or_else(|e| panic!("mkdir subdir: {e}"));
+
+    let file = dir.join("alpha.txt");
+    let payload = "alpha-gzip-payload-".repeat(16);
+    std::fs::write(&file, payload.as_bytes()).unwrap_or_else(|e| panic!("write alpha: {e}"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("alpha.txt", dir.join("link_in_root"))
+            .unwrap_or_else(|e| panic!("symlink in root: {e}"));
+        std::os::unix::fs::symlink("missing_target.txt", dir.join("link_dangling"))
+            .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
+        std::os::unix::fs::symlink(&outside_secret, dir.join("link_escape"))
+            .unwrap_or_else(|e| panic!("symlink escape: {e}"));
+    }
+
+    let client = reqwest::Client::new();
+
+    // 1. GET /api/fs/readdir returns full stat + symlink metadata while preserving legacy fields
+    let readdir_resp = client
+        .get(format!("{}{FS_READDIR_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", dir.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("readdir: {e}"));
+    assert_eq!(readdir_resp.status(), reqwest::StatusCode::OK);
+    let readdir_json: Value = readdir_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("readdir json: {e}"));
+    let entries = readdir_json
+        .get("entries")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing entries array: {readdir_json}"));
+
+    let find_entry = |name: &str| -> &Value {
+        entries
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("missing entry {name} in {entries:?}"))
+    };
+
+    let alpha_entry = find_entry("alpha.txt");
+    assert!(alpha_entry.get("mode").and_then(Value::as_u64).is_some());
+    assert!(alpha_entry.get("rdev").and_then(Value::as_u64).is_some());
+    assert!(alpha_entry.get("ino").and_then(Value::as_u64).is_some());
+    assert_eq!(
+        alpha_entry.get("size").and_then(Value::as_u64),
+        Some(u64::try_from(payload.len()).unwrap_or(0))
+    );
+    let alpha_stat = alpha_entry
+        .get("stat")
+        .unwrap_or_else(|| panic!("alpha.txt missing stat: {alpha_entry}"));
+    assert!(alpha_stat.get("mtime_ms").and_then(Value::as_i64).is_some());
+    assert!(alpha_stat.get("nlink").and_then(Value::as_u64).is_some());
+    assert!(alpha_entry.get("link_target").is_none());
+    assert!(alpha_entry.get("target_stat").is_none());
+
+    let subdir_entry = find_entry("subdir");
+    assert!(subdir_entry.get("stat").is_some());
+    assert!(subdir_entry.get("link_target").is_none());
+    assert!(subdir_entry.get("target_stat").is_none());
+
+    #[cfg(unix)]
+    {
+        let in_root_entry = find_entry("link_in_root");
+        assert!(in_root_entry.get("stat").is_some());
+        assert_eq!(
+            in_root_entry.get("link_target").and_then(Value::as_str),
+            Some("alpha.txt")
+        );
+        let target_stat = in_root_entry
+            .get("target_stat")
+            .unwrap_or_else(|| panic!("link_in_root missing target_stat: {in_root_entry}"));
+        assert_eq!(
+            target_stat.get("size").and_then(Value::as_u64),
+            Some(u64::try_from(payload.len()).unwrap_or(0))
+        );
+
+        let dangling_entry = find_entry("link_dangling");
+        assert!(dangling_entry.get("stat").is_some());
+        assert_eq!(
+            dangling_entry.get("link_target").and_then(Value::as_str),
+            Some("missing_target.txt")
+        );
+        assert!(dangling_entry.get("target_stat").is_none());
+
+        let escape_entry = find_entry("link_escape");
+        assert!(escape_entry.get("stat").is_some());
+        assert_eq!(
+            escape_entry.get("link_target").and_then(Value::as_str),
+            Some(outside_secret.to_string_lossy().as_ref())
+        );
+        assert!(escape_entry.get("target_stat").is_none());
+    }
+
+    // 2. POST /api/fs/prefetch omits optional per-entry stat/link_target/target_stat in dirs
+    let prefetch_resp = client
+        .post(format!("{}{FS_PREFETCH_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "paths": [dir.to_string_lossy().as_ref()] }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("prefetch: {e}"));
+    assert_eq!(prefetch_resp.status(), reqwest::StatusCode::OK);
+    let prefetch_json: Value = prefetch_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("prefetch json: {e}"));
+    let prefetch_entries = prefetch_json
+        .get("dirs")
+        .and_then(|d| d.get(dir.to_string_lossy().as_ref()))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing prefetch dir entries: {prefetch_json}"));
+    for entry in prefetch_entries {
+        assert!(entry.get("stat").is_none(), "prefetch entry should omit stat: {entry}");
+        assert!(
+            entry.get("link_target").is_none(),
+            "prefetch entry should omit link_target: {entry}"
+        );
+        assert!(
+            entry.get("target_stat").is_none(),
+            "prefetch entry should omit target_stat: {entry}"
+        );
+    }
+
+    // 3. GET /api/fs/stat, /api/fs/readdir, /api/fs/read negotiate Content-Encoding: gzip
+    let stat_gz = client
+        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .query(&[("path", file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("stat gzip: {e}"));
+    assert_eq!(stat_gz.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        stat_gz
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+
+    let readdir_gz = client
+        .get(format!("{}{FS_READDIR_ROUTE}", base_url(srv.addr)))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .query(&[("path", dir.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("readdir gzip: {e}"));
+    assert_eq!(readdir_gz.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        readdir_gz
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+
+    let read_gz = client
+        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+        .query(&[("path", file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("read gzip: {e}"));
+    assert_eq!(read_gz.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        read_gz
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+}

@@ -43,6 +43,12 @@ pub struct HostFsDirEntry {
     pub rdev: u64,
     pub ino: u64,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<HostFsStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_stat: Option<HostFsStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,16 +455,32 @@ impl HostFsService {
             if name.is_empty() {
                 continue;
             }
-            let Ok(lmeta) = std::fs::symlink_metadata(dir_entry.path()) else {
+            let entry_path = dir_entry.path();
+            let Ok(lmeta) = std::fs::symlink_metadata(&entry_path) else {
                 continue;
             };
             let stat = metadata_to_stat(&lmeta);
+            let (link_target, target_stat) = if lmeta.file_type().is_symlink() {
+                let link_target = std::fs::read_link(&entry_path)
+                    .ok()
+                    .map(|target| target.to_string_lossy().into_owned());
+                let target_stat = resolve_within_canon_roots(&self.canon_roots, &entry_path)
+                    .ok()
+                    .and_then(|canon_target| std::fs::metadata(&canon_target).ok())
+                    .map(|target_meta| metadata_to_stat(&target_meta));
+                (link_target, target_stat)
+            } else {
+                (None, None)
+            };
             entries.push(HostFsDirEntry {
                 name,
                 mode: stat.mode,
                 rdev: stat.rdev,
                 ino: stat.ino,
                 size: stat.size,
+                stat: Some(stat),
+                link_target,
+                target_stat,
             });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1139,6 +1161,9 @@ impl<'a> PrefetchWalker<'a> {
                 rdev: stat.rdev,
                 ino: stat.ino,
                 size: stat.size,
+                stat: None,
+                link_target: None,
+                target_stat: None,
             });
 
             if lmeta.file_type().is_symlink() {
@@ -1471,6 +1496,92 @@ mod tests {
             );
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o644))
                 .unwrap_or_else(|e| panic!("restore 644: {e}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readdir_returns_full_stat_and_bounded_symlink_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, b"secret-content").unwrap_or_else(|e| panic!("write: {e}"));
+
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let dir = canon.join("dir");
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"hello world").unwrap_or_else(|e| panic!("write file: {e}"));
+
+        symlink("file.txt", dir.join("link_ok")).unwrap_or_else(|e| panic!("symlink ok: {e}"));
+        symlink("missing.txt", dir.join("link_dangling"))
+            .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
+        symlink("link_loop_b", dir.join("link_loop_a"))
+            .unwrap_or_else(|e| panic!("symlink loop a: {e}"));
+        symlink("link_loop_a", dir.join("link_loop_b"))
+            .unwrap_or_else(|e| panic!("symlink loop b: {e}"));
+        symlink(&outside_file, dir.join("link_escape"))
+            .unwrap_or_else(|e| panic!("symlink escape: {e}"));
+
+        let entries = svc
+            .readdir(&dir)
+            .unwrap_or_else(|e| panic!("readdir: {e}"));
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+
+        let file_entry = find("file.txt");
+        let expected_file_stat = svc.stat(&file, false).unwrap_or_else(|e| panic!("stat: {e}"));
+        assert_eq!(file_entry.stat.as_ref(), Some(&expected_file_stat));
+        assert_eq!(file_entry.link_target, None);
+        assert_eq!(file_entry.target_stat, None);
+
+        let dir_entry = find("subdir");
+        let expected_dir_stat = svc.stat(&subdir, false).unwrap_or_else(|e| panic!("stat: {e}"));
+        assert_eq!(dir_entry.stat.as_ref(), Some(&expected_dir_stat));
+        assert_eq!(dir_entry.link_target, None);
+        assert_eq!(dir_entry.target_stat, None);
+
+        let ok_entry = find("link_ok");
+        assert!(ok_entry.stat.is_some());
+        assert_eq!(ok_entry.link_target.as_deref(), Some("file.txt"));
+        assert_eq!(ok_entry.target_stat.as_ref(), Some(&expected_file_stat));
+
+        let dangling_entry = find("link_dangling");
+        assert!(dangling_entry.stat.is_some());
+        assert_eq!(dangling_entry.link_target.as_deref(), Some("missing.txt"));
+        assert_eq!(dangling_entry.target_stat, None);
+
+        let loop_entry = find("link_loop_a");
+        assert!(loop_entry.stat.is_some());
+        assert_eq!(loop_entry.link_target.as_deref(), Some("link_loop_b"));
+        assert_eq!(loop_entry.target_stat, None);
+
+        let escape_entry = find("link_escape");
+        assert!(escape_entry.stat.is_some());
+        assert_eq!(
+            escape_entry.link_target.as_deref(),
+            Some(outside_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(escape_entry.target_stat, None);
+
+        let prefetched = svc.prefetch(&[dir.to_string_lossy().into_owned()]);
+        let prefetched_entries = prefetched
+            .dirs
+            .get(dir.to_string_lossy().as_ref())
+            .unwrap_or_else(|| panic!("missing prefetched dir"));
+        for entry in prefetched_entries {
+            assert_eq!(entry.stat, None);
+            assert_eq!(entry.link_target, None);
+            assert_eq!(entry.target_stat, None);
         }
     }
 }

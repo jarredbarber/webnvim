@@ -137,9 +137,12 @@ async fn require_allowed_origin(
 
 pub(crate) fn fs_router(state: AppState) -> Router<AppState> {
     Router::new()
-        .route(FS_STAT_ROUTE, get(stat_handler))
-        .route(FS_READDIR_ROUTE, get(readdir_handler))
-        .route(FS_READ_ROUTE, get(read_handler))
+        .route(FS_STAT_ROUTE, get(stat_handler).layer(CompressionLayer::new()))
+        .route(
+            FS_READDIR_ROUTE,
+            get(readdir_handler).layer(CompressionLayer::new()),
+        )
+        .route(FS_READ_ROUTE, get(read_handler).layer(CompressionLayer::new()))
         .route(
             FS_WRITE_ROUTE,
             put(write_handler).layer(DefaultBodyLimit::disable()),

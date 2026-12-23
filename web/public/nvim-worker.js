@@ -569,36 +569,52 @@ function createHostFs(m) {
           return;
         }
         const path = m.FS.getPath(node);
+        const wasLink = m.FS.isLink(node.mode);
         let mutated = false;
+        let lastStat = null;
+        let lastFollow = true;
+        let succeeded = false;
         try {
           if (attr.mode != null) {
+            const follow = !attr.dontFollow;
             const stat = hostFsJson('POST', '/api/fs/chmod', {
               path,
               mode: attr.mode & 0o777,
-              follow: !attr.dontFollow,
+              follow,
             });
             node.mode = stat.mode;
             mutated = true;
+            lastStat = stat;
+            lastFollow = follow;
           }
           if (attr.size !== undefined) {
-            hostFsJson('POST', '/api/fs/truncate', { path, size: attr.size });
+            lastStat = hostFsJson('POST', '/api/fs/truncate', { path, size: attr.size });
+            lastFollow = true;
             mutated = true;
           }
           if (attr.atime != null || attr.mtime != null) {
             const atimeMs = toMs(attr.atime);
             const mtimeMs = toMs(attr.mtime);
             if (atimeMs !== undefined || mtimeMs !== undefined) {
-              hostFsJson('POST', '/api/fs/utime', {
+              lastStat = hostFsJson('POST', '/api/fs/utime', {
                 path,
                 atime_ms: atimeMs ?? null,
                 mtime_ms: mtimeMs ?? null,
               });
+              lastFollow = true;
               mutated = true;
             }
           }
+          succeeded = true;
         } finally {
           if (mutated) {
             dropEntries(path);
+            if (succeeded && lastStat && typeof lastStat === 'object') {
+              (lastFollow ? statCache : lstatCache).set(path, { ok: true, stat: lastStat });
+              if (!wasLink && !m.FS.isLink(lastStat.mode)) {
+                (lastFollow ? lstatCache : statCache).set(path, { ok: true, stat: lastStat });
+              }
+            }
           }
         }
       },
@@ -688,6 +704,21 @@ function createHostFs(m) {
           names,
           complete: isComplete,
         });
+        for (const entry of entries) {
+          const child = childPath(node, entry.name);
+          if (entry.stat && typeof entry.stat === 'object') {
+            lstatCache.set(child, { ok: true, stat: entry.stat });
+            if (!m.FS.isLink(entry.stat.mode)) {
+              statCache.set(child, { ok: true, stat: entry.stat });
+            }
+          }
+          if (entry.target_stat && typeof entry.target_stat === 'object') {
+            statCache.set(child, { ok: true, stat: entry.target_stat });
+          }
+          if (typeof entry.link_target === 'string') {
+            readlinkCache.set(child, entry.link_target);
+          }
+        }
         syncReaddirChildren(node, entries);
         return ['.', '..', ...entries.map((e) => e.name)];
       },
