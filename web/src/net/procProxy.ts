@@ -1,0 +1,198 @@
+/** The page side of the process proxy. It runs the processes of `nvim-wasm` over `spawn_*`. */
+import {
+  PROC_EACCES,
+  PROC_EIO,
+  PROC_ENOENT,
+  PROC_EXIT,
+  PROC_FAILED,
+  PROC_FRAME_HEADER_BYTES,
+  PROC_RING_HEADER_BYTES,
+  PROC_STARTED,
+  PROC_STDERR,
+  PROC_STDOUT,
+  type ProcMessage,
+} from './procFrames';
+import { SystemProtocolError, type SpawnHandle, type SystemWsClient } from './systemWsClient';
+
+const RING_BYTES = 4 << 20;
+/** Output is split into frames of this size, so that each fits in the ring. */
+const MAX_BODY_BYTES = 1 << 20;
+
+interface Proc {
+  handle: SpawnHandle | null;
+  stdin: Uint8Array[];
+  eof: boolean;
+  writing: boolean;
+}
+
+function int32Body(...values: number[]): Uint8Array {
+  const body = new Uint8Array(values.length * 4);
+  const view = new DataView(body.buffer);
+  values.forEach((value, i) => view.setInt32(i * 4, value, true));
+  return body;
+}
+
+function concat(chunks: Uint8Array[], length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+export class ProcProxy {
+  readonly sab = new SharedArrayBuffer(PROC_RING_HEADER_BYTES + RING_BYTES);
+  private readonly head = new Int32Array(this.sab, 0, 2);
+  private readonly ring = new Uint8Array(this.sab, PROC_RING_HEADER_BYTES);
+  private readonly procs = new Map<number, Proc>();
+  private readonly pending: Uint8Array[] = [];
+  private pumping = false;
+  private disposed = false;
+
+  /** `wake` ends the poll of the event loop in the worker. */
+  constructor(
+    private readonly client: SystemWsClient | null,
+    private readonly wake: () => void,
+  ) {}
+
+  handle(msg: ProcMessage): void {
+    if (msg.op === 'spawn') {
+      void this.spawn(msg);
+      return;
+    }
+    const proc = this.procs.get(msg.pid);
+    if (!proc) return;
+    if (msg.op === 'kill') {
+      void proc.handle?.kill(msg.signal).catch(() => {});
+      return;
+    }
+    if (msg.data.length > 0) proc.stdin.push(msg.data);
+    proc.eof ||= msg.eof;
+    void this.writeStdin(proc);
+  }
+
+  /** Stops the processes that still run. */
+  dispose(): void {
+    this.disposed = true;
+    this.pending.length = 0;
+    for (const proc of this.procs.values()) {
+      void proc.handle?.kill(15).catch(() => {});
+    }
+    this.procs.clear();
+  }
+
+  private async spawn(msg: Extract<ProcMessage, { op: 'spawn' }>): Promise<void> {
+    const { pid } = msg;
+    const proc: Proc = { handle: null, stdin: [], eof: false, writing: false };
+    this.procs.set(pid, proc);
+    let started = false;
+    const exit = (code: number, signal: number): void => {
+      this.procs.delete(pid);
+      this.push(PROC_EXIT, pid, int32Body(code, signal));
+    };
+    try {
+      if (!this.client) throw new Error('no host connection');
+      await this.client.waitUntilOpen();
+      if (this.disposed) return;
+      const env = msg.env.map((entry) => {
+        const at = entry.indexOf('=', 1);
+        return [entry.slice(0, at), entry.slice(at + 1)] as const;
+      });
+      proc.handle = this.client.spawn(
+        {
+          command: msg.command,
+          args: msg.args,
+          cwd: `file://${msg.cwd}`,
+          env: Object.fromEntries(env),
+          clearEnv: msg.clearEnv,
+          closeStdin: msg.closeStdin,
+        },
+        {
+          onStdout: (data) => this.push(PROC_STDOUT, pid, data),
+          onStderr: (data) => this.push(PROC_STDERR, pid, data),
+          onExit: (e) => exit(e.exit_code ?? 0, e.signal ?? 0),
+          // Before the start, `started` rejects. After it, the connection is lost, and the daemon
+          // kills the process.
+          onError: (err) => {
+            if (!started) return;
+            this.push(PROC_STDERR, pid, new TextEncoder().encode(`${err.message}\n`));
+            exit(0, 9);
+          },
+        },
+      );
+      proc.handle.exit.catch(() => {});
+      await proc.handle.started;
+      started = true;
+      this.push(PROC_STARTED, pid, new Uint8Array(0));
+    } catch (err) {
+      this.procs.delete(pid);
+      const code = err instanceof SystemProtocolError ? err.code : null;
+      const result =
+        code === 'not_found' ? PROC_ENOENT : code === 'permission_denied' ? PROC_EACCES : PROC_EIO;
+      this.push(PROC_FAILED, pid, int32Body(result));
+    }
+  }
+
+  /** One write is in flight at a time, because the stdin queue of the daemon is bounded. */
+  private async writeStdin(proc: Proc): Promise<void> {
+    if (proc.writing || !proc.handle) return;
+    proc.writing = true;
+    let closed = false;
+    while (!closed && (proc.stdin.length > 0 || proc.eof)) {
+      let length = 0;
+      let count = 0;
+      while (count < proc.stdin.length && length < MAX_BODY_BYTES) {
+        length += proc.stdin[count++].length;
+      }
+      const data = concat(proc.stdin.splice(0, count), length);
+      closed = proc.eof && proc.stdin.length === 0;
+      // The process can exit or close its stdin first. The data then has no reader.
+      await proc.handle.write(data, closed).catch(() => {});
+    }
+    proc.writing = false;
+  }
+
+  private push(type: number, pid: number, body: Uint8Array): void {
+    if (this.disposed) return;
+    let at = 0;
+    do {
+      const part = body.subarray(at, at + MAX_BODY_BYTES);
+      const frame = new Uint8Array(PROC_FRAME_HEADER_BYTES + part.length);
+      const view = new DataView(frame.buffer);
+      view.setUint32(0, part.length, true);
+      view.setUint8(4, type);
+      view.setUint32(5, pid, true);
+      frame.set(part, PROC_FRAME_HEADER_BYTES);
+      this.pending.push(frame);
+      at += MAX_BODY_BYTES;
+    } while (at < body.length);
+    void this.pump();
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping) return;
+    this.pumping = true;
+    const size = this.ring.length;
+    while (this.pending.length > 0 && !this.disposed) {
+      const frame = this.pending[0];
+      const head = Atomics.load(this.head, 0);
+      const tail = Atomics.load(this.head, 1);
+      if (frame.length > size - 1 - ((head - tail + size) % size)) {
+        // Full: the worker moves the tail when it reads.
+        this.wake();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        continue;
+      }
+      const first = Math.min(frame.length, size - head);
+      this.ring.set(frame.subarray(0, first), head);
+      this.ring.set(frame.subarray(first), 0);
+      Atomics.store(this.head, 0, (head + frame.length) % size);
+      this.pending.shift();
+      Atomics.notify(this.head, 0);
+      this.wake();
+    }
+    this.pumping = false;
+  }
+}

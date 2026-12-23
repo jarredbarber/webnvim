@@ -1,0 +1,260 @@
+/**
+ * The worker side of the process proxy. libuv of `nvim-wasm` calls `Module.webnvimProc` for its
+ * processes and pipes. Each pipe is a device fd that this module backs.
+ */
+import {
+  PROC_ENOENT,
+  PROC_EXIT,
+  PROC_FAILED,
+  PROC_FRAME_HEADER_BYTES,
+  PROC_RING_HEADER_BYTES,
+  PROC_STARTED,
+  PROC_STDERR,
+  PROC_STDOUT,
+  type ProcMessage,
+  type ProcSpawn,
+} from '../net/procFrames';
+import type { EmscriptenModule } from './emscripten';
+import { MEMFS_TMP_DIR } from './runtime';
+
+/** Larger than any pid that Emscripten uses. `uv_kill` sends these pids to this module. */
+const PID_BASE = 1_000_000;
+const O_RDWR = 2;
+const O_NONBLOCK = 0o4000;
+const EAGAIN = 6;
+const ESRCH = 71;
+/** The page waits for the connection and for the daemon. This is only a last resort. */
+const BLOCK_TIMEOUT_MS = 40_000;
+
+/** `command -v` also reports shell builtins, which `executable()` must not. */
+const WHICH = `case $1 in
+*/*) [ -f "$1" ] && [ -x "$1" ] && { printf %s "$1"; exit; } ;;
+*) IFS=:; for d in $PATH; do p=\${d:-.}/$1; [ -f "$p" ] && [ -x "$p" ] && { printf %s "$p"; exit; }; done ;;
+esac
+exit 1`;
+
+/** Where the bytes of a pipe go. `fd` is -1 for the output that this module reads itself. */
+interface Stream {
+  fd: number;
+  pid: number;
+  queue: Uint8Array[];
+  queued: number;
+  eof: boolean;
+  /** The other end of `uv_pipe`. */
+  peer?: Stream;
+}
+
+interface Proc {
+  out?: Stream;
+  err?: Stream;
+  started: boolean;
+  /** A process of `which`, which does not change host files. */
+  internal?: boolean;
+  failed?: number;
+  exit?: { code: number; signal: number };
+}
+
+export interface ProcOptions {
+  /** Without a host connection, no program exists. */
+  enabled: boolean;
+  sab: SharedArrayBuffer;
+  /** Called after a host process ends. */
+  onExit: () => void;
+}
+
+function newStream(fd: number): Stream {
+  return { fd, pid: 0, queue: [], queued: 0, eof: false };
+}
+
+export function installProc(module: EmscriptenModule, options: ProcOptions): void {
+  const m = module as EmscriptenModule & { webnvimProc?: object };
+  const FS = m.FS as any;
+  const head = new Int32Array(options.sab, 0, 2);
+  const ring = new Uint8Array(options.sab, PROC_RING_HEADER_BYTES);
+  const streams = new Map<number, Stream>();
+  const procs = new Map<number, Proc>();
+  let nextPid = PID_BASE;
+  let nextDevice = 1;
+  const major: number = FS.makedev(80, 0);
+
+  // `uv_browser_shared_state_t` of libuv: generation, readable[256], writable[256].
+  const shared = (): Int32Array =>
+    new Int32Array(m.HEAPU8.buffer, m.ccall('uv_browser_get_shared_state_ptr', 'number', [], []), 513);
+  const setReadable = (s: Stream): void => {
+    if (s.fd >= 0) Atomics.store(shared(), 1 + s.fd, s.queued || (s.eof ? 1 : 0));
+  };
+  const enqueue = (s: Stream, data: Uint8Array): void => {
+    s.queue.push(data);
+    s.queued += data.length;
+    setReadable(s);
+  };
+  const send = (pid: number, message: object, transfer: Transferable[] = []): void => {
+    postMessage({ type: 'proc', pid, ...message } as ProcMessage, { transfer });
+  };
+  const sendStdin = (pid: number, data: Uint8Array, eof: boolean): void => {
+    send(pid, { op: 'stdin', data, eof }, [data.buffer]);
+  };
+
+  FS.registerDevice(major, {
+    read(stream: any, buffer: Int8Array, offset: number, length: number): number {
+      const s = streams.get(stream.fd)!;
+      let n = 0;
+      while (n < length && s.queue.length > 0) {
+        const chunk = s.queue[0];
+        const take = Math.min(length - n, chunk.length);
+        new Uint8Array(buffer.buffer, buffer.byteOffset + offset + n, take).set(chunk.subarray(0, take));
+        n += take;
+        if (take === chunk.length) s.queue.shift();
+        else s.queue[0] = chunk.subarray(take);
+      }
+      s.queued -= n;
+      setReadable(s);
+      if (n === 0 && !s.eof) throw new FS.ErrnoError(EAGAIN);
+      return n;
+    },
+    write(stream: any, buffer: Int8Array, offset: number, length: number): number {
+      const s = streams.get(stream.fd)!;
+      const data = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length).slice();
+      if (s.pid) sendStdin(s.pid, data, false);
+      else if (s.peer) enqueue(s.peer, data);
+      return length;
+    },
+    close(stream: any): void {
+      const s = streams.get(stream.fd);
+      if (!s) return;
+      streams.delete(stream.fd);
+      s.fd = -1;
+      // Closing the stream that feeds stdin of a process is the end of its input.
+      const proc = procs.get(s.pid);
+      if (proc && proc.out !== s && proc.err !== s) sendStdin(s.pid, new Uint8Array(0), true);
+    },
+  });
+  function openStream(): number {
+    // Neovim cannot create files in `/dev` after the host is mounted.
+    const path = `${MEMFS_TMP_DIR}/proc-${nextDevice++}`;
+    FS.mkdev(path, major);
+    const fd: number = FS.open(path, O_RDWR | O_NONBLOCK).fd;
+    FS.unlink(path);
+    streams.set(fd, newStream(fd));
+    Atomics.store(shared(), 1 + fd, 0);
+    Atomics.store(shared(), 257 + fd, 1);
+    return fd;
+  }
+
+  function ringBytes(at: number, n: number): Uint8Array {
+    const out = new Uint8Array(n);
+    const first = Math.min(n, ring.length - at);
+    out.set(ring.subarray(at, at + first));
+    out.set(ring.subarray(0, n - first), first);
+    return out;
+  }
+
+  /** Moves the frames of the page into the streams. Returns the head that it read up to. */
+  function poll(): number {
+    let tail = Atomics.load(head, 1);
+    const end = Atomics.load(head, 0);
+    while (tail !== end) {
+      const header = new DataView(ringBytes(tail, PROC_FRAME_HEADER_BYTES).buffer);
+      const length = header.getUint32(0, true);
+      const type = header.getUint8(4);
+      const proc = procs.get(header.getUint32(5, true));
+      const body = ringBytes((tail + PROC_FRAME_HEADER_BYTES) % ring.length, length);
+      tail = (tail + PROC_FRAME_HEADER_BYTES + length) % ring.length;
+      if (!proc) continue;
+      const view = new DataView(body.buffer);
+      if (type === PROC_STARTED) {
+        proc.started = true;
+      } else if (type === PROC_FAILED) {
+        proc.failed = view.getInt32(0, true);
+      } else if (type === PROC_EXIT) {
+        proc.exit = { code: view.getInt32(0, true), signal: view.getInt32(4, true) };
+        for (const s of [proc.out, proc.err]) {
+          if (!s) continue;
+          s.eof = true;
+          setReadable(s);
+        }
+        if (!proc.internal) options.onExit();
+      } else {
+        const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
+        if (s) enqueue(s, body);
+      }
+    }
+    Atomics.store(head, 1, tail);
+    return end;
+  }
+
+  /** C callers need the answer before they return. */
+  function block(done: () => boolean): boolean {
+    const deadline = Date.now() + BLOCK_TIMEOUT_MS;
+    for (;;) {
+      const end = poll();
+      if (done()) return true;
+      if (Date.now() > deadline) return false;
+      Atomics.wait(head, 0, end, 100);
+    }
+  }
+
+  function start(spawn: ProcSpawn, closeStdin: boolean, proc: Proc): number {
+    const pid = nextPid++;
+    procs.set(pid, proc);
+    const cwd: string = spawn.cwd.startsWith('/')
+      ? spawn.cwd
+      : `${FS.cwd().replace(/\/$/, '')}/${spawn.cwd}`;
+    send(pid, { op: 'spawn', ...spawn, cwd, closeStdin });
+    return pid;
+  }
+
+  function waitForStart(pid: number, proc: Proc): number {
+    block(() => proc.started || proc.failed !== undefined);
+    if (proc.started) return pid;
+    procs.delete(pid);
+    return proc.failed ?? PROC_ENOENT;
+  }
+
+  m.webnvimProc = {
+    openStream,
+    pipe(): [number, number] {
+      const r = streams.get(openStream())!;
+      const w = streams.get(openStream())!;
+      // Which end is for the child is known only at spawn, so each end names the other.
+      r.peer = w;
+      w.peer = r;
+      return [r.fd, w.fd];
+    },
+    spawn(spawn: ProcSpawn, fin: number, fout: number, ferr: number): number {
+      if (!options.enabled) return PROC_ENOENT;
+      // A stream from `uv_pipe` is the end of the child. Neovim keeps the other end.
+      const target = (fd: number): Stream | undefined => streams.get(fd)?.peer ?? streams.get(fd);
+      const stdin = target(fin);
+      const proc: Proc = { out: target(fout), err: target(ferr), started: false };
+      const pid = start(spawn, !stdin, proc);
+      for (const s of [stdin, proc.out, proc.err]) if (s) s.pid = pid;
+      return waitForStart(pid, proc);
+    },
+    which(name: string, env: Pick<ProcSpawn, 'env' | 'clearEnv'>): string | null {
+      if (!options.enabled || name === '') return null;
+      const out = newStream(-1);
+      const proc: Proc = { out, started: false, internal: true };
+      const args = ['-c', WHICH, 'sh', name];
+      const pid = start({ command: 'sh', args, cwd: FS.cwd(), ...env }, true, proc);
+      if (waitForStart(pid, proc) !== pid || !block(() => proc.exit !== undefined)) return null;
+      procs.delete(pid);
+      if (proc.exit!.code !== 0) return null;
+      const path = out.queue.map((chunk) => new TextDecoder().decode(chunk)).join('');
+      return path.startsWith('/') ? path : `${FS.cwd().replace(/\/$/, '')}/${path}`;
+    },
+    poll(): void {
+      poll();
+    },
+    takeExit(pid: number): Proc['exit'] {
+      const exit = procs.get(pid)?.exit;
+      if (exit) procs.delete(pid);
+      return exit;
+    },
+    kill(pid: number, signal: number): number {
+      if (!procs.has(pid)) return -ESRCH;
+      if (signal !== 0) send(pid, { op: 'kill', signal });
+      return 0;
+    },
+  };
+}

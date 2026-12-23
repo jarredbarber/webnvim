@@ -1,0 +1,167 @@
+--- a/src/unix/pipe.c	2026-12-23 09:44:54
++++ b/src/unix/pipe.c	2026-12-23 09:44:54
+@@ -509,7 +509,7 @@
+ }
+ 
+ 
+-int uv_pipe(uv_os_fd_t fds[2], int read_flags, int write_flags) {
++static int uv__pipe_native(uv_os_fd_t fds[2], int read_flags, int write_flags) {
+   uv_os_fd_t temp[2];
+   int err;
+ #if defined(__linux__) || \
+@@ -563,7 +563,23 @@
+ 
+ 
+ int uv__make_pipe(int fds[2], int flags) {
+-  return uv_pipe(fds,
+-                 flags & UV_NONBLOCK_PIPE,
+-                 flags & UV_NONBLOCK_PIPE);
++  return uv__pipe_native(fds,
++                         flags & UV_NONBLOCK_PIPE,
++                         flags & UV_NONBLOCK_PIPE);
++}
++
++
++#ifdef __EMSCRIPTEN__
++extern void webnvim_pipe(int* fds);
++#endif
++
++/* webnvim: a pipe that a program makes is for a host process. libuv's own pipes
++ * use uv__make_pipe. */
++int uv_pipe(uv_os_fd_t fds[2], int read_flags, int write_flags) {
++#ifdef __EMSCRIPTEN__
++  webnvim_pipe(fds);
++  return 0;
++#else
++  return uv__pipe_native(fds, read_flags, write_flags);
++#endif
+ }
+--- a/src/unix/process.c	2026-12-23 09:44:54
++++ b/src/unix/process.c	2026-12-23 09:44:54
+@@ -226,6 +226,75 @@
+ }
+ 
+ 
++#ifdef __EMSCRIPTEN__
++/* webnvim: the host daemon runs processes. Each stdio pipe is a device fd that
++ * the JavaScript side of the worker backs (webnvim_proc.js). */
++#define WEBNVIM_PID_BASE 1000000
++extern char** environ;
++extern int webnvim_open_stream(void);
++extern int webnvim_spawn(const char* file, char** args, char** env,
++                         const char* cwd, int in, int out, int err);
++extern int webnvim_exit_status(int pid, int* code, int* sig);
++extern int webnvim_kill(int pid, int sig);
++
++int uv__webnvim_reap(uv_loop_t* loop) {
++  struct uv__queue* q;
++  uv_process_t* process;
++  int reaped = 0;
++  int code;
++  int sig;
++
++  q = uv__queue_head(&loop->process_handles);
++  while (q != &loop->process_handles) {
++    process = uv__queue_data(q, uv_process_t, queue);
++    q = uv__queue_next(q);
++    if (!webnvim_exit_status(process->pid, &code, &sig))
++      continue;
++    uv__queue_remove(&process->queue);
++    uv__queue_init(&process->queue);
++    uv__handle_stop(process);
++    if (process->exit_cb != NULL)
++      process->exit_cb(process, code, sig);
++    reaped++;
++    q = uv__queue_head(&loop->process_handles); /* exit_cb can change the list */
++  }
++  return reaped;
++}
++
++/* The end of a `stdio` pipe that the program uses, or -1. */
++static int uv__webnvim_fd(int pipefds[2]) {
++  return pipefds[0] >= 0 ? pipefds[0] : pipefds[1];
++}
++
++/* Returns 0 or a libuv error, like uv__spawn_and_init_child. */
++static int uv__webnvim_spawn(const uv_process_options_t* options,
++                             int (*pipes)[2],
++                             pid_t* pid) {
++  int result;
++
++  /* Only stdin, stdout and stderr. */
++  if (options->stdio_count > 3)
++    return UV_ENOSYS;
++
++  result = webnvim_spawn(options->file,
++                         options->args,
++                         options->env != NULL ? options->env : environ,
++                         options->cwd,
++                         uv__webnvim_fd(pipes[0]),
++                         uv__webnvim_fd(pipes[1]),
++                         uv__webnvim_fd(pipes[2]));
++  if (result == -1)
++    return UV_ENOENT;
++  if (result == -2)
++    return UV_EACCES;
++  if (result < 0)
++    return UV_EIO;
++  *pid = result;
++  return 0;
++}
++#endif
++
++
+ static int uv__process_init_stdio(uv_stdio_container_t* container, int fds[2]) {
+   int mask;
+   int fd;
+@@ -245,6 +314,10 @@
+     if (container->data.stream->type != UV_NAMED_PIPE)
+       return UV_EINVAL;
+     else {
++#ifdef __EMSCRIPTEN__
++      fds[0] = webnvim_open_stream();
++      return 0;
++#endif
+       ret = uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
+ 
+       if (ret == 0)
+@@ -284,12 +357,16 @@
+   if (!(container->flags & UV_CREATE_PIPE) || pipefds[0] < 0)
+     return 0;
+ 
++#ifdef __EMSCRIPTEN__
++  (void) err;
++#else
+   err = uv__close(pipefds[1]);
+   if (err != 0)
+     abort();
+ 
+   pipefds[1] = -1;
+   uv__nonblock(pipefds[0], 1);
++#endif
+ 
+   flags = 0;
+   if (container->flags & UV_WRITABLE_PIPE)
+@@ -1094,7 +1171,11 @@
+ #endif
+ 
+   /* Spawn the child */
++#ifdef __EMSCRIPTEN__
++  exec_errorno = uv__webnvim_spawn(options, pipes, &pid);
++#else
+   exec_errorno = uv__spawn_and_init_child(loop, options, stdio_count, pipes, &pid);
++#endif
+ 
+ #if 0
+   /* This runs into a nodejs issue (it expects initialized streams, even if the
+@@ -1176,6 +1257,10 @@
+ 
+ 
+ int uv_kill(int pid, int signum) {
++#ifdef __EMSCRIPTEN__
++  if (abs(pid) >= WEBNVIM_PID_BASE)
++    return webnvim_kill(abs(pid), signum);
++#endif
+   if (kill(pid, signum)) {
+ #if defined(__MVS__)
+     /* EPERM is returned if the process is a zombie. */

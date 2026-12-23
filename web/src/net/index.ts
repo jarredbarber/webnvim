@@ -44,13 +44,6 @@ export {
   type SystemResponseEnvelope,
 } from './systemProtocol';
 export {
-  NOTIFY_SYS_SPAWN_KILL,
-  NOTIFY_SYS_SPAWN_START,
-  NOTIFY_SYS_SPAWN_STDIN,
-  SystemBridge,
-  type SystemBridgeOptions,
-} from './systemBridge';
-export {
   SystemProtocolError,
   SystemWsClient,
   WS_CLOSED,

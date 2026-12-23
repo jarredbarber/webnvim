@@ -59,8 +59,9 @@ webnvim runs Neovim 0.14.0-dev.
 - **Editing:** Modes, motions, registers, macros, splits, tabs, floating windows, folds, spell check, `:help` and `:Tutor`.
 - **Host files:** `:edit`, `:write`, netrw, completion of paths, undo files and ShaDa. Paths are the same as on the host.
 - **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
-- **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. In Lua, also `vim.system()`, `vim.fn.system()`, `vim.fn.jobstart()`, `io.popen()` and `os.execute()`. They run on the host. `:Run {cmd}` streams the output of a command into a split.
-- **LSP:** The built-in client, with language servers that are installed on the host. With `vim.lsp.enable()`, give the program in `cmd` as an absolute path. `vim.lsp.start()` also accepts a bare name.
+- **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. They run on the host.
+- **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host.
+- **LSP:** The built-in client, with language servers that are installed on the host.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
@@ -68,13 +69,10 @@ webnvim runs Neovim 0.14.0-dev.
 
 ### Not supported
 
-- **`:terminal`:** It does nothing. A job with `pty` or `term` gets no terminal.
-- **Plugin managers:** `vim.pack` and other managers cannot install or update plugins. Install them with Neovim on the host, in the same `$HOME`.
-- **`vim.uv.spawn()`:** The process never starts and the callback never runs. Plugins that use it do not work.
-- **Finding programs:** `executable()` and `exepath()` do not search the `PATH` of the host, so they report a bare name as missing. Plugins that check for a program can refuse to run, and `vim.lsp.enable()` does not start a server that is named this way. `:Man` does not work.
-- **Shell commands from scripts:** `:!` and its relatives work when you type them, and in `vim.cmd()` with one line. From a Vimscript file, `:execute` or a `<Cmd>` mapping they stop with an error. `:!!` does not work. Commands cannot ask for input.
-- **Processes from Vimscript:** `system()`, `jobstart()` and the related functions do not run programs when Vimscript calls them, as in many Vim plugins.
-- **Remote plugins:** There is no Python, Node or Ruby provider.
+- **`:terminal`:** It does not work. A job with `pty` or `term` does not start a terminal.
+- **Plugin managers:** `vim.pack` and other managers are not tested. Install plugins with Neovim on the host, in the same `$HOME`.
+- **Remote plugins:** The Python, Node and Ruby providers are not tested.
+- **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host. Each process stops when the page closes.
 - **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
 - **Opening URLs:** `gx` and `vim.ui.open()` do not open a browser tab.
@@ -90,7 +88,8 @@ webnvim runs Neovim 0.14.0-dev.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
 - **Command key:** `Cmd` and `Super` keys do not reach Neovim, so `<D-...>` mappings do not work.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
-- **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files.
+- **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files, so `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
+- **Process environment:** A process gets the environment of the daemon, plus the variables that you set in `vim.env` or in the job options.
 - **Root directory:** Files directly in `/` are not shown, and you cannot create an entry there. A new directory in `/` appears after a reload.
 
 ## macOS app

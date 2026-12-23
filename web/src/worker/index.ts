@@ -28,6 +28,7 @@ import {
   shutdownStdin,
   writeStderr,
 } from './stdio';
+import { installProc } from './proc';
 
 // The classic worker loads `nvim.js`, which defines `createNvim`.
 declare function createNvim(options: object): Promise<EmscriptenModule>;
@@ -36,6 +37,7 @@ interface PageMessage {
   type?: unknown;
   sab?: SharedArrayBuffer;
   cap?: unknown;
+  procSab?: SharedArrayBuffer;
   wasmBaseUrl?: unknown;
   workspaceRoot?: unknown;
   homeDir?: unknown;
@@ -229,6 +231,12 @@ self.onmessage = async (ev: MessageEvent) => {
 
       moduleRef = m;
       attachModule(m);
+      let hostFs: ReturnType<typeof createHostFs> | null = null;
+      installProc(m, {
+        enabled: hasWorkspace,
+        sab: msg.procSab!,
+        onExit: () => hostFs?.clearAll(),
+      });
 
       const stdinStream = m.FS.streams[0] as StdinStream | null;
       const stdoutStream = m.FS.streams[1] as StdoutStream | null;
@@ -239,7 +247,7 @@ self.onmessage = async (ev: MessageEvent) => {
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
       if (hasWorkspace) {
-        const hostFs = createHostFs(m);
+        hostFs = createHostFs(m);
         mountHost(m, hostFs);
         refuseGuestWrites(m);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));

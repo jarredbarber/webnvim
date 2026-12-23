@@ -6,7 +6,6 @@ import {
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   RpcClient,
-  SystemBridge,
   SystemWsClient,
   parseImagePayload,
   parsePreviewPayload,
@@ -75,8 +74,7 @@ export interface SessionLifecycleOptions {
 }
 
 /**
- * Owns the Neovim session lifecycle: host probes, `SystemWsClient`, `SystemBridge`,
- * `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, exit/close/error
+ * Owns the Neovim session lifecycle: host probes, `SystemWsClient`, `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, exit/close/error
  * tracking, and teardown.
  */
 export class SessionLifecycle {
@@ -88,8 +86,6 @@ export class SessionLifecycle {
   private readonly fetchFn: typeof fetch | null;
   private readonly abortController = new AbortController();
 
-  private fallbackSystemWs: SystemWsClient | null = null;
-  private systemBridge: SystemBridge | null = null;
   private rpc: RpcClient | null = null;
   private runtime: SessionRuntime | null = null;
   private unbindSystemWs: Array<() => void> = [];
@@ -211,6 +207,7 @@ export class SessionLifecycle {
       wasmBaseUrl: this.options.wasmBaseUrl,
       workspaceRoot: probes.workspaceRoot,
       homeDir: probes.homeDir,
+      systemClient: this.systemWs,
       onOpen: () => {
         if (this.disposed || !this.rpc) return;
         this.exitCode = null;
@@ -305,13 +302,10 @@ export class SessionLifecycle {
           }
           return;
         }
-        void this.systemBridge?.handleNotification(method, params).then((sysHandled) => {
-          if (sysHandled || this.disposed) return;
-          void this.clipboardBridge.handleNotification(method, params).then((handled) => {
-            if (!handled && !this.disposed) {
-              this.options.onNotification?.(method, params);
-            }
-          });
+        void this.clipboardBridge.handleNotification(method, params).then((handled) => {
+          if (!handled && !this.disposed) {
+            this.options.onNotification?.(method, params);
+          }
         });
       },
       onRequest: (_msgid, method, params, reply) => {
@@ -335,7 +329,6 @@ export class SessionLifecycle {
         })();
       },
       onExit: (code) => {
-        this.systemBridge?.shutdownAll();
         if (this.disposed) return;
         this.connected = false;
         this.exitCode = code;
@@ -369,19 +362,6 @@ export class SessionLifecycle {
       },
     });
     this.rpc = rpc;
-
-    const systemBridgeClient =
-      this.systemWs ?? (this.fallbackSystemWs = new SystemWsClient({ autoReconnect: false }));
-    this.systemBridge = new SystemBridge({
-      client: systemBridgeClient,
-      ensureConnected: () => this.ensureSystemWsConnected(),
-      execLua: (code, args) => {
-        if (this.disposed || !rpc.isOpen()) {
-          return Promise.resolve(null);
-        }
-        return rpc.sendRequest('nvim_exec_lua', [code, args]);
-      },
-    });
 
     this.bindHostFsFocusListeners();
 
@@ -509,23 +489,18 @@ export class SessionLifecycle {
     }
     this.unbindSystemWs = [];
 
-    this.systemBridge?.shutdownAll();
-    this.systemWs?.dispose();
-    this.fallbackSystemWs?.dispose();
-    this.fallbackSystemWs = null;
-
     if (this.rpc) {
       this.rpc.close();
       this.rpc = null;
     }
+    // After the close, which stops the processes over this connection.
+    this.systemWs?.dispose();
 
     this.attachGeneration += 1;
-    this.systemBridge = null;
     this.runtime = null;
   }
 
   private finalizeRpcClose(runtime: SessionRuntime): void {
-    this.systemBridge?.shutdownAll();
     if (this.rpcClosed) {
       return;
     }
@@ -655,18 +630,5 @@ export class SessionLifecycle {
       return this.cachedWorkspaceRoot;
     })();
     return this.workspaceRootPromise;
-  }
-
-  private async ensureSystemWsConnected(): Promise<void> {
-    if (!this.systemWs || this.disposed) {
-      throw new Error('System WebSocket is disabled');
-    }
-    await this.systemWs.waitUntilOpen();
-    if (this.disposed) {
-      throw new Error('Session disposed');
-    }
-    if (!this.cachedWorkspaceRoot) {
-      await this.fetchWorkspaceRoot();
-    }
   }
 }

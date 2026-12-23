@@ -1,0 +1,36 @@
+/**
+ * The shared ring from the page (`procProxy.ts`) to the worker (`worker/proc.ts`). It has a header
+ * of two `Int32` words, head and tail, then the data. Each frame is: body length (u32), type (u8),
+ * pid (u32), body.
+ */
+export const PROC_RING_HEADER_BYTES = 8;
+export const PROC_FRAME_HEADER_BYTES = 9;
+
+export const PROC_STDOUT = 1;
+export const PROC_STDERR = 2;
+/** Body: exit code (i32), signal (i32). */
+export const PROC_EXIT = 3;
+export const PROC_STARTED = 4;
+/** Body: `PROC_ENOENT`, `PROC_EACCES` or `PROC_EIO` (i32). */
+export const PROC_FAILED = 5;
+
+/** The results of a failed `webnvim_spawn`. See `scripts/nvim-wasm/libuv/`. */
+export const PROC_ENOENT = -1;
+export const PROC_EACCES = -2;
+export const PROC_EIO = -3;
+
+export interface ProcSpawn {
+  command: string;
+  args: string[];
+  /** Absolute guest path, which is the same path on the host. */
+  cwd: string;
+  /** `KEY=value` entries. */
+  env: string[];
+  clearEnv: boolean;
+}
+
+export type ProcMessage = { type: 'proc'; pid: number } & (
+  | ({ op: 'spawn'; closeStdin: boolean } & ProcSpawn)
+  | { op: 'stdin'; data: Uint8Array; eof: boolean }
+  | { op: 'kill'; signal: number }
+);
