@@ -34,6 +34,7 @@ export default defineConfig({
     fs: {
       allow: fsAllowPaths(),
     },
+    // Do not set `changeOrigin`: the daemon requires `Origin` to match the forwarded `Host`.
     proxy: {
       '/ws': {
         target: 'ws://127.0.0.1:3000',

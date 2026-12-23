@@ -202,7 +202,8 @@ pub fn validate_host(
 /// Rejects `Sec-Fetch-Site: cross-site` (unless explicitly matched by `allowed_origins`),
 /// opaque `"null"` origins, multiple `Origin` headers, and untrusted cross-origin
 /// requests with `403 Forbidden`, while allowing absent `Origin` (non-browser clients),
-/// loopback hosts, same-origin `Host` matches, and explicitly configured `allowed_origins`.
+/// same-origin `Host` matches, and explicitly configured `allowed_origins`. Loopback origins
+/// get no exception: a page on another local port must not reach this daemon.
 pub fn validate_request_origin(
     headers: &HeaderMap,
     allowed_origins: &[String],
@@ -239,10 +240,6 @@ pub fn validate_request_origin(
 
     if cross_site {
         return Err(StatusCode::FORBIDDEN);
-    }
-
-    if is_loopback_host(parsed.host) {
-        return Ok(());
     }
 
     if let Some(host_hdr) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
@@ -566,7 +563,10 @@ mod tests {
             header::ORIGIN,
             HeaderValue::from_static("http://[::1]:5173"),
         );
-        assert_eq!(validate_ws_origin(&loopback_hdr, &allowed), Ok(()));
+        assert_eq!(
+            validate_ws_origin(&loopback_hdr, &allowed),
+            Err(StatusCode::FORBIDDEN)
+        );
 
         let mut allowed_hdr = HeaderMap::new();
         allowed_hdr.insert(
@@ -605,6 +605,7 @@ mod tests {
         );
 
         let mut cross_site_loopback = HeaderMap::new();
+        cross_site_loopback.insert(header::HOST, HeaderValue::from_static("localhost:5173"));
         cross_site_loopback.insert(
             header::ORIGIN,
             HeaderValue::from_static("http://localhost:5173"),
@@ -636,6 +637,38 @@ mod tests {
             ("http://editor.example:80", "editor.example", Ok(())),
             ("https://[2001:db8::1]:443", "[2001:db8::1]", Ok(())),
             ("http://[2001:db8::1]", "[2001:db8::1]:80", Ok(())),
+            ("http://localhost:3000", "localhost:3000", Ok(())),
+            ("http://127.0.0.1:3000", "127.0.0.1:3000", Ok(())),
+            ("http://[::1]:3000", "[::1]:3000", Ok(())),
+            ("https://localhost", "localhost", Ok(())),
+            ("https://localhost", "localhost:443", Ok(())),
+            ("http://127.0.0.1", "127.0.0.1:80", Ok(())),
+            ("https://[::1]:443", "[::1]", Ok(())),
+            (
+                "http://localhost:9999",
+                "localhost:3000",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://127.0.0.1:9999",
+                "127.0.0.1:3000",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://[::1]:9999",
+                "[::1]:3000",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://localhost:3000",
+                "127.0.0.1:3000",
+                Err(StatusCode::FORBIDDEN),
+            ),
+            (
+                "http://localhost",
+                "localhost:3000",
+                Err(StatusCode::FORBIDDEN),
+            ),
             (
                 "https://editor.example:80",
                 "editor.example",

@@ -51,6 +51,24 @@ By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it wi
 - `WEBNVIM_ORIGINS` (comma-separated allowed origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
 - `WEBNVIM_MAX_FILE_BYTES` (default `16777216`, maximum file size in bytes)
 
+### Frontend Dev Server
+
+After steps 1 and 2 above, run the daemon and the Vite dev server in two terminals:
+
+```bash
+# Terminal 1: daemon on 127.0.0.1:3000
+cargo run -p webnvim-daemon -- --workspace /path/to/project
+
+# Terminal 2: Vite on http://localhost:5173
+cd web && npm run dev
+```
+
+Open `http://localhost:5173`. Vite forwards `/ws` and `/api` to the daemon at `127.0.0.1:3000`. This setup does not need `--origin`, because Vite keeps the browser's `Host` and `Origin` headers and they match.
+
+The daemon rejects a page on any other local port with `403`, unless `WEBNVIM_ORIGINS` or `--origin` lists the origin of that page.
+
+### Tests
+
 To run all Rust, WASM, and Playwright E2E checks:
 
 ```bash

@@ -491,9 +491,12 @@ async fn api_fs_write_never_truncates_on_aborted_oversize_or_readonly_failures()
 }
 
 #[tokio::test]
-async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_and_loopback() {
+async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_and_same_host() {
     let srv = spawn_daemon(|cfg| {
-        cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
+        cfg.allowed_origins = vec![
+            "https://webnvim.example".to_owned(),
+            "http://localhost:4173".to_owned(),
+        ];
     })
     .await;
     let client = reqwest::Client::new();
@@ -509,25 +512,32 @@ async fn api_fs_rejects_cross_origin_and_untrusted_hosts_while_allowing_native_a
         .unwrap_or_else(|e| panic!("native stat: {e}"));
     assert_eq!(native.status(), reqwest::StatusCode::OK);
 
-    // Loopback Origin -> allowed
-    let loopback = client
-        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
-        .header("Origin", "http://127.0.0.1:5173")
-        .query(&[("path", sample.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("loopback stat: {e}"));
-    assert_eq!(loopback.status(), reqwest::StatusCode::OK);
-
-    // Configured allowed_origins -> allowed
-    let configured = client
-        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
-        .header("Origin", "https://webnvim.example")
-        .query(&[("path", sample.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("configured stat: {e}"));
-    assert_eq!(configured.status(), reqwest::StatusCode::OK);
+    // Loopback Origin -> allowed only on the address in Host
+    let port = srv.addr.port();
+    let mut cases = vec![
+        // Configured allowed_origins -> allowed
+        ("https://webnvim.example".to_owned(), format!("127.0.0.1:{port}"), 200),
+        ("http://localhost:4173".to_owned(), format!("127.0.0.1:{port}"), 200),
+        ("http://127.0.0.1:5173".to_owned(), format!("127.0.0.1:{port}"), 403),
+        ("https://localhost".to_owned(), "localhost".to_owned(), 200),
+    ];
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        let host = format!("{name}:{port}");
+        cases.push((format!("http://{host}"), host.clone(), 200));
+        // The OS never assigns port 1 to the test daemon.
+        cases.push((format!("http://{name}:1"), host, 403));
+    }
+    for (origin, host, expected) in cases {
+        let resp = client
+            .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
+            .header("Origin", &origin)
+            .header("Host", &host)
+            .query(&[("path", sample.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("stat origin={origin} host={host}: {e}"));
+        assert_eq!(resp.status().as_u16(), expected, "origin={origin} host={host}");
+    }
 
     // Evil Origin -> 403
     let evil = client
