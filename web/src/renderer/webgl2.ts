@@ -19,12 +19,11 @@ void main() {
 
 const QUAD_FS = `#version 300 es
 precision mediump float;
-uniform float u_alpha_scale;
 in vec4 v_color;
 out vec4 outColor;
 
 void main() {
-  outColor = vec4(v_color.rgb, v_color.a * u_alpha_scale);
+  outColor = v_color;
 }
 `;
 
@@ -325,7 +324,6 @@ export interface GridDimensions {
 
 export interface WebGL2RendererOptions {
   backdropBlur?: boolean;
-  floatingOpacity?: number;
   onContextLost?: () => void;
   onContextRestored?: () => void;
   onDprChange?: (dpr: number) => void;
@@ -356,7 +354,6 @@ export class WebGL2Renderer {
 
   private quadProgram: WebGLProgram | null = null;
   private quadResolutionLoc: WebGLUniformLocation | null = null;
-  private quadAlphaScaleLoc: WebGLUniformLocation | null = null;
   private quadVao: WebGLVertexArrayObject | null = null;
   private quadInstanceVbo: WebGLBuffer | null = null;
   private quadVboCapacityBytes = 0;
@@ -411,7 +408,6 @@ export class WebGL2Renderer {
   private dprMql: MediaQueryList | null = null;
   private observedRawDpr = 1;
   private dprResizeListening = false;
-  private floatingOpacity: number;
   private currentDpr = 1;
 
   private fboWidth = 0;
@@ -433,7 +429,6 @@ export class WebGL2Renderer {
     this.canvas = canvas;
     this.memory = memory;
     this.backdropBlurExplicit = options.backdropBlur;
-    this.floatingOpacity = options.floatingOpacity ?? 1.0;
     this.onContextLostCallback = options.onContextLost;
     this.onContextRestoredCallback = options.onContextRestored;
     this.onDprChangeCallback = options.onDprChange;
@@ -479,7 +474,6 @@ export class WebGL2Renderer {
 
     this.quadProgram = createProgram(gl, QUAD_VS, QUAD_FS);
     this.quadResolutionLoc = gl.getUniformLocation(this.quadProgram, 'u_resolution');
-    this.quadAlphaScaleLoc = gl.getUniformLocation(this.quadProgram, 'u_alpha_scale');
 
     this.glyphProgram = createProgram(gl, GLYPH_VS, GLYPH_FS);
     this.glyphResolutionLoc = gl.getUniformLocation(this.glyphProgram, 'u_resolution');
@@ -556,7 +550,6 @@ export class WebGL2Renderer {
   private resetGpuStateAfterContextLoss(): void {
     this.quadProgram = null;
     this.quadResolutionLoc = null;
-    this.quadAlphaScaleLoc = null;
     this.quadVao = null;
     this.quadInstanceVbo = null;
     this.quadVboCapacityBytes = 0;
@@ -926,7 +919,7 @@ export class WebGL2Renderer {
     return nextCap;
   }
 
-  private drawQuads(data: Float32Array, w: number, h: number, count: number, alphaScale = 1.0): void {
+  private drawQuads(data: Float32Array, w: number, h: number, count: number): void {
     if (!this.quadProgram || !this.quadVao || !this.quadInstanceVbo) return;
     this.quadVboCapacityBytes = this.drawInstancedPass(
       this.quadProgram,
@@ -938,9 +931,6 @@ export class WebGL2Renderer {
       w,
       h,
       count,
-      (gl) => {
-        gl.uniform1f(this.quadAlphaScaleLoc, alphaScale);
-      },
     );
   }
 
@@ -1024,12 +1014,12 @@ export class WebGL2Renderer {
       }
       if (quadCount > 0) {
         this.gl.disable(this.gl.SCISSOR_TEST);
-        this.drawQuads(q.subarray(0, quadCount * 8), w, h, quadCount, 1.0);
+        this.drawQuads(q.subarray(0, quadCount * 8), w, h, quadCount);
       }
     } else if (kind === LAYER_KIND_MESSAGE && core.layer_msg_scrolled(idx) && cy > 0.5) {
       this.writeScratchQuad(q, 0, cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.45);
       this.gl.disable(this.gl.SCISSOR_TEST);
-      this.drawQuads(q.subarray(0, 8), w, h, 1, 1.0);
+      this.drawQuads(q.subarray(0, 8), w, h, 1);
     }
   }
 
@@ -1046,7 +1036,6 @@ export class WebGL2Renderer {
         w,
         h,
         deferred.count,
-        1.0,
       );
     }
     return null;
@@ -1061,7 +1050,6 @@ export class WebGL2Renderer {
     overlayAll: Float32Array,
     w: number,
     h: number,
-    bgAlphaScale: number,
     deferCursorOverlay = false,
   ): { start: number; count: number } | null {
     const cx = core.layer_clip_x(idx);
@@ -1074,7 +1062,7 @@ export class WebGL2Renderer {
     const bgStart = core.layer_bg_start(idx);
     const bgCount = core.layer_bg_count(idx);
     if (bgCount > 0) {
-      this.drawQuads(bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8), w, h, bgCount, bgAlphaScale);
+      this.drawQuads(bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8), w, h, bgCount);
     }
 
     const glyphStart = core.layer_glyph_start(idx);
@@ -1105,7 +1093,6 @@ export class WebGL2Renderer {
         w,
         h,
         overlayCount,
-        1.0,
       );
     }
     return null;
@@ -1242,8 +1229,7 @@ export class WebGL2Renderer {
     const overlayAll = this.wasmFloatSlice(core.overlay_ptr(), core.overlay_len());
 
     const isTranslucentFloat = (i: number): boolean =>
-      core.layer_kind(i) === LAYER_KIND_FLOAT &&
-      (this.floatingOpacity < 1.0 || core.layer_has_blend(i));
+      core.layer_kind(i) === LAYER_KIND_FLOAT && core.layer_has_blend(i);
 
     let hasTranslucentFloats = false;
     for (let i = 0; i < layerCount; i += 1) {
@@ -1309,7 +1295,6 @@ export class WebGL2Renderer {
         overlayAll,
         w,
         h,
-        translucentFloat && useBlur ? this.floatingOpacity : 1.0,
         deferOverlay,
       );
       if (deferred) {

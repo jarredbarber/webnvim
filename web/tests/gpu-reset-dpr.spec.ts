@@ -440,10 +440,7 @@ test('WebGL2Renderer rebuilds blur FBOs after context loss and skips gl.delete* 
     layer_overlay_count: () => 0,
   } as unknown as Parameters<WebGL2Renderer['render']>[0];
 
-  const renderer = new WebGL2Renderer(harness.canvas, memory, {
-    backdropBlur: true,
-    floatingOpacity: 0.85,
-  });
+  const renderer = new WebGL2Renderer(harness.canvas, memory, { backdropBlur: true });
 
   // First render allocates 3 blur FBOs + 3 blur textures + 1 atlas texture
   renderer.render(fakeCore);

@@ -29,10 +29,7 @@ pub const WS_ROUTE: &str = "/ws";
 /// Default WebSocket Ping/Pong heartbeat interval in seconds (stays well under 100s tunnel timeouts).
 pub const DEFAULT_WS_HEARTBEAT_SECS: u64 = 25;
 
-/// Primary health check endpoint.
-pub const HEALTH_ROUTE: &str = "/health";
-
-/// Legacy health check alias endpoint.
+/// Health check endpoint.
 pub const API_HEALTH_ROUTE: &str = "/api/health";
 
 /// Host filesystem HTTP route prefix and endpoints for mounted `HOSTFS`.

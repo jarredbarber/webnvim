@@ -4,7 +4,6 @@ import Foundation
 public enum SystemProtocolConstants {
     public static let jsonRpcVersion = "2.0"
     public static let wsRoute = "/ws"
-    public static let healthRoute = "/health"
     public static let apiHealthRoute = "/api/health"
     public static let fsRoutePrefix = "/api/fs"
     public static let fsStatRoute = "/api/fs/stat"
@@ -108,7 +107,7 @@ public enum SystemURI {
     }
 }
 
-/// Response from `GET /health` or `GET /api/health`.
+/// Response from `GET /api/health`.
 public struct DaemonHealthResponse: Codable, Sendable, Equatable {
     public var status: String
     public var workspaceRoot: String

@@ -23,7 +23,6 @@ export {
 export { getWebnvimLuaFiles } from './luaBundle';
 export {
   API_HEALTH_ROUTE,
-  HEALTH_ROUTE,
   JSONRPC_VERSION,
   SYSTEM_WS_ROUTE,
   resolveDefaultSystemWsUrl,

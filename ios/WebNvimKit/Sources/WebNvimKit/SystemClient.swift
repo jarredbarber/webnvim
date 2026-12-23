@@ -197,7 +197,7 @@ public actor SystemClient {
     }
 
     public static func buildHealthURL(from inputURL: URL) throws -> URL {
-        try buildHTTPURL(from: inputURL, route: SystemProtocolConstants.healthRoute, queryItems: nil)
+        try buildHTTPURL(from: inputURL, route: SystemProtocolConstants.apiHealthRoute, queryItems: nil)
     }
 
     public static func buildFsURL(

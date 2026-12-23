@@ -13,7 +13,6 @@ import {
 
 interface RecordedDraw {
   kind: 'quads' | 'blur' | 'blit';
-  alphaScale?: number;
   count?: number;
   firstRectX?: number;
   texelDir?: [number, number];
@@ -39,7 +38,6 @@ function createMockWebGL2Harness(width = 800, height = 600) {
   const bufferBytes = new Map<number, Uint8Array>();
   const texDims = new Map<number, { w: number; h: number }>();
   const fboAttachments = new Map<number, number>();
-  let lastAlphaScale = 1.0;
   let scissorEnabled = false;
   let lastScissorBox: [number, number, number, number] = [0, 0, 0, 0];
   const draws: RecordedDraw[] = [];
@@ -241,11 +239,6 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     },
     clearColor: () => {},
     clear: () => {},
-    uniform1f: (loc: object | null, v: number) => {
-      if (loc && uniformLocations.get(loc) === 'u_alpha_scale') {
-        lastAlphaScale = v;
-      }
-    },
     uniform1i: () => {},
     uniform2f: (loc: object | null, x: number, y: number) => {
       if (loc && uniformLocations.get(loc) === 'u_texel_dir') {
@@ -271,7 +264,6 @@ function createMockWebGL2Harness(width = 800, height = 600) {
           : undefined;
       draws.push({
         kind: 'quads',
-        alphaScale: lastAlphaScale,
         count: instanceCount,
         firstRectX,
       });
@@ -395,7 +387,7 @@ test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and dispos
     expect(internal.blurWidth).toBe(0);
     expect(internal.blurHeight).toBe(0);
 
-    // Opaque float (layer_has_blend = false, default floatingOpacity = 1.0) runs zero blur passes
+    // Opaque float (layer_has_blend = false) runs zero blur passes
     const opaqueRenderer = new WebGL2Renderer(canvas, memory, { backdropBlur: true });
     const opaqueCore = {
       ...fakeCore,
@@ -443,7 +435,7 @@ test('WebGL2Renderer.render composites interleaved Message and Float layers with
     is_cursor_animating: () => true,
     cursor_grid: () => 10, // cursor animating on Float(10, z=50)
     layer_kind: (i: number) => kinds[i],
-    layer_has_blend: () => false,
+    layer_has_blend: (i: number) => kinds[i] === 3,
     layer_grid_id: (i: number) => gridIds[i],
     layer_clip_x: () => 0,
     layer_clip_y: () => 20,
@@ -460,15 +452,11 @@ test('WebGL2Renderer.render composites interleaved Message and Float layers with
     layer_overlay_count: (i: number) => (gridIds[i] === 10 ? 1 : 0),
   } as unknown as Parameters<WebGL2Renderer['render']>[0];
 
-  const renderer = new WebGL2Renderer(canvas, memory, {
-    backdropBlur: true,
-    floatingOpacity: 0.85,
-  });
+  const renderer = new WebGL2Renderer(canvas, memory, { backdropBlur: true });
   renderer.render(fakeCore);
 
   const quadDraws = draws.filter((d) => d.kind === 'quads');
-  const markers = quadDraws.map((d) => `${d.firstRectX}:${d.alphaScale?.toFixed(2)}`);
-  // Root(10) -> Float50(20 @ 0.85) -> Float50 cursor(999) -> Msg200 sep + Msg200(30 @ 1.00) -> Float250(40 @ 0.85)
+  // Root(10) -> Float50(20) -> Float50 cursor(999) -> Msg200 sep + Msg200(30) -> Float250(40)
   const cursorIdx = quadDraws.findIndex((d) => d.firstRectX === 999);
   const float50Idx = quadDraws.findIndex((d) => d.firstRectX === 20);
   const msg200Idx = quadDraws.findIndex((d) => d.firstRectX === 30);
@@ -478,9 +466,12 @@ test('WebGL2Renderer.render composites interleaved Message and Float layers with
   expect(cursorIdx).toBeGreaterThan(float50Idx);
   expect(msg200Idx).toBeGreaterThan(cursorIdx);
   expect(float250Idx).toBeGreaterThan(msg200Idx);
-  expect(quadDraws[msg200Idx].alphaScale).toBeCloseTo(1.0, 5);
-  expect(markers).toContain('20:0.85');
-  expect(markers).toContain('40:0.85');
+  // Each translucent float blurs once (2 passes) right before its own quads; the message layer never does.
+  const sequence = draws.flatMap((d) => {
+    if (d.kind === 'blur') return ['blur'];
+    return [10, 20, 30, 40, 999].includes(d.firstRectX ?? -1) ? [String(d.firstRectX)] : [];
+  });
+  expect(sequence).toEqual(['10', 'blur', 'blur', '20', '999', '30', 'blur', 'blur', '40']);
 });
 
 test('WebGL2Renderer.measureAndResizeCanvas unifies sub-1x DPR clamping with MIN_DPR = 0.25', () => {

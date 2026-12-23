@@ -32,7 +32,7 @@ struct ConnectionSettingsView: View {
                     TextField("Workspace root URI (optional)", text: $workspaceRootURI)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text("Leave blank to auto-discover from daemon /health, or enter e.g. file:///Users/me/repo")
+                    Text("Leave blank to auto-discover from daemon /api/health, or enter e.g. file:///Users/me/repo")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

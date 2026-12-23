@@ -131,11 +131,6 @@ export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings 
 let cachedDeviceSettings: DeviceSettings = createDefaultDeviceSettings();
 const deviceListeners = new Set<(settings: DeviceSettings) => void>();
 
-export function loadDeviceSettings(): DeviceSettings {
-  cachedDeviceSettings = { ...cachedDeviceSettings };
-  return { ...cachedDeviceSettings };
-}
-
 export function getDeviceSettings(): DeviceSettings {
   return { ...cachedDeviceSettings };
 }

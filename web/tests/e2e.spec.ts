@@ -42,7 +42,7 @@ import {
   MIN_LINE_HEIGHT,
   clampFontSize,
   clampLineHeight,
-  loadDeviceSettings,
+  getDeviceSettings,
   parseLuaSettingsNotification,
   resetDeviceSettings,
 } from '../src/ui/settingsStore';
@@ -305,7 +305,7 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
 
   try {
     resetDeviceSettings();
-    expect(loadDeviceSettings()).toEqual({
+    expect(getDeviceSettings()).toEqual({
       clipboardSync: true,
       fontSize: DEFAULT_FONT_SIZE,
       lineHeight: DEFAULT_LINE_HEIGHT,

@@ -14,7 +14,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - **Stateless Host Capability Daemon**:
   - `crates/webnvim-protocol` — **Single source of truth** for wire constants, `/api/fs/*` routes, `spawn_*` RPC contracts, and shared protocol types across the daemon, web frontend, and iOS client.
   - `crates/webnvim-system` — Stateless multi-root `HostFsService` backing `/api/fs/*` with `path_guard` containment, and streaming `SpawnManager` (`spawn_*`) primitives that run in any existing directory.
-  - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws` (`spawn_*`), `/api/fs/*` (`HOSTFS`), health checks (`/health`, `/api/health`), and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_root`).
+  - `crates/webnvim-daemon` — Axum + Tokio HTTP/WebSocket daemon serving `/ws` (`spawn_*`), `/api/fs/*` (`HOSTFS`), a health check (`/api/health`), and static `web/dist` assets with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers (never duplicate `path_guard::resolve_within_root`).
 - **Companion Lua Bridge**:
   - `lua/webnvim/` — Companion Lua modules for `HOSTFS` cache invalidation, `rg`-backed file picker/search (`:WebnvimFiles`, `:WebnvimSearch`, `:WebnvimOpen`), host process spawning (`vim.system` / `job*` / `:Run` / Ex shell commands such as `:!` over `spawn_*`), clipboard sync, unsaved-buffer tracking, `:WebnvimSettings`, and LuaJIT compatibility shims.
 - **Native iOS Client**:
