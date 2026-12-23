@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::TcpListener;
@@ -10,6 +11,8 @@ use tracing_subscriber::EnvFilter;
 use webnvim_daemon::{
     AppState, DEFAULT_HOST, DEFAULT_MAX_FILE_BYTES, DEFAULT_PORT, DaemonConfig, build_router,
 };
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "webnvim-daemon", about = "WebSocket + HTTP system daemon for webnvim")]
@@ -70,6 +73,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = AppState::new(config)?;
+    let shutdown = state.shutdown.clone();
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
@@ -77,9 +81,21 @@ async fn main() -> anyhow::Result<()> {
     let local_addr = listener.local_addr()?;
     info!("webnvim-daemon listening on http://{local_addr}");
 
+    let stop = shutdown.clone();
     axum::serve(with_tcp_nodelay(listener), app)
-        .with_graceful_shutdown(shutdown_signal(cli.exit_on_stdin_eof))
+        .with_graceful_shutdown(async move {
+            shutdown_signal(cli.exit_on_stdin_eof).await;
+            // Here, so that the cleanup does not wait for the HTTP requests in flight.
+            stop.send_replace(true);
+        })
         .await?;
+    // Graceful shutdown does not wait for upgraded connections, which kill their processes.
+    if tokio::time::timeout(CLEANUP_TIMEOUT, shutdown.closed())
+        .await
+        .is_err()
+    {
+        tracing::warn!("exiting before every connection cleaned up");
+    }
 
     Ok(())
 }
@@ -119,10 +135,14 @@ async fn shutdown_signal(exit_on_stdin_eof: bool) {
 
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        use tokio::signal::unix::{SignalKind, signal};
+        if let (Ok(mut sigterm), Ok(mut sighup)) =
+            (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
         {
-            sigterm.recv().await;
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = sighup.recv() => {}
+            }
         } else {
             std::future::pending::<()>().await;
         }

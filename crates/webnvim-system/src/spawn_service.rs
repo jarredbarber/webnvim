@@ -376,6 +376,10 @@ impl SpawnManager {
             guard.drain().map(|(_, s)| s).collect()
         };
 
+        // Cancel all first, so that their grace periods run at the same time.
+        for stream in &streams {
+            let _ = stream.cancel_tx.send(true);
+        }
         for mut stream in streams {
             stream.extra.stdin_tx = None;
             stream.cancel_and_reap(CANCEL_REAP_TIMEOUT).await;
@@ -964,15 +968,11 @@ impl Drain {
 
 async fn terminate_and_reap(child: &mut Child, pid: Option<u32>) {
     send_signal_to_child(child, pid, SIGTERM_NUM);
-    if tokio::time::timeout(DISCONNECT_REAP_GRACE, child.wait())
-        .await
-        .is_ok()
-    {
-        return;
-    }
+    // Not `wait`: other members of the group can outlive the leader, and an unreaped leader keeps
+    // the group ID reserved.
+    tokio::time::sleep(DISCONNECT_REAP_GRACE).await;
     send_signal_to_child(child, pid, SIGKILL_NUM);
     let _ = child.kill().await;
-    let _ = child.wait().await;
 }
 
 #[cfg(test)]
