@@ -43,6 +43,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var serverURL = UserDefaults.standard.string(forKey: "serverURL").flatMap { parseServerURL($0).url }
     /// The server URL of the committed page. Nil means there is no session to lose.
     private var pageURL: URL?
+    private var loadingURL: URL?
+    /// Serves the editor when no server URL is set. A self-check can run beside the app.
+    private lazy var daemon = LocalDaemon(port: selfCheck ? 0 : LocalDaemon.defaultPort)
     /// The origin the web view loads. It is a loopback origin when the `Forwarder` is in use.
     private var loadOrigin: String?
     private var forwarder: Forwarder?
@@ -66,7 +69,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             NSApp.activate(ignoringOtherApps: true)
         }
 
-        if serverURL == nil { openSettings() } else { load() }
+        daemon.onExit = { [unowned self] error in
+            if !confirming { openSettings(error) }
+        }
+        load()
         if selfCheck { runSelfCheck() }
     }
 
@@ -87,10 +93,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     private func load() {
-        guard let url = serverURL, let host = url.host else { return }
         pageURL = nil
         makeWebView()
         forwarder?.forward(to: nil)
+        if let url = serverURL {
+            daemon.stop()
+            return show(url)
+        }
+        daemon.start { url, error in
+            if let url { self.show(url) } else { self.openSettings(error) }
+        }
+    }
+
+    private func show(_ url: URL) {
+        guard let host = url.host else { return }
+        loadingURL = url
         var target = url
         if isRemoteHTTP(url) {
             do {
@@ -132,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         // A newer navigation replaced this one, or WebKit handed it off.
         if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return false }
         let cause = forwarder?.lastError.map { " (\($0.localizedDescription))" } ?? ""
-        openSettings("Cannot load \(serverURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)")
+        openSettings("Cannot load \(loadingURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)")
         return true
     }
 
@@ -159,7 +176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelSettings(_:)))
         cancel.keyEquivalent = "\u{1b}"
         cancel.frame = NSRect(x: 242, y: 10, width: 92, height: 32)
-        [label, urlField, errorLabel, cancel, connect].forEach { settings.contentView?.addSubview($0) }
+        let local = NSButton(title: "Use This Mac", target: self, action: #selector(useThisMac(_:)))
+        local.frame = NSRect(x: 14, y: 10, width: 130, height: 32)
+        [label, urlField, errorLabel, local, cancel, connect].forEach { settings.contentView?.addSubview($0) }
         settings.initialFirstResponder = urlField
     }
 
@@ -222,8 +241,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     @objc private func cancelSettings(_: Any?) {
         guard !confirming else { return }
-        if serverURL == nil { return NSApp.terminate(nil) }
         window.endSheet(settings)
+    }
+
+    @objc private func useThisMac(_: Any?) {
+        guard !confirming else { return }
+        if serverURL == nil && pageURL != nil { return window.endSheet(settings) }
+        confirmDiscard("Changing the server") { proceed in
+            guard proceed else { return }
+            UserDefaults.standard.removeObject(forKey: "serverURL")
+            self.serverURL = nil
+            self.window.endSheet(self.settings)
+            self.load()
+        }
     }
 
     /// A prompt goes on top of the settings sheet. On the main window it would wait behind that sheet.
@@ -295,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // MARK: Web view
 
     func webView(_: WKWebView, didCommit _: WKNavigation!) {
-        pageURL = serverURL
+        pageURL = loadingURL
     }
 
     func webView(_: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error) {

@@ -12,12 +12,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Rust targets
+        run: rustup target add wasm32-unknown-unknown aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build web assets
+        run: |
+          ./scripts/fetch-nvim-wasm.sh
+          wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
+          cd web && npm ci && npm run build
+
       - name: Build universal app
         run: ./macos/bundle.sh --arch arm64 --arch x86_64
 
       - name: Zip
         run: |
-          lipo macos/build/WebNvim.app/Contents/MacOS/WebNvim -verify_arch arm64 x86_64
+          for binary in WebNvim webnvim-daemon; do
+            lipo "macos/build/WebNvim.app/Contents/MacOS/$binary" -verify_arch arm64 x86_64
+          done
           ditto -c -k --keepParent macos/build/WebNvim.app WebNvim.zip
 
       - name: Publish release

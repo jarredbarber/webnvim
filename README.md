@@ -94,9 +94,12 @@ webnvim runs Neovim 0.14.0-dev.
 
 ## macOS app
 
-`macos/` holds a small native window (`WKWebView`) for the editor that a `webnvim-daemon` serves. Neovim still runs in the web view, and the daemon provides files and processes. It needs macOS 13 and the Xcode command line tools.
+`macos/` holds a small native window (`WKWebView`) for the editor. The app contains `webnvim-daemon` and the editor files, so it works as a standalone Neovim app for the files of your Mac. It can also connect to a server that you run. It needs macOS 13. To build it, you need the [build tools](#requirements) and the Xcode command line tools.
 
 ```bash
+./scripts/fetch-nvim-wasm.sh
+wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
+(cd web && npm ci && npm run build)
 ./macos/bundle.sh
 open macos/build/WebNvim.app
 ```
@@ -110,7 +113,9 @@ open WebNvim.app
 
 You can also try to open the app once, then select **Open Anyway** in **System Settings > Privacy & Security**.
 
-At first launch, the settings window asks for the server URL, such as `https://webnvim.example.com` or `http://192.168.1.10:3000`. Open it again with **WebNvim > Settings…** (Cmd+,). A load failure opens it with the error. If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
+The app starts its own daemon on `127.0.0.1:47814` and stops it when you quit. Neovim starts in your home directory and uses your config. The daemon gets the environment of your login shell, so commands find the programs in your `PATH`.
+
+To connect to a server, open **WebNvim > Settings…** (Cmd+,) and enter its URL, such as `https://webnvim.example.com` or `http://192.168.1.10:3000`. **Use This Mac** goes back to the local daemon. A load failure opens the settings with the error. If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
 
 Plain `http` to another machine is unencrypted: files, keystrokes and command execution can be read or changed on the network. The app asks "Are you sure?" when you save such a URL. WebKit does not run the editor on such an origin, so the app listens on `127.0.0.1:47813`, forwards the TCP connections to your server and loads the page from there. `https`, and `http` to `localhost`, `127.0.0.1` or `::1`, load directly.
 
@@ -120,6 +125,8 @@ Limits:
 
 - Some identity providers, such as Google, refuse login in an embedded web view. Passkey login is likely to fail. These two limits are not verified.
 - When the proxy session expires, file and process requests fail until you reload and log in again. A reload restarts Neovim.
+- The local daemon has no authentication. Other users and processes on your Mac can connect to it and run commands as you while the app uses it.
+- Only one app at a time can run the local daemon.
 - There is one window and one server. The app is signed ad hoc and is not notarized.
 - Over remote `http`, the server sees `Host: 127.0.0.1:47813`. A reverse proxy that routes by host name does not work.
 - While the app forwards, other processes on your Mac can connect to port 47813. Only one app can forward at a time.
