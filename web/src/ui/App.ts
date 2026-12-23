@@ -335,6 +335,7 @@ export async function mountEditorView(
       );
     };
 
+    const defaultTitle = document.title;
     const session = new SessionLifecycle({
       transport: options?.transport,
       workerUrl: options?.workerUrl,
@@ -342,6 +343,13 @@ export async function mountEditorView(
       systemWsUrl: options?.systemWsUrl,
       systemWsClient: options?.systemWsClient,
       onModeChange: options?.onModeChange,
+      onTitle: (title) => {
+        document.title = title || defaultTitle;
+      },
+      onBell: () => {
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+        canvas.animate([{ filter: 'brightness(1.8)' }, { filter: 'none' }], { duration: 120 });
+      },
       onNotification: options?.onNotification,
       onPreview: (payload) => {
         preview?.update(payload);

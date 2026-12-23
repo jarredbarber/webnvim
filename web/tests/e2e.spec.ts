@@ -29,6 +29,7 @@ import {
   MouseController,
   WheelAccumulator,
 } from '../src/input';
+import { parseStartupArgs } from '../src/ui/startupArgs';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
 import { WorkerTransport } from '../src/net';
@@ -47,6 +48,14 @@ import {
   parseLuaSettingsNotification,
   resetDeviceSettings,
 } from '../src/ui/settingsStore';
+
+test('startup arguments from the URL cannot run commands', () => {
+  expect(parseStartupArgs('')).toEqual([]);
+  expect(parseStartupArgs('?arg=a.txt&arg=b.txt')).toEqual(['--', 'a.txt', 'b.txt']);
+  expect(parseStartupArgs('?arg=-R&arg=a.txt')).toEqual(['-R', '--', 'a.txt']);
+  expect(parseStartupArgs('?arg=-c&arg=!ls&arg=--cmd&arg=-S&arg=-R')).toEqual(['-R', '--', '!ls']);
+  expect(parseStartupArgs('?arg=%2Bq')).toEqual(['--', '+q']);
+});
 
 test('keyEncode unit expectations', () => {
   expect(
@@ -112,6 +121,18 @@ test('keyEncode unit expectations', () => {
   ).toBeNull();
   expect(
     encodeKeyboardEvent({ key: 'Enter', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBe('<D-CR>');
+  expect(
+    encodeKeyboardEvent({ key: 's', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBe('<D-s>');
+  expect(
+    encodeKeyboardEvent({ key: 'A', ctrlKey: false, altKey: false, shiftKey: true, metaKey: true }),
+  ).toBe('<D-A>');
+  expect(
+    encodeKeyboardEvent({ key: 'x', ctrlKey: true, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBe('<C-D-x>');
+  expect(
+    encodeKeyboardEvent({ key: 'v', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
   ).toBeNull();
   expect(
     encodeKeyboardEvent({

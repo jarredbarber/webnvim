@@ -539,6 +539,11 @@ pub struct EditorState {
     pub current_mode_idx: usize,
     pub current_mode_name: String,
     pub mode_version: u32,
+    /// Text of the last `set_title` event, and a count that changes with each one.
+    pub title: String,
+    pub title_version: u32,
+    /// Number of `bell` and `visual_bell` events so far.
+    pub bell_count: u32,
     pub cursor_grid: u64,
     pub cursor_row: usize,
     pub cursor_col: usize,
@@ -582,6 +587,9 @@ impl Default for EditorState {
             current_mode_idx: 0,
             current_mode_name: "normal".to_string(),
             mode_version: 0,
+            title: String::new(),
+            title_version: 0,
+            bell_count: 0,
             cursor_grid: 1,
             cursor_row: 0,
             cursor_col: 0,

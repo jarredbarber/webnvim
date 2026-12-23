@@ -83,8 +83,8 @@ webnvim runs Neovim 0.14.0-dev.
 - **Terminal details:** `nvim_get_chan_info()` reports an empty `pty` name. A terminal process that receives `SIGSTOP` is not shown as suspended.
 - **Sockets:** No UDP. A host name resolves to one address, IPv4 if it has one. Port names such as `http` do not resolve. `bind` also listens, and a socket that you bind cannot then connect. Socket options such as `keepalive` have no effect, and a write to a closed connection reports no error. A Unix socket cannot be in `/dev`, `/proc`, `/runtime` or `/webnvim`. Sockets need a Unix host for `serverstart()` with a path.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
-- **GUI options:** `guifont`, `title` and the bell have no effect. Set the font size in [Configuration](#configuration).
-- **Command line:** You cannot pass files or options to `nvim`. Use `:edit`.
+- **GUI options:** `guifont` sets only the size (`:h14`), not the font family. `title` needs `:set title` and sets the title of the browser tab. The bell is a short flash, without sound.
+- **Command line:** Add `?arg=` values to the page URL, for example `?arg=-R&arg=notes.txt`. A file name is relative to the workspace. The only options are `-R`, `-d`, `-o`, `-O` and `-p`, so that a link cannot run commands.
 - **Touch:** Touch input is ignored.
 
 ### Differences from a terminal
@@ -93,7 +93,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **No crash recovery:** Swap files stay in the browser and are gone after a reload.
 - **Changes on disk:** webnvim checks for them when the tab gets focus. `autoread` is off at startup; set it in `init.lua` to reload changed files.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
-- **Command key:** `Cmd` and `Super` keys do not reach Neovim, so `<D-...>` mappings do not work.
+- **Command key:** `Cmd` and `Super` keys arrive as `<D-...>`, except `Cmd+C`, `Cmd+V` and `Cmd+X`, which the browser keeps for the clipboard. A browser can keep other shortcuts, such as `Cmd+T` and `Cmd+W`.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
 - **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files, so `'shelltemp'` is off and `'makeef'` is in the `/tmp` of the host.
 - **Process environment:** A process gets the environment of the daemon, plus the variables that you set in `vim.env` or in the job options.

@@ -57,12 +57,23 @@ function escapeLiteralChar(ch: string): string {
   return ch;
 }
 
+/** `Cmd+C`, `Cmd+V` and `Cmd+X` stay with the browser, which sends the clipboard events. */
+function isBrowserClipboardChord(e: KeyEventLike): boolean {
+  return (
+    e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (e.key === 'c' || e.key === 'v' || e.key === 'x')
+  );
+}
+
 /**
  * Encodes a browser keyboard event into Neovim `nvim_input` key notation.
- * Returns `null` for modifier-only presses, IME composing, or OS-level Meta chords.
+ * Returns `null` for modifier-only presses, IME composing, or the clipboard chords of `Cmd`.
  */
 export function encodeKeyboardEvent(e: KeyEventLike): string | null {
-  if (e.isComposing || e.metaKey || MODIFIER_ONLY_KEYS.has(e.key)) {
+  if (e.isComposing || MODIFIER_ONLY_KEYS.has(e.key) || isBrowserClipboardChord(e)) {
     return null;
   }
 
@@ -76,14 +87,16 @@ export function encodeKeyboardEvent(e: KeyEventLike): string | null {
     if (ctrlKey) mods.push('C');
     if (altKey) mods.push('M');
     if (e.shiftKey) mods.push('S');
+    if (e.metaKey) mods.push('D');
     return mods.length > 0 ? `<${mods.join('-')}-${special}>` : `<${special}>`;
   }
 
   if (e.key.length === 1) {
-    if (ctrlKey || altKey) {
+    if (ctrlKey || altKey || e.metaKey) {
       const mods: string[] = [];
       if (ctrlKey) mods.push('C');
       if (altKey) mods.push('M');
+      if (e.metaKey) mods.push('D');
       // Neovim ignores the case of `<C-x>`, so a letter needs an explicit Shift. A symbol such as `?` does not.
       if (ctrlKey && !altKey && e.shiftKey && /^[a-z]$/i.test(e.key)) mods.push('S');
       const base =

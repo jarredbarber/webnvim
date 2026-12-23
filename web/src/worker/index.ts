@@ -45,6 +45,7 @@ interface PageMessage {
   hostShell?: unknown;
   runtimeDir?: unknown;
   args?: unknown;
+  startupArgs?: unknown;
   rtpFiles?: unknown;
 }
 
@@ -321,6 +322,7 @@ self.onmessage = async (ev: MessageEvent) => {
           baseArgs.push('--cmd', 'lua require("webnvim").setup()');
         }
       }
+      if (Array.isArray(msg.startupArgs)) baseArgs.push(...(msg.startupArgs as string[]));
       const { argc, argv } = makeArgv(m, baseArgs);
 
       const statePtr = m.ccall('uv_browser_get_shared_state_ptr', 'number', [], []);

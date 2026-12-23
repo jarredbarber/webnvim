@@ -41,6 +41,8 @@ export interface WorkerTransportOptions {
   hostShell?: string | null;
   runtimeDir?: string | null;
   args?: string[];
+  /** Appended to the arguments of `nvim`: options first, then `--` and files. */
+  startupArgs?: string[];
   rtpFiles?: Record<string, string>;
   ringCapacity?: number;
   maxQueuedBytes?: number;
@@ -216,6 +218,7 @@ export class WorkerTransport implements RpcTransport {
       hostShell: this.options.hostShell ?? null,
       runtimeDir: this.options.runtimeDir ?? null,
       args: this.options.args,
+      startupArgs: this.options.startupArgs,
       rtpFiles,
     });
   }

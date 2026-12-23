@@ -19,6 +19,7 @@ import {
   type RpcTransport,
 } from '../net';
 import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
+import { parseStartupArgs } from './startupArgs';
 
 export type SessionStatus =
   | 'idle'
@@ -37,6 +38,9 @@ export interface SessionCoreTarget {
   pop_non_redraw_frame(): Uint8Array;
   mode_id(): number;
   mode_name(): string;
+  title_id(): number;
+  title(): string;
+  bell_count(): number;
 }
 
 export interface SessionRuntime {
@@ -67,6 +71,9 @@ export interface SessionLifecycleOptions {
   systemWsUrl?: string | false;
   systemWsClient?: SystemWsClient;
   onModeChange?: (mode: string) => void;
+  /** The text of `set_title`; empty when Neovim clears the title. */
+  onTitle?: (title: string) => void;
+  onBell?: () => void;
   onNotification?: (method: string, params: unknown[]) => void;
   onPreview?: (payload: PreviewPayload) => void;
   /** The URL is untrusted text. */
@@ -113,6 +120,8 @@ export class SessionLifecycle {
   /** Advances when a session opens or ends, so a late `nvim_ui_attach` reply is ignored. */
   private attachGeneration = 0;
   private lastModeId = 0;
+  private lastTitleId = 0;
+  private lastBellCount = 0;
   private status: SessionStatus = 'idle';
   private exitCode: number | null = null;
   private lastError: string | null = null;
@@ -216,6 +225,8 @@ export class SessionLifecycle {
     this.status = 'starting';
     this.runtime = runtime;
     this.lastModeId = runtime.core.mode_id();
+    this.lastTitleId = runtime.core.title_id();
+    this.lastBellCount = runtime.core.bell_count();
 
     const probes = this.initialProbesResult ?? (await this.probeHost());
     if (this.disposed) {
@@ -227,6 +238,7 @@ export class SessionLifecycle {
       workerUrl: this.options.workerUrl,
       wasmBaseUrl: this.options.wasmBaseUrl,
       workspaceRoot: probes.workspaceRoot,
+      startupArgs: parseStartupArgs(globalThis.location?.search ?? ''),
       homeDir: probes.homeDir,
       hostPath: probes.hostPath,
       hostShell: probes.hostShell,
@@ -284,6 +296,16 @@ export class SessionLifecycle {
         if (nextModeId !== this.lastModeId) {
           this.lastModeId = nextModeId;
           this.options.onModeChange?.(runtime.core.mode_name());
+        }
+        const nextTitleId = runtime.core.title_id();
+        if (nextTitleId !== this.lastTitleId) {
+          this.lastTitleId = nextTitleId;
+          this.options.onTitle?.(runtime.core.title());
+        }
+        const nextBellCount = runtime.core.bell_count();
+        if (nextBellCount !== this.lastBellCount) {
+          this.lastBellCount = nextBellCount;
+          this.options.onBell?.();
         }
         if (flushed) {
           runtime.onRedrawFlush?.(wasmStartMs, wasmEndMs);
