@@ -20,6 +20,8 @@ const MAX_READDIR_ENTRIES: usize = 50_000;
 const MAX_PARENT_LISTING_ENTRIES: usize = 500;
 const MAX_BACKUP_NAMES: usize = 8;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
+/// The most that one `read` returns. The client reads a larger file in ranges.
+pub const MAX_READ_BYTES: usize = 16 * 1024 * 1024;
 pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
 
@@ -740,15 +742,11 @@ impl HostFsService {
         if !meta.is_file() {
             return Err(HostFsError::new("EINVAL", "not a regular file"));
         }
-        if meta.len() > self.max_file_bytes {
-            return Err(HostFsError::new("EFBIG", "file exceeds max_file_bytes"));
-        }
         if offset >= meta.len() {
             return Ok(Vec::new());
         }
 
-        let max_len = usize::try_from(self.max_file_bytes).unwrap_or(usize::MAX);
-        let requested = length.unwrap_or(max_len).min(max_len);
+        let requested = length.unwrap_or(MAX_READ_BYTES).min(MAX_READ_BYTES);
         if requested == 0 {
             return Ok(Vec::new());
         }
@@ -791,14 +789,6 @@ impl HostFsService {
         Ok(())
     }
 
-    /// A file over the limit cannot be read, so the client never has its content to replace.
-    fn check_replaceable(&self, meta: &std::fs::Metadata) -> Result<(), HostFsError> {
-        if meta.len() > self.max_file_bytes {
-            return Err(HostFsError::new("EFBIG", "file exceeds max_file_bytes"));
-        }
-        Ok(())
-    }
-
     /// With `backup`, an existing file is copied there before it changes. If the copy fails, the
     /// file is not written.
     pub fn write(
@@ -823,7 +813,6 @@ impl HostFsService {
         let original = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                self.check_replaceable(&meta)?;
                 Some(meta)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -888,12 +877,6 @@ impl HostFsService {
         let restore_perms = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                let new_len = meta.len().checked_add(payload_len).ok_or_else(|| {
-                    HostFsError::new("EFBIG", "write offset overflows maximum file size")
-                })?;
-                if new_len > self.max_file_bytes {
-                    return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
-                }
                 if meta.permissions().readonly() {
                     Some(meta.permissions())
                 } else {
@@ -940,7 +923,6 @@ impl HostFsService {
         if meta.permissions().readonly() {
             return Err(HostFsError::new("EACCES", "permission denied"));
         }
-        self.check_replaceable(&meta)?;
 
         let file = OpenOptions::new().write(true).open(&canon_path)?;
         file.set_len(size)?;
@@ -1086,11 +1068,6 @@ impl HostFsService {
             resolve_nofollow_target_within_canon_roots(&self.canon_roots, new_path)?;
         if self.is_root(&new_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
-        }
-        // Neovim can rename a file away as its backup, then write a new one and delete the backup.
-        let meta = std::fs::symlink_metadata(&old_resolved)?;
-        if meta.is_file() {
-            self.check_replaceable(&meta)?;
         }
         if no_replace {
             rename_no_replace(&old_resolved, &new_resolved)?;
@@ -1579,19 +1556,31 @@ mod tests {
     }
 
     #[test]
-    fn a_file_over_the_limit_cannot_be_replaced_truncated_or_renamed() {
+    fn a_file_over_the_limit_can_be_read_in_ranges_replaced_truncated_and_renamed() {
         let root = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let file = root.path().join("big");
         std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
         let svc = service_with_limit(root.path(), 4);
 
-        let write = svc.write(&file, b"x", false, None).map(|_| ());
-        assert_eq!(write.err().map(|e| e.errno), Some("EFBIG"));
-        let truncate = svc.truncate(&file, 0).map(|_| ());
-        assert_eq!(truncate.err().map(|e| e.errno), Some("EFBIG"));
-        let rename = svc.rename(&file, &root.path().join("big~"), false);
-        assert_eq!(rename.err().map(|e| e.errno), Some("EFBIG"));
+        let range = svc.read(&file, 2, Some(3)).unwrap_or_else(|e| panic!("read: {e}"));
+        assert_eq!(range, b"345");
+        let all = svc.read(&file, 0, None).unwrap_or_else(|e| panic!("read: {e}"));
+        assert_eq!(all, b"12345678");
+
+        let too_long = svc.write(&file, b"12345", false, None).map(|_| ());
+        assert_eq!(too_long.err().map(|e| e.errno), Some("EFBIG"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(&b"12345678"[..]));
+
+        svc.write(&file, b"x", false, None)
+            .unwrap_or_else(|e| panic!("replace: {e}"));
+        std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
+        svc.truncate(&file, 0)
+            .unwrap_or_else(|e| panic!("truncate: {e}"));
+        std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
+        let moved = root.path().join("big~");
+        svc.rename(&file, &moved, false)
+            .unwrap_or_else(|e| panic!("rename: {e}"));
+        assert_eq!(std::fs::read(&moved).ok().as_deref(), Some(&b"12345678"[..]));
     }
 
     #[cfg(unix)]
@@ -2065,10 +2054,10 @@ mod tests {
     }
 
     #[test]
-    fn read_returns_whole_file_above_16_mib_when_limit_allows() {
+    fn read_returns_at_most_one_chunk_of_a_file_above_16_mib() {
         let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let len = 17 * 1024 * 1024;
-        let svc = service_with_limit(root.path(), 32 * 1024 * 1024);
+        let len = MAX_READ_BYTES + 1024;
+        let svc = service_with_limit(root.path(), 1024);
         let file = root.path().join("big.bin");
         std::fs::write(&file, vec![b'x'; len]).unwrap_or_else(|e| panic!("write: {e}"));
 
@@ -2076,8 +2065,12 @@ mod tests {
             let data = svc
                 .read(&file, 0, length)
                 .unwrap_or_else(|e| panic!("read: {e}"));
-            assert_eq!(data.len(), len);
+            assert_eq!(data.len(), MAX_READ_BYTES);
         }
+        let tail = svc
+            .read(&file, u64::try_from(MAX_READ_BYTES).unwrap_or(0), None)
+            .unwrap_or_else(|e| panic!("read tail: {e}"));
+        assert_eq!(tail.len(), 1024);
     }
 
     #[test]
@@ -2108,7 +2101,7 @@ mod tests {
         );
 
         let efbig = svc
-            .append(&file, b"1234", false)
+            .append(&file, &[b'z'; 17], false)
             .err()
             .unwrap_or_else(|| panic!("expected EFBIG"));
         assert_eq!(efbig.errno, "EFBIG");
