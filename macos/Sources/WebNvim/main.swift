@@ -33,7 +33,7 @@ func isRemoteHTTP(_ url: URL) -> Bool {
 
 func isSSH(_ url: URL) -> Bool { url.scheme?.lowercased() == "ssh" }
 
-/// These context menu items leave the editor without the unsaved-work prompt.
+/// These context menu items leave the editor without the close prompt.
 final class EditorWebView: WKWebView {
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         let blocked = ["Reload", "GoBack", "GoForward"].map { "WKMenuItemIdentifier" + $0 }
@@ -344,7 +344,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         webView.evaluateJavaScript(probe) { result, _ in
             guard result as? Bool == true else { return done(true) }
-            self.ask("You have unsaved changes", "\(action) discards them.", proceed: "Discard Changes", then: done)
+            self.ask(
+                "You have unsaved changes or a running terminal", "\(action) discards the changes and stops the terminals.",
+                proceed: "Discard", then: done)
         }
     }
 

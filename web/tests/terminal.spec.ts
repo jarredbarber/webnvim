@@ -34,3 +34,25 @@ test('E2E: nvim_open_term renders nvim_chan_send into the buffer', async ({ page
     await daemon.stop();
   }
 });
+
+test('E2E: a running terminal job guards the page against close', async ({ page }) => {
+  const daemon = await startDaemon();
+  const asks = () =>
+    page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+  try {
+    await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
+    await waitForSystemConnected(page);
+    await page.locator('#editor-canvas').click();
+    expect(await asks()).toBe(false);
+
+    await runNvimCommand(page, ':terminal cat');
+    await expect.poll(asks).toBe(true);
+    expect(await page.evaluate(() => window.__webnvim?.hasUnsavedWork())).toBe(false);
+
+    // The job ends, so there is nothing to lose.
+    await runNvimCommand(page, ':bwipeout!');
+    await expect.poll(asks).toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+});

@@ -27,6 +27,7 @@ export interface RpcTransport {
   onExit(handler: (code: number) => void): () => void;
   onStatus?(handler: (text: string) => void): () => void;
   onError?(handler: (message: string) => void): () => void;
+  hasRunningTerminal?(): boolean;
 }
 
 export interface WorkerTransportOptions {
@@ -452,6 +453,10 @@ export class WorkerTransport implements RpcTransport {
   close(): void {
     this.intentionalClose = true;
     this.teardownTransport();
+  }
+
+  hasRunningTerminal(): boolean {
+    return this.proc?.hasTerminal() ?? false;
   }
 
   private teardownTransport(failureError?: Error, sendShutdown = true): void {

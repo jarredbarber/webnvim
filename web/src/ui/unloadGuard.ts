@@ -11,7 +11,7 @@ export interface UnloadGuardOptions {
 
 /**
  * Guards tab close/reload with a non-destructive `beforeunload` prompt when
- * unsaved work exists, and defers teardown to `pagehide` so canceling the
+ * `shouldWarn` is true, and defers teardown to `pagehide` so canceling the
  * confirmation leaves the active Neovim session alive.
  */
 export function bindUnloadGuard(options: UnloadGuardOptions): () => void {
