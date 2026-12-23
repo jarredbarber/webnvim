@@ -221,18 +221,21 @@ fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::R
         tmp.as_file().set_modified(modified)?;
     }
     tmp.as_file().sync_all()?;
+    // Not `persist_noclobber`, which fails on exFAT. A failed or unused temporary file is removed
+    // on drop.
+    let tmp = tmp.into_temp_path();
     let mut free = backup.as_os_str().to_os_string();
     for _ in 0..MAX_BACKUP_NAMES {
-        match tmp.persist_noclobber(Path::new(&free)) {
-            Ok(_) => {
+        match rename_no_replace(&tmp, Path::new(&free)) {
+            Ok(()) => {
                 return Ok(Path::new(&free)
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned());
             }
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => tmp = err.file,
-            Err(err) => return Err(err.error),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
         }
         free.push("~");
     }
@@ -1981,6 +1984,37 @@ mod tests {
             assert_eq!(read(&file).as_deref(), Some(b"newer".as_slice()), "{bad:?}");
         }
         assert!(!outside.path().join("o~").exists());
+    }
+
+    /// Set `WEBNVIM_TEST_FS_DIR` to run this on another file system. exFAT has neither an
+    /// exclusive rename nor hard links.
+    #[test]
+    fn write_backup_places_new_files_and_replaces_none() {
+        let root = std::env::var_os("WEBNVIM_TEST_FS_DIR")
+            .map_or_else(TempDir::new, TempDir::new_in)
+            .unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.txt");
+        let backup = root.path().join("f.txt.bak~");
+        let read = |name: &str| std::fs::read(root.path().join(name)).ok();
+        std::fs::write(&file, b"one").unwrap_or_else(|e| panic!("write: {e}"));
+
+        for (bytes, name) in [(b"two", "f.txt.bak~"), (b"six", "f.txt.bak~~")] {
+            let res = svc
+                .write(&file, bytes, false, Some(&backup))
+                .unwrap_or_else(|e| panic!("write: {e}"));
+            assert_eq!(res.backup_name.as_deref(), Some(name));
+        }
+        assert_eq!(read("f.txt").as_deref(), Some(b"six".as_slice()));
+        assert_eq!(read("f.txt.bak~").as_deref(), Some(b"one".as_slice()));
+        assert_eq!(read("f.txt.bak~~").as_deref(), Some(b"two".as_slice()));
+        // No temporary file stays. macOS adds `._` files on exFAT.
+        let left = std::fs::read_dir(root.path()).map_or(0, |dir| {
+            dir.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with("._"))
+                .count()
+        });
+        assert_eq!(left, 3);
     }
 
     #[test]
