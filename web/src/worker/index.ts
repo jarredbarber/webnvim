@@ -194,7 +194,7 @@ self.onmessage = async (ev: MessageEvent) => {
     const runtimeXdgDirs = getRuntimeXdgDirs(homeDir);
     // A directory of this session, because Neovim names its server socket after its pid, which is
     // the same in every session.
-    const runtimeDir =
+    let runtimeDir =
       hasWorkspace && typeof msg.runtimeDir === 'string'
         ? `${msg.runtimeDir}/${crypto.randomUUID().slice(0, 8)}`
         : null;
@@ -275,8 +275,11 @@ self.onmessage = async (ev: MessageEvent) => {
             // Only the user connects to the sockets in it.
             m.FS.mkdirTree(runtimeDir, 0o700);
           } catch (err) {
-            // Only the server socket needs it.
             postMessage({ type: 'status', text: `[hostfs] ${runtimeDir}: ${String(err)}` });
+            // Without the directory, `TMPDIR` falls back to MEMFS and `XDG_RUNTIME_DIR` is unset.
+            runtimeDir = null;
+            delete m.ENV.XDG_RUNTIME_DIR;
+            m.ENV.TMPDIR = MEMFS_TMP_DIR;
           }
         }
         // Throws, and so stops the start, if the workspace cannot be entered.

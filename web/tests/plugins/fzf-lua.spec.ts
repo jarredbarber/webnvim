@@ -4,7 +4,7 @@ import path from 'node:path';
 import { runChunk } from '../helpers';
 import { pluginTest } from './pins';
 
-pluginTest('fzf-lua finds a file with fzf and opens it', { pins: ['fzf-lua'], fixme: 'the host shell cannot read the script in tempname(), see #432' }, async (ctx) => {
+pluginTest('fzf-lua finds a file with fzf and opens it', { pins: ['fzf-lua'] }, async (ctx) => {
   ctx.installStart('fzf-lua');
   ctx.writeInit(`require('fzf-lua').setup({})
 `);
