@@ -150,6 +150,17 @@ fn write_atomic_temp(
     Ok(())
 }
 
+/// Keeps the inode, so hard links and extended attributes survive, but a crash can leave a partial file.
+fn write_in_place(target: &Path, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).open(target)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)?;
+    if offset == 0 {
+        file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
+    }
+    file.sync_all()
+}
+
 #[derive(Debug, Default)]
 struct PathWriteLocks {
     locks: Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>,
@@ -543,7 +554,7 @@ impl HostFsService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (preserve_permissions, existing_bytes) = match std::fs::metadata(&target) {
+        let (preserve_permissions, existing_bytes, hard_linked) = match std::fs::metadata(&target) {
             Ok(meta) => {
                 if meta.is_dir() {
                     return Err(HostFsError::new("EISDIR", "is a directory"));
@@ -562,9 +573,9 @@ impl HostFsService {
                 } else {
                     None
                 };
-                (Some(meta.permissions()), existing)
+                (Some(meta.permissions()), existing, metadata_to_stat(&meta).nlink > 1)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None, false),
             Err(err) => return Err(HostFsError::from_io(&err)),
         };
 
@@ -590,7 +601,20 @@ impl HostFsService {
             &final_bytes_owned
         };
 
-        write_atomic_temp(parent_dir, &target, final_slice, preserve_permissions)?;
+        if hard_linked {
+            write_in_place(&target, offset, bytes)?;
+        } else {
+            let exists = preserve_permissions.is_some();
+            match write_atomic_temp(parent_dir, &target, final_slice, preserve_permissions) {
+                // The directory does not allow a new file, but the target itself can be writable.
+                Err(AtomicWriteError::Io(err))
+                    if exists && err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    write_in_place(&target, offset, bytes)?;
+                }
+                result => result?,
+            }
+        }
 
         let new_meta = std::fs::metadata(&target)?;
         let stat = metadata_to_stat(&new_meta);
@@ -1276,5 +1300,57 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("expected EEXIST on symlink onto root"));
         assert_eq!(symlink_root.errno, "EEXIST");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_keeps_hard_links_and_renames_other_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let (a, b) = (root.path().join("a.txt"), root.path().join("b.txt"));
+        let single = root.path().join("single.txt");
+        std::fs::write(&a, b"a long first version").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::hard_link(&a, &b).unwrap_or_else(|e| panic!("link: {e}"));
+        std::fs::write(&single, b"old").unwrap_or_else(|e| panic!("write: {e}"));
+        let ino = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.ino());
+        let single_ino = ino(&single);
+
+        for (offset, bytes) in [(0, b"short".as_slice()), (5, b"+more".as_slice())] {
+            svc.write(&a, offset, bytes, false)
+                .unwrap_or_else(|e| panic!("write at {offset}: {e}"));
+        }
+        assert_eq!(ino(&a), ino(&b));
+        assert_eq!(std::fs::read(&b).ok().as_deref(), Some(b"short+more".as_slice()));
+
+        svc.write(&single, 0, b"new", false)
+            .unwrap_or_else(|e| panic!("write single: {e}"));
+        assert_ne!(ino(&single), single_ino, "single-link files use the atomic rename");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_updates_writable_file_in_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let dir = root.path().join("ro");
+        let file = dir.join("f.txt");
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(&file, b"old content").unwrap_or_else(|e| panic!("write: {e}"));
+        let chmod = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| panic!("chmod: {e}"));
+        };
+        chmod(0o555);
+        let saved = svc.write(&file, 0, b"new", false);
+        let created = svc.write(&dir.join("other.txt"), 0, b"x", false);
+        chmod(0o755);
+
+        saved.unwrap_or_else(|e| panic!("save: {e}"));
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"new".as_slice()));
+        assert_eq!(created.err().map(|e| e.errno), Some("EACCES"));
     }
 }
