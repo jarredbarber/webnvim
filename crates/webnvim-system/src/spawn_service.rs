@@ -948,6 +948,10 @@ impl Drain {
 
     /// Counts output whose send began at `start`. A slow client does not shorten the read.
     fn sent(&mut self, len: usize, start: tokio::time::Instant) {
+        // The deadline must not move again after the byte limit.
+        if self.bytes_left == 0 {
+            return;
+        }
         let now = tokio::time::Instant::now();
         self.idle_end = now + EXIT_DRAIN_IDLE;
         self.end += now - start;
@@ -1214,6 +1218,12 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_manager_reports_exit_while_output_is_held_and_closes_read_ends() {
+        // A holder that is never silent for `EXIT_DRAIN_IDLE`, and one that never pauses.
+        report_exit_while_output_is_held("while echo x; do sleep 0.02; done").await;
+        report_exit_while_output_is_held("exec yes").await;
+    }
+
+    async fn report_exit_while_output_is_held(holder: &str) {
         let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let canon = std::fs::canonicalize(dir.path()).unwrap_or_else(|e| panic!("canon: {e}"));
         let (tx, mut rx) = mpsc::channel(64);
@@ -1225,7 +1235,7 @@ mod tests {
             command: "sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "(exec 2>&-; while echo x; do sleep 0.02; done) & exit 3".to_owned(),
+                format!("(exec 2>&-; {holder}) & exit 3"),
             ],
             cwd: None,
             env: BTreeMap::new(),
