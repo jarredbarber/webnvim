@@ -13,6 +13,7 @@ import {
   PROC_SOCK_DATA,
   PROC_SOCK_OPENED,
   PROC_STARTED,
+  PROC_STATE,
   PROC_STDERR,
   PROC_STDOUT,
   type ProcMessage,
@@ -78,6 +79,10 @@ interface Proc {
   failed?: number;
   /** On a pseudoterminal: the output that Neovim has read and the daemon has not heard of. */
   consumed?: number;
+  /** On a pseudoterminal: the name of its slave on the host, such as `/dev/pts/3`. */
+  ptyName?: string;
+  /** On a pseudoterminal: the stops (true) and continues (false) that Neovim has not taken. */
+  states?: boolean[];
   exit?: { code: number; signal: number };
   /** Neovim has read `exit`. Output can still follow. */
   reaped?: boolean;
@@ -227,6 +232,10 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       const proc = procs.get(header.getUint32(5, true));
       const body = ringBytes((tail + PROC_FRAME_HEADER_BYTES) % ring.length, length);
       tail = (tail + PROC_FRAME_HEADER_BYTES + length) % ring.length;
+      if (type === PROC_STATE) {
+        proc?.states?.push(body[0] === 1);
+        continue;
+      }
       if (type >= PROC_SOCK_OPENED) {
         sock.frame(type, header.getUint32(5, true), body);
         // A host process that connects to Neovim can have changed files before. A new listener
@@ -239,6 +248,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       const view = new DataView(body.buffer);
       if (type === PROC_STARTED) {
         proc.started = true;
+        if (proc.states) proc.ptyName = new TextDecoder().decode(body);
       } else if (type === PROC_FAILED) {
         proc.failed = view.getInt32(0, true);
       } else if (type === PROC_EXIT || type === PROC_PROCESS_EXIT) {
@@ -348,7 +358,10 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
         streams.get(fd)?.peer ?? streams.get(fd) ?? (fd === 1 || fd === 2 ? inherited : undefined);
       const stdin = target(fin);
       const proc: Proc = { out: target(fout), err: target(ferr), started: false };
-      if (spawn.pty) proc.consumed = 0;
+      if (spawn.pty) {
+        proc.consumed = 0;
+        proc.states = [];
+      }
       const pid = start(spawn, !stdin, proc);
       for (const s of [stdin, proc.out, proc.err]) if (s) s.pid = pid;
       return waitForStart(pid, proc);
@@ -374,6 +387,15 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       proc.reaped = true;
       if (proc.ended) procs.delete(pid);
       return proc.exit;
+    },
+    /** The name of the slave of a pseudoterminal, or an empty string. */
+    ptyName(pid: number): string {
+      return procs.get(pid)?.ptyName ?? '';
+    },
+    /** Takes the oldest stop or continue that Neovim has not seen: 1 for a stop, 2 for a continue. */
+    takeState(pid: number): number {
+      const stopped = procs.get(pid)?.states?.shift();
+      return stopped === undefined ? 0 : stopped ? 1 : 2;
     },
     kill(pid: number, signal: number): number {
       const proc = procs.get(pid);

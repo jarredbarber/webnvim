@@ -19,10 +19,10 @@ index 73e7861..a0c0bc1 100644
    // Don't limit remaining data size of PTY master unless when tearing down, as it may
    // have more remaining data than system buffer size (at least on Linux). #3030
 diff --git a/src/nvim/os/pty_proc_unix.c b/src/nvim/os/pty_proc_unix.c
-index 6b3145a..b06fa7f 100644
+index 6b3145a..9916d0d 100644
 --- a/src/nvim/os/pty_proc_unix.c
 +++ b/src/nvim/os/pty_proc_unix.c
-@@ -50,6 +50,16 @@ int forkpty(int *, char *, const struct termios *, const struct winsize *);
+@@ -50,6 +50,18 @@ int forkpty(int *, char *, const struct termios *, const struct winsize *);
  
  #include "os/pty_proc_unix.c.generated.h"
  
@@ -34,12 +34,14 @@ index 6b3145a..b06fa7f 100644
 +extern void webnvim_pty_next(int cols, int rows);
 +extern void webnvim_pty_resize(int pid, int cols, int rows);
 +extern void webnvim_pty_hangup(int pid);
++extern int webnvim_pty_name(int pid, char *buf, int size);
++extern int webnvim_pty_state(int pid);
 +#endif
 +
  #if !defined(HAVE_FORKPTY) && !defined(__APPLE__)
  
  // this header defines STR, just as nvim.h, but it is defined as ('S'<<8),
-@@ -166,6 +176,58 @@ pid_t vim_forkpty(int *amaster, char *name, struct termios *termp, struct winsiz
+@@ -166,6 +178,79 @@ pid_t vim_forkpty(int *amaster, char *name, struct termios *termp, struct winsiz
  # define forkpty vim_forkpty
  #endif
  
@@ -57,6 +59,26 @@ index 6b3145a..b06fa7f 100644
 +  if (proc->internal_close_cb) {
 +    proc->internal_close_cb(proc);
 +  }
++}
++
++/// Reports the stops and continues of terminal processes that the daemon sent. `uv__io_poll` calls
++/// this for each turn, as it does for exits, because the host sends no signal to the loop.
++///
++/// @returns the number of reports
++int webnvim_pty_states(uv_loop_t *uv_loop)
++{
++  Loop *loop = uv_loop->data;
++  int reported = 0;
++  for (size_t i = 0; i < kv_size(loop->children); i++) {
++    Proc *proc = kv_A(loop->children, i);
++    int state;
++    while (proc->type == kProcTypePty && proc->state_cb != NULL
++           && (state = webnvim_pty_state(proc->pid)) != 0) {
++      proc->state_cb(proc, state == 1, proc->data);
++      reported++;
++    }
++  }
++  return reported;
 +}
 +
 +/// @returns zero on success, or negative error code
@@ -91,6 +113,7 @@ index 6b3145a..b06fa7f 100644
 +  if (status == 0) {
 +    proc->pid = ptyproc->uv.pid;
 +    ptyproc->tty_fd = 0;  // Open. There is no file descriptor.
++    webnvim_pty_name(proc->pid, ptyproc->tty_name, sizeof(ptyproc->tty_name));
 +  }
 +  return status;
 +}
@@ -98,7 +121,7 @@ index 6b3145a..b06fa7f 100644
  /// @returns zero on success, or negative error code
  int pty_proc_spawn(PtyProc *ptyproc)
    FUNC_ATTR_NONNULL_ALL
-@@ -232,17 +294,28 @@ error:
+@@ -232,17 +317,28 @@ error:
    waitpid(pid, NULL, 0);
    return status;
  }
@@ -107,7 +130,7 @@ index 6b3145a..b06fa7f 100644
  const char *pty_proc_tty_name(PtyProc *ptyproc)
  {
 +#ifdef __EMSCRIPTEN__
-+  return "";  // The daemon does not report the name of the terminal.
++  return ptyproc->tty_name;  // The name that the daemon reported, such as "/dev/pts/3".
 +#else
    return ptsname(ptyproc->tty_fd);
 +#endif
@@ -127,7 +150,7 @@ index 6b3145a..b06fa7f 100644
  }
  
  void pty_proc_resume(PtyProc *ptyproc)
-@@ -273,17 +346,25 @@ void pty_proc_close(PtyProc *ptyproc)
+@@ -273,17 +369,25 @@ void pty_proc_close(PtyProc *ptyproc)
    FUNC_ATTR_NONNULL_ALL
  {
    pty_proc_close_master(ptyproc);
@@ -153,7 +176,7 @@ index 6b3145a..b06fa7f 100644
      ptyproc->tty_fd = -1;
    }
  }
-@@ -293,6 +374,7 @@ void pty_proc_teardown(Loop *loop)
+@@ -293,6 +397,7 @@ void pty_proc_teardown(Loop *loop)
    uv_signal_stop(&loop->children_watcher);
  }
  
@@ -161,7 +184,7 @@ index 6b3145a..b06fa7f 100644
  static void init_child(PtyProc *ptyproc)
    FUNC_ATTR_NONNULL_ALL FUNC_ATTR_NORETURN
  {
-@@ -453,6 +535,8 @@ static void chld_handler(uv_signal_t *handle, int signum)
+@@ -453,6 +558,8 @@ static void chld_handler(uv_signal_t *handle, int signum)
    }
  }
  
@@ -171,7 +194,7 @@ index 6b3145a..b06fa7f 100644
  {
    PtyProc rv = { 0 };
 diff --git a/src/nvim/os/pty_proc_unix.h b/src/nvim/os/pty_proc_unix.h
-index d3bc8b7..f0d6deb 100644
+index d3bc8b7..9f3998a 100644
 --- a/src/nvim/os/pty_proc_unix.h
 +++ b/src/nvim/os/pty_proc_unix.h
 @@ -3,6 +3,7 @@
@@ -182,13 +205,34 @@ index d3bc8b7..f0d6deb 100644
  
  #include "nvim/event/defs.h"
  
-@@ -11,6 +12,9 @@ typedef struct {
+@@ -11,6 +12,10 @@ typedef struct {
    uint16_t width, height;
    struct winsize winsize;
    int tty_fd;
 +#ifdef __EMSCRIPTEN__
 +  uv_process_t uv;  ///< The host process, which runs on a pseudoterminal of the daemon.
++  char tty_name[128];  ///< The name of the terminal on the host.
 +#endif
  } PtyProc;
  
  #include "os/pty_proc_unix.h.generated.h"
+diff --git a/src/wasm/wasm_stubs.c b/src/wasm/wasm_stubs.c
+index 74fd16c..4a977b1 100644
+--- a/src/wasm/wasm_stubs.c
++++ b/src/wasm/wasm_stubs.c
+@@ -18,6 +18,7 @@
+ 
+ void uv__io_cb(uv_loop_t *loop, uv__io_t *w, unsigned events);
+ int uv__webnvim_reap(uv_loop_t *loop);
++int webnvim_pty_states(uv_loop_t *loop);
+ extern void webnvim_poll(void);
+ 
+ // System info stubs
+@@ -215,6 +216,7 @@ void uv__io_poll(uv_loop_t *loop, int timeout)
+     // Host processes: take the output and the exit status that the page sent.
+     webnvim_poll();
+     reaped = uv__webnvim_reap(loop);
++    reaped += webnvim_pty_states(loop);
+ 
+     // Scan also after an exit: a caller can take a poll without new output as the end of it.
+     if (uv_browser_scan_ready(loop, &idx, &revents)) {

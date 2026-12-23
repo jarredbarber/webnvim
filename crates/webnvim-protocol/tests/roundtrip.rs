@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use webnvim_protocol::{
-    ErrorCode, ProtocolError, RequestId, SpawnCloseOutput, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal,
+    ErrorCode, ProtocolError, RequestId, SpawnCloseOutput, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnState,
     SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse,
     SystemResponseEnvelope, Uri, UriScheme,
 };
@@ -134,7 +134,18 @@ fn system_request_and_response_envelopes_roundtrip() {
     }
 
     let responses = vec![
-        SystemResponse::SpawnStarted { stream_id: 2 },
+        SystemResponse::SpawnStarted {
+            stream_id: 2,
+            pty_name: None,
+        },
+        SystemResponse::SpawnStarted {
+            stream_id: 3,
+            pty_name: Some("/dev/pts/3".to_owned()),
+        },
+        SystemResponse::SpawnState(SpawnState {
+            stream_id: 3,
+            stopped: true,
+        }),
         SystemResponse::SpawnStdinAck { stream_id: 2 },
         SystemResponse::SpawnOutput(SpawnOutput {
             stream_id: 2,
@@ -166,4 +177,24 @@ fn system_request_and_response_envelopes_roundtrip() {
         let env = SystemResponseEnvelope::new(Some(RequestId::Number(idx as u64 + 1)), resp);
         assert_json_roundtrip(&env);
     }
+}
+
+#[test]
+fn spawn_started_and_state_have_the_wire_shape_the_web_client_reads() {
+    let started = SystemResponse::SpawnStarted {
+        stream_id: 1,
+        pty_name: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&started).unwrap_or_default(),
+        r#"{"kind":"spawn_started","result":{"stream_id":1}}"#
+    );
+    let state = SystemResponse::SpawnState(SpawnState {
+        stream_id: 1,
+        stopped: false,
+    });
+    assert_eq!(
+        serde_json::to_string(&state).unwrap_or_default(),
+        r#"{"kind":"spawn_state","result":{"stream_id":1,"stopped":false}}"#
+    );
 }

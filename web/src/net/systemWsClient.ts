@@ -48,12 +48,15 @@ export interface SpawnCallbacks {
   /** The process has exited, and its output is still open. `onExit` follows. */
   onProcessExit?: (result: SpawnExit) => void;
   onExit?: (result: SpawnExit) => void;
+  /** A process on a pseudoterminal stopped or continued. */
+  onState?: (stopped: boolean) => void;
   onError?: (err: Error) => void;
 }
 
 export interface SpawnHandle {
   readonly streamId: number;
-  readonly started: Promise<void>;
+  /** Resolves when the process runs. `ptyName` is the slave of a pseudoterminal on the host. */
+  readonly started: Promise<{ ptyName: string | null }>;
   readonly exit: Promise<SpawnExit>;
   write: (data: Uint8Array | string, eof?: boolean) => Promise<void>;
   closeStdin: () => Promise<void>;
@@ -303,7 +306,7 @@ export class SystemWsClient {
           ? encodeStdinToBase64(params.stdin)
           : null;
 
-    const started = this.unaryRequest<void>(
+    const started = this.unaryRequest<{ ptyName: string | null }>(
       {
         method: 'spawn_start',
         params: {
@@ -321,7 +324,7 @@ export class SystemWsClient {
       },
       (env) => {
         if (env.kind === 'spawn_started') {
-          return;
+          return { ptyName: env.result.pty_name ?? null };
         }
         throw new Error(`Unexpected response kind for spawn_start: ${env.kind}`);
       },
@@ -589,6 +592,11 @@ export class SystemWsClient {
 
     if (envelope.kind === 'spawn_process_exit') {
       this.spawnStreams.get(envelope.result.stream_id)?.callbacks?.onProcessExit?.(envelope.result);
+      return;
+    }
+
+    if (envelope.kind === 'spawn_state') {
+      this.spawnStreams.get(envelope.result.stream_id)?.callbacks?.onState?.(envelope.result.stopped);
       return;
     }
 

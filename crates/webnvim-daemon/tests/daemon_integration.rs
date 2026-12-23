@@ -673,7 +673,7 @@ while True:
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 501),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 501),
         other => panic!("expected SpawnStarted, got {other:?}"),
     }
 
@@ -821,7 +821,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 600),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 600),
         other => panic!("expected SpawnStarted outside the workspace, got {other:?}"),
     }
     loop {
@@ -878,7 +878,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 601),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 601),
         other => panic!("expected SpawnStarted, got {other:?}"),
     }
 
@@ -923,7 +923,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 602),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 602),
         other => panic!("expected SpawnStarted, got {other:?}"),
     }
     let mut exit602 = None;
@@ -964,7 +964,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 603),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 603),
         other => panic!("expected SpawnStarted, got {other:?}"),
     }
     match rpc_call(
@@ -1029,7 +1029,7 @@ async fn spawn_ws_disconnect_terminates_and_reaps_children() {
     )
     .await
     {
-        SystemResponse::SpawnStarted { stream_id } => assert_eq!(stream_id, 701),
+        SystemResponse::SpawnStarted { stream_id, .. } => assert_eq!(stream_id, 701),
         other => panic!("expected SpawnStarted, got {other:?}"),
     }
 
@@ -1168,7 +1168,10 @@ async fn pty_spawn_has_a_terminal_and_resizes_and_takes_signals() {
     let script = "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo tty-$TERM; stty size; pwd; \
                   read x; stty size; read y; exit 7";
     let started = rpc_call(&mut ws, 1, pty_spawn(700, &srv.canon_root, script)).await;
-    assert_eq!(started, SystemResponse::SpawnStarted { stream_id: 700 });
+    let SystemResponse::SpawnStarted { stream_id: 700, pty_name: Some(pty_name) } = started else {
+        panic!("expected the name of the terminal, got {started:?}");
+    };
+    assert!(pty_name.starts_with('/') && std::path::Path::new(&pty_name).exists(), "{pty_name}");
     let mut out = Vec::new();
     let pwd = srv.canon_root.to_string_lossy().into_owned();
     assert_eq!(read_pty(&mut ws, &mut out, Some(&pwd)).await, None);
@@ -1197,6 +1200,46 @@ async fn pty_spawn_has_a_terminal_and_resizes_and_takes_signals() {
     send_request(&mut ws, 6, pty_input(701, b"\x03", false)).await;
     let exit = read_pty(&mut ws, &mut out, None).await;
     assert_eq!(exit.and_then(|e| e.signal), Some(2));
+}
+
+#[tokio::test]
+async fn pty_stop_and_continue_arrive_in_order_before_the_exit() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+    let mut out = Vec::new();
+    let script = "echo $$; read x; exit 4";
+    rpc_call(&mut ws, 1, pty_spawn(730, &srv.canon_root, script)).await;
+    assert_eq!(read_pty(&mut ws, &mut out, Some("\n")).await, None);
+    let pid: i32 = String::from_utf8_lossy(&out)
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("pid {out:?}: {e}"));
+
+    let mut seen = Vec::new();
+    for (id, name) in [(2, "STOP"), (3, "CONT")] {
+        let kill = SpawnKill {
+            stream_id: 730,
+            signal: Some(SpawnSignal::Name(name.to_owned())),
+        };
+        send_request(&mut ws, id, SystemRequest::SpawnKill(kill)).await;
+        loop {
+            match recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await.response {
+                SystemResponse::SpawnState(state) => {
+                    seen.push(state.stopped);
+                    break;
+                }
+                SystemResponse::SpawnExit(exit) => panic!("early exit {exit:?} of {pid}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(seen, [true, false]);
+
+    send_request(&mut ws, 4, pty_input(730, b"\n", false)).await;
+    let exit = read_pty(&mut ws, &mut out, None).await;
+    assert_eq!(exit.map(|e| e.exit_code), Some(Some(4)));
 }
 
 #[tokio::test]

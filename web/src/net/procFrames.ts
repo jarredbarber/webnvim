@@ -10,6 +10,7 @@ export const PROC_STDOUT = 1;
 export const PROC_STDERR = 2;
 /** Body: exit code (i32), signal (i32). */
 export const PROC_EXIT = 3;
+/** Body: the name of the slave of a pseudoterminal on the host, in UTF-8. Empty for pipes. */
 export const PROC_STARTED = 4;
 /** Body: `PROC_ENOENT`, `PROC_EACCES` or `PROC_EIO` (i32). */
 export const PROC_FAILED = 5;
@@ -24,6 +25,9 @@ export const PROC_SOCK_ACCEPT = 9;
 /** Body: the bytes. An empty body is the end of the input. */
 export const PROC_SOCK_DATA = 10;
 export const PROC_SOCK_RESOLVED = 11;
+
+/** A process on a pseudoterminal stopped or continued. Body: one byte, 1 for a stop. */
+export const PROC_STATE = 12;
 
 export type SockAddr = { tcp: { host: string; port: number } } | { unix: { path: string } };
 

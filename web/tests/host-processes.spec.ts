@@ -799,6 +799,47 @@ return {
   });
 });
 
+test('a terminal reports the name of its host pseudoterminal and when its process is suspended', async ({
+  page,
+}) => {
+  // Needs the `nvim.wasm` of #414, which has `0005-run-terminals-on-the-host.patch` with the name
+  // and the state. Delete this line there.
+  test.fixme(true, 'waits for the rebuilt nvim.wasm of #414');
+  await withEditor(page, {}, async (daemon) => {
+    const pidFile = path.join(daemon.workdir, 'term.pid');
+    const ttyFile = path.join(daemon.workdir, 'term.tty');
+    const pty = await runChunk<string>(
+      page,
+      daemon,
+      `
+vim.cmd('enew!')
+_G.job = vim.fn.jobstart('echo $$ > term.pid; tty > term.tty; read x', { term = true })
+vim.wait(5000, function() return vim.fn.filereadable('term.tty') == 1 end, 20)
+return vim.api.nvim_get_chan_info(vim.bo.channel).pty`,
+    );
+    const tty = fs.readFileSync(ttyFile, 'utf8').trim();
+    expect(pty).not.toBe('');
+    expect(pty).toBe(tty);
+
+    // A stop and a continue of the host process reach the terminal.
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    process.kill(pid, 'SIGSTOP');
+    await waitForCanvasText(page, '[Process suspended]');
+    process.kill(pid, 'SIGCONT');
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const w = window.__webnvim!;
+          return Array.from({ length: w.rows() }, (_, r) => w.getRowText(r)).some((line) =>
+            line.includes('[Process suspended]'),
+          );
+        }),
+      )
+      .toBe(false);
+    process.kill(pid, 'SIGKILL');
+  });
+});
+
 test('terminal jobs run full-screen programs and report output, signals and exit status', async ({
   page,
 }) => {

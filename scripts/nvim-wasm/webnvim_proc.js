@@ -42,6 +42,15 @@ addToLibrary({
   },
   webnvim_pty_resize: (pid, cols, rows) => Module['webnvimProc'].resize(pid, { cols, rows }),
   webnvim_pty_hangup: (pid) => Module['webnvimProc'].hangup(pid),
+  // Writes the name of the slave of the terminal of a host process to `buf`. Returns its length.
+  webnvim_pty_name__deps: ['$stringToUTF8'],
+  webnvim_pty_name: (pid, buf, size) => {
+    const name = Module['webnvimProc'].ptyName(pid);
+    stringToUTF8(name, buf, size);
+    return name.length;
+  },
+  // Takes the oldest stop or continue of a terminal process: 1 for a stop, 2 for a continue, or 0.
+  webnvim_pty_state: (pid) => Module['webnvimProc'].takeState(pid),
   // Returns the length of the path of the program `name` on the host, or 0 if there is none.
   webnvim_which__deps: ['$webnvimEnv', '$UTF8ToString', '$stringToUTF8'],
   webnvim_which: (name, envp, buf, size) => {

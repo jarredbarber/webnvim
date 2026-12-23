@@ -85,13 +85,16 @@ export type SystemRequestEnvelope = SystemRequest & {
 };
 
 export type SystemResponse =
-  | { kind: 'spawn_started'; result: { stream_id: number } }
+  /** `pty_name` is the name of the slave of a pseudoterminal on the host. */
+  | { kind: 'spawn_started'; result: { stream_id: number; pty_name?: string } }
   | { kind: 'spawn_stdin_ack'; result: { stream_id: number } }
   | { kind: 'spawn_output'; result: SpawnOutput }
   | { kind: 'spawn_kill_ack'; result: { stream_id: number } }
   | { kind: 'spawn_close_output_ack'; result: { stream_id: number } }
   | { kind: 'spawn_process_exit'; result: SpawnExit }
   | { kind: 'spawn_exit'; result: SpawnExit }
+  /** A process on a pseudoterminal stopped (`SIGSTOP`) or continued (`SIGCONT`). */
+  | { kind: 'spawn_state'; result: { stream_id: number; stopped: boolean } }
   | { kind: 'spawn_resize_ack'; result: { stream_id: number } }
   | { kind: 'spawn_consumed_ack'; result: { stream_id: number } }
   | { kind: 'sock_opened'; result: { stream_id: number; local: SockAddr; peer: SockAddr | null } }
