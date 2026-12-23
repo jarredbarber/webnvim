@@ -26,7 +26,7 @@ export const PROC_SOCK_ACCEPT = 9;
 export const PROC_SOCK_DATA = 10;
 export const PROC_SOCK_RESOLVED = 11;
 /** Body: JSON `{ from, data_b64 }`. One datagram of a UDP socket. */
-export const PROC_SOCK_DATAGRAM = 12;
+export const PROC_SOCK_DATAGRAM = 13;
 
 /** A process on a pseudoterminal stopped or continued. Body: one byte, 1 for a stop. */
 export const PROC_STATE = 12;
