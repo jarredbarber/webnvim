@@ -24,7 +24,6 @@ export interface RpcTransport {
   onExit(handler: (code: number) => void): () => void;
   onStatus?(handler: (text: string) => void): () => void;
   onError?(handler: (message: string) => void): () => void;
-  invalidateHostFsCache?(): void;
 }
 
 export interface WorkerTransportOptions {
@@ -118,7 +117,6 @@ export class WorkerTransport implements RpcTransport {
   private readonly drainTimeoutMs: number;
   private state: Int32Array | null = null;
   private ringData: Uint8Array | null = null;
-  private hostFsControl: Int32Array | null = null;
   private sharedState: Int32Array | null = null;
   private stdinFd = 9;
   private worker: WorkerLike | null = null;
@@ -175,10 +173,6 @@ export class WorkerTransport implements RpcTransport {
     const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + this.cap);
     this.state = new Int32Array(sab, 0, 3);
     this.ringData = new Uint8Array(sab, SAB_HEADER_BYTES, this.cap);
-    const hasWorkspace =
-      typeof this.options.workspaceRoot === 'string' && this.options.workspaceRoot.trim().length > 0;
-    const hostFsSab = hasWorkspace ? new SharedArrayBuffer(4) : null;
-    this.hostFsControl = hostFsSab ? new Int32Array(hostFsSab, 0, 1) : null;
 
     const workerUrl = this.options.workerUrl ?? defaultWorkerUrl();
     const wasmBaseUrl = this.options.wasmBaseUrl ?? defaultWasmBaseUrl();
@@ -202,7 +196,6 @@ export class WorkerTransport implements RpcTransport {
     worker.postMessage({
       type: 'init',
       sab,
-      hostFsSab,
       cap: this.cap,
       wasmBaseUrl,
       workspaceRoot: this.options.workspaceRoot ?? null,
@@ -440,13 +433,6 @@ export class WorkerTransport implements RpcTransport {
     this.scheduleDrain(false);
   }
 
-  invalidateHostFsCache(): void {
-    if (!this.hostFsControl) {
-      return;
-    }
-    Atomics.add(this.hostFsControl, 0, 1);
-  }
-
   close(): void {
     this.intentionalClose = true;
     this.teardownTransport();
@@ -463,7 +449,6 @@ export class WorkerTransport implements RpcTransport {
     const prev = this.worker;
     this.worker = null;
     this.sharedState = null;
-    this.hostFsControl = null;
     this.state = null;
     this.ringData = null;
     if (prev) {

@@ -440,7 +440,7 @@ export async function runNvimLua(
 export async function runNvimRemoteLuaFile(page: Page, luaPath: string): Promise<void> {
   await runNvimLua(
     page,
-    `pcall((vim.uv or vim.loop).fs_lstat, (vim.env.WEBNVIM_WORKSPACE_ROOT or '') .. '/.__webnvim_invalidate_all__'); dofile(${JSON.stringify(luaPath)})`,
+    `require('webnvim.vfs').clear_all(); dofile(${JSON.stringify(luaPath)})`,
   );
 }
 

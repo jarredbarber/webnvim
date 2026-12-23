@@ -3,7 +3,6 @@
 let cap = 1 << 18;
 let state = null;
 let ringData = null;
-let hostFsControl = null;
 let moduleRef = null;
 let stdinFd = 9;
 let stderrBuffer = [];
@@ -13,6 +12,11 @@ const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 const DEFAULT_HOME_DIR = '/home/user';
 const MEMFS_CACHE_HOME = '/tmp/nvim-cache';
 const MEMFS_SWAP_DIR = '/tmp/nvim-swap';
+
+// Lua clears HOSTFS caches with `uv.fs_lstat(HOSTFS_CLEAR_MARKER .. suffix)`. The suffix is empty
+// (clear everything), HOSTFS_CLEAR_KEEP_PREFETCHED, or the absolute path to clear.
+const HOSTFS_CLEAR_MARKER = '/.webnvim-clear';
+const HOSTFS_CLEAR_KEEP_PREFETCHED = ':keep-prefetched';
 
 const HOSTFS_ERRNO = {
   EPERM: 63,
@@ -91,20 +95,19 @@ function createHostFs(m) {
   let pendingOpenTruncNode = null;
   let pendingCreatedNode = null;
 
+  // Every cache is keyed by canonical path. `statCache` follows a leaf symlink, `lstatCache` does not.
   const statCache = new Map();
+  const lstatCache = new Map();
   const readlinkCache = new Map();
   const readdirCache = new Map();
   const readCache = new Map();
-  const completeDirs = new Set();
-  const prefetchedRoots = new Set();
+  // Paths whose cached entries all come from prefetch()
+  const prefetched = new Set();
+  const pathCaches = [statCache, lstatCache, readlinkCache, readdirCache, readCache, prefetched];
   const mountedRoots = new Set();
-  const STREAM_READ_AHEAD_MAX_BYTES = 2 * 1024 * 1024;
-
-  function readHostFsCacheGen() {
-    return hostFsControl ? Atomics.load(hostFsControl, 0) : 0;
-  }
-
-  let lastCacheGen = readHostFsCacheGen();
+  const READ_AHEAD_BYTES = 1024 * 1024;
+  // The daemon returns at most this many bytes per read.
+  const LOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 
   function parentDirOf(path) {
     if (!path || path === '/') return '/';
@@ -123,88 +126,19 @@ function createHostFs(m) {
     );
   }
 
-  function invalidateEntry(path) {
-    statCache.delete(`0:${path}`);
-    statCache.delete(`1:${path}`);
-    readlinkCache.delete(path);
-    readdirCache.delete(path);
-    readCache.delete(path);
-    completeDirs.delete(path);
-  }
-
-  function invalidateSubtree(prefix) {
-    for (const key of Array.from(statCache.keys())) {
-      if (isSameOrDescendant(key.slice(2), prefix)) {
-        statCache.delete(key);
+  function dropEntries(path, includeDescendants = false) {
+    for (const cache of pathCaches) {
+      cache.delete(path);
+      if (!includeDescendants) continue;
+      for (const key of cache.keys()) {
+        if (isSameOrDescendant(key, path)) cache.delete(key);
       }
     }
-    for (const key of Array.from(readlinkCache.keys())) {
-      if (isSameOrDescendant(key, prefix)) {
-        readlinkCache.delete(key);
-      }
-    }
-    for (const key of Array.from(readdirCache.keys())) {
-      if (isSameOrDescendant(key, prefix)) {
-        readdirCache.delete(key);
-      }
-    }
-    for (const key of Array.from(readCache.keys())) {
-      if (isSameOrDescendant(key, prefix)) {
-        readCache.delete(key);
-      }
-    }
-    for (const key of Array.from(completeDirs.keys())) {
-      if (isSameOrDescendant(key, prefix)) {
-        completeDirs.delete(key);
-      }
-    }
-  }
-
-  function invalidateMutation(path, includeDescendants = false) {
-    if (includeDescendants) {
-      invalidateSubtree(path);
-    } else {
-      invalidateEntry(path);
-    }
+    // The parent keeps its lstat: lookups only take the file type from it, and dropping it would
+    // cost a request for every prefetched sibling.
     const parent = parentDirOf(path);
-    statCache.delete(`0:${parent}`);
-    statCache.delete(`1:${parent}`);
+    statCache.delete(parent);
     readdirCache.delete(parent);
-    completeDirs.delete(parent);
-  }
-
-  function isUnderPrefetchedRoot(path) {
-    for (const root of prefetchedRoots) {
-      if (root === '/' || path === root || path.startsWith(`${root}/`)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function isPrefetchedAncestor(path) {
-    if (path === '/') {
-      return prefetchedRoots.size > 0;
-    }
-    const prefix = `${path}/`;
-    for (const root of prefetchedRoots) {
-      if (root.startsWith(prefix)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function shouldPreserveOnFocus(path, includeAncestors) {
-    return isUnderPrefetchedRoot(path) || (includeAncestors && isPrefetchedAncestor(path));
-  }
-
-  function invalidatePositiveStats(preservePrefetched = false) {
-    for (const [key, entry] of Array.from(statCache.entries())) {
-      if (entry.ok && (!preservePrefetched || !shouldPreserveOnFocus(key.slice(2), true))) {
-        statCache.delete(key);
-      }
-    }
   }
 
   function collectOpenNodeAncestors() {
@@ -221,76 +155,89 @@ function createHostFs(m) {
     return keep;
   }
 
-  function pruneHostChildren(node, keepNodes, preservePrefetched = false) {
-    if (!node || !node._hostChildren) return;
-    for (const child of Array.from(node._hostChildren.values())) {
-      pruneHostChildren(child, keepNodes, preservePrefetched);
-      if (
-        !keepNodes.has(child) &&
-        (!preservePrefetched || !shouldPreserveOnFocus(m.FS.getPath(child), true))
-      ) {
-        destroyHostNode(child);
-      }
+  function pruneHostNode(node, keepNodes) {
+    for (const child of Array.from(node._hostChildren?.values() ?? [])) {
+      pruneHostNode(child, keepNodes);
+    }
+    if (!keepNodes.has(node)) {
+      destroyHostNode(node);
     }
   }
 
-  function invalidateFocusCaches() {
-    for (const key of Array.from(statCache.keys())) {
-      if (!shouldPreserveOnFocus(key.slice(2), true)) {
-        statCache.delete(key);
-      }
-    }
-    for (const key of Array.from(readlinkCache.keys())) {
-      if (!shouldPreserveOnFocus(key, false)) {
-        readlinkCache.delete(key);
-      }
-    }
-    for (const key of Array.from(readdirCache.keys())) {
-      if (!shouldPreserveOnFocus(key, false)) {
-        readdirCache.delete(key);
-      }
-    }
-    for (const key of Array.from(readCache.keys())) {
-      if (!shouldPreserveOnFocus(key, false)) {
-        readCache.delete(key);
-      }
-    }
-    for (const key of Array.from(completeDirs)) {
-      if (!shouldPreserveOnFocus(key, false)) {
-        completeDirs.delete(key);
+  function clearAll(keepPrefetched = false) {
+    for (const cache of pathCaches) {
+      for (const path of cache.keys()) {
+        if (!keepPrefetched || !prefetched.has(path)) cache.delete(path);
       }
     }
     const keepNodes = collectOpenNodeAncestors();
     for (const rootNode of mountedRoots) {
-      pruneHostChildren(rootNode, keepNodes, true);
+      for (const child of Array.from(rootNode._hostChildren.values())) {
+        pruneHostNode(child, keepNodes);
+      }
     }
   }
 
-  function invalidateAllCaches() {
-    statCache.clear();
-    readlinkCache.clear();
-    readdirCache.clear();
-    readCache.clear();
-    completeDirs.clear();
-    const keepNodes = collectOpenNodeAncestors();
-    for (const rootNode of mountedRoots) {
-      pruneHostChildren(rootNode, keepNodes, false);
+  function lookupDir(dir) {
+    const lookup = () => m.FS.lookupPath(dir, { follow: true }).node;
+    try {
+      return lookup();
+    } catch {
+      if (dir === '/') return null;
+    }
+    // A cached ENOENT for an ancestor hides everything below it, so clear from the top down.
+    clearPath(dir);
+    try {
+      return lookup();
+    } catch {
+      return null;
     }
   }
 
-  function checkCacheGen() {
-    const gen = readHostFsCacheGen();
-    if (gen !== lastCacheGen) {
-      lastCacheGen = gen;
-      invalidateFocusCaches();
+  // Clears `path` and, when it is a symlink, every hop to its final target.
+  function clearPath(path) {
+    let next = path;
+    for (let hops = 0; hops < 40 && next !== undefined; hops += 1) {
+      const current = next.replace(/\/+$/, '');
+      if (current === '') return;
+      const parent = lookupDir(parentDirOf(current));
+      if (!parent) return;
+      const name = current.slice(current.lastIndexOf('/') + 1);
+      const canonical = childPath(parent, name);
+      const target = readlinkCache.get(canonical);
+      dropEntries(canonical);
+      const node = parent._hostChildren?.get(name);
+      if (node) {
+        pruneHostNode(node, collectOpenNodeAncestors());
+      }
+      next = target === undefined || target.startsWith('/') ? target : childPath(parent, target);
     }
+  }
+
+  function wrapLstatForClearMarker() {
+    const origLstat = m.FS.lstat.bind(m.FS);
+    m.FS.lstat = function (path) {
+      if (typeof path !== 'string' || !path.startsWith(HOSTFS_CLEAR_MARKER)) {
+        return origLstat(path);
+      }
+      const suffix = path.slice(HOSTFS_CLEAR_MARKER.length);
+      if (suffix.startsWith('/')) {
+        clearPath(suffix);
+      } else {
+        clearAll(suffix === HOSTFS_CLEAR_KEEP_PREFETCHED);
+      }
+      throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
+    };
+  }
+
+  function cacheNewStat(path, stat) {
+    statCache.set(path, { ok: true, stat });
+    lstatCache.set(path, { ok: true, stat });
   }
 
   function getCachedStat(path, follow) {
-    checkCacheGen();
-    const followBit = follow ? 1 : 0;
-    const cacheKey = `${followBit}:${path}`;
-    const cached = statCache.get(cacheKey);
+    const cache = follow ? statCache : lstatCache;
+    const cached = cache.get(path);
     if (cached) {
       if (cached.ok) {
         return cached.stat;
@@ -298,35 +245,26 @@ function createHostFs(m) {
       throw new m.FS.ErrnoError(cached.errno);
     }
     if (path !== '/') {
-      const parent = parentDirOf(path);
-      if (completeDirs.has(parent)) {
-        const slashIdx = path.lastIndexOf('/');
-        const baseName = slashIdx >= 0 ? path.slice(slashIdx + 1) : path;
-        const dirCached = readdirCache.get(parent);
-        if (dirCached && dirCached.complete && !dirCached.names.has(baseName)) {
-          statCache.set(cacheKey, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
-          if (followBit === 0) {
-            statCache.set(`1:${path}`, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
-          }
-          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
-        }
+      const listing = readdirCache.get(parentDirOf(path));
+      if (listing?.complete && !listing.names.has(path.slice(path.lastIndexOf('/') + 1))) {
+        throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
       }
     }
     try {
       const stat = hostFsJson(
         'GET',
-        `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${followBit}`,
+        `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`,
       );
-      statCache.set(cacheKey, { ok: true, stat });
+      cache.set(path, { ok: true, stat });
       if (!m.FS.isLink(stat.mode)) {
-        statCache.set(`${followBit ? 0 : 1}:${path}`, { ok: true, stat });
+        (follow ? lstatCache : statCache).set(path, { ok: true, stat });
       }
       return stat;
     } catch (err) {
       if (isCacheableStatError(err)) {
-        statCache.set(cacheKey, { ok: false, errno: err.errno });
-        if (followBit === 0 && err.errno === HOSTFS_ERRNO.ENOENT) {
-          statCache.set(`1:${path}`, { ok: false, errno: err.errno });
+        cache.set(path, { ok: false, errno: err.errno });
+        if (!follow && err.errno === HOSTFS_ERRNO.ENOENT) {
+          statCache.set(path, { ok: false, errno: err.errno });
         }
       }
       throw err;
@@ -394,25 +332,13 @@ function createHostFs(m) {
     return JSON.parse(xhr.responseText);
   }
 
-  function hostFsReadBytes(path, offset, length) {
-    checkCacheGen();
-    const cachedBytes = readCache.get(path);
-    if (cachedBytes !== undefined) {
-      if (offset >= cachedBytes.length || length <= 0) {
-        return new Uint8Array(0);
-      }
-      const end = Math.min(cachedBytes.length, offset + length);
-      return cachedBytes.subarray(offset, end);
-    }
+  function fetchHostBytes(path, offset, length) {
     const url =
       `/api/fs/read?path=${encodeURIComponent(path)}` +
       `&offset=${encodeURIComponent(String(offset))}` +
       `&length=${encodeURIComponent(String(length))}`;
     const xhr = hostFsXhr('GET', url, null, 'arraybuffer');
-    if (xhr.response instanceof ArrayBuffer) {
-      return new Uint8Array(xhr.response);
-    }
-    return new Uint8Array(0);
+    return new Uint8Array(xhr.response instanceof ArrayBuffer ? xhr.response : 0);
   }
 
   function decodeBase64Bytes(b64) {
@@ -455,22 +381,33 @@ function createHostFs(m) {
     return undefined;
   }
 
+  // A flush sends the whole file, so the load must read the current bytes and must not take its
+  // length from a cached stat.
   function ensureHostStreamLoaded(stream) {
     if (stream._hostLoaded) {
       return;
     }
-    stream._hostReadBuf = null;
     const path = m.FS.getPath(stream.node);
-    const stat = getCachedStat(path, true);
-    const size = typeof stat.size === 'number' && stat.size > 0 ? stat.size : 0;
-    if (size === 0) {
-      stream._hostWriteBuf = new Uint8Array(0);
-      stream._hostWriteLen = 0;
+    const chunks = [];
+    let size = 0;
+    let chunk;
+    do {
+      chunk = fetchHostBytes(path, size, LOAD_CHUNK_BYTES);
+      chunks.push(chunk);
+      size += chunk.length;
+    } while (chunk.length === LOAD_CHUNK_BYTES);
+    if (chunks.length === 1) {
+      stream._hostWriteBuf = chunk;
     } else {
-      const existing = hostFsReadBytes(path, 0, size);
-      stream._hostWriteBuf = existing.slice();
-      stream._hostWriteLen = existing.length;
+      stream._hostWriteBuf = new Uint8Array(size);
+      let offset = 0;
+      for (const part of chunks) {
+        stream._hostWriteBuf.set(part, offset);
+        offset += part.length;
+      }
     }
+    stream._hostWriteLen = size;
+    stream._hostReadWindow = null;
     stream._hostLoaded = true;
   }
 
@@ -507,7 +444,7 @@ function createHostFs(m) {
     );
     stream._hostDirty = false;
     stream._hostCreated = false;
-    invalidateMutation(path, false);
+    dropEntries(path);
     try {
       const res = JSON.parse(xhr.responseText || '{}');
       if (typeof res.mtime_ms === 'number') {
@@ -634,61 +571,44 @@ function createHostFs(m) {
           }
         } finally {
           if (mutated) {
-            invalidateMutation(path, false);
+            dropEntries(path);
           }
         }
       },
       lookup(parent, name) {
-        checkCacheGen();
-        if (name === '.__webnvim_invalidate_stat__') {
-          invalidatePositiveStats(true);
-          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
-        }
-        if (name === '.__webnvim_invalidate_focus__') {
-          invalidateFocusCaches();
-          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
-        }
-        if (name === '.__webnvim_invalidate_all__') {
-          invalidateAllCaches();
-          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
-        }
-        const parentPath = m.FS.getPath(parent);
-        const dirCached = readdirCache.get(parentPath);
-        if (dirCached && dirCached.complete && !dirCached.names.has(name)) {
-          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
-        }
         const path = childPath(parent, name);
         const stat = getCachedStat(path, false);
         return createHostNode(parent, name, stat.mode, stat.rdev || 0);
       },
       mknod(parent, name, mode) {
         const path = childPath(parent, name);
-        if (m.FS.isDir(mode)) {
-          const stat = hostFsJson('POST', '/api/fs/mkdir', { path, mode: mode & 0o777 });
-          invalidateMutation(path, false);
-          statCache.set(`0:${path}`, { ok: true, stat });
-          statCache.set(`1:${path}`, { ok: true, stat });
-          return createHostNode(parent, name, stat.mode, stat.rdev || 0);
+        const isDir = m.FS.isDir(mode);
+        if (!isDir && !m.FS.isFile(mode)) {
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
         }
-        if (m.FS.isFile(mode)) {
-          const stat = hostFsJson('POST', '/api/fs/mknod', { path, mode: mode & 0o777 });
-          invalidateMutation(path, false);
-          statCache.set(`0:${path}`, { ok: true, stat });
-          statCache.set(`1:${path}`, { ok: true, stat });
-          const node = createHostNode(parent, name, stat.mode, stat.rdev || 0);
-          if (inFsOpen) {
-            pendingCreatedNode = node;
-          }
-          return node;
+        let stat;
+        try {
+          stat = hostFsJson('POST', isDir ? '/api/fs/mkdir' : '/api/fs/mknod', {
+            path,
+            mode: mode & 0o777,
+          });
+        } finally {
+          // On EEXIST the host created the path after its ENOENT was cached.
+          dropEntries(path);
         }
-        throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
+        cacheNewStat(path, stat);
+        const node = createHostNode(parent, name, stat.mode, stat.rdev || 0);
+        if (!isDir && inFsOpen) {
+          pendingCreatedNode = node;
+        }
+        return node;
       },
       rename(oldNode, newDir, newName) {
         const oldPath = m.FS.getPath(oldNode);
         const newPath = childPath(newDir, newName);
         hostFsJson('POST', '/api/fs/rename', { old_path: oldPath, new_path: newPath });
-        invalidateMutation(oldPath, true);
-        invalidateMutation(newPath, true);
+        dropEntries(oldPath, true);
+        dropEntries(newPath, true);
         if (newDir._hostChildren && newDir._hostChildren.has(newName)) {
           const overwritten = newDir._hostChildren.get(newName);
           if (overwritten && overwritten !== oldNode) {
@@ -710,7 +630,7 @@ function createHostFs(m) {
       unlink(parent, name) {
         const path = childPath(parent, name);
         hostFsJson('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
-        invalidateMutation(path, false);
+        dropEntries(path);
         if (parent._hostChildren) {
           parent._hostChildren.delete(name);
         }
@@ -718,13 +638,12 @@ function createHostFs(m) {
       rmdir(parent, name) {
         const path = childPath(parent, name);
         hostFsJson('DELETE', `/api/fs/rmdir?path=${encodeURIComponent(path)}`);
-        invalidateMutation(path, true);
+        dropEntries(path, true);
         if (parent._hostChildren) {
           parent._hostChildren.delete(name);
         }
       },
       readdir(node) {
-        checkCacheGen();
         const path = m.FS.getPath(node);
         const cached = readdirCache.get(path);
         if (cached) {
@@ -742,9 +661,6 @@ function createHostFs(m) {
           names,
           complete: isComplete,
         });
-        if (isComplete) {
-          completeDirs.add(path);
-        }
         syncReaddirChildren(node, entries);
         return ['.', '..', ...entries.map((e) => e.name)];
       },
@@ -754,8 +670,8 @@ function createHostFs(m) {
           target: oldPath,
           link_path: linkPath,
         });
-        invalidateMutation(linkPath, false);
-        statCache.set(`0:${linkPath}`, { ok: true, stat });
+        dropEntries(linkPath);
+        lstatCache.set(linkPath, { ok: true, stat });
         readlinkCache.set(linkPath, oldPath);
         return createHostNode(parent, newName, stat.mode, stat.rdev || 0);
       },
@@ -763,7 +679,6 @@ function createHostFs(m) {
         if (!m.FS.isLink(node.mode)) {
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
         }
-        checkCacheGen();
         const path = m.FS.getPath(node);
         if (readlinkCache.has(path)) {
           return readlinkCache.get(path);
@@ -775,67 +690,50 @@ function createHostFs(m) {
     },
     stream_ops: {
       open(stream) {
-        stream._hostReadBuf = null;
         stream._hostCreated = pendingCreatedNode === stream.node;
-        if (pendingCreatedNode === stream.node) {
+        if (stream._hostCreated) {
           pendingCreatedNode = null;
         }
-        if (pendingOpenTruncNode === stream.node) {
+        const truncated = pendingOpenTruncNode === stream.node;
+        if (truncated) {
           pendingOpenTruncNode = null;
-          stream._hostDeferredTrunc = true;
-          stream._hostLoaded = true;
-          stream._hostWriteBuf = new Uint8Array(0);
-          stream._hostWriteLen = 0;
-          stream._hostDirty = true;
-        } else {
-          stream._hostDeferredTrunc = false;
-          stream._hostLoaded = false;
-          stream._hostWriteBuf = null;
-          stream._hostWriteLen = 0;
-          stream._hostDirty = false;
         }
+        // A file that this open created or truncated is empty, so there is nothing to load.
+        stream._hostLoaded = stream._hostCreated || truncated;
+        stream._hostWriteBuf = stream._hostLoaded ? new Uint8Array(0) : null;
+        stream._hostWriteLen = 0;
+        stream._hostDirty = truncated;
+        stream._hostReadWindow = null;
       },
       read(stream, buffer, offset, length, position) {
         if (length <= 0) return 0;
+        const copyFrom = (bytes, start, end) => {
+          const size = Math.max(0, Math.min(end - start, length));
+          buffer.set(bytes.subarray(start, start + size), offset);
+          return size;
+        };
         if (stream._hostLoaded) {
-          if (position >= stream._hostWriteLen) return 0;
-          const size = Math.min(stream._hostWriteLen - position, length);
-          buffer.set(stream._hostWriteBuf.subarray(position, position + size), offset);
-          return size;
-        }
-        if (stream._hostReadBuf) {
-          if (position >= stream._hostReadBuf.length) return 0;
-          const size = Math.min(stream._hostReadBuf.length - position, length);
-          buffer.set(stream._hostReadBuf.subarray(position, position + size), offset);
-          return size;
+          return copyFrom(stream._hostWriteBuf, position, stream._hostWriteLen);
         }
         const path = m.FS.getPath(stream.node);
-        if (position === 0 && !readCache.has(path)) {
-          try {
-            const stat = getCachedStat(path, true);
-            if (
-              stat &&
-              typeof stat.size === 'number' &&
-              stat.size > length &&
-              stat.size <= STREAM_READ_AHEAD_MAX_BYTES
-            ) {
-              const fullBytes = hostFsReadBytes(path, 0, stat.size);
-              stream._hostReadBuf = fullBytes;
-              const size = Math.min(fullBytes.length, length);
-              if (size > 0) {
-                buffer.set(fullBytes.subarray(0, size), offset);
-              }
-              return size;
-            }
-          } catch {
-            // Fall back to direct range read
-          }
+        const prefetchedBytes = readCache.get(path);
+        if (prefetchedBytes !== undefined) {
+          return copyFrom(prefetchedBytes, position, prefetchedBytes.length);
         }
-        const bytes = hostFsReadBytes(path, position, length);
-        if (bytes.length > 0) {
-          buffer.set(bytes, offset);
+        let window = stream._hostReadWindow;
+        const windowEnd = window ? window.start + window.bytes.length : 0;
+        if (window?.atEof && position === windowEnd) {
+          // Report EOF once from the short read. The next read asks the daemon for appended bytes.
+          stream._hostReadWindow = null;
+          return 0;
         }
-        return bytes.length;
+        if (!window || position < window.start || position >= windowEnd) {
+          const wanted = Math.min(Math.max(length, READ_AHEAD_BYTES), LOAD_CHUNK_BYTES);
+          const bytes = fetchHostBytes(path, position, wanted);
+          window = { start: position, bytes, atEof: bytes.length > 0 && bytes.length < wanted };
+          stream._hostReadWindow = window;
+        }
+        return copyFrom(window.bytes, position - window.start, window.bytes.length);
       },
       write(stream, buffer, offset, length, position) {
         ensureHostStreamLoaded(stream);
@@ -885,7 +783,9 @@ function createHostFs(m) {
           position += stream.position;
         } else if (whence === 2) {
           if (m.FS.isFile(stream.node.mode)) {
-            if (stream._hostLoaded) {
+            if (stream.isWrite) {
+              // FS.write seeks to the end before it writes to an O_APPEND stream.
+              ensureHostStreamLoaded(stream);
               position += stream._hostWriteLen;
             } else {
               const attr = HOSTFS.node_ops.getattr(stream.node);
@@ -905,7 +805,7 @@ function createHostFs(m) {
         return 0;
       },
       close(stream) {
-        stream._hostReadBuf = null;
+        stream._hostReadWindow = null;
         if (stream._hostDirty) {
           flushHostWriteStream(stream);
         }
@@ -930,25 +830,18 @@ function createHostFs(m) {
       if (!data || typeof data !== 'object') {
         return;
       }
-      checkCacheGen();
-      for (const reqPath of paths) {
-        const normalized = normalizeMountPath(reqPath);
-        if (normalized.length > 0) {
-          prefetchedRoots.add(normalized);
-        }
-      }
       const lstats = data.lstats && typeof data.lstats === 'object' ? data.lstats : {};
       const stats = data.stats && typeof data.stats === 'object' ? data.stats : {};
       for (const [path, stat] of Object.entries(lstats)) {
         if (stat && typeof stat === 'object') {
-          statCache.set(`0:${path}`, { ok: true, stat });
+          lstatCache.set(path, { ok: true, stat });
         }
       }
       for (const [path, stat] of Object.entries(stats)) {
         if (!stat || typeof stat !== 'object') continue;
-        statCache.set(`1:${path}`, { ok: true, stat });
+        statCache.set(path, { ok: true, stat });
         if (!Object.prototype.hasOwnProperty.call(lstats, path) && !m.FS.isLink(stat.mode)) {
-          statCache.set(`0:${path}`, { ok: true, stat });
+          lstatCache.set(path, { ok: true, stat });
         }
       }
       const symlinks = data.symlinks && typeof data.symlinks === 'object' ? data.symlinks : {};
@@ -960,7 +853,6 @@ function createHostFs(m) {
       const dirs = data.dirs && typeof data.dirs === 'object' ? data.dirs : {};
       for (const [dirPath, rawEntries] of Object.entries(dirs)) {
         if (!Array.isArray(rawEntries)) continue;
-        prefetchedRoots.add(dirPath);
         const entries = rawEntries.filter((e) => e && typeof e.name === 'string');
         const names = new Set(entries.map((e) => e.name));
         readdirCache.set(dirPath, {
@@ -968,7 +860,6 @@ function createHostFs(m) {
           names,
           complete: true,
         });
-        completeDirs.add(dirPath);
       }
       const files = data.files && typeof data.files === 'object' ? data.files : {};
       for (const [filePath, b64] of Object.entries(files)) {
@@ -976,11 +867,14 @@ function createHostFs(m) {
           readCache.set(filePath, decodeBase64Bytes(b64));
         }
       }
+      for (const cache of pathCaches) {
+        for (const path of cache.keys()) prefetched.add(path);
+      }
       const missing = Array.isArray(data.missing) ? data.missing : [];
       for (const missingPath of missing) {
         if (typeof missingPath === 'string' && missingPath.length > 0) {
-          statCache.set(`0:${missingPath}`, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
-          statCache.set(`1:${missingPath}`, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
+          lstatCache.set(missingPath, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
+          statCache.set(missingPath, { ok: false, errno: HOSTFS_ERRNO.ENOENT });
         }
       }
     } catch {
@@ -990,6 +884,7 @@ function createHostFs(m) {
 
   HOSTFS.prefetch = prefetch;
   wrapOpenForHostFs();
+  wrapLstatForClearMarker();
   return HOSTFS;
 }
 
@@ -1321,10 +1216,6 @@ self.onmessage = async (ev) => {
     cap = typeof msg.cap === 'number' && msg.cap > 0 ? msg.cap : 1 << 18;
     state = new Int32Array(msg.sab, 0, 3);
     ringData = new Uint8Array(msg.sab, 12, cap);
-    hostFsControl =
-      typeof SharedArrayBuffer !== 'undefined' && msg.hostFsSab instanceof SharedArrayBuffer
-        ? new Int32Array(msg.hostFsSab, 0, 1)
-        : null;
 
     const rawBase = typeof msg.wasmBaseUrl === 'string' && msg.wasmBaseUrl.length > 0
       ? msg.wasmBaseUrl

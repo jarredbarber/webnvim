@@ -149,6 +149,8 @@ local function finalize_job(job, exit_code)
   end
 
   job.code = exit_code
+  -- The process may have changed any host file, and the callbacks below may read them.
+  vfs.clear_all()
 
   if job.kind == "system" then
     if job.on_stdout_raw then

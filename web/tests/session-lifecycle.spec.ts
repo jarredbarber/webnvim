@@ -847,7 +847,7 @@ test('MouseController ignores click, pointerdown, and wheel when isPaused() is t
   }
 });
 
-test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS timers and invalidates hostFs cache on focus', async () => {
+test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS timers and runs checktime on focus', async () => {
   const timers = trackTimers();
   try {
     const requestedUrls: string[] = [];
@@ -863,14 +863,7 @@ test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS time
       return new Response('not found', { status: 404 });
     }) as typeof fetch;
 
-    class HostFsSpyTransport extends SpyRpcTransport {
-      invalidateCalls = 0;
-      invalidateHostFsCache(): void {
-        this.invalidateCalls += 1;
-      }
-    }
-
-    const transport = new HostFsSpyTransport();
+    const transport = new SpyRpcTransport();
     const { client: sysWs } = createSpySystemWsClient();
     const session = new SessionLifecycle({
       transport,
@@ -894,7 +887,6 @@ test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS time
     if (typeof window !== 'undefined') {
       const sentBefore = transport.sent.length;
       window.dispatchEvent(new Event('focus'));
-      expect(transport.invalidateCalls).toBe(1);
       expect(transport.sent.length).toBeGreaterThan(sentBefore);
       const decoded = transport.sent
         .slice(sentBefore)
@@ -913,9 +905,9 @@ test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS time
     expect(timers.activeIntervals.size).toBe(0);
 
     if (typeof window !== 'undefined') {
-      const prevInv = transport.invalidateCalls;
+      const sentBefore = transport.sent.length;
       window.dispatchEvent(new Event('focus'));
-      expect(transport.invalidateCalls).toBe(prevInv);
+      expect(transport.sent.length).toBe(sentBefore);
     }
   } finally {
     timers.restore();
