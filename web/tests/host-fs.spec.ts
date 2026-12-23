@@ -2007,7 +2007,6 @@ test('E2E: an open append stream preserves host appends before and after interme
   }
 });
 
-<<<<<<< HEAD
 test('E2E: open streams keep created-file write access and do not serve stale read windows', async ({
   page,
 }) => {
@@ -2158,7 +2157,7 @@ test('E2E: :e <dir>/<Tab> completes with 1 readdir and 0 child stat or readlink 
   }
 });
 
-test('E2E: setattr (chmod) re-seeds statCache with 0 follow-up stat XHRs', async ({
+test('E2E: setattr (chmod, truncate) re-seeds statCache with 0 follow-up stat XHRs', async ({
   page,
 }) => {
   const daemon = await startDaemon();
@@ -2189,6 +2188,13 @@ test('E2E: setattr (chmod) re-seeds statCache with 0 follow-up stat XHRs', async
         "assert(vim.fn.setfperm(p, 'rw-r--r--') == 1)",
         'local st2 = assert(uv.fs_stat(p))',
         'assert(bit.band(st2.mode, 511) == 420)',
+        "local fd = assert(uv.fs_open(p, 'a+', 420))",
+        'assert(uv.fs_ftruncate(fd, 5))',
+        'assert(uv.fs_close(fd))',
+        'local st3 = assert(uv.fs_stat(p))',
+        'assert(st3.size == 5)',
+        'local lst3 = assert(uv.fs_lstat(p))',
+        'assert(lst3.size == 5)',
         "vim.g._setattr_ok = 'SETATTR_OK'",
       ].join('; '),
     );
@@ -2196,6 +2202,7 @@ test('E2E: setattr (chmod) re-seeds statCache with 0 follow-up stat XHRs', async
     await waitForCanvasText(page, 'SETATTR_OK');
 
     expect(proxy.stats.byRoute['/api/fs/chmod']).toBe(2);
+    expect(proxy.stats.byRoute['/api/fs/truncate']).toBe(1);
     expect(proxy.stats.byRoute['/api/fs/stat'] ?? 0).toBe(0);
   } finally {
     await proxy.close();
