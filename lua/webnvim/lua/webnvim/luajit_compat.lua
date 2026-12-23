@@ -154,6 +154,9 @@ local UV_FS_ASYNC_FUNCS = {
   "fs_readdir",
   "fs_closedir",
   "fs_statfs",
+  -- Not fs functions, but the callback forms use the same thread pool.
+  "getaddrinfo",
+  "random",
 }
 
 local wrapped_uv_tables = setmetatable({}, { __mode = "k" })
@@ -211,6 +214,27 @@ local function install_uv_fs_async_shims_on(uv)
         end,
       }
     end
+  end
+
+  -- nvim-wasm cannot start threads: libuv blocks on the thread pool forever. Run work on the main
+  -- thread instead. The UI blocks while it runs.
+  uv.new_work = function(work, after)
+    if type(work) == "string" then
+      work = assert(loadstring(work))
+    end
+    return {
+      queue = function(_, ...)
+        local argc, args = select("#", ...), { ... }
+        vim.schedule(function()
+          after(work(unpack_fn(args, 1, argc)))
+        end)
+        return true
+      end,
+    }
+  end
+
+  uv.new_thread = function()
+    error("threads are not supported in webnvim", 2)
   end
 
   for _, name in ipairs(UV_FS_ASYNC_FUNCS) do
