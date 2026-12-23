@@ -28,6 +28,7 @@ import {
 } from './systemWsClient';
 
 const RING_BYTES = 4 << 20;
+const FIRST_ACCEPTED_SOCK_ID = 2 ** 31;
 /** Output is split into frames of this size, so that each fits in the ring. */
 const MAX_BODY_BYTES = 1 << 20;
 
@@ -77,6 +78,8 @@ export class ProcProxy {
   private readonly ring = new Uint8Array(this.sab, PROC_RING_HEADER_BYTES);
   private readonly procs = new Map<number, Proc>();
   private readonly socks = new Map<number, Sock>();
+  /** Ids of accepted connections. The worker chooses lower ids for its own sockets. */
+  private nextConn = FIRST_ACCEPTED_SOCK_ID;
   private readonly pending: Uint8Array[] = [];
   private pumping = false;
   private disposed = false;
@@ -172,7 +175,8 @@ export class ProcProxy {
         if (eof) this.push(PROC_SOCK_DATA, id, new Uint8Array(0));
       },
       onAccept: (handle, local, peer) => {
-        const conn = handle.streamId;
+        // Not the id of the daemon, which starts again after a lost connection.
+        const conn = this.nextConn++;
         this.socks.set(conn, { handle, stdin: [], eof: false, writing: false });
         this.push(PROC_SOCK_ACCEPT, conn, jsonBody({ listener: id, local, peer }));
         return this.sockCallbacks(conn);

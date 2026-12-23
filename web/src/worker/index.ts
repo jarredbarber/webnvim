@@ -272,7 +272,8 @@ self.onmessage = async (ev: MessageEvent) => {
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));
         if (runtimeDir) {
           try {
-            m.FS.mkdirTree(runtimeDir);
+            // Only the user connects to the sockets in it.
+            m.FS.mkdirTree(runtimeDir, 0o700);
           } catch (err) {
             // Only the server socket needs it.
             postMessage({ type: 'status', text: `[hostfs] ${runtimeDir}: ${String(err)}` });

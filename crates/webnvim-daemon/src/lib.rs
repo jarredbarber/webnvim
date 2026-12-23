@@ -59,8 +59,11 @@ fn create_runtime_dir() -> Option<Arc<tempfile::TempDir>> {
     if !cfg!(unix) {
         return None;
     }
-    tempfile::Builder::new()
-        .prefix("webnvim-")
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("webnvim-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder
         .tempdir_in("/tmp")
         .inspect_err(|err| tracing::warn!("no runtime directory for sockets: {err}"))
         .ok()

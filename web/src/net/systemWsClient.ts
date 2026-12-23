@@ -393,22 +393,22 @@ export class SystemWsClient {
   }
 
   private sockHandle(streamId: number): SockHandle {
+    const generation = this.connectGeneration;
+    // The daemon of a later connection can give this id to another socket.
+    const request = (req: SystemRequest): Promise<void> =>
+      generation === this.connectGeneration
+        ? this.unaryRequest(req, () => undefined)
+        : Promise.resolve();
     return {
       streamId,
       write: (data, eof) =>
-        this.unaryRequest(
-          {
-            method: 'sock_write',
-            params: { stream_id: streamId, data_b64: encodeStdinToBase64(data), eof },
-          },
-          () => undefined,
-        ),
+        request({
+          method: 'sock_write',
+          params: { stream_id: streamId, data_b64: encodeStdinToBase64(data), eof },
+        }),
       close: () => {
-        this.socks.delete(streamId);
-        return this.unaryRequest(
-          { method: 'sock_close', params: { stream_id: streamId } },
-          () => undefined,
-        );
+        if (generation === this.connectGeneration) this.socks.delete(streamId);
+        return request({ method: 'sock_close', params: { stream_id: streamId } });
       },
     };
   }

@@ -65,6 +65,11 @@ return res
     expect(res.job).toBe('42');
     expect(res.term).toContain('term-8');
     expect(fs.statSync(res.name).isSocket()).toBe(true);
+    // Only the user reaches the directory of the session and that of the daemon.
+    const session = path.dirname(res.name);
+    expect([session, path.dirname(session)].map((dir) => fs.statSync(dir).mode & 0o777)).toEqual([
+      0o700, 0o700,
+    ]);
     expect(res.tcp).toMatch(/^127\.0\.0\.1:[1-9]\d*$/);
 
     // From outside, while the editor is idle.

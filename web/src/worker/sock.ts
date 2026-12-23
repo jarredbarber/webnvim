@@ -17,6 +17,8 @@ import { newStream, type Stream } from './proc';
 
 const AF_UNIX = 1;
 const SHUT_WR = 1;
+/** `UV_BROWSER_MAX_FD`: libuv does not poll a higher fd. */
+const MAX_POLL_FD = 256;
 
 interface Sock {
   id: number;
@@ -83,6 +85,7 @@ export function createSock(module: EmscriptenModule, io: SockIo) {
   const api = {
     socket(domain: number): number {
       if (!io.enabled) return -ERRNO.EAFNOSUPPORT;
+      if (FS.nextfd() >= MAX_POLL_FD) return -ERRNO.EMFILE;
       const sock = create(domain === AF_UNIX);
       return io.openStream(sock.stream);
     },
@@ -99,7 +102,8 @@ export function createSock(module: EmscriptenModule, io: SockIo) {
       open(sock, 'listen', addr);
       io.block(() => sock.state !== 'opening');
       if (sock.local) return 0;
-      socks.delete(sock.id);
+      // After a time limit, the daemon can still open it.
+      close(sock);
       const error = sock.error || ERRNO.ETIMEDOUT;
       sock.state = 'new';
       sock.error = 0;
@@ -130,6 +134,10 @@ export function createSock(module: EmscriptenModule, io: SockIo) {
       if (!sock) return -ERRNO.EAGAIN;
       listener.stream.queued = listener.backlog.length;
       io.setReadable(listener.stream);
+      if (FS.nextfd() >= MAX_POLL_FD) {
+        close(sock);
+        return -ERRNO.EMFILE;
+      }
       return { fd: io.openStream(sock.stream), peer: sock.peer! };
     },
     name(fd: number, peer: boolean): number | SockAddr {
@@ -190,7 +198,9 @@ export function createSock(module: EmscriptenModule, io: SockIo) {
     if (!sock) return;
     if (type === PROC_SOCK_DATA) {
       if (body.length > 0) io.enqueue(sock.stream, body);
-      else {
+      // A lost connection to the daemon also ends the input of a listener, which has none. A
+      // listener with `eof` would be readable for ever.
+      else if (!sock.backlog) {
         sock.stream.eof = true;
         io.setReadable(sock.stream);
       }
