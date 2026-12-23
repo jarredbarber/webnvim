@@ -76,6 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func makeWebView() {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = selfCheck ? .nonPersistent() : .default()
+        // `gx` calls `window.open` from a worker message, not from a DOM event handler.
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
         webView = EditorWebView(frame: window.contentLayoutRect, configuration: configuration)
         webView.navigationDelegate = self
