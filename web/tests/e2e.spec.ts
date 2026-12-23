@@ -7,6 +7,7 @@ import {
   MockRpcTransport,
   MockWorker,
   openEditor,
+  readFileDuringSave,
   runNvimLua,
   runNvimRemoteLuaFile,
   sampleCanvasCellRects,
@@ -457,16 +458,7 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
     await page.keyboard.press('Enter');
 
     await expect
-      .poll(
-        () => {
-          try {
-            return fs.readFileSync(daemon.targetFile, 'utf8');
-          } catch {
-            return '';
-          }
-        },
-        { timeout: 5000 },
-      )
+      .poll(() => readFileDuringSave(daemon.targetFile), { timeout: 5000 })
       .toBe('hello world\nfrom playwright\n');
 
     // Resize viewport and confirm grid reflows
@@ -773,7 +765,7 @@ test('system WebSocket silently reconnects on drop and visibilitychange while nv
     await page.keyboard.type(':w', { delay: 10 });
     await page.keyboard.press('Enter');
     await expect
-      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 5_000 })
+      .poll(() => readFileDuringSave(daemon.targetFile), { timeout: 5_000 })
       .toBe('hello world\nunsaved_one\n');
   } finally {
     await proxy.stop();

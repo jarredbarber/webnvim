@@ -125,8 +125,9 @@ test('E2E: renders Chinese, Japanese, and Korean text visibly in double-width ce
 test('E2E: renders color emoji including skin-tone and ZWJ sequences in color', async ({
   page,
 }) => {
+  // Row 2 is a firefighter, not a family: Noto Color Emoji draws families in black and white
   const daemon = await startDaemon({
-    initialContent: '🚀 A\n👋🏽 B\n👨\u200d👩\u200d👧\u200d👦 C\n🏳\ufe0f\u200d🌈 D\n',
+    initialContent: '🚀 A\n👋🏽 B\n👩\u200d🚒 C\n🏳\ufe0f\u200d🌈 D\n',
   });
 
   try {

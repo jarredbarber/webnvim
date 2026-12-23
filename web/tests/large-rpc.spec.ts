@@ -7,6 +7,7 @@ import {
   MockRpcTransport,
   MockWorker,
   openEditor,
+  readFileDuringSave,
   runNvimCommand,
   runNvimLua,
   startDaemon,
@@ -575,13 +576,7 @@ test('E2E: "+p with >= 1 MB clipboard text inserts all content and editor stays 
 
     await expect
       .poll(
-        () => {
-          try {
-            return fs.readFileSync(daemon.targetFile, 'utf8').includes('RESPONSIVE_AFTER_1MB_PASTE');
-          } catch {
-            return false;
-          }
-        },
+        () => readFileDuringSave(daemon.targetFile).includes('RESPONSIVE_AFTER_1MB_PASTE'),
         { timeout: 10_000 },
       )
       .toBe(true);
