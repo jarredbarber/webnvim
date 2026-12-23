@@ -6,6 +6,8 @@ final class LocalDaemon {
     static let defaultPort = 47814
 
     private let port: Int
+    /// New for each launch. The daemon rejects each request without the cookie `webnvim_token=<token>`.
+    private(set) var token = ""
     private var process: Process?
     /// The daemon exits when this pipe closes, which also happens when the app dies.
     private var input: Pipe?
@@ -65,7 +67,7 @@ final class LocalDaemon {
         process.executableURL = executable
         process.arguments = [
             "--host", "127.0.0.1", "--port", String(port), "--workspace", home, "--home", home,
-            "--static-dir", assets.path, "--exit-on-stdin-eof",
+            "--static-dir", assets.path, "--exit-on-stdin-eof", "--token-stdin",
         ]
         process.environment = environment
         let input = Pipe()
@@ -91,7 +93,13 @@ final class LocalDaemon {
                 }
             }
         }
-        do { try process.run() } catch {
+        // Not argv, which `ps` shows, and not the environment, which Neovim jobs get. Written before `run`, while
+        // this process still has the read end, so a daemon that dies early cannot cause `SIGPIPE`.
+        token = (0..<32).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+        do {
+            try input.fileHandleForWriting.write(contentsOf: Data("\(token)\n".utf8))
+            try process.run()
+        } catch {
             return finish(nil, "Cannot start the local daemon: \(error.localizedDescription)")
         }
         self.process = process

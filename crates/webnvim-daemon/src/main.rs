@@ -38,6 +38,11 @@ struct Cli {
     /// Exit when stdin closes, so that the daemon does not outlive the program that started it.
     #[arg(long)]
     exit_on_stdin_eof: bool,
+
+    /// Read a token from the first line of stdin, and reject each request without the cookie
+    /// `webnvim_token=<token>`.
+    #[arg(long)]
+    token_stdin: bool,
 }
 
 #[tokio::main]
@@ -55,6 +60,14 @@ async fn main() -> anyhow::Result<()> {
     config.static_dir = cli.static_dir;
     config.allowed_origins = cli.origins;
     config.max_file_bytes = cli.max_file_bytes;
+    if cli.token_stdin {
+        // `std::io::stdin` has one shared buffer, so `--exit-on-stdin-eof` loses no input.
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        let token = line.trim_end_matches(['\r', '\n']);
+        anyhow::ensure!(!token.is_empty(), "--token-stdin: no token on stdin");
+        config.token = Some(token.to_owned());
+    }
 
     let state = AppState::new(config)?;
     let app = build_router(state);

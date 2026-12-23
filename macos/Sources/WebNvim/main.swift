@@ -115,11 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             return show(url)
         }
         daemon.start { url, error in
-            if let url { self.show(url) } else { self.openSettings(error) }
+            if let url { self.show(url, token: self.daemon.token) } else { self.openSettings(error) }
         }
     }
 
-    private func show(_ url: URL) {
+    /// `token` is the one of the local daemon, and nil for each server URL.
+    private func show(_ url: URL, token: String? = nil) {
         guard let host = url.host else { return }
         loadingURL = url
         var target = url
@@ -159,7 +160,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             """
         webView.configuration.userContentController.addUserScript(
             WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        webView.load(URLRequest(url: target))
+        let view = webView!
+        setToken(token) { if view === self.webView { view.load(URLRequest(url: target)) } }
+    }
+
+    /// Sets the token cookie, or deletes it for nil. Cookies are not scoped by port, so another server on
+    /// 127.0.0.1 would get it.
+    private func setToken(_ token: String?, then done: @escaping () -> Void = {}) {
+        let header = ["Set-Cookie": "webnvim_token=\(token ?? ""); Path=/; HttpOnly; SameSite=Strict"]
+        let cookie = HTTPCookie.cookies(withResponseHeaderFields: header, for: URL(string: "http://127.0.0.1")!)[0]
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        if token == nil { return store.delete(cookie, completionHandler: done) }
+        store.setCookie(cookie, completionHandler: done)
     }
 
     private func startTunnel(_ url: URL, then ready: @escaping () -> Void = {}) {
@@ -292,7 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             window.endSheet(settings)
             // Restarts a daemon that stopped. The port is the same, so the page reconnects and keeps its buffers.
             return daemon.start { url, error in
-                if url == nil { self.openSettings(error) }
+                if url == nil { self.openSettings(error) } else { self.setToken(self.daemon.token) }
             }
         }
         confirmDiscard("Changing the server") { proceed in
@@ -427,7 +439,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             return DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.runSelfCheck(waited: waited + 1) }
         }
         let script = """
-            for (let i = 0; i < 300 && !window.__webnvim?.isConnected(); i++) {
+            const connected = () => window.__webnvim?.isConnected() && window.__webnvim.isSystemConnected();
+            for (let i = 0; i < 300 && !connected(); i++) {
               await new Promise((resolve) => setTimeout(resolve, 100));
             }
             const clipboardRoute = await navigator.clipboard.writeText('self-check').then(() => true, () => false);
@@ -437,13 +450,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
               crossOriginIsolated,
               sharedArrayBuffer: typeof SharedArrayBuffer === 'function',
               nvimConnected: window.__webnvim?.isConnected() === true,
+              systemConnected: window.__webnvim?.isSystemConnected() === true,
+              fsStatus: (await fetch('/api/fs/stat?path=/')).status,
+              tokenHidden: !document.cookie.includes('webnvim_token'),
             });
             """
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             self.webView.callAsyncJavaScript(script, in: nil, in: .page) { result in
                 let text = (try? result.get()) as? String ?? "\(result)"
                 print(text)
-                exit(text.contains("\"crossOriginIsolated\":true") && text.contains("\"nvimConnected\":true") ? 0 : 1)
+                let expected = [
+                    #""crossOriginIsolated":true"#, #""nvimConnected":true"#, #""systemConnected":true"#,
+                    #""fsStatus":200"#, #""tokenHidden":true"#,
+                ]
+                exit(expected.allSatisfy(text.contains) ? 0 : 1)
             }
         }
     }

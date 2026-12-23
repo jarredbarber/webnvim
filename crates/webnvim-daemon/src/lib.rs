@@ -25,6 +25,8 @@ pub struct DaemonConfig {
     pub static_dir: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
     pub max_file_bytes: u64,
+    /// If set, each request must have the cookie `webnvim_token=<token>`.
+    pub token: Option<String>,
 }
 
 impl DaemonConfig {
@@ -36,6 +38,7 @@ impl DaemonConfig {
             static_dir: None,
             allowed_origins: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            token: None,
         }
     }
 }
@@ -115,6 +118,7 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     router
+        .layer(middleware::from_fn_with_state(state.clone(), require_token))
         .layer(middleware::from_fn_with_state(state.clone(), require_allowed_host))
         .layer(middleware::from_fn(coop_coep_headers))
         .with_state(state)
@@ -148,6 +152,25 @@ async fn require_allowed_host(State(state): State<AppState>, req: Request, next:
             Json(json!({ "error": "host not allowed; add it with --origin" })),
         )
             .into_response(),
+    }
+}
+
+/// Rejects requests without the token cookie on every route, if the daemon has a token.
+async fn require_token(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let Some(token) = state.config.token.as_deref() else {
+        return next.run(req).await;
+    };
+    let authorized = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .any(|pair| pair.trim().strip_prefix("webnvim_token=") == Some(token));
+    if authorized {
+        next.run(req).await
+    } else {
+        StatusCode::UNAUTHORIZED.into_response()
     }
 }
 
