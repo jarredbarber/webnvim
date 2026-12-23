@@ -434,8 +434,24 @@ fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
             return Err(err);
         }
     }
-    if std::fs::symlink_metadata(new).is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
+    rename_if_absent(old, new)
+}
+
+/// The non-atomic form of `rename_no_replace`.
+fn rename_if_absent(old: &Path, new: &Path) -> io::Result<()> {
+    if let Ok(found) = std::fs::symlink_metadata(new) {
+        // A host that ignores case finds the source under the new name of a case-only rename.
+        #[cfg(unix)]
+        let is_source = {
+            use std::os::unix::fs::MetadataExt;
+            let source = std::fs::symlink_metadata(old)?;
+            (source.dev(), source.ino()) == (found.dev(), found.ino())
+        };
+        #[cfg(not(unix))]
+        let is_source = false;
+        if !is_source {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
     }
     std::fs::rename(old, new)
 }
@@ -1574,6 +1590,28 @@ mod tests {
             .unwrap_or_else(|e| panic!("rename to an absent name: {e}"));
         // A host that ignores case sees the destination as the source.
         svc.rename(&dir, &canon.join("DIR"), true)
+            .unwrap_or_else(|e| panic!("case-only rename: {e}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_if_absent_refuses_another_file_and_allows_a_case_only_rename() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let src = root.path().join("Name");
+        let other = root.path().join("other");
+        std::fs::write(&src, b"src").unwrap_or_else(|e| panic!("write src: {e}"));
+        std::fs::write(&other, b"keep").unwrap_or_else(|e| panic!("write other: {e}"));
+
+        let err = rename_if_absent(&src, &other)
+            .err()
+            .unwrap_or_else(|| panic!("expected EEXIST"));
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&other).unwrap_or_else(|e| panic!("read: {e}")),
+            b"keep"
+        );
+
+        rename_if_absent(&src, &root.path().join("name"))
             .unwrap_or_else(|e| panic!("case-only rename: {e}"));
     }
 

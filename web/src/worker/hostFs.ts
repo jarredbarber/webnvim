@@ -230,8 +230,10 @@ export function createHostFs(m: EmscriptenModule) {
     if (m.FS.isDir(mode)) {
       node._hostChildren = new Map();
     }
-    if (parent && parent._hostChildren) {
-      parent._hostChildren.set(name, node);
+    if (parent) {
+      // `getattr` can turn a file node into a directory, which then has no map yet. `rename`
+      // reads the map, so every node must be in it.
+      (parent._hostChildren ??= new Map()).set(name, node);
     }
     return node;
   }
