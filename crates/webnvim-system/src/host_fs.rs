@@ -44,8 +44,6 @@ pub struct HostFsDirEntry {
     pub name: String,
     pub mode: u32,
     pub rdev: u64,
-    pub ino: u64,
-    pub size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stat: Option<HostFsStat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,8 +54,6 @@ pub struct HostFsDirEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostFsWriteResult {
-    pub written: usize,
-    pub size: u64,
     pub mtime_ms: i64,
     /// The name of the backup that this write made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,8 +688,6 @@ impl HostFsService {
                 name,
                 mode: stat.mode,
                 rdev: stat.rdev,
-                ino: stat.ino,
-                size: stat.size,
                 stat: Some(stat),
                 link_target,
                 target_stat,
@@ -856,8 +850,6 @@ impl HostFsService {
         let new_meta = std::fs::metadata(&target)?;
         let stat = metadata_to_stat(&new_meta);
         Ok(HostFsWriteResult {
-            written: bytes.len(),
-            size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
             backup_name,
         })
@@ -911,8 +903,6 @@ impl HostFsService {
         let new_meta = write_res?;
         let stat = metadata_to_stat(&new_meta);
         Ok(HostFsWriteResult {
-            written: bytes.len(),
-            size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
             backup_name: None,
         })
@@ -1501,8 +1491,6 @@ impl<'a> PrefetchWalker<'a> {
                 name: name.clone(),
                 mode: stat.mode,
                 rdev: stat.rdev,
-                ino: stat.ino,
-                size: stat.size,
                 stat: None,
                 link_target: None,
                 target_stat: None,
@@ -2065,17 +2053,11 @@ mod tests {
         let svc = service_with_limit(root.path(), 16);
         let file = root.path().join("log.txt");
 
-        let res1 = svc
-            .append(&file, b"one\n", false)
+        svc.append(&file, b"one\n", false)
             .unwrap_or_else(|e| panic!("append create: {e}"));
-        assert_eq!(res1.written, 4);
-        assert_eq!(res1.size, 4);
 
-        let empty = svc
-            .append(&file, b"", false)
+        svc.append(&file, b"", false)
             .unwrap_or_else(|e| panic!("append empty: {e}"));
-        assert_eq!(empty.written, 0);
-        assert_eq!(empty.size, 4);
 
         let mut ext = OpenOptions::new()
             .append(true)
@@ -2085,11 +2067,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("ext write: {e}"));
         drop(ext);
 
-        let res2 = svc
-            .append(&file, b"two\n", false)
+        svc.append(&file, b"two\n", false)
             .unwrap_or_else(|e| panic!("append two: {e}"));
-        assert_eq!(res2.written, 4);
-        assert_eq!(res2.size, 13);
         assert_eq!(
             std::fs::read(&file).ok().as_deref(),
             Some(b"one\nhost\ntwo\n".as_slice())
@@ -2127,10 +2106,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected EACCES"));
             assert_eq!(eacces.errno, "EACCES");
 
-            let created_ok = svc
-                .append(&ro, b"+more", true)
+            svc.append(&ro, b"+more", true)
                 .unwrap_or_else(|e| panic!("append allow_readonly_created: {e}"));
-            assert_eq!(created_ok.size, 9);
             assert_eq!(
                 std::fs::metadata(&ro)
                     .unwrap_or_else(|e| panic!("meta: {e}"))

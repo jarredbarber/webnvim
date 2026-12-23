@@ -47,8 +47,6 @@ export type ErrorCode =
   | 'not_found'
   | 'permission_denied'
   | 'conflict'
-  | 'binary_file'
-  | 'file_too_large'
   | 'canceled'
   | 'io_error'
   | 'internal';
@@ -99,7 +97,6 @@ export interface DaemonHealthInfo {
   workspace_root: string;
   fs_roots?: string[];
   home_dir?: string | null;
-  max_file_bytes: number;
 }
 
 export function resolveDefaultSystemWsUrl(route = SYSTEM_WS_ROUTE): string {

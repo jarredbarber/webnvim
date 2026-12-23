@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use webnvim_daemon::{
-    API_HEALTH_ROUTE, AppState, DEFAULT_MAX_FILE_BYTES, DaemonConfig, WS_ROUTE,
+    API_HEALTH_ROUTE, AppState, DaemonConfig, WS_ROUTE,
     build_router,
 };
 use webnvim_protocol::{
@@ -199,10 +199,6 @@ async fn health_endpoint_returns_ok_and_workspace_metadata() {
         .await
         .unwrap_or_else(|e| panic!("health json: {e}"));
     assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ok"));
-    assert_eq!(
-        body.get("max_file_bytes").and_then(|v| v.as_u64()),
-        Some(DEFAULT_MAX_FILE_BYTES)
-    );
     assert_eq!(
         body.get("workspace_root").and_then(|v| v.as_str()),
         Some(srv.canon_root.to_string_lossy().as_ref())

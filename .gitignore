@@ -7,8 +7,3 @@ playwright-report/
 test-results/
 .DS_Store
 .agents/skills/deploy-gigahector/
-ios/.build/
-ios/**/.build/
-ios/.swiftpm/
-ios/**/.swiftpm/
-ios/**/*.xcodeproj/

@@ -87,8 +87,6 @@ pub enum ErrorCode {
     NotFound,
     PermissionDenied,
     Conflict,
-    BinaryFile,
-    FileTooLarge,
     Canceled,
     IoError,
     Internal,

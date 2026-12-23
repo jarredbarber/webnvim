@@ -1,6 +1,6 @@
 # webnvim
 
-Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon (`webnvim-daemon`) and a native iOS client.
+Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon (`webnvim-daemon`).
 
 ## Screenshot
 
@@ -12,7 +12,6 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
 - **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands and host language servers.
 - **Markdown preview (`:WebnvimPreview`):** Toggles a live preview of the current buffer beside the editor, including unsaved edits. See [Preview](#preview).
-- **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/api/fs/*` and `/ws`.
 
 ## Getting Started
 
