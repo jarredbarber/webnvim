@@ -15,7 +15,6 @@ use crate::path_guard::{
     resolve_within_canon_roots,
 };
 
-const MAX_READ_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READDIR_ENTRIES: usize = 50_000;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
@@ -507,9 +506,7 @@ impl HostFsService {
             return Ok(Vec::new());
         }
 
-        let max_len = usize::try_from(self.max_file_bytes)
-            .unwrap_or(MAX_READ_CHUNK_BYTES)
-            .min(MAX_READ_CHUNK_BYTES);
+        let max_len = usize::try_from(self.max_file_bytes).unwrap_or(usize::MAX);
         let requested = length.unwrap_or(max_len).min(max_len);
         if requested == 0 {
             return Ok(Vec::new());
@@ -1352,5 +1349,22 @@ mod tests {
         saved.unwrap_or_else(|e| panic!("save: {e}"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"new".as_slice()));
         assert_eq!(created.err().map(|e| e.errno), Some("EACCES"));
+    }
+
+    #[test]
+    fn read_returns_whole_file_above_16_mib_when_limit_allows() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let len = 17 * 1024 * 1024;
+        let svc = HostFsService::new(root.path(), &[], 32 * 1024 * 1024)
+            .unwrap_or_else(|e| panic!("host fs service: {e}"));
+        let file = root.path().join("big.bin");
+        std::fs::write(&file, vec![b'x'; len]).unwrap_or_else(|e| panic!("write: {e}"));
+
+        for length in [None, Some(len)] {
+            let data = svc
+                .read(&file, 0, length)
+                .unwrap_or_else(|e| panic!("read: {e}"));
+            assert_eq!(data.len(), len);
+        }
     }
 }
