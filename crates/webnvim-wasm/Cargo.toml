@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 webnvim-protocol = { path = "../webnvim-protocol" }
 wasm-bindgen = "0.2"
 rustybuzz = "0.20"
-swash = "0.1"
+swash = "0.2"
 
 [dev-dependencies]
 rmpv = "1.3"
