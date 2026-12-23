@@ -211,7 +211,6 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "workspace_root": state.canon_workspace_root.to_string_lossy(),
         "fs_roots": fs_roots,
         "home_dir": state.canon_home_dir.as_ref().map(|p| p.to_string_lossy()),
-        "max_file_bytes": state.host_fs.max_file_bytes(),
     }))
 }
 
