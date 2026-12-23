@@ -22,6 +22,15 @@ func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
     }
 }
 
+/// These context menu items leave the editor without the unsaved-work prompt.
+final class EditorWebView: WKWebView {
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        let blocked = ["Reload", "GoBack", "GoForward"].map { "WKMenuItemIdentifier" + $0 }
+        menu.items.filter { blocked.contains($0.identifier?.rawValue ?? "") }.forEach(menu.removeItem)
+        super.willOpenMenu(menu, with: event)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
     WKUIDelegate, WKScriptMessageHandlerWithReply
 {
@@ -40,7 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
-        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 750), configuration: configuration)
+        webView = EditorWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 750), configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
 
@@ -65,12 +74,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private func load() {
         guard let url = serverURL, let origin = serverOrigin else { return }
-        // WebKit refuses clipboard calls without a user gesture, and yank and paste come from the worker.
+        // A dropped file or link must not replace the editor. WebKit also refuses clipboard calls without
+        // a user gesture, and yank and paste come from the worker.
         let script = """
-            if (location.origin === '\(origin.replacingOccurrences(of: "'", with: "\\'"))' && navigator.clipboard) {
-              const post = (message) => window.webkit.messageHandlers.clipboard.postMessage(message);
-              navigator.clipboard.writeText = (text) => post({ text: String(text) });
-              navigator.clipboard.readText = () => post({});
+            if (location.origin === '\(origin.replacingOccurrences(of: "'", with: "\\'"))') {
+              for (const type of ['dragover', 'drop']) window.addEventListener(type, (event) => event.preventDefault());
+              if (navigator.clipboard) {
+                const post = (message) => window.webkit.messageHandlers.clipboard.postMessage(message);
+                navigator.clipboard.writeText = (text) => post({ text: String(text) });
+                navigator.clipboard.readText = () => post({});
+              }
             }
             """
         let controller = webView.configuration.userContentController
@@ -128,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func confirmDiscard(_ action: String, then reply: @escaping (Bool) -> Void) {
         let probe = "!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))"
         confirming = true
+        reveal() // A Dock quit can arrive while the window is hidden or minimized.
         let done = { (proceed: Bool) in
             self.confirming = false
             reply(proceed)
@@ -146,13 +160,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
+    private func reveal() {
+        NSApp.unhide(nil)
+        window.deminiaturize(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func windowShouldClose(_: NSWindow) -> Bool {
         NSApp.terminate(nil)
         return false
     }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        if confirming { return .terminateCancel }
+        if confirming {
+            reveal()
+            return .terminateCancel
+        }
         // The URL prompt and the load error have no session to lose.
         if window.attachedSheet != nil { return .terminateNow }
         confirmDiscard("Quitting") { NSApp.reply(toApplicationShouldTerminate: $0) }
