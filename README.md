@@ -81,6 +81,25 @@ To run all Rust, WASM, and Playwright E2E checks:
 ./scripts/test-all.sh
 ```
 
+## macOS app
+
+`macos/` holds a small native window (`WKWebView`) for the editor that a `webnvim-daemon` serves. Neovim still runs in the web view, and the daemon provides files and processes. It needs macOS 13 and the Xcode command line tools.
+
+```bash
+./macos/bundle.sh
+open macos/build/WebNvim.app
+```
+
+At first launch, enter the server URL, such as `https://webnvim.example.com` or `http://127.0.0.1:3000`. Plain `http` works only for `localhost`, `127.0.0.1` and `::1`. Change the URL with **WebNvim > Change Server…** (Cmd+,). If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
+
+`macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated and Neovim is connected, and exits.
+
+Limits:
+
+- Some identity providers, such as Google, refuse login in an embedded web view. Passkey login is likely to fail. These two limits are not verified.
+- When the proxy session expires, file and process requests fail until you reload and log in again. A reload restarts Neovim.
+- There is one window and one server. The app is signed ad hoc and is not notarized.
+
 ## Configuration
 
 Set `vim.g.webnvim` in your `init.lua`. Desktop Neovim ignores it, so a shared config needs no guard. All keys are optional:
