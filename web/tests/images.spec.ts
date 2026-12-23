@@ -7,8 +7,10 @@ import {
   readCanvasPixel,
   runNvimCommand,
   runNvimLua,
+  runNvimRemoteLuaFile,
   startDaemon,
   waitForAnimationsSettled,
+  waitForCanvasText,
   type DaemonHandle,
 } from './helpers';
 
@@ -189,4 +191,44 @@ test('images clip in splits and under floats, and fill double-width cells', asyn
   await waitForAnimationsSettled(page);
   await expect.poll(() => pixel(page, 4 * cw, 1, 8)).not.toBe('255,0,0');
   expect(await pixel(page, 12 * cw, 1, 8)).toBe('255,0,0');
+});
+
+test('a plugin shows an image with the Kitty graphics protocol', async ({ page }) => {
+  await open(page, 'note.txt');
+  // What an image plugin does: ask for the terminal name, send the file path, make a virtual
+  // placement and write placeholder cells with the image ID as their foreground color.
+  fs.writeFileSync(
+    path.join(daemon.workdir, 'kitty.lua'),
+    `
+    vim.api.nvim_create_autocmd('TermResponse', {
+      once = true,
+      callback = function(ev) vim.g.term_reply = ev.data.sequence end,
+    })
+    vim.api.nvim_ui_send('\\27[>q')
+    local id = 704543
+    vim.api.nvim_ui_send('\\27_Gi=' .. id .. ',q=2,t=f,f=100;' .. vim.base64.encode(vim.fn.getcwd() .. '/red.png') .. '\\27\\\\')
+    vim.api.nvim_ui_send('\\27_Ga=p,U=1,q=2,C=1,c=10,r=2,p=11,i=' .. id .. '\\27\\\\')
+    vim.api.nvim_set_hl(0, 'KittyTest', { fg = id })
+    local marks = { vim.fn.nr2char(0x305), vim.fn.nr2char(0x30D) }
+    local lines = {}
+    for row = 1, 2 do
+      local cells = {}
+      for col = 1, 2 do
+        cells[col] = vim.fn.nr2char(0x10EEEE) .. marks[row] .. marks[col]
+      end
+      lines[row] = { { table.concat(cells), 'KittyTest' } }
+    end
+    vim.api.nvim_buf_set_extmark(0, vim.api.nvim_create_namespace('kitty_test'), 0, 0, { virt_lines = lines })
+  `,
+  );
+  await runNvimRemoteLuaFile(page, path.join(daemon.workdir, 'kitty.lua'));
+
+  await expect.poll(() => imageCount(page)).toBe(4);
+  await waitForImage(page);
+  await expect.poll(() => pixel(page, 4, 1, 4)).toBe(RED.join(','));
+  await runNvimLua(
+    page,
+    `if (vim.g.term_reply or ''):find('kitty') then vim.api.nvim_buf_set_lines(0, 0, 1, false, {'detected'}) end`,
+  );
+  await waitForCanvasText(page, 'detected', { row: 0 });
 });

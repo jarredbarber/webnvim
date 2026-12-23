@@ -51,20 +51,26 @@ local MARKS = vim.tbl_map(
 local images = {}
 local free_ids = {}
 local last_id = 0
+--- Images that a plugin sent with the Kitty graphics protocol: id -> { path, cols, rows }
+local kitty = {}
 
 local function set_highlight(id)
   vim.api.nvim_set_hl(0, "WebnvimImage" .. id, { fg = id })
 end
 
-local function send(id)
-  local image = images[id]
+local function notify(id, path, max_cols, max_rows)
   rpc.notify(rpc.methods.image, {
     id = id,
-    path = image.path,
-    max_cols = image.max_cols,
-    max_rows = image.max_rows,
+    path = path,
+    max_cols = max_cols,
+    max_rows = max_rows,
     cell_span = vim.fn.strdisplaywidth(PLACEHOLDER),
   })
+end
+
+local function send(id)
+  local image = images[id]
+  notify(id, image.path, image.max_cols, image.max_rows)
 end
 
 --- The largest size in placeholders that fits the window of `buf`.
@@ -95,7 +101,9 @@ function M.place(path, opts)
 
   local id = table.remove(free_ids)
   if not id then
-    last_id = last_id + 1
+    repeat
+      last_id = last_id + 1
+    until not kitty[last_id]
     id = last_id
   end
   set_highlight(id)
@@ -164,6 +172,37 @@ function M.resize(id, cols, rows)
     virt_lines_overflow = "scroll",
   })
   image.sized = true
+end
+
+--- Handles what a plugin writes to the terminal for Kitty images: the terminal name query
+--- (XTVERSION), transmission of a file (`t=f`) and virtual placements (`U=1`). The plugin
+--- writes the placeholder cells itself. Deletions are ignored: without cells nothing is drawn,
+--- and a plugin can place a deleted placement again without a new transmission.
+local function on_terminal_output(data)
+  if data:find("\27[>q", 1, true) then
+    -- Plugins look for a terminal name that they know to support placeholders.
+    vim.schedule(function()
+      vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = "\27P>|webnvim-kitty 1" } })
+    end)
+  end
+  for command in data:gmatch("\27_G(.-)\27\\") do
+    local control, payload = command:match("^([^;]*);?(.*)$")
+    local keys = {}
+    for key, value in control:gmatch("(%a)=([^,]+)") do
+      keys[key] = value
+    end
+    local id = tonumber(keys.i)
+    if id and keys.t == "f" then
+      kitty[id] = { path = vim.base64.decode(payload) }
+    end
+    local image = id and kitty[id]
+    local cols, rows = tonumber(keys.c), tonumber(keys.r)
+    -- A plugin places an image again on each redraw, so only a new size is sent.
+    if image and keys.U == "1" and cols and rows and (image.cols ~= cols or image.rows ~= rows) then
+      image.cols, image.rows = cols, rows
+      notify(id, image.path, cols, rows)
+    end
+  end
 end
 
 --- Returns `{ line, path }` for each local image link of a Markdown buffer.
@@ -240,6 +279,12 @@ local function refresh_all()
 end
 
 function M.setup()
+  local ui_send = vim.api.nvim_ui_send
+  vim.api.nvim_ui_send = function(data)
+    ui_send(data)
+    on_terminal_output(data)
+  end
+
   local group = vim.api.nvim_create_augroup("WebnvimImage", { clear = true })
   local function on(event, callback, pattern)
     vim.api.nvim_create_autocmd(event, { group = group, pattern = pattern, callback = callback })
@@ -256,6 +301,11 @@ function M.setup()
     for id, image in pairs(images) do
       if not image.sized then
         send(id)
+      end
+    end
+    for id, image in pairs(kitty) do
+      if image.cols then
+        notify(id, image.path, image.cols, image.rows)
       end
     end
     refresh_all()

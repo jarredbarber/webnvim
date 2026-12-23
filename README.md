@@ -107,6 +107,8 @@ image.clear(id) -- clear() removes all images of the current buffer
 
 The file must be in a directory that the daemon serves. The limits are 20 MiB for each file and 4096 × 4096 pixels. Images use virtual lines, so they do not wrap: a narrower split cuts an image off. An image keeps its size in cells when the window or the font size changes. Remote URLs and animations are not supported.
 
+webnvim also shows images that a plugin sends with the Kitty graphics protocol through `nvim_ui_send`, for example `snacks.image`. Only file transmission with Unicode placeholders is supported. `snacks.image` needs ImageMagick to convert other formats, so only PNG files work with it. If a plugin shows Markdown images, set `markdown_images = false` to prevent two copies.
+
 ## Preview
 
 `:WebnvimPreview` opens or closes the pane for a `markdown` or `html` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim. For an HTML file, the pane then reloads and loses its scroll position.
