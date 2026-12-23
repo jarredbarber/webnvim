@@ -296,6 +296,7 @@ local res = {
   quotes = read('r !echo "a   b"'),
   pipe = read('r!echo hi | tr h H'),
   escapes = read([[r !printf "a\\nb"]]),
+  comment = read('r "!echo hi'),
 }
 T.reset({ 'one', 'two' })
 local before = T.state()
@@ -319,6 +320,7 @@ return res
       quotes: '1,a   b,2,3',
       pipe: '1,Hi,2,3',
       escapes: '1,a,b,2,3',
+      comment: '1,2,3',
       write: 'one,two,[exit 0]',
       write_same: true,
       write_range: 'two,[exit 0]',
@@ -342,6 +344,9 @@ local function qf(list) return table.concat(vim.tbl_map(function(i) return i.lnu
 T.reset({ 'x' })
 T.ex('make arg')
 res.make = where() .. ' ' .. qf(vim.fn.getqflist())
+T.reset({ 'x' })
+T.ex('make-n')
+res.make_no_space = qf(vim.fn.getqflist())
 T.reset({ 'x' })
 T.ex('make! | copen')
 res.make_copen = vim.bo.buftype
@@ -369,6 +374,7 @@ return res
     );
     expect(res).toEqual({
       make: 'src.txt:3 3:broken arg',
+      make_no_space: '3:broken -n',
       make_copen: 'quickfix',
       make_bang: ':1 3:broken again',
       grep: 'src.txt:2 2:two needle,3:three needle',

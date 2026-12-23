@@ -36,9 +36,11 @@ local function find_bang(line)
     local head = parse(line:sub(1, at))
     if head and head.nextcmd == "" then
       local arg = head.args[1]
+      -- `:r!` has no arguments, and neither has `:r "!`, where `"` starts a comment.
+      local comment = line:sub(1, at):find('"', 1, true)
       if
         (head.cmd == "!" and not head.bang)
-        or (head.cmd == "read" and (arg == nil or arg == "!"))
+        or (head.cmd == "read" and (arg == "!" or (arg == nil and not comment)))
         or (head.cmd == "write" and arg == "!")
       then
         local text = vim.trim(line:sub(at + 1))
@@ -58,7 +60,7 @@ local function list_args(line, parsed)
   end
   for i = 1, stop do
     local head = parse(line:sub(1, i))
-    if head and head.cmd == parsed.cmd and line:sub(i + 1, i + 1):find("^[%s!|]?$") then
+    if head and head.cmd == parsed.cmd and line:sub(i + 1, i + 1):find("^%A?$") then
       return vim.trim((line:sub(i + 1, stop):gsub("^!", ""):gsub("\\|", "|")))
     end
   end
