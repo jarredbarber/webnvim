@@ -1163,64 +1163,24 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /ap
   }
 });
 
-test('E2E: swap files live in MEMFS /webnvim/swap with zero /api/fs/* swap requests, and init.lua can override directory', async ({
+test('E2E: swap files are host files that survive a reload, and init.lua can override directory', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'swap test\n' });
-  const proxy = await startFsProxy(daemon.url);
-  // With 'backupcopy=auto', `:w` creates and deletes `.4913.swp` beside the file to test directory
-  // permissions. It is not a buffer swap file and does not use 'directory'.
-  const isSwapRequest = (entry: { url: string; body: string }): boolean =>
-    /\.sw[a-p]\b|nvim\/swap|webnvim\/swap/.test(
-      `${decodeURIComponent(entry.url)}\n${entry.body}`.replaceAll('/.4913.swp', ''),
-    );
-  // `//` puts the whole path into one swap file name. Neovim cuts the base name at 250 bytes, so
-  // the two files in longDir get the same base name and need different extensions.
-  const longDir = path.join(daemon.workdir, 'a'.repeat(120), 'b'.repeat(120), 'c'.repeat(120));
-  const longFile = path.join(longDir, 'long.txt');
+  const swapDir = path.join(daemon.workdir, '.local', 'state', 'nvim', 'swap');
   const resultFile = path.join(daemon.workdir, 'result.txt');
   const checkFile = path.join(daemon.workdir, 'check.lua');
+  const note = path.join(daemon.workdir, 'note.txt');
+  const swapName = `${note.replaceAll('/', '%')}.swp`;
   try {
-    fs.mkdirSync(longDir, { recursive: true });
-    fs.writeFileSync(longFile, 'long path\n', 'utf8');
-    fs.writeFileSync(path.join(longDir, 'sibling.txt'), 'sibling\n', 'utf8');
     fs.writeFileSync(
       checkFile,
       `
 local ok, err = pcall(function()
-  assert(vim.o.directory == '/webnvim/swap//', 'directory: ' .. vim.o.directory)
-  assert(vim.fn.isdirectory('/webnvim/swap') == 1, 'swap dir missing')
-  for _, file in ipairs({ ${JSON.stringify(path.join(daemon.workdir, 'note.txt'))}, ${JSON.stringify(longFile)} }) do
-    vim.v.errmsg = ''
-    vim.cmd.edit(vim.fn.fnameescape(file))
-    local buf = vim.api.nvim_get_current_buf()
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'edited in memfs swap' })
-    vim.cmd.preserve()
-    local swap = vim.fn.swapname(buf)
-    local name = file:gsub('/', '%%')
-    name = name:sub(1, 250)
-    assert(swap == '/webnvim/swap/' .. name .. '.swp', 'swapname: ' .. swap)
-    local f = assert(io.open(swap, 'rb'))
-    local bytes = f:read('*a')
-    f:close()
-    assert(bytes:find('edited in memfs swap', 1, true), 'edit missing from swap file')
-    vim.cmd.split(vim.fn.fnameescape(file))
-    assert(vim.api.nvim_get_current_buf() == buf, 'second window has another buffer')
-    assert(#vim.fn.win_findbuf(buf) == 2, 'expected two windows')
-    assert(vim.fn.swapname(buf) == swap, 'swap file changed')
-    vim.cmd.close()
-    vim.cmd.write()
-    vim.cmd.bwipeout()
-    assert(vim.fn.filereadable(swap) == 0, 'swap file left after close')
-    assert(vim.v.errmsg == '', 'errmsg: ' .. vim.v.errmsg)
-  end
-  vim.o.hidden = true
-  vim.cmd.edit(vim.fn.fnameescape(${JSON.stringify(longFile)}))
-  local first = vim.fn.swapname('%')
-  vim.cmd.edit(vim.fn.fnameescape(${JSON.stringify(path.join(longDir, 'sibling.txt'))}))
-  local second = vim.fn.swapname('%')
-  assert(first ~= '' and second ~= '' and first ~= second, first .. ' vs ' .. second)
-  assert(vim.v.errmsg == '', 'errmsg: ' .. vim.v.errmsg)
+  assert(vim.o.directory:find('/.local/state/nvim/swap//', 1, true), 'directory: ' .. vim.o.directory)
+  vim.cmd.edit(vim.fn.fnameescape(${JSON.stringify(note)}))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited, not saved' })
+  vim.cmd.preserve()
 end)
 local out = assert(io.open(${JSON.stringify(resultFile)}, 'w'))
 out:write(ok and 'ok' or tostring(err))
@@ -1228,29 +1188,44 @@ out:close()
 `,
       'utf8',
     );
-
-    await openEditor(page, proxy.url, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
     await runNvimCommand(page, `:luafile ${checkFile}`);
     await expect
       .poll(() => (fs.existsSync(resultFile) ? fs.readFileSync(resultFile, 'utf8') : ''))
       .toBe('ok');
-    expect(fs.readFileSync(path.join(daemon.workdir, 'note.txt'), 'utf8')).toBe(
-      'edited in memfs swap\n',
+    // The swap file is a plain file on the host, with the unsaved text.
+    const swapFile = path.join(swapDir, swapName);
+    expect(fs.readFileSync(swapFile, 'latin1')).toContain('edited, not saved');
+    expect(fs.readFileSync(note, 'utf8')).toBe('swap test\n');
+
+    // A reload without closing the buffer is a crash: Neovim finds the swap file.
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForEditorConnected(page);
+    await waitForSystemConnected(page);
+    await runNvimLua(
+      page,
+      `vim.g.swap_found = vim.fn.swapinfo(${JSON.stringify(path.join(swapDir, swapName))}).dirty == 1 and 'found' or 'none'`,
     );
-    expect(fs.readFileSync(longFile, 'utf8')).toBe('edited in memfs swap\n');
-    // The proxy saw the file saves, so the empty swap list is a real measurement.
-    expect(proxy.stats.byRoute['/api/fs/write']).toBeGreaterThan(0);
-    expect(proxy.stats.requests.filter(isSwapRequest).map((r) => r.url)).toEqual([]);
+    await runNvimCommand(page, ':echo g:swap_found');
+    await waitForCanvasText(page, 'found');
+    await runNvimCommand(page, `:silent recover ${note}`);
+    await runNvimCommand(page, ':echo getline(1)');
+    await waitForCanvasText(page, 'edited, not saved');
+
+    // Recovery adds its own swap file (`.swo`). Closing the buffer removes it and keeps the old one,
+    // as in a terminal.
+    expect(fs.readdirSync(swapDir).sort()).toEqual([swapName.replace(/\.swp$/, '.swo'), swapName]);
+    await runNvimCommand(page, ':silent! bwipeout!');
+    await expect.poll(() => fs.readdirSync(swapDir)).toEqual([swapName]);
 
     // A 'directory' value in the user's init.lua takes precedence.
     const configDir = path.join(daemon.workdir, '.config', 'nvim');
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(path.join(configDir, 'init.lua'), "vim.o.directory = '/tmp/user-swap//'\n");
-    await openEditor(page, proxy.url, { openFile: false });
+    await openEditor(page, daemon.url, { openFile: false });
     await runNvimCommand(page, ":echo 'dir=' .. &directory");
     await waitForCanvasText(page, 'dir=/tmp/user-swap//');
   } finally {
-    await proxy.close();
     await daemon.stop();
   }
 });

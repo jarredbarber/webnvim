@@ -142,6 +142,8 @@ async function withEditor(
   try {
     setup?.(daemon.workdir);
     await openEditor(page, proxy.url, { openFile: false });
+    // A swap file is a host file, and these tests count the requests of a write.
+    await runNvimLua(page, 'vim.o.swapfile = false');
     await run(daemon, proxy);
   } finally {
     await proxy.close();

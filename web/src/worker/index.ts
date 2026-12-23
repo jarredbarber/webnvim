@@ -9,7 +9,6 @@ import {
 import {
   GUEST_ROOT_NAMES,
   MEMFS_CACHE_HOME,
-  MEMFS_SWAP_DIR,
   MEMFS_TMP_DIR,
   WEBNVIM_RTP_DIR,
   ensureRuntimeDirsAndParserStubs,
@@ -303,8 +302,6 @@ self.onmessage = async (ev: MessageEvent) => {
               // file writable first, so that `:w!` still writes it.
               '--cmd',
               'set cpoptions+=W',
-              '--cmd',
-              `set directory=${MEMFS_SWAP_DIR}//`,
             ];
       if (
         hasWorkspace &&
