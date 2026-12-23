@@ -33,7 +33,7 @@ final class SSHTunnel {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         let options = [
             "BatchMode=yes", "ConnectTimeout=15", "ExitOnForwardFailure=yes", "ControlMaster=no", "ControlPath=none",
-            "ServerAliveInterval=15", "RemoteCommand=none",
+            "ServerAliveInterval=15", "ServerAliveCountMax=3", "RemoteCommand=none",
             // ~/.ssh/config must not detach ssh, drop the forward or the errors, or close the stdin of `cat`.
             "ForkAfterAuthentication=no", "LogLevel=INFO", "ClearAllForwardings=no", "StdinNull=no",
             "SessionType=default",

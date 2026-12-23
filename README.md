@@ -141,6 +141,7 @@ Limits:
 - Only one app at a time can run the local daemon.
 - An app started from Finder has a short `PATH`. Give a full path for a program in `ProxyCommand` or `Match exec` in `~/.ssh/config`.
 - While the SSH tunnel is open, other processes on your Mac can connect to port 47815. Only one app can use the tunnel at a time.
+- A forward that `~/.ssh/config` sets for the same host, such as `LocalForward`, also starts. If it fails, the tunnel fails.
 - There is one window and one server. The app is signed ad hoc and is not notarized.
 - Over remote `http`, the server sees `Host: 127.0.0.1:47813`. A reverse proxy that routes by host name does not work.
 - While the app forwards, other processes on your Mac can connect to port 47813. Only one app can forward at a time.
