@@ -200,7 +200,10 @@ async fn read_handler(State(state): State<AppState>, Query(q): Query<ReadQuery>)
     match run_fs_blocking(move || fs.read(&path, q.offset, q.length)).await {
         Ok(bytes) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
             bytes,
         )
             .into_response(),
