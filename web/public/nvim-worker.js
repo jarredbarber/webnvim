@@ -460,7 +460,6 @@ function createHostFs(m) {
       '',
     );
     stream._hostDirty = false;
-    stream._hostCreated = false;
     dropEntries(path);
     applyWriteResponseMtime(stream, xhr);
   }
@@ -753,7 +752,8 @@ function createHostFs(m) {
             window = {
               start: pos,
               bytes,
-              atEof: bytes.length > 0 && bytes.length < wanted,
+              // An append stream must see host appends, so it always asks past the window end.
+              atEof: !stream._hostAppend && bytes.length > 0 && bytes.length < wanted,
               gen: windowGen,
             };
             stream._hostReadWindow = window;
@@ -776,7 +776,6 @@ function createHostFs(m) {
             payload,
             '',
           );
-          stream._hostCreated = false;
           stream._hostReadWindow = null;
           dropEntries(path);
           applyWriteResponseMtime(stream, xhr);

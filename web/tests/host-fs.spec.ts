@@ -2219,3 +2219,87 @@ test('E2E: an open append stream preserves host appends before and after interme
     await daemon.stop();
   }
 });
+
+test('E2E: open streams keep created-file write access and do not serve stale read windows', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const root = daemon.workdir;
+    const rwLog = path.join(root, 'eof_window.log');
+    const uvLog = path.join(root, 'eof_window_uv.log');
+    const truncLog = path.join(root, 'trunc_window.log');
+    fs.writeFileSync(rwLog, 'init-rw\n', 'utf8');
+    fs.writeFileSync(uvLog, 'init-uv\n', 'utf8');
+    fs.writeFileSync(truncLog, '0123456789', 'utf8');
+    await openEditor(page, daemon.url, { openFile: false });
+
+    // 1. A new 0o444 (292) file stays writable until close, with and without O_APPEND.
+    await runNvimLua(
+      page,
+      [
+        `local fd = assert(vim.uv.fs_open('${root}/ro_new.txt', 'w', 292))`,
+        `assert(vim.uv.fs_write(fd, 'one\\n'))`,
+        `assert(vim.uv.fs_fsync(fd))`,
+        `assert(vim.uv.fs_write(fd, 'two\\n'))`,
+        `assert(vim.uv.fs_close(fd))`,
+        `local ap = assert(vim.uv.fs_open('${root}/ro_append.txt', 'a', 292))`,
+        `assert(vim.uv.fs_write(ap, 'one\\n'))`,
+        `assert(vim.uv.fs_write(ap, 'two\\n'))`,
+        `assert(vim.uv.fs_close(ap))`,
+        `vim.g._ro_new = 'RO_NEW'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_ro_new');
+    await waitForCanvasText(page, 'RO_NEW');
+    for (const name of ['ro_new.txt', 'ro_append.txt']) {
+      expect(fs.readFileSync(path.join(root, name), 'utf8')).toBe('one\ntwo\n');
+      expect(fs.statSync(path.join(root, name)).mode & 0o777).toBe(0o444);
+    }
+
+    // 2. Partial reads on a+ streams, then host appends, then reads without a seek.
+    await runNvimLua(
+      page,
+      [
+        `APP_RW = assert(io.open('${rwLog}', 'a+'))`,
+        `assert(APP_RW:read(4) == 'init')`,
+        `APP_UV = assert(vim.uv.fs_open('${uvLog}', 'a+', 420))`,
+        `assert(vim.uv.fs_read(APP_UV, 100) == 'init-uv\\n')`,
+        `vim.g._eof_step = 'EOF_READY'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_eof_step');
+    await waitForCanvasText(page, 'EOF_READY');
+    fs.appendFileSync(rwLog, 'host-rw\n', 'utf8');
+    fs.appendFileSync(uvLog, 'host-uv\n', 'utf8');
+    const appended = await evalLua<{ io: string; uv: string }>(
+      page,
+      daemon,
+      `(function()
+        local io_rest = APP_RW:read('*a')
+        APP_RW:close()
+        local uv_rest = vim.uv.fs_read(APP_UV, 100)
+        vim.uv.fs_close(APP_UV)
+        return { io = io_rest, uv = uv_rest }
+      end)()`,
+    );
+    expect(appended).toEqual({ io: '-rw\nhost-rw\n', uv: 'host-uv\n' });
+
+    // 3. ftruncate on an O_RDWR | O_APPEND stream drops the cached window.
+    const afterTrunc = await evalLua<string>(
+      page,
+      daemon,
+      `(function()
+        local fd = assert(vim.uv.fs_open('${truncLog}', 'a+', 420))
+        assert(vim.uv.fs_read(fd, 2, 0) == '01')
+        assert(vim.uv.fs_ftruncate(fd, 4))
+        local rest = vim.uv.fs_read(fd, 8, 2)
+        vim.uv.fs_close(fd)
+        return rest
+      end)()`,
+    );
+    expect(afterTrunc).toBe('23');
+  } finally {
+    await daemon.stop();
+  }
+});
