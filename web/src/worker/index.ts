@@ -1,6 +1,6 @@
 /** The `nvim-wasm` worker: startup, mounts, arguments, and exit. */
 import type { EmscriptenModule, StdinStream, StdoutStream } from './emscripten';
-import { createHostFs } from './hostFs';
+import { createHostFs, HOSTFS_BACKUP_SUFFIX } from './hostFs';
 import {
   computeHostFsMountRoots,
   getDefaultPrefetchPaths,
@@ -253,6 +253,9 @@ self.onmessage = async (ev: MessageEvent) => {
               // keeps the target in place, where the default for a plain file renames it away.
               '--cmd',
               'set backupcopy=yes',
+              // HOSTFS holds a backup with this suffix in memory, so it costs no requests.
+              '--cmd',
+              `set backupext=${HOSTFS_BACKUP_SUFFIX}`,
               // `:w!` must not remove a read-only file that it cannot open. `vfs.lua` makes the
               // file writable first, so that `:w!` still writes it.
               '--cmd',

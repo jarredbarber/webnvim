@@ -19,6 +19,10 @@ import { HostFsClient } from './hostFsClient';
 // (clear everything) or the absolute path to clear.
 const HOSTFS_CLEAR_MARKER = '/.webnvim-clear';
 
+// The 'backupext' that the worker gives Neovim. A backup with this suffix stays in memory until
+// the file beside it is written, and the daemon makes the host copy in that same request.
+export const HOSTFS_BACKUP_SUFFIX = '.wnvim~';
+
 const READ_AHEAD_BYTES = 1024 * 1024;
 // The daemon returns at most this many bytes per read.
 const LOAD_CHUNK_BYTES = 16 * 1024 * 1024;
@@ -26,6 +30,16 @@ const LOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 interface HostNode extends FsNode {
   parent: HostNode;
   _hostChildren?: Map<string, HostNode>;
+  _backup?: MemoryBackup;
+}
+
+/** A backup that Neovim made, and that is not yet, or only through the daemon, on the host. */
+interface MemoryBackup {
+  bytes: Uint8Array;
+  mode: number;
+  mtime: Date;
+  /** A write asked the daemon for the host copy, so the host can have it. */
+  sent: boolean;
 }
 
 interface ReadWindow {
@@ -71,6 +85,11 @@ export function createHostFs(m: EmscriptenModule) {
   // `uv_fs_copyfile` unlinks its destination when a step fails. Neovim copies its backup over the
   // target to restore it, so that unlink would delete the target.
   let keepNode: HostNode | null = null;
+  // An open that creates and does not truncate, as `uv_fs_copyfile` does.
+  let inCopyCreate = false;
+  const backups = new Set<HostNode>();
+  // A host copy failed here, so backups in these directories are real files again.
+  const hostBackupDirs = new Set<string>();
 
   const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
   const cache = new HostFsCache(revalidate);
@@ -181,9 +200,15 @@ export function createHostFs(m: EmscriptenModule) {
       throw new m.FS.ErrnoError(cached.errno);
     }
     try {
-      const stat = client.stat(path, follow, (siblings) => {
-        cache.seedListing(parentDirOf(path), siblings);
-      });
+      const stat = client.stat(
+        path,
+        follow,
+        HOSTFS_BACKUP_SUFFIX,
+        (siblings) => cache.seedListing(parentDirOf(path), siblings),
+        // Neovim asks for the backup of a file right after it reads the stat of the file.
+        () =>
+          cache.putStatError(path + HOSTFS_BACKUP_SUFFIX, false, HOSTFS_ERRNO.ENOENT),
+      );
       cache.putStat(path, follow, stat);
       return stat;
     } catch (err) {
@@ -246,6 +271,7 @@ export function createHostFs(m: EmscriptenModule) {
   }
 
   function destroyHostNode(node: HostNode): void {
+    backups.delete(node);
     if (node.parent && node.parent._hostChildren && node.parent._hostChildren.get(node.name) === node) {
       node.parent._hostChildren.delete(node.name);
     }
@@ -308,6 +334,12 @@ export function createHostFs(m: EmscriptenModule) {
   }
 
   function flushHostWriteStream(stream: HostStream): void {
+    const held = stream.node._backup;
+    if (held) {
+      held.bytes = stream._hostWriteBuf!.slice(0, stream._hostWriteLen);
+      stream._hostDirty = false;
+      return;
+    }
     const path = m.FS.getPath(stream.node);
     const payload = stream._hostWriteBuf
       ? stream._hostWriteBuf.slice(0, stream._hostWriteLen)
@@ -315,14 +347,52 @@ export function createHostFs(m: EmscriptenModule) {
     // The caller sees a failure, so a later retry would change the host file behind its back.
     stream._hostDirty = false;
     stream._hostFlushError = undefined;
+    const backup = takeBackup(stream.node);
     try {
-      applyWriteMtime(stream, client.write(path, payload, { created: stream._hostCreated }));
+      const options = { created: stream._hostCreated, backup };
+      applyWriteMtime(stream, client.write(path, payload, options));
     } catch (err) {
+      // A directory that refuses the host copy gets real backup files from Neovim instead.
+      if (backup !== undefined && errnoOf(err) === HOSTFS_ERRNO.EACCES) {
+        hostBackupDirs.add(parentDirOf(backup));
+      }
       stream._hostFlushError = err;
       throw err;
     } finally {
       // After a failure the host state is unknown.
       cache.drop(path);
+      if (backup !== undefined) cache.drop(backup);
+    }
+  }
+
+  /** The path of the host copy that the next write of `node` must make, once. */
+  function takeBackup(node: HostNode): string | undefined {
+    for (const held of backups) {
+      if (held._backup!.sent) continue;
+      const path = m.FS.getPath(held);
+      try {
+        const file = path.slice(0, -HOSTFS_BACKUP_SUFFIX.length);
+        if (m.FS.lookupPath(file, { follow: true }).node !== node) continue;
+      } catch {
+        continue;
+      }
+      held._backup!.sent = true;
+      return path;
+    }
+    return undefined;
+  }
+
+  /** Whether the new file `name` is a backup to keep in memory. */
+  function isMemoryBackup(parent: HostNode, name: string): boolean {
+    const file = name.slice(0, -HOSTFS_BACKUP_SUFFIX.length);
+    if (!inCopyCreate || file === '' || !name.endsWith(HOSTFS_BACKUP_SUFFIX)) return false;
+    // The host refuses longer names, and then Neovim uses another backup directory.
+    if (new TextEncoder().encode(name).length > 255) return false;
+    if (hostBackupDirs.has(m.FS.getPath(parent))) return false;
+    try {
+      return !m.FS.isDir(getCachedStat(childPath(parent, file), false).mode);
+    } catch {
+      return false;
     }
   }
 
@@ -376,6 +446,8 @@ export function createHostFs(m: EmscriptenModule) {
       const prevInOpen = inFsOpen;
       const prevPendingTrunc = pendingOpenTruncNode;
       const prevPendingCreated = pendingCreatedNode;
+      const prevCopyCreate = inCopyCreate;
+      inCopyCreate = typeof numFlags === 'number' && (numFlags & 64) !== 0 && (numFlags & 512) === 0;
       deferOpenTruncate =
         typeof numFlags === 'number' && (numFlags & 512) !== 0 && (numFlags & 1024) === 0;
       inFsOpen = true;
@@ -388,6 +460,7 @@ export function createHostFs(m: EmscriptenModule) {
         inFsOpen = prevInOpen;
         pendingOpenTruncNode = prevPendingTrunc;
         pendingCreatedNode = prevPendingCreated;
+        inCopyCreate = prevCopyCreate;
       }
     };
   }
@@ -402,6 +475,24 @@ export function createHostFs(m: EmscriptenModule) {
     },
     node_ops: {
       getattr(node: HostNode) {
+        const held = node._backup;
+        if (held) {
+          return {
+            dev: 1,
+            ino: node.id,
+            mode: held.mode,
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: held.bytes.length,
+            blksize: 4096,
+            blocks: Math.ceil(held.bytes.length / 512),
+            atime: held.mtime,
+            mtime: held.mtime,
+            ctime: held.mtime,
+          };
+        }
         const path = m.FS.getPath(node);
         const follow = !m.FS.isLink(node.mode);
         let stat: HostStat;
@@ -445,6 +536,17 @@ export function createHostFs(m: EmscriptenModule) {
           attr.mtime == null
         ) {
           pendingOpenTruncNode = node;
+          return;
+        }
+        const held = node._backup;
+        if (held) {
+          if (attr.mode != null) held.mode = (held.mode & ~0o7777) | (attr.mode & 0o7777);
+          if (attr.mtime != null) held.mtime = new Date(toMs(attr.mtime) ?? Date.now());
+          if (attr.size !== undefined) {
+            const bytes = new Uint8Array(attr.size);
+            bytes.set(held.bytes.subarray(0, attr.size));
+            held.bytes = bytes;
+          }
           return;
         }
         const path = m.FS.getPath(node);
@@ -505,6 +607,12 @@ export function createHostFs(m: EmscriptenModule) {
         if (!isDir && !m.FS.isFile(mode)) {
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
         }
+        if (!isDir && isMemoryBackup(parent, name)) {
+          const node = createHostNode(parent, name, mode, 0);
+          node._backup = { bytes: new Uint8Array(0), mode, mtime: new Date(), sent: false };
+          backups.add(node);
+          return node;
+        }
         let stat: HostStat;
         try {
           stat = client.json<HostStat>('POST', isDir ? '/api/fs/mkdir' : '/api/fs/mknod', {
@@ -537,6 +645,9 @@ export function createHostFs(m: EmscriptenModule) {
           if (errnoOf(err) === HOSTFS_ERRNO.EEXIST) cache.drop(newPath);
           throw err;
         }
+        // Only a backup that the host has can be renamed. It is a host file from here on.
+        backups.delete(oldNode);
+        delete oldNode._backup;
         cache.drop(oldPath, true);
         cache.drop(newPath, true);
         if (newDir._hostChildren && newDir._hostChildren.has(newName)) {
@@ -564,11 +675,19 @@ export function createHostFs(m: EmscriptenModule) {
           keepNode = null;
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.EBUSY);
         }
-        client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
-        cache.drop(path);
-        if (parent._hostChildren) {
-          parent._hostChildren.delete(name);
+        const node = parent._hostChildren?.get(name);
+        const held = node?._backup;
+        if (!held || held.sent) {
+          try {
+            client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
+          } catch (err) {
+            // The write that asked for the host copy did not make it.
+            if (!held || errnoOf(err) !== HOSTFS_ERRNO.ENOENT) throw err;
+          }
+          cache.drop(path);
         }
+        if (node) backups.delete(node);
+        parent._hostChildren?.delete(name);
       },
       rmdir(parent: HostNode, name: string): void {
         const path = childPath(parent, name);
@@ -634,13 +753,18 @@ export function createHostFs(m: EmscriptenModule) {
         }
         stream._hostAppend = Boolean(stream.isAppend && stream.isWrite);
         // A file that this open created or truncated is empty, so there is nothing to load.
-        stream._hostLoaded = !stream._hostAppend && (stream._hostCreated || truncated);
+        const held = stream.node._backup;
+        stream._hostLoaded = Boolean(held) || (!stream._hostAppend && (stream._hostCreated || truncated));
         stream._hostWriteBuf = stream._hostLoaded ? new Uint8Array(0) : null;
         stream._hostWriteLen = 0;
+        if (held && !truncated) {
+          stream._hostWriteBuf = held.bytes.slice();
+          stream._hostWriteLen = held.bytes.length;
+        }
         stream._hostDirty = !stream._hostAppend && truncated;
         stream._hostFlushError = undefined;
         stream._hostCopyTarget = Boolean(
-          stream.isWrite && !stream._hostAppend && !truncated && !stream._hostCreated,
+          stream.isWrite && !stream._hostAppend && !truncated && !stream._hostCreated && !held,
         );
         // The unlink of a failed copy follows its close at once. A later one is a real delete.
         keepNode = null;

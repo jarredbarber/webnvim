@@ -193,6 +193,33 @@ fn write_atomic_temp(
     Ok(())
 }
 
+/// Copies the content that `target` has now to `backup`. A symlink at `backup` is replaced, not
+/// followed. The copy keeps the mode and the mtime.
+fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    let parent = backup
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    io::copy(&mut std::fs::File::open(target)?, &mut tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut mode = meta.mode() & 0o777;
+        // As Neovim does: if the group cannot be kept, it gets no more access than others.
+        if std::os::unix::fs::fchown(tmp.as_file(), None, Some(meta.gid())).is_err() {
+            mode = (mode & 0o707) | ((mode & 0o007) << 3);
+        }
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    if let Ok(modified) = meta.modified() {
+        tmp.as_file().set_modified(modified)?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(backup).map_err(|err| err.error)?;
+    Ok(())
+}
+
 fn overwrite(mut file: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     file.write_all(bytes)?;
@@ -708,11 +735,14 @@ impl HostFsService {
         Ok(())
     }
 
+    /// With `backup`, an existing file is copied there before it changes. If the copy fails, the
+    /// file is not written.
     pub fn write(
         &self,
         path: &Path,
         bytes: &[u8],
         allow_readonly_created: bool,
+        backup: Option<&Path>,
     ) -> Result<HostFsWriteResult, HostFsError> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_file_bytes {
             return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
@@ -737,6 +767,14 @@ impl HostFsService {
         let hard_linked = original
             .as_ref()
             .is_some_and(|meta| metadata_to_stat(meta).nlink > 1);
+
+        if let (Some(backup), Some(meta)) = (backup, original.as_ref()) {
+            let backup = resolve_nofollow_target_within_canon_roots(&self.canon_roots, backup)?;
+            if backup == target {
+                return Err(HostFsError::new("EINVAL", "backup is the file itself"));
+            }
+            write_backup(&target, &backup, meta)?;
+        }
 
         if hard_linked {
             write_in_place(&target, bytes)?;
@@ -1734,13 +1772,13 @@ mod tests {
         let single_ino = ino(&single);
 
         for bytes in [b"short".as_slice(), b"short+more".as_slice()] {
-            svc.write(&a, bytes, false)
+            svc.write(&a, bytes, false, None)
                 .unwrap_or_else(|e| panic!("write: {e}"));
         }
         assert_eq!(ino(&a), ino(&b));
         assert_eq!(std::fs::read(&b).ok().as_deref(), Some(b"short+more".as_slice()));
 
-        svc.write(&single, b"new", false)
+        svc.write(&single, b"new", false, None)
             .unwrap_or_else(|e| panic!("write single: {e}"));
         assert_ne!(ino(&single), single_ino, "single-link files use the atomic rename");
     }
@@ -1761,8 +1799,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("chmod: {e}"));
         };
         chmod(0o555);
-        let saved = svc.write(&file, b"new", false);
-        let created = svc.write(&dir.join("other.txt"), b"x", false);
+        let saved = svc.write(&file, b"new", false, None);
+        let created = svc.write(&dir.join("other.txt"), b"x", false, None);
         chmod(0o755);
 
         saved.unwrap_or_else(|e| panic!("save: {e}"));
@@ -1794,7 +1832,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o2750))
             .unwrap_or_else(|e| panic!("chmod: {e}"));
 
-        svc.write(&file, b"new", false)
+        svc.write(&file, b"new", false, None)
             .unwrap_or_else(|e| panic!("save: {e}"));
         let meta = std::fs::metadata(&file).unwrap_or_else(|e| panic!("stat: {e}"));
         assert_eq!((meta.gid(), meta.mode() & 0o7777), (gid, 0o2750));
@@ -1844,6 +1882,44 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::StorageFull);
             assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"old content".as_slice()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_backup_keeps_the_original_and_guards_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let outside = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.sh");
+        let backup = root.path().join("f.sh.bak~");
+        let victim = root.path().join("victim");
+        let read = |p: &Path| std::fs::read(p).ok();
+        std::fs::write(&file, b"original").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::write(&victim, b"keep").unwrap_or_else(|e| panic!("write: {e}"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750))
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+        std::os::unix::fs::symlink(&victim, &backup).unwrap_or_else(|e| panic!("link: {e}"));
+
+        svc.write(&file, b"new", false, Some(&backup))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(read(&file).as_deref(), Some(b"new".as_slice()));
+        assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
+        assert_eq!(read(&victim).as_deref(), Some(b"keep".as_slice()));
+        let mode = std::fs::symlink_metadata(&backup).map_or(0, |m| m.permissions().mode());
+        assert_eq!(mode & 0o170_777, 0o100_750);
+
+        // A backup that cannot be written leaves the file as it was.
+        let dir = root.path().join("dir~");
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(dir.join("x"), b"x").unwrap_or_else(|e| panic!("write: {e}"));
+        for bad in [dir, outside.path().join("o~"), file.clone()] {
+            let res = svc.write(&file, b"lost", false, Some(&bad));
+            assert!(res.is_err(), "{bad:?}");
+            assert_eq!(read(&file).as_deref(), Some(b"new".as_slice()), "{bad:?}");
+        }
+        assert!(!outside.path().join("o~").exists());
     }
 
     #[test]

@@ -45,15 +45,38 @@ function errnoOfStatus(status: number): number {
   return HOSTFS_ERRNO.EIO;
 }
 
+interface WriteOptions {
+  append?: boolean;
+  created?: boolean;
+  /** The daemon copies the current file there before it writes. */
+  backup?: string;
+}
+
 export class HostFsClient {
   /** `errnoError` makes the error that Emscripten expects from a filesystem. */
   constructor(private readonly errnoError: (errno: number) => Error) {}
 
-  /** `onParentListing` gets the listing that can come with an ENOENT. */
-  stat(path: string, follow: boolean, onParentListing: (entries: HostDirEntry[]) => void): HostStat {
-    const url = `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`;
+  /**
+   * `onParentListing` gets the listing that can come with an ENOENT. `onSiblingAbsent` runs when
+   * the host has no entry at `path` plus `sibling`.
+   */
+  stat(
+    path: string,
+    follow: boolean,
+    sibling: string,
+    onParentListing: (entries: HostDirEntry[]) => void,
+    onSiblingAbsent: () => void,
+  ): HostStat {
+    const url =
+      `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}` +
+      `&sibling=${encodeURIComponent(sibling)}`;
     const xhr = this.send('GET', url, null, '', onParentListing);
-    return JSON.parse(xhr.responseText) as HostStat;
+    const { sibling_absent: absent, ...stat } = JSON.parse(xhr.responseText) as HostStat & {
+      sibling_absent?: boolean;
+    };
+    // Directories get no backup, so do not cache an entry for each of them.
+    if (absent && (stat.mode & 0o170000) !== 0o040000) onSiblingAbsent();
+    return stat;
   }
 
   json<T = object>(method: string, url: string, payload?: unknown): T {
@@ -78,11 +101,12 @@ export class HostFsClient {
   write(
     path: string,
     payload: Uint8Array | Int8Array,
-    { append = false, created = false }: { append?: boolean; created?: boolean },
+    { append = false, created = false, backup }: WriteOptions,
   ): number | undefined {
     const xhr = this.send(
       'PUT',
-      `/api/fs/write?path=${encodeURIComponent(path)}${append ? '&append=1' : ''}${created ? '&created=1' : ''}`,
+      `/api/fs/write?path=${encodeURIComponent(path)}${append ? '&append=1' : ''}${created ? '&created=1' : ''}` +
+        (backup === undefined ? '' : `&backup=${encodeURIComponent(backup)}`),
       payload,
       '',
     );

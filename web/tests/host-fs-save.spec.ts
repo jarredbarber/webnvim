@@ -25,8 +25,11 @@ interface SaveProxy {
   failChmod: boolean;
   /** Fails each read of the file from now on. */
   failReads: boolean;
-  /** Runs before the backup is forwarded, while Neovim waits for the response. */
-  beforeBackup?: () => Promise<void>;
+  /** Run before a request for the file is forwarded, while Neovim waits for the response. */
+  beforeRead?: () => Promise<void>;
+  beforeWrite?: () => Promise<void>;
+  /** Forwards the next write, then answers it with an error. */
+  loseResponse: boolean;
   close: () => Promise<void>;
 }
 
@@ -51,7 +54,8 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
     };
     if (route === '/api/fs/chmod' && result.failChmod) return reject(403, 'EPERM');
     if (route === '/api/fs/read' && result.failReads && !isBackup) return reject(500, 'EIO');
-    if (route === '/api/fs/write' && isBackup) await result.beforeBackup?.();
+    if (route === '/api/fs/read' && !isBackup) await result.beforeRead?.();
+    if (route === '/api/fs/write' && !isBackup) await result.beforeWrite?.();
     if (route === '/api/fs/write' && !isBackup && faults > 0 && passes-- <= 0) {
       faults -= 1;
       if (fault === 'abort') {
@@ -63,6 +67,12 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
     const upstream = http.request(
       { ...upstreamAddr, path: req.url, method: req.method, headers: req.headers },
       (up) => {
+        if (route === '/api/fs/write' && result.loseResponse) {
+          result.loseResponse = false;
+          up.resume();
+          up.on('end', () => reject(500, 'EIO'));
+          return;
+        }
         res.writeHead(up.statusCode ?? 500, up.headers);
         up.pipe(res);
       },
@@ -89,6 +99,7 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
   const result: SaveProxy = {
     failChmod: false,
     failReads: false,
+    loseResponse: false,
     url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
     log,
     failWrites(kind, count = Number.POSITIVE_INFINITY, after = 0) {
@@ -148,6 +159,7 @@ const read = (file: string): string => fs.readFileSync(file, 'utf8');
 const leftovers = (dir: string): string[] =>
   fs.readdirSync(dir).filter((name) => name.endsWith('~') || name.startsWith('.tmp'));
 /** Requests that can remove or empty a file. A backup (`name~`) may be created and removed. */
+const BACKUP = '.wnvim~';
 const DESTRUCTIVE = /\/api\/fs\/(rename|unlink|truncate|mknod|rmdir) .*[^~]$/;
 const isTargetWrite = (request: string): boolean => /\/api\/fs\/write .*[^~]$/.test(request);
 /** A failed save may leave the backup, which then holds the old content. */
@@ -166,9 +178,26 @@ test('E2E: :w of an existing file never removes or empties it', async ({
     expect(read(daemon.targetFile)).toBe('new content\n');
     expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
     expect(proxy.log.filter(isTargetWrite)).toHaveLength(1);
-    // Neovim's backup protection costs the requests for `name~`.
-    expect(proxy.log.length).toBeLessThanOrEqual(14);
+    expect(proxy.log.length).toBeLessThanOrEqual(5);
     expect(leftovers(daemon.workdir)).toEqual([]);
+  });
+});
+
+test('E2E: request counts of :w for a symlink and a hard link', async ({ page }) => {
+  await withEditor(page, async (daemon, proxy) => {
+    fs.symlinkSync('note.txt', path.join(daemon.workdir, 'sym.txt'));
+    fs.writeFileSync(path.join(daemon.workdir, 'a.txt'), 'a\n');
+    fs.linkSync(path.join(daemon.workdir, 'a.txt'), path.join(daemon.workdir, 'hard.txt'));
+    for (const name of ['sym.txt', 'hard.txt']) {
+      await editWith(page, name, 'new content');
+      proxy.log.length = 0;
+      await expectLua(page, WRITE('write'), 'ok|false');
+      console.log(`${name} :w requests (${proxy.log.length}):\n${proxy.log.join('\n')}`);
+      // The link itself costs a `readlink` and the `stat` of its target.
+      expect(proxy.log.length, name).toBeLessThanOrEqual(name === 'sym.txt' ? 7 : 5);
+      // Sent only if the write asked the daemon for the host copy.
+      expect(proxy.log).toContain(`DELETE /api/fs/unlink ${name}${BACKUP}`);
+    }
   });
 });
 
@@ -352,7 +381,7 @@ for (const failure of ['read', 'chmod'] as const) {
     await withEditor(page, async (daemon, proxy) => {
       await editWith(page, 'note.txt', 'new content');
       proxy.failWrites('500');
-      proxy.beforeBackup = async () => {
+      proxy.beforeWrite = async () => {
         if (failure === 'read') proxy.failReads = true;
         else proxy.failChmod = true;
       };
@@ -370,7 +399,7 @@ const bigText = (word: string): string =>
   Array.from({ length: BIG_LINES }, (_, i) => `${word} ${i + 1}\n`).join('');
 
 // Ctrl-C while Neovim serializes the buffer makes it stop, then `fsync` and `close`. The proxy
-// holds the backup while the key is sent, so Neovim reads it during the write that follows.
+// holds the read for the backup while the key is sent, so Neovim reads it during the write that follows.
 for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
   test(`E2E: Ctrl-C during :w of a ${kind} file does not leave it truncated`, async ({ page }) => {
     await withEditor(
@@ -387,8 +416,8 @@ for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
         // Without a swap file, the first check for Ctrl-C after the backup is in the write.
         await runNvimLua(page, `vim.bo.swapfile = false`);
         let interrupted = false;
-        proxy.beforeBackup = async () => {
-          proxy.beforeBackup = undefined;
+        proxy.beforeRead = async () => {
+          proxy.beforeRead = undefined;
           await page.keyboard.press('Control+c');
           await page.waitForTimeout(300);
           interrupted = true;
@@ -417,7 +446,7 @@ for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
 }
 
 // Two faults at once. The file is truncated, so the original must still be on the host.
-test('E2E: Ctrl-C during :w and then a failed restore keeps the original in name~', async ({
+test('E2E: Ctrl-C during :w and then a failed restore keeps the original on the host', async ({
   page,
 }) => {
   await withEditor(
@@ -429,8 +458,8 @@ test('E2E: Ctrl-C during :w and then a failed restore keeps the original in name
         `local t = {} for i = 1, ${BIG_LINES} do t[i] = 'new ' .. i end vim.api.nvim_buf_set_lines(0, 0, -1, false, t)`,
       );
       await runNvimLua(page, `vim.bo.swapfile = false`);
-      proxy.beforeBackup = async () => {
-        proxy.beforeBackup = undefined;
+      proxy.beforeRead = async () => {
+        proxy.beforeRead = undefined;
         // The partial write passes. The restore fails.
         proxy.failWrites('500', Number.POSITIVE_INFINITY, 1);
         await page.keyboard.press('Control+c');
@@ -441,12 +470,107 @@ test('E2E: Ctrl-C during :w and then a failed restore keeps the original in name
       await page.keyboard.press('Enter');
       await expect.poll(() => proxy.log.filter(isTargetWrite).length).toBe(2);
       await page.waitForTimeout(1000);
-      expect(read(`${daemon.targetFile}~`) === bigText('old')).toBe(true);
+      expect(read(`${daemon.targetFile}${BACKUP}`) === bigText('old')).toBe(true);
       expect(fs.statSync(daemon.targetFile).size).toBeGreaterThan(0);
       expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+      // A retry must not replace the only copy of the original.
+      proxy.failWrites('500', 0);
+      await page.keyboard.press('Enter');
+      await expectLua(page, WRITE('write!'), 'ok|false');
+      expect(read(`${daemon.targetFile}${BACKUP}`) === bigText('old')).toBe(true);
+      expect(fs.statSync(daemon.targetFile).size).toBeGreaterThan(0);
     },
     (workdir) => fs.writeFileSync(path.join(workdir, 'note.txt'), bigText('old')),
   );
+});
+
+/** Writes `.config/nvim/init.lua` into the workspace, which is also `$HOME`. */
+const initLua = (lua: string) => (workdir: string): void => {
+  const dir = path.join(workdir, '.config', 'nvim');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'init.lua'), `${lua}\n`);
+};
+
+test("E2E: with 'backup' on, the host keeps the original after each :w", async ({ page }) => {
+  await withEditor(
+    page,
+    async (daemon, proxy) => {
+      for (const [from, to] of [
+        ['old content', 'second'],
+        ['second', 'third'],
+      ]) {
+        await editWith(page, 'note.txt', to);
+        await expectLua(page, WRITE('write'), 'ok|false');
+        expect(read(daemon.targetFile)).toBe(`${to}\n`);
+        expect(read(`${daemon.targetFile}${BACKUP}`)).toBe(`${from}\n`);
+      }
+      expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+    },
+    initLua('vim.o.backup = true'),
+  );
+});
+
+test("E2E: a user's 'backupext' gets a real host backup", async ({ page }) => {
+  await withEditor(
+    page,
+    async (daemon, proxy) => {
+      await editWith(page, 'note.txt', 'second');
+      await expectLua(page, WRITE('write'), 'ok|false');
+      expect(read(`${daemon.targetFile}.orig`)).toBe('old content\n');
+      expect(proxy.log).toContain('PUT /api/fs/write note.txt.orig');
+    },
+    initLua("vim.o.backup = true vim.o.backupext = '.orig'"),
+  );
+});
+
+test('E2E: a file that the user writes with the backup suffix is on the host', async ({ page }) => {
+  await withEditor(page, async (daemon) => {
+    await runNvimLua(page, `vim.fn.writefile({ 'mine' }, 'note.txt${BACKUP}')`);
+    await expect.poll(() => fs.existsSync(`${daemon.targetFile}${BACKUP}`)).toBe(true);
+    await expect.poll(() => read(`${daemon.targetFile}${BACKUP}`)).toBe('mine\n');
+  });
+});
+
+test('E2E: :w works in a directory that refuses the host copy, from the second try', async ({
+  page,
+}) => {
+  await withEditor(page, async (daemon, proxy) => {
+    const dir = path.join(daemon.workdir, 'sticky');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'f.txt'), 'old content\n');
+    await editWith(page, 'sticky/f.txt', 'new content');
+    // Neovim sees a writable directory, as it does for one that another user owns.
+    await runNvimLua(page, `vim.uv.fs_stat('sticky/f.txt')`);
+    proxy.beforeWrite = async () => {
+      proxy.beforeWrite = undefined;
+      fs.chmodSync(dir, 0o555);
+    };
+    try {
+      await expectLua(page, WRITE('write'), 'E512|true');
+      expect(read(path.join(dir, 'f.txt'))).toBe('old content\n');
+      // The restore changed the mtime, so a plain `:w` would ask first.
+      await expectLua(page, WRITE('write!'), 'ok|false');
+      expect(read(path.join(dir, 'f.txt'))).toBe('new content\n');
+    } finally {
+      fs.chmodSync(dir, 0o755);
+    }
+  });
+});
+
+test('E2E: a write whose response is lost leaves the original on the host', async ({ page }) => {
+  await withEditor(page, async (daemon, proxy) => {
+    await editWith(page, 'note.txt', 'new content');
+    proxy.loseResponse = true;
+    await expectLua(page, WRITE('write'), 'E512|true');
+    expect(read(daemon.targetFile)).toBe('old content\n');
+    expect(read(`${daemon.targetFile}${BACKUP}`)).toBe('old content\n');
+    // The lost write changed the mtime, so Neovim asks before a plain `:w`. The next save keeps the
+    // backup of the failed one, and uses another name for its own.
+    await expectLua(page, WRITE('write!'), 'ok|false');
+    expect(read(daemon.targetFile)).toBe('new content\n');
+    expect(leftovers(daemon.workdir)).toEqual([`note.txt${BACKUP}`]);
+    expect(read(`${daemon.targetFile}${BACKUP}`)).toBe('old content\n');
+  });
 });
 
 test('E2E: backupcopy set in init.lua takes effect', async ({ page }) => {

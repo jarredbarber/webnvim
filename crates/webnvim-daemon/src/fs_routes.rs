@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
@@ -7,7 +7,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
 use webnvim_protocol::{
@@ -15,7 +15,7 @@ use webnvim_protocol::{
     FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_REVALIDATE_ROUTE, FS_RMDIR_ROUTE,
     FS_STAT_ROUTE, FS_SYMLINK_ROUTE, FS_TRUNCATE_ROUTE, FS_UNLINK_ROUTE, FS_UTIME_ROUTE, FS_WRITE_ROUTE,
 };
-use webnvim_system::{HostFsClaim, HostFsError};
+use webnvim_system::{HostFsStat, HostFsClaim, HostFsError};
 
 use crate::AppState;
 use crate::ws::validate_request_origin;
@@ -25,6 +25,9 @@ struct PathQuery {
     path: String,
     #[serde(default = "default_follow")]
     follow: Option<u8>,
+    /// `stat` only: also report whether no entry exists at `path` plus this suffix.
+    #[serde(default)]
+    sibling: Option<String>,
 }
 
 const fn default_follow() -> Option<u8> {
@@ -47,6 +50,8 @@ struct WriteQuery {
     created: Option<u8>,
     #[serde(default)]
     append: Option<u8>,
+    #[serde(default)]
+    backup: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,21 +199,38 @@ where
     }
 }
 
+#[derive(Serialize)]
+struct StatReply {
+    #[serde(flatten)]
+    stat: HostFsStat,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sibling_absent: bool,
+}
+
 async fn stat_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
     let fs = state.host_fs.clone();
     let follow = q.follow.unwrap_or(1) != 0;
+    let sibling = q
+        .sibling
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", q.path)));
     let path = PathBuf::from(q.path);
     let res = run_fs_blocking(move || {
-        Ok(fs.stat(&path, follow).map_err(|err| {
+        let sibling_absent = sibling
+            .is_some_and(|p| fs.stat(&p, false).is_err_and(|err| err.errno == "ENOENT"));
+        let stat = fs.stat(&path, follow).map_err(|err| {
             let siblings = (err.errno == "ENOENT")
                 .then(|| fs.parent_listing(&path))
                 .flatten();
             (err, siblings)
+        });
+        Ok(stat.map(|stat| StatReply {
+            stat,
+            sibling_absent,
         }))
     })
     .await;
     match res {
-        Ok(Ok(stat)) => Json(stat).into_response(),
+        Ok(Ok(reply)) => Json(reply).into_response(),
         // Module lookups probe many names in one directory. The listing answers the next ones.
         Ok(Err((err, Some(entries)))) => (
             errno_status(err.errno),
@@ -282,7 +304,8 @@ async fn write_handler(
         if append {
             fs.append(&path, &bytes, allow_readonly_created)
         } else {
-            fs.write(&path, &bytes, allow_readonly_created)
+            let backup = q.backup.as_deref().map(Path::new);
+            fs.write(&path, &bytes, allow_readonly_created, backup)
         }
     })
     .await;
