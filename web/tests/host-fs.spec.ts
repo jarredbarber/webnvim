@@ -1737,6 +1737,9 @@ for (const symlinked of [false, true]) {
       await runNvimLua(page, "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v3-local' })");
       await runNvimCommand(page, ':w');
       await expect.poll(() => readIfExists(ext)).toBe('v3-local\n');
+      // The contents arrive before Neovim removes its backup file, so wait for the end of `:w`.
+      await runNvimCommand(page, ":echo 'SAVE_DONE'");
+      await waitForCanvasText(page, 'SAVE_DONE');
 
       proxy.stats.reset();
       await runNvimLua(
