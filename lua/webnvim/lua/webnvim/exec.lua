@@ -4,8 +4,7 @@ local vfs = require("webnvim.vfs")
 local M = {}
 
 local WAIT_POLL_MS = 10
-local DEFAULT_WAIT_MS = 65000
-local INDEFINITE_WAIT_MS = 100000000
+local INDEFINITE_WAIT_MS = math.huge
 local MAX_FINISHED_JOBS = 512
 
 M._jobs = {}
@@ -533,7 +532,7 @@ function M.system(cmd, opts, on_exit)
     if job.done then
       return job.result
     end
-    local wait_ms = (type(timeout) == "number" and timeout >= 0) and timeout or (job.timeout and (job.timeout + 2000) or DEFAULT_WAIT_MS)
+    local wait_ms = (type(timeout) == "number" and timeout >= 0) and timeout or (job.timeout and (job.timeout + 2000) or INDEFINITE_WAIT_MS)
     local completed = vim.wait(wait_ms, function()
       return job.done == true
     end, WAIT_POLL_MS, false)
@@ -586,7 +585,7 @@ local function exec_sync_for_fn(cmd, input)
     nil,
     { stdin_open = false, close_stdin = true, stdin_b64 = stdin_b64 }
   )
-  local completed = vim.wait(DEFAULT_WAIT_MS, function()
+  local completed = vim.wait(INDEFINITE_WAIT_MS, function()
     return job.done == true
   end, WAIT_POLL_MS, false)
   if not completed and not job.done then

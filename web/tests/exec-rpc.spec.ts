@@ -6,8 +6,11 @@ import path from 'node:path';
 import {
   DAEMON_BIN,
   STATIC_DIR,
+  openEditor,
+  readFileDuringSave,
   runNvimCommand,
   runNvimLua,
+  runNvimRemoteLuaFile,
   waitForAnimationsSettled,
   waitForCanvasText,
 } from './helpers';
@@ -579,6 +582,107 @@ test('E2E: long-running interactive process echoes multiple stdin writes and tab
         { timeout: 5_000 },
       )
       .toBe(false);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: uv.hrtime does not wrap, waits end on time, and sync commands have no default limit (#270)', async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const daemon = await startExecDaemon();
+  const resultFile = path.join(daemon.workdir, 'wait-result.json');
+  const scriptFile = path.join(daemon.workdir, 'wait-test.lua');
+  // uv.gettimeofday() is the reference clock, so the test does not trust the clock it checks.
+  fs.writeFileSync(
+    scriptFile,
+    `
+local uv = vim.uv
+local function wall_ms()
+  local sec, usec = uv.gettimeofday()
+  return sec * 1000 + usec / 1000
+end
+local res = { overrun = {} }
+local function measure(name, timeout, fn)
+  local t0 = wall_ms()
+  fn()
+  res.overrun[name] = wall_ms() - t0 - timeout
+end
+local function never() return false end
+
+local wall0, hr0, prev = wall_ms(), uv.hrtime(), 0
+res.positive, res.monotonic = true, true
+local function sample()
+  local now = uv.hrtime()
+  res.positive = res.positive and now > 0
+  res.monotonic = res.monotonic and now >= prev
+  prev = now
+  return false
+end
+
+measure('wait1500', 1500, function() vim.wait(1500) end)
+measure('wait2000', 2000, function() vim.wait(2000) end)
+measure('wait3000', 3000, function() vim.wait(3000, never, 10) end)
+-- Longer than one 32-bit nanosecond period (4295 ms), so a wrapped clock can never expire it.
+measure('wait5000', 5000, function() vim.wait(5000, sample, 10) end)
+measure('system6000', 6000, function()
+  res.system_code = vim.system({ 'sleep', '12' }):wait(6000).code
+end)
+-- Lua 5.1 seeds with a 32-bit integer; a full clock value must still give different seeds.
+math.randomseed(uv.hrtime())
+local first = math.random(1e6)
+vim.wait(20)
+math.randomseed(uv.hrtime())
+res.seeds_differ = math.random(1e6) ~= first
+res.drift_ms = (uv.hrtime() - hr0) / 1e6 - (wall_ms() - wall0)
+
+-- Move the clock 70 s forward after the wait starts, in place of a real 70 s command.
+local real, calls = uv.hrtime, 0
+uv.hrtime = function()
+  calls = calls + 1
+  return real() + (calls > 1 and 70e9 or 0)
+end
+res.sync_out = vim.fn.system('sleep 1; echo finished')
+res.sync_code = vim.v.shell_error
+calls = 0
+res.wait_code = vim.system({ 'sleep', '1' }):wait().code
+uv.hrtime = real
+
+vim.fn.writefile({ vim.json.encode(res) }, ${JSON.stringify(resultFile)})
+`,
+  );
+
+  try {
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimRemoteLuaFile(page, scriptFile);
+    await expect
+      .poll(() => readFileDuringSave(resultFile).endsWith('\n'), { timeout: 40_000 })
+      .toBe(true);
+    const res = JSON.parse(fs.readFileSync(resultFile, 'utf8')) as {
+      overrun: Record<string, number>;
+      positive: boolean;
+      monotonic: boolean;
+      seeds_differ: boolean;
+      drift_ms: number;
+      system_code: number;
+      sync_out: string;
+      sync_code: number;
+      wait_code: number;
+    };
+    expect(Object.keys(res.overrun)).toHaveLength(5);
+    for (const [name, overrun] of Object.entries(res.overrun)) {
+      expect(overrun, name).toBeGreaterThan(-50);
+      expect(overrun, name).toBeLessThan(500);
+    }
+    expect(res.positive).toBe(true);
+    expect(res.monotonic).toBe(true);
+    expect(res.seeds_differ).toBe(true);
+    expect(Math.abs(res.drift_ms)).toBeLessThan(100);
+    expect(res.system_code).toBe(124);
+    expect(res.sync_out).toBe('finished\n');
+    expect(res.sync_code).toBe(0);
+    expect(res.wait_code).toBe(0);
   } finally {
     await daemon.stop();
   }
