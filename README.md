@@ -134,6 +134,34 @@ The file must be in a directory that the daemon serves. The limits are 20 MiB fo
 
 webnvim also shows images that a plugin sends with the Kitty graphics protocol through `nvim_ui_send`, for example `snacks.image`. Only file transmission with Unicode placeholders is supported. `snacks.image` needs ImageMagick to convert other formats, so only PNG files work with it. If a plugin shows Markdown images, set `markdown_images = false` to prevent two copies.
 
+## Tree-sitter grammars
+
+Put a grammar and its queries in the Neovim config of the host:
+
+```bash
+lang=json version=v0.24.8 # a release tag of the grammar
+curl -fLo ~/.config/nvim/parser/$lang.so --create-dirs \
+  https://github.com/tree-sitter/tree-sitter-$lang/releases/download/$version/tree-sitter-$lang.wasm
+curl -fLo ~/.config/nvim/queries/$lang/highlights.scm --create-dirs \
+  https://raw.githubusercontent.com/tree-sitter/tree-sitter-$lang/$version/queries/highlights.scm
+```
+
+Then start highlighting in `init.lua`:
+
+```lua
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = { "json" },
+  callback = function() vim.treesitter.start() end,
+})
+```
+
+- **Grammar:** Use the `.wasm` file from the release of the grammar, for example under [github.com/tree-sitter](https://github.com/tree-sitter). Name it `parser/<lang>.so`. A file name that ends in `.wasm` does not load.
+- **Desktop Neovim:** It cannot load these files, so a config that you share with it needs another directory. Set `vim.opt.rtp:prepend(...)` under `if vim.env.WEBNVIM then`.
+- **Same version:** Take the grammar and its queries from the same release. A query for another version can fail with `Invalid node type`. This also applies to the queries of `nvim-treesitter`, which follow its own grammar versions.
+- **Queries:** Some queries inherit from another language. JavaScript for example also has `highlights-jsx.scm` and `highlights-params.scm`.
+- **Not supported:** `:TSInstall` of `nvim-treesitter` needs a compiler.
+- **Build:** `scripts/nvim-wasm/build.sh` builds the `nvim-wasm` that loads grammars.
+
 ## Preview
 
 `:WebnvimPreview` opens or closes the pane for a `markdown` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim. The header of the pane shows the path of the file and a close button.

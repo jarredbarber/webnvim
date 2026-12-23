@@ -1,0 +1,36 @@
+--- a/src/lib/libdylink.js	2026-12-23 06:32:29
++++ b/src/lib/libdylink.js	2026-12-23 06:32:38
+@@ -950,7 +950,10 @@
+         })();
+       }
+ 
+-      var module = binary instanceof WebAssembly.Module ? binary : new WebAssembly.Module(binary);
++      if (!(binary instanceof WebAssembly.Module)) {
++        binary = prepareSideModule(binary);
++      }
++      var module = binary;
+       var instance = new WebAssembly.Instance(module, info);
+       return postInstantiation(module, instance);
+     }
+@@ -1295,6 +1298,10 @@
+       err(`error loading dynamic library ${filename}: ${e}`);
+ #endif
+       dlSetError(`could not load dynamic lib: ${filename}\n${e}`);
++      // Forget the failed load, so that a second `dlopen` reports the error again.
++      if (LDSO.loadedLibsByName[filename]?.exports === 'loading') {
++        delete LDSO.loadedLibsByName[filename];
++      }
+       return 0;
+     }
+   },
+--- a/src/lib/libpthread.js	2026-12-23 06:32:37
++++ b/src/lib/libpthread.js	2026-12-23 06:32:38
+@@ -664,6 +664,8 @@
+     // In relocatable builds, we use the result of calling tlsInitFunc
+     // (`_emscripten_tls_init`) to relocate the TLS exports of the module
+     // according to this new __tls_base.
++    // A module that was built without threads has no thread-local storage.
++    if (!tlsInitFunc) return;
+     function tlsInitWrapper() {
+       var __tls_base = tlsInitFunc();
+ #if DYLINK_DEBUG

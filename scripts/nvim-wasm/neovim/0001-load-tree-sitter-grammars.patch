@@ -1,0 +1,31 @@
+diff --git a/build.zig b/build.zig
+index c28ba51..d53c4c1 100644
+--- a/build.zig
++++ b/build.zig
+@@ -659,11 +659,25 @@ pub fn build(b: *std.Build) !void {
+         emcc.step.dependOn(&install_static_runtime.step);
+         emcc.step.dependOn(&install_gen_runtime.step);
+ 
++        emcc.addArg("--pre-js");
++        emcc.addFileArg(b.path("src/wasm/side_module.js"));
++        // Zig does not see all inputs of the link: the patched Emscripten libraries and the content
++        // of the preloaded runtime. Link every time, so that a patch cannot leave a stale result.
++        emcc.has_side_effects = true;
++
+         emcc.addArgs(&.{
+             b.fmt("--sysroot={s}", .{s}),
+             "-lidbfs.js",
+             "--profiling-funcs",
+-            "-sEXPORTED_FUNCTIONS=_nvim_main,_malloc,_free",
++            // A main module, so that `uv_dlopen` loads tree-sitter grammars. A grammar can import
++            // only the functions below: the list in `lib/src/wasm-stdlib/imports.txt` of
++            // tree-sitter, and what a grammar that was built with `-pthread` needs.
++            "-sMAIN_MODULE=2",
++            "-sEXPORTED_FUNCTIONS=_nvim_main," ++
++                "_malloc,_calloc,_realloc,_free,_memchr,_memcmp,_memcpy,_memmove,_memset," ++
++                "_strcmp,_strlen,_strncat,_strncmp,_strncpy,_towlower,_towupper," ++
++                "_iswalnum,_iswalpha,_iswblank,_iswdigit,_iswlower,_iswpunct,_iswspace,_iswupper,_iswxdigit," ++
++                "___assert_fail,_abort,_pthread_self,_emscripten_builtin_memalign",
+             "-Wno-undefined",
+             "-sEXPORTED_RUNTIME_METHODS=stringToUTF8,lengthBytesUTF8,setValue,getValue,UTF8ToString,ENV,FS,HEAPU8,IDBFS,ccall,cwrap",
+             "-sSTACK_SIZE=8388608",
