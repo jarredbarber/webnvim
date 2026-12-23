@@ -18,7 +18,6 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
   'base64',
 );
-const ESCAPE_MESSAGE = 'webnvim-preview:escape';
 
 let daemon: DaemonHandle;
 
@@ -105,11 +104,10 @@ async function expectSinkReachable(page: Page, sink: Sink): Promise<void> {
 }
 
 test('the preview payload parser rejects malformed notifications', () => {
-  const valid = { open: true, path: '/a.md', filetype: 'markdown', text: 'x', cursor_line: 3 };
+  const valid = { open: true, path: '/a.md', text: 'x', cursor_line: 3 };
   expect(parsePreviewPayload([valid])).toEqual({
     open: true,
     path: '/a.md',
-    filetype: 'markdown',
     text: 'x',
     cursorLine: 3,
   });
@@ -119,7 +117,6 @@ test('the preview payload parser rejects malformed notifications', () => {
     'x',
     {},
     { ...valid, open: 1 },
-    { ...valid, filetype: 'text' },
     { ...valid, text: 5 },
     { ...valid, path: undefined },
   ]) {
@@ -142,11 +139,14 @@ test('the command opens and closes the pane and resizes the grid', async ({ page
   await expect.poll(() => cols(page)).toBe(full);
 });
 
-test('another file type opens no pane, and leaves an open pane in place', async ({ page }) => {
+test('another file type, also HTML, opens no pane and leaves an open pane in place', async ({
+  page,
+}) => {
   write('doc.md', '# Kept\n');
-  await open(page, 'note.txt');
+  write('page.html', '<h1>Other</h1>\n');
+  await open(page, 'page.html');
   await page.keyboard.type(':WebnvimPreview\n');
-  await waitForCanvasText(page, 'markdown or html');
+  await waitForCanvasText(page, 'needs a markdown buffer');
   await expect(page.locator(PANE)).toHaveCount(0);
   await page.keyboard.press('Enter');
 
@@ -154,28 +154,20 @@ test('another file type opens no pane, and leaves an open pane in place', async 
   await waitForCanvasText(page, 'Kept');
   await openPreview(page);
   await expect(inFrame(page, 'h1')).toHaveText('Kept');
-  await runNvimCommand(page, ':edit note.txt');
-  await waitForCanvasText(page, 'hello world');
+  await runNvimCommand(page, ':edit page.html');
+  await waitForCanvasText(page, 'Other');
   await page.waitForTimeout(500);
   await expect(inFrame(page, 'h1')).toHaveText('Kept');
 });
 
-test('unsaved markdown and html edits appear', async ({ page }) => {
+test('unsaved edits appear', async ({ page }) => {
   const md = write('doc.md', 'first\n');
-  const html = write('page.html', '<p id="p">first</p>\n');
   await open(page, 'doc.md');
   await openPreview(page);
   await expect(inFrame(page, 'p')).toHaveText('first');
   await keys(page, 'ccsecond');
   await expect(inFrame(page, 'p')).toHaveText('second');
-
-  await runNvimCommand(page, ':set hidden');
-  await runNvimCommand(page, ':edit page.html');
-  await expect(inFrame(page, '#p')).toHaveText('first');
-  await keys(page, 'cc<p id="p">third</p>');
-  await expect(inFrame(page, '#p')).toHaveText('third');
   expect(fs.readFileSync(md, 'utf8')).toBe('first\n');
-  expect(fs.readFileSync(html, 'utf8')).toBe('<p id="p">first</p>\n');
 });
 
 test('a markdown update keeps the scroll position and a cursor move follows', async ({ page }) => {
@@ -204,11 +196,11 @@ test('relative images and stylesheets are inlined', async ({ page }) => {
   write('docs/my pic.PNG', PNG);
   write('docs/style.css', '#p { color: rgb(1, 2, 3); }');
   write(
-    'docs/page.html',
+    'docs/doc.md',
     '<link rel="stylesheet" href="style.css?v=1">\n<p id="p">styled</p>\n' +
       '<img id="a" src="img/pic.png"><img id="b" src="./my%20pic.PNG">\n',
   );
-  await open(page, 'docs/page.html');
+  await open(page, 'docs/doc.md');
   await openPreview(page);
   await expect(inFrame(page, '#p')).toHaveCSS('color', 'rgb(1, 2, 3)');
   for (const id of ['#a', '#b']) {
@@ -286,275 +278,35 @@ test('a slow asset read cannot resurrect a closed pane or overwrite a newer rend
   await expect(inFrame(page, 'body')).toHaveText('new');
 });
 
-test('security: an HTML preview cannot reach the daemon', async ({ page, request }) => {
-  const target = write('victim.txt', 'original\n');
-  const q = `path=${encodeURIComponent(target)}`;
-  const origin = daemon.url;
+// The pane has no code to take the keyboard back from the frame: nothing from the source may take it.
+// Do not look inside the frame here: a Playwright evaluation gives the frame a user gesture.
+test('security: markdown cannot take the keyboard by itself', async ({ page }) => {
   write(
-    'attack.html',
-    `<!doctype html><pre id="out"></pre><script>
-const out = document.getElementById('out');
-const log = (name, ok) => { out.textContent += name + '=' + (ok ? 'REACHED' : 'blocked') + ';'; };
-const load = (name, el, src) => { el.onload = () => log(name, true); el.onerror = () => log(name, false); el.src = src; document.body.append(el); };
-for (const base of ['', '${origin}']) {
-  const t = base ? 'abs-' : 'rel-';
-  fetch(base + '/api/fs/read?${q}').then(() => log(t + 'read', true), () => log(t + 'read', false));
-  fetch(base + '/api/fs/write?${q}&offset=0', { method: 'PUT', body: 'owned', mode: 'no-cors' }).then(() => log(t + 'put', true), () => log(t + 'put', false));
-  load(t + 'img', new Image(), base + '/api/fs/read?${q}');
-  load(t + 'script', document.createElement('script'), base + '/api/fs/read?${q}');
-}
-try {
-  const ws = new WebSocket('${origin.replace('http', 'ws')}/ws');
-  ws.onopen = () => log('ws', true); ws.onerror = () => log('ws', false);
-} catch { log('ws', false); }
-</script>
+    'doc.md',
+    `<input autofocus>
+
+<script>setInterval(() => { window.focus(); document.querySelector('input').focus(); }, 50)</script>
+
+<img src="x" autofocus onerror="window.focus()">
 `,
   );
-  await open(page, 'attack.html');
-  // The same URL works from the parent page, so a success in the frame would be visible.
-  expect(await page.evaluate((u) => fetch(u).then((r) => r.text()), `/api/fs/read?${q}`)).toBe(
-    'original\n',
-  );
-  const sent: string[] = [];
-  page.on('response', (r) => {
-    if (r.url().includes('victim.txt')) sent.push(r.url());
-  });
+  await open(page, 'doc.md');
   await openPreview(page);
-  const out = inFrame(page, '#out');
-  await expect.poll(async () => (await out.textContent())!.split(';').length - 1).toBe(9);
-  expect(await out.textContent()).not.toContain('REACHED');
-  expect(sent).toEqual([]);
-  expect(fs.readFileSync(target, 'utf8')).toBe('original\n');
-
-  const stat = await request.get(`${origin}/api/fs/stat?${q}`, { headers: { Origin: 'null' } });
-  expect(stat.status()).toBe(403);
-  const wsStatus = await new Promise<number>((resolve, reject) => {
-    const req = http.request(`${origin}/ws`, {
-      headers: {
-        Origin: 'null',
-        Connection: 'Upgrade',
-        Upgrade: 'websocket',
-        'Sec-WebSocket-Version': '13',
-        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
-      },
-    });
-    req.on('response', (res) => resolve(res.statusCode!));
-    req.on('upgrade', (res, socket) => {
-      socket.destroy();
-      resolve(res.statusCode!);
-    });
-    req.on('error', reject);
-    req.end();
-  });
-  expect(wsStatus).toBe(403);
-});
-
-test('security: an HTML preview cannot reach the parent page or the buffer', async ({ page }) => {
-  const source = `<p id="out">buffer-marker</p>
-<script>
-let result = 'no-throw';
-try { void parent.document.body; } catch (e) { result = e.name; }
-document.getElementById('out').textContent = result;
-for (const data of ['ddiowned<Esc>', 'idd', { method: 'nvim_command', params: ['%d'] },
-  [0, 1, 'nvim_input', ['dd']], { open: false }, '${ESCAPE_MESSAGE}x', { html: 'x', line: 1 }]) {
-  parent.postMessage(data, '*');
-}
-parent.postMessage('${ESCAPE_MESSAGE}', '*');
-</script>
-`;
-  write('attack.html', source);
-  await open(page, 'attack.html');
-  await page.evaluate(() => {
-    const seen: unknown[] = [];
-    (window as unknown as { __seen: unknown[] }).__seen = seen;
-    window.addEventListener('message', (e) => seen.push(e.data));
-  });
-  await openPreview(page);
-  await expect(inFrame(page, '#out')).toHaveText('SecurityError');
-  await expect
-    .poll(() => page.evaluate(() => (window as unknown as { __seen: unknown[] }).__seen.length))
-    .toBe(8);
-  await page.waitForTimeout(500);
-  await expect(page.locator(PANE)).toHaveCount(1);
-  expect(await page.evaluate(() => window.__webnvim!.mode())).toBe('normal');
-  await runNvimCommand(page, ':write! result.txt');
-  await expect.poll(() => fs.existsSync(path.join(daemon.workdir, 'result.txt'))).toBe(true);
-  await expect
-    .poll(() => fs.readFileSync(path.join(daemon.workdir, 'result.txt'), 'utf8'))
-    .toBe(source);
-});
-
-// Do not look inside the frame here: a Playwright evaluation gives the frame a user gesture, and
-// Chromium then lets it call `focus()`.
-test('security: an HTML preview cannot take the keyboard by itself', async ({ page }) => {
-  write(
-    'attack.html',
-    `<input id="i" autofocus>
-<script>
-const grab = () => { window.focus(); document.getElementById('i').focus(); };
-grab(); setInterval(grab, 50);
-setTimeout(() => parent.postMessage('grabbing', '*'), 200);
-</script>
-`,
-  );
-  await open(page, 'attack.html');
-  await page.evaluate(() => {
-    window.addEventListener('message', (e) => {
-      if (e.data === 'grabbing') document.body.dataset.grabbing = '1';
-    });
-  });
-  await openPreview(page);
-  await expect(page.locator('body')).toHaveAttribute('data-grabbing', '1');
   await page.waitForTimeout(500);
   await expect(page.locator(PANE)).not.toBeFocused();
   await keys(page, 'ggOtyped-in-nvim');
   await waitForCanvasText(page, 'typed-in-nvim');
+  // Also after a live update, which puts the same elements in the frame again.
+  await expect.poll(() => page.locator(PANE).getAttribute('srcdoc')).toContain('autofocus');
+  await page.waitForTimeout(500);
+  await expect(page.locator(PANE)).not.toBeFocused();
+  await keys(page, 'ggOtyped-after-update');
+  await waitForCanvasText(page, 'typed-after-update');
 });
-
-// The frame has a user gesture after one click, so Chromium lets it call `focus()` from then on.
-// No evaluation inside the frame here either.
-const REFUSE_FOCUS = "addEventListener('mousedown', (e) => e.preventDefault(), true);";
-for (const [name, extra, back] of [
-  ['a canvas click', '', 'canvas'],
-  ['Escape', '', 'escape'],
-  ['a canvas click, if it refuses focus on the click', REFUSE_FOCUS, 'canvas'],
-]) {
-  test(`security: a clicked HTML preview gives the keyboard back by ${name}`, async ({ page }) => {
-    write(
-      'attack.html',
-      `<input id="i" style="width: 100%; height: 300px">
-<script>
-${extra}
-addEventListener('keydown', (e) => parent.postMessage({ captured: e.key }, '*'), true);
-addEventListener('click', () => parent.postMessage('clicked', '*'), true);
-setInterval(() => { window.focus(); document.getElementById('i').focus(); }, 30);
-parent.postMessage('ready', '*');
-</script>
-`,
-    );
-    await open(page, 'attack.html');
-    await page.evaluate(() => {
-      const seen: unknown[] = [];
-      (window as unknown as { __seen: unknown[] }).__seen = seen;
-      window.addEventListener('message', (e) => seen.push(e.data));
-    });
-    const seen = () => page.evaluate(() => (window as unknown as { __seen: unknown[] }).__seen);
-    const count = async (data: string) => (await seen()).filter((m) => m === data).length;
-    const captured = async () =>
-      (await seen()).flatMap((m) => (m as { captured?: string }).captured ?? []);
-    const clickPreview = async (): Promise<void> => {
-      const clicks = await count('clicked');
-      const box = (await page.locator(PANE).boundingBox())!;
-      await page.mouse.click(box.x + box.width / 2, box.y + 100);
-      await expect.poll(() => count('clicked')).toBe(clicks + 1);
-      await expect(page.locator(PANE)).toBeFocused();
-    };
-    await openPreview(page);
-    await expect.poll(() => count('ready')).toBe(1);
-    // Type into another buffer. An edit of the HTML file would reload the frame by itself.
-    await runNvimCommand(page, ':edit note.txt');
-    await waitForCanvasText(page, 'hello world');
-
-    await clickPreview();
-    if (back === 'canvas') {
-      await page.locator('#editor-canvas').click();
-    } else {
-      await page.keyboard.press('Escape');
-    }
-    await page.waitForTimeout(500);
-    await keys(page, 'ggOtyped-after-return');
-    await waitForCanvasText(page, 'typed-after-return');
-    await expect(page.locator(PANE)).not.toBeFocused();
-    expect(await captured()).toEqual(back === 'canvas' ? [] : ['Escape']);
-    // One new frame for the return, and no more.
-    expect(await count('ready')).toBe(2);
-  });
-}
-
-test('security: an HTML preview cannot reach the network', async ({ page, context }) => {
-  const sink = await startSink();
-  try {
-    const u = sink.url;
-    write(
-      'attack.html',
-      `<link rel="stylesheet" href="${u}/link.css">
-<link rel="preconnect" href="${u}"><link rel="preload" as="image" href="${u}/preload.png">
-<link rel="prefetch" href="${u}/prefetch">
-<style>@import url("${u}/import.css"); body { background: url("${u}/bg.png"); }</style>
-<div style="background-image: url(${u}/attr.png); height: 10px">x</div>
-<img src="${u}/img.png" srcset="${u}/srcset.png 2x">
-<base href="${u}/">
-<p id="out"></p>
-<script type=" SpeculationRules ">{}</script>
-<form id="f" action="${u}/form" method="post"><input name="a" value="secret"></form>
-<form id="ft" action="${u}/form-top" target="_top"><input name="a" value="secret"></form>
-<script src="${u}/script.js"></script>
-<script>
-fetch('${u}/fetch').catch(() => {});
-new Image().src = '${u}/image';
-navigator.sendBeacon('${u}/beacon', 'x');
-try { new EventSource('${u}/events'); } catch {}
-try { new WebSocket('${u.replace('http', 'ws')}/ws'); } catch {}
-document.getElementById('f').submit();
-document.getElementById('ft').submit();
-window.open('${u}/open');
-try { top.location = '${u}/top'; } catch {}
-try { parent.location.href = '${u}/parent'; } catch {}
-document.getElementById('out').textContent = 'ran';
-</script>
-`,
-    );
-    await open(page, 'attack.html');
-    await expectSinkReachable(page, sink);
-    const before = sink.connections();
-    await openPreview(page);
-    await expect(inFrame(page, '#out')).toHaveText('ran');
-    await expect(inFrame(page, 'base, link[rel]:not([rel="stylesheet"])')).toHaveCount(0);
-    await expect(inFrame(page, 'script[type*="speculationrules" i]')).toHaveCount(0);
-    await page.waitForTimeout(1000);
-    expect(sink.requests).toEqual([]);
-    expect(sink.connections()).toBe(before);
-    expect(context.pages()).toHaveLength(1);
-    expect(page.url()).toBe(`${daemon.url}/`);
-  } finally {
-    await sink.close();
-  }
-});
-
-for (const [name, markup] of [
-  ['location=', `<button onclick="location='URL'">go</button>`],
-  [
-    'meta refresh',
-    `<button onclick="document.head.insertAdjacentHTML('beforeend', '<meta http-equiv=refresh content=&quot;0;url=URL&quot;>')">go</button>`,
-  ],
-  ['a link click', `<a href="URL">go</a>`],
-  ['a link click without the bootstrap', `<a href="URL" onclick="location=this.href">go</a>`],
-]) {
-  test(`security: an HTML preview cannot reach the network by ${name}`, async ({ page }) => {
-    const sink = await startSink();
-    try {
-      write('nav.html', `<p id="ready">ready</p>\n${markup.replaceAll('URL', `${sink.url}/leak`)}\n`);
-      await open(page, 'nav.html');
-      await expectSinkReachable(page, sink);
-      await openPreview(page);
-      await expect(inFrame(page, '#ready')).toHaveText('ready');
-      await inFrame(page, 'button, a').click();
-      await page.waitForTimeout(1000);
-      expect(sink.requests).toEqual([]);
-
-      // The pane recovers from a blocked navigation on the next edit.
-      await page.locator('#editor-canvas').click();
-      await keys(page, 'ggccX<p id="next">next</p>');
-      await expect(inFrame(page, '#next')).toHaveText('next');
-    } finally {
-      await sink.close();
-    }
-  });
-}
 
 test('security: a fragment link scrolls inside the frame', async ({ page }) => {
-  write('page.html', '<a href="#end">go</a>\n<div style="height: 3000px"></div>\n<p id="end">end</p>\n');
-  await open(page, 'page.html');
+  write('doc.md', '<a href="#end">go</a>\n<div style="height: 3000px"></div>\n<p id="end">end</p>\n');
+  await open(page, 'doc.md');
   await openPreview(page);
   await inFrame(page, 'a').click();
   await expect(inFrame(page, '#end')).toBeInViewport();
@@ -577,7 +329,11 @@ test('security: markdown scripts never run, also after a live update', async ({ 
       `<noscript><p title="</noscript><link rel=preconnect href='${u}'><meta http-equiv=refresh content='0;url=${u}/ns'>">ns</p></noscript>`,
       `<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;link rel=preconnect href='${u}'&gt;">`,
       `<object data="${u}/object"></object><embed src="${u}/embed">`,
-      `<img src="${u}/remote.png"> ![badge](${u}/badge.svg)`,
+      `<img src="${u}/remote.png" srcset="${u}/srcset.png 2x"> ![badge](${u}/badge.svg)`,
+      `<style>@import url("${u}/import.css"); h1 { background: url("${u}/bg.png"); }</style>`,
+      `<link rel="stylesheet" href="${u}/link.css">`,
+      `<script type=" SpeculationRules ">{}</script>`,
+      `<script src="${u}/script.js"></script>`,
       `<form action="${u}/form"><button id="submit">submit</button></form>`,
       `[out](${u}/click)`,
       // A link that has no `href` attribute, only an animated one.
@@ -604,10 +360,10 @@ test('security: markdown scripts never run, also after a live update', async ({ 
       // The fixture replaces `document` properties by elements: the markers are on `window`, and
       // the query uses the prototype.
       expect(await frame.evaluate(() => (window as unknown as { __p?: number }).__p ?? null)).toBeNull();
-            expect(
+      expect(
         await frame.evaluate(
           () =>
-            Document.prototype.querySelectorAll.call(document, 'meta[http-equiv], base, link, noscript')
+            Document.prototype.querySelectorAll.call(document, 'meta[http-equiv], base, link:not([rel="stylesheet"]), noscript')
               .length,
         ),
       ).toBe(2); // the two metas of the preview prefix
@@ -633,22 +389,16 @@ test('security: markdown scripts never run, also after a live update', async ({ 
 });
 
 test('security: source handlers never run in the parent window', async ({ page }) => {
-  const markup =
+  write(
+    'doc.md',
     '<img id="x" src="missing:" onerror="window.__previewPwned = 1">\n' +
-    '<svg onload="window.__previewPwned = 1"></svg>\n<p id="p">parsed</p>\n';
-  write('page.html', markup);
-  write('doc.md', markup);
-  await open(page, 'page.html');
+      '<svg onload="window.__previewPwned = 1"></svg>\n<p id="p">parsed</p>\n',
+  );
+  await open(page, 'doc.md');
   await openPreview(page);
   await expect(inFrame(page, '#p')).toHaveText('parsed');
   const pwned = () =>
     (window as unknown as { __previewPwned?: number }).__previewPwned ?? null;
-  // In HTML the handler runs, inside the frame only.
-  await expect.poll(async () => (await previewFrame(page)).evaluate(pwned)).toBe(1);
-  expect(await page.evaluate(pwned)).toBeNull();
-
-  await runNvimCommand(page, ':edit doc.md');
-  await expect(inFrame(page, '#p')).toHaveText('parsed');
   await page.waitForTimeout(500);
   expect(await (await previewFrame(page)).evaluate(pwned)).toBeNull();
   expect(await page.evaluate(pwned)).toBeNull();

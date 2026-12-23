@@ -1,6 +1,6 @@
 local rpc = require("webnvim.rpc")
 
---- `:WebnvimPreview`: sends the current Markdown or HTML buffer to the preview pane of the UI.
+--- `:WebnvimPreview`: sends the current Markdown buffer to the preview pane of the UI.
 local M = {}
 
 local DEBOUNCE_MS = 150
@@ -10,7 +10,7 @@ local is_open = false
 local generation = 0
 
 local function is_previewable()
-  return vim.bo.filetype == "markdown" or vim.bo.filetype == "html"
+  return vim.bo.filetype == "markdown"
 end
 
 --- Sends the current buffer. Other file types leave the last preview in place.
@@ -22,7 +22,6 @@ local function send()
   rpc.notify(rpc.methods.preview, {
     open = true,
     path = name,
-    filetype = vim.bo.filetype,
     text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n"),
     cursor_line = vim.api.nvim_win_get_cursor(0)[1],
   })
@@ -46,7 +45,7 @@ function M.toggle()
     return
   end
   if not is_previewable() then
-    vim.notify("WebnvimPreview needs a markdown or html buffer", vim.log.levels.ERROR)
+    vim.notify("WebnvimPreview needs a markdown buffer", vim.log.levels.ERROR)
     return
   end
   is_open = true
@@ -68,7 +67,7 @@ end
 
 function M.setup()
   vim.api.nvim_create_user_command("WebnvimPreview", M.toggle, {
-    desc = "Webnvim: toggle the Markdown/HTML preview",
+    desc = "Webnvim: toggle the Markdown preview",
   })
 end
 

@@ -76,7 +76,6 @@ export type PreviewPayload =
   | {
       open: true;
       path: string;
-      filetype: 'markdown' | 'html';
       text: string;
       cursorLine: number | null;
     };
@@ -90,16 +89,15 @@ export function parsePreviewPayload(params: unknown[]): PreviewPayload | null {
   if (record.open === false) {
     return { open: false };
   }
-  const { path, filetype, text, cursor_line: line } = record;
+  const { path, text, cursor_line: line } = record;
   if (
     record.open !== true ||
     typeof path !== 'string' ||
-    typeof text !== 'string' ||
-    (filetype !== 'markdown' && filetype !== 'html')
+    typeof text !== 'string'
   ) {
     return null;
   }
-  return { open: true, path, filetype, text, cursorLine: typeof line === 'number' ? line : null };
+  return { open: true, path, text, cursorLine: typeof line === 'number' ? line : null };
 }
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {

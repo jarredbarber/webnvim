@@ -5,7 +5,6 @@ import {
   buildPreviewContent,
   buildSrcdoc,
   documentDirectory,
-  type PreviewFiletype,
 } from './previewDocument';
 
 type OpenPayload = Extract<PreviewPayload, { open: true }>;
@@ -23,14 +22,12 @@ export class PreviewPane {
   /** The newest buffer state that was received. */
   private latest: OpenPayload | null = null;
   /** What the frame shows, or will show when it loads. */
-  private shown: { filetype: PreviewFiletype; path: string; content: string } | null = null;
+  private shown: { path: string; content: string } | null = null;
   private sentContent = '';
   private sentLine: number | null = null;
   /** Makes a finished render stale after a newer one starts or the pane closes. */
   private generation = 0;
   private rendering = false;
-  /** True when the current HTML frame has had focus, and so maybe a user gesture. */
-  private frameHadFocus = false;
   private disposed = false;
 
   constructor(private readonly options: PreviewPaneOptions) {}
@@ -43,12 +40,7 @@ export class PreviewPane {
     }
     const previous = this.latest;
     this.latest = payload;
-    if (
-      previous &&
-      previous.text === payload.text &&
-      previous.path === payload.path &&
-      previous.filetype === payload.filetype
-    ) {
+    if (previous && previous.text === payload.text && previous.path === payload.path) {
       this.post();
       return;
     }
@@ -66,30 +58,24 @@ export class PreviewPane {
     this.shown = null;
     this.frame?.remove();
     this.frame = null;
-    this.frameHadFocus = false;
     window.removeEventListener('message', this.onMessage);
-    window.removeEventListener('blur', this.onBlur);
-    window.removeEventListener('focus', this.onFocus, true);
   }
 
-  private async render({ filetype, path, text }: OpenPayload): Promise<void> {
+  private async render({ path, text }: OpenPayload): Promise<void> {
     const generation = ++this.generation;
     const isStale = (): boolean => generation !== this.generation;
     this.rendering = true;
     const content = await buildPreviewContent(
-      filetype,
       text,
       documentDirectory(path, this.options.fsRoots),
       isStale,
     );
     if (isStale()) return;
     this.rendering = false;
-    // Only a Markdown frame can take new content: it runs no script from the source.
-    const reload =
-      filetype !== 'markdown' || this.shown?.filetype !== 'markdown' || this.shown.path !== path;
-    this.shown = { filetype, path, content };
+    const reload = this.shown?.path !== path;
+    this.shown = { path, content };
     if (reload) {
-      this.load(filetype, content);
+      this.load(content);
     } else {
       this.post();
     }
@@ -99,13 +85,13 @@ export class PreviewPane {
    * Uses a new element for each document: a new `srcdoc` on a live frame adds a history entry,
    * and a frame that tried to navigate is left on an error page.
    */
-  private load(filetype: PreviewFiletype, content: string): void {
+  private load(content: string): void {
     const frame = document.createElement('iframe');
     frame.className = 'editor-preview';
     frame.title = 'Preview';
     // Exactly this: an opaque origin, so no access to this page or to the daemon.
     frame.setAttribute('sandbox', 'allow-scripts');
-    frame.srcdoc = buildSrcdoc(filetype, content);
+    frame.srcdoc = buildSrcdoc(content);
     frame.addEventListener('load', () => {
       this.frameLoaded = true;
       this.post();
@@ -113,22 +99,18 @@ export class PreviewPane {
     this.frameLoaded = false;
     this.sentContent = content;
     this.sentLine = null;
-    this.frameHadFocus = false;
     if (this.frame) {
       this.frame.replaceWith(frame);
     } else {
       this.options.anchor.after(frame);
       window.addEventListener('message', this.onMessage);
-      window.addEventListener('blur', this.onBlur);
-      // Capture: also sees `focus` of each element of this page.
-      window.addEventListener('focus', this.onFocus, true);
     }
     this.frame = frame;
   }
 
-  /** Sends new Markdown content and the cursor line to the frame. */
+  /** Sends new content and the cursor line to the frame. */
   private post(): void {
-    if (this.rendering || !this.frameLoaded || this.shown?.filetype !== 'markdown') return;
+    if (this.rendering || !this.frameLoaded || !this.shown) return;
     const message: { html?: string; line?: number } = {};
     if (this.shown.content !== this.sentContent) {
       message.html = this.sentContent = this.shown.content;
@@ -146,22 +128,5 @@ export class PreviewPane {
     if (event.source === this.frame?.contentWindow && event.data === ESCAPE_MESSAGE) {
       this.options.focusEditor();
     }
-  };
-
-  /** Focus left this window. Only an HTML frame runs script from the source. */
-  private readonly onBlur = (): void => {
-    if (this.shown?.filetype === 'html' && document.activeElement === this.frame) {
-      this.frameHadFocus = true;
-    }
-  };
-
-  /**
-   * Focus is back on this page. After one click in the frame, its script can call `focus()` at any
-   * time and so take the keys again. A new document has no user gesture, so it cannot. `inert`
-   * does not stop `focus()`.
-   */
-  private readonly onFocus = (): void => {
-    if (!this.frameHadFocus || !this.shown || document.activeElement === this.frame) return;
-    this.load(this.shown.filetype, this.shown.content);
   };
 }

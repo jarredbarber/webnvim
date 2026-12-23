@@ -26,8 +26,6 @@ const IMAGE_TYPES = new Map([
 ]);
 const STYLE_TYPES = new Map([['css', 'text/css']]);
 
-export type PreviewFiletype = 'markdown' | 'html';
-
 const markdown = new MarkdownIt({ html: true });
 // Source line numbers, so the preview can follow the cursor.
 markdown.core.ruler.push('webnvim_source_lines', (state) => {
@@ -145,21 +143,18 @@ async function readAsset(
 }
 
 /**
- * Returns the sanitized markup: the body content for Markdown, the whole document for HTML.
+ * Returns the sanitized body content for the Markdown source.
  * `directory` is null when nothing can be inlined.
  */
 export async function buildPreviewContent(
-  filetype: PreviewFiletype,
   text: string,
   directory: string | null,
   isStale: () => boolean,
 ): Promise<string> {
-  const wrap = (html: string): string =>
-    filetype === 'markdown' ? `<!doctype html><body>${html}` : html;
-  const serialize = (root: Element): string =>
-    filetype === 'markdown' ? root.querySelector(':scope > body')!.innerHTML : root.outerHTML;
+  const wrap = (html: string): string => `<!doctype html><body>${html}`;
+  const serialize = (root: Element): string => root.querySelector(':scope > body')!.innerHTML;
 
-  const root = parse(wrap(filetype === 'markdown' ? markdown.render(text) : text));
+  const root = parse(wrap(markdown.render(text)));
   sanitize(root);
 
   if (directory !== null) {
@@ -251,8 +246,7 @@ blockquote { border-left: 3px solid #45475a; margin-left: 0; padding-left: 12px;
  * The full `srcdoc` string. The CSP comes first, before any byte of source markup: a `<head>` in
  * the source cannot move it.
  */
-export function buildSrcdoc(filetype: PreviewFiletype, content: string): string {
-  const isMarkdown = filetype === 'markdown';
+export function buildSrcdoc(content: string): string {
   const nonce = encodeBase64(crypto.getRandomValues(new Uint8Array(16)));
   const csp = [
     "default-src 'none'",
@@ -262,14 +256,14 @@ export function buildSrcdoc(filetype: PreviewFiletype, content: string): string 
     'media-src data:',
     "base-uri 'none'",
     "form-action 'none'",
-    `script-src ${isMarkdown ? `'nonce-${nonce}'` : "'unsafe-inline'"}`,
+    `script-src 'nonce-${nonce}'`,
   ].join('; ');
   return (
     '<!doctype html>' +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
     '<meta http-equiv="x-dns-prefetch-control" content="off">' +
-    (isMarkdown ? MARKDOWN_STYLE : '') +
-    `<script${isMarkdown ? ` nonce="${nonce}"` : ''}>${BOOTSTRAP}</script>` +
-    (isMarkdown ? `<body>${content}` : content)
+    MARKDOWN_STYLE +
+    `<script nonce="${nonce}">${BOOTSTRAP}</script>` +
+    `<body>${content}`
   );
 }
