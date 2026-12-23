@@ -18,6 +18,7 @@ use crate::path_guard::{
 
 const MAX_READDIR_ENTRIES: usize = 50_000;
 const MAX_PARENT_LISTING_ENTRIES: usize = 500;
+const MAX_BACKUP_NAMES: usize = 8;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
@@ -58,6 +59,9 @@ pub struct HostFsWriteResult {
     pub written: usize,
     pub size: u64,
     pub mtime_ms: i64,
+    /// The name of the backup that this write made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,9 +197,10 @@ fn write_atomic_temp(
     Ok(())
 }
 
-/// Copies the content that `target` has now to `backup`. A symlink at `backup` is replaced, not
-/// followed. The copy keeps the mode and the mtime.
-fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+/// Copies the content that `target` has now to a new file and returns its name. That is `backup`,
+/// or `backup` with more `~` if something exists there: no entry is ever replaced. The copy keeps
+/// the mode and the mtime.
+fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::Result<String> {
     let parent = backup
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -216,8 +221,38 @@ fn write_backup(target: &Path, backup: &Path, meta: &std::fs::Metadata) -> io::R
         tmp.as_file().set_modified(modified)?;
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(backup).map_err(|err| err.error)?;
-    Ok(())
+    let mut free = backup.as_os_str().to_os_string();
+    for _ in 0..MAX_BACKUP_NAMES {
+        match tmp.persist_noclobber(Path::new(&free)) {
+            Ok(_) => {
+                return Ok(Path::new(&free)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned());
+            }
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => tmp = err.file,
+            Err(err) => return Err(err.error),
+        }
+        free.push("~");
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn can_create_in(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: the pointer is a NUL-terminated string that outlives the call.
+        unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir).is_ok_and(|meta| !meta.permissions().readonly())
+    }
 }
 
 fn overwrite(mut file: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
@@ -653,6 +688,16 @@ impl HostFsService {
         Ok(entries)
     }
 
+    /// `None` if something exists at `path`, or if that cannot be told. Otherwise whether the
+    /// daemon can create it.
+    pub fn absent_entry_is_creatable(&self, path: &Path) -> Option<bool> {
+        if self.stat(path, false).err()?.errno != "ENOENT" {
+            return None;
+        }
+        let parent = resolve_within_canon_roots(&self.canon_roots, path.parent()?).ok()?;
+        Some(can_create_in(&parent))
+    }
+
     /// The complete listing of the parent of `path`, unless it has too many entries to send
     /// along with a failed `stat`.
     pub fn parent_listing(&self, path: &Path) -> Option<Vec<HostFsDirEntry>> {
@@ -768,12 +813,13 @@ impl HostFsService {
             .as_ref()
             .is_some_and(|meta| metadata_to_stat(meta).nlink > 1);
 
+        let mut backup_name = None;
         if let (Some(backup), Some(meta)) = (backup, original.as_ref()) {
             let backup = resolve_nofollow_target_within_canon_roots(&self.canon_roots, backup)?;
             if backup == target {
                 return Err(HostFsError::new("EINVAL", "backup is the file itself"));
             }
-            write_backup(&target, &backup, meta)?;
+            backup_name = Some(write_backup(&target, &backup, meta)?);
         }
 
         if hard_linked {
@@ -798,6 +844,7 @@ impl HostFsService {
             written: bytes.len(),
             size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
+            backup_name,
         })
     }
 
@@ -852,6 +899,7 @@ impl HostFsService {
             written: bytes.len(),
             size: new_meta.len(),
             mtime_ms: stat.mtime_ms,
+            backup_name: None,
         })
     }
 
@@ -1900,7 +1948,14 @@ mod tests {
         std::fs::write(&victim, b"keep").unwrap_or_else(|e| panic!("write: {e}"));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750))
             .unwrap_or_else(|e| panic!("chmod: {e}"));
-        std::os::unix::fs::symlink(&victim, &backup).unwrap_or_else(|e| panic!("link: {e}"));
+
+        let link = root.path().join("link~");
+        std::os::unix::fs::symlink(&victim, &link).unwrap_or_else(|e| panic!("link: {e}"));
+        let via_link = svc
+            .write(&file, b"original", false, Some(&link))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(via_link.backup_name.as_deref(), Some("link~~"));
+        assert_eq!(read(&victim).as_deref(), Some(b"keep".as_slice()));
 
         svc.write(&file, b"new", false, Some(&backup))
             .unwrap_or_else(|e| panic!("write: {e}"));
@@ -1910,14 +1965,20 @@ mod tests {
         let mode = std::fs::symlink_metadata(&backup).map_or(0, |m| m.permissions().mode());
         assert_eq!(mode & 0o170_777, 0o100_750);
 
+        // A second write leaves the first backup, and takes another name.
+        let second = svc
+            .write(&file, b"newer", false, Some(&backup))
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(second.backup_name.as_deref(), Some("f.sh.bak~~"));
+        assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
+        assert_eq!(read(&root.path().join("f.sh.bak~~")).as_deref(), Some(b"new".as_slice()));
+
         // A backup that cannot be written leaves the file as it was.
-        let dir = root.path().join("dir~");
-        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        std::fs::write(dir.join("x"), b"x").unwrap_or_else(|e| panic!("write: {e}"));
-        for bad in [dir, outside.path().join("o~"), file.clone()] {
+        let missing = root.path().join("no-dir").join("f~");
+        for bad in [missing, outside.path().join("o~"), file.clone()] {
             let res = svc.write(&file, b"lost", false, Some(&bad));
             assert!(res.is_err(), "{bad:?}");
-            assert_eq!(read(&file).as_deref(), Some(b"new".as_slice()), "{bad:?}");
+            assert_eq!(read(&file).as_deref(), Some(b"newer".as_slice()), "{bad:?}");
         }
         assert!(!outside.path().join("o~").exists());
     }

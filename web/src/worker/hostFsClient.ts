@@ -52,30 +52,38 @@ interface WriteOptions {
   backup?: string;
 }
 
+/** `free`: no entry, and one can be created. `absent`: no entry. `present`: there is one, or unknown. */
+export type SiblingState = 'free' | 'absent' | 'present';
+
+interface WriteResult {
+  mtimeMs?: number;
+  /** The name of the backup that the daemon made. */
+  backupName?: string;
+}
+
 export class HostFsClient {
   /** `errnoError` makes the error that Emscripten expects from a filesystem. */
   constructor(private readonly errnoError: (errno: number) => Error) {}
 
   /**
-   * `onParentListing` gets the listing that can come with an ENOENT. `onSiblingAbsent` runs when
-   * the host has no entry at `path` plus `sibling`.
+   * `onParentListing` gets the listing that can come with an ENOENT. `onSibling` gets what the
+   * host has at `path` plus `sibling`, unless `path` is a directory.
    */
   stat(
     path: string,
     follow: boolean,
     sibling: string,
     onParentListing: (entries: HostDirEntry[]) => void,
-    onSiblingAbsent: () => void,
+    onSibling: (state: SiblingState) => void,
   ): HostStat {
     const url =
       `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}` +
       `&sibling=${encodeURIComponent(sibling)}`;
     const xhr = this.send('GET', url, null, '', onParentListing);
-    const { sibling_absent: absent, ...stat } = JSON.parse(xhr.responseText) as HostStat & {
-      sibling_absent?: boolean;
+    const { sibling: state, ...stat } = JSON.parse(xhr.responseText) as HostStat & {
+      sibling?: 'free' | 'absent';
     };
-    // Directories get no backup, so do not cache an entry for each of them.
-    if (absent && (stat.mode & 0o170000) !== 0o040000) onSiblingAbsent();
+    if ((stat.mode & 0o170000) !== 0o040000) onSibling(state ?? 'present');
     return stat;
   }
 
@@ -97,12 +105,11 @@ export class HostFsClient {
     return xhr.response instanceof ArrayBuffer ? new Uint8Array(xhr.response) : new Uint8Array(0);
   }
 
-  /** Returns the new mtime, when the daemon sends one. */
   write(
     path: string,
     payload: Uint8Array | Int8Array,
     { append = false, created = false, backup }: WriteOptions,
-  ): number | undefined {
+  ): WriteResult {
     const xhr = this.send(
       'PUT',
       `/api/fs/write?path=${encodeURIComponent(path)}${append ? '&append=1' : ''}${created ? '&created=1' : ''}` +
@@ -112,10 +119,13 @@ export class HostFsClient {
     );
     try {
       const res = JSON.parse(xhr.responseText || '{}');
-      return typeof res.mtime_ms === 'number' ? res.mtime_ms : undefined;
+      return {
+        mtimeMs: typeof res.mtime_ms === 'number' ? res.mtime_ms : undefined,
+        backupName: typeof res.backup_name === 'string' ? res.backup_name : undefined,
+      };
     } catch {
       // The write succeeded. Only its metadata is unreadable.
-      return undefined;
+      return {};
     }
   }
 

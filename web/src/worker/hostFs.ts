@@ -21,7 +21,8 @@ const HOSTFS_CLEAR_MARKER = '/.webnvim-clear';
 
 // The 'backupext' that the worker gives Neovim. A backup with this suffix stays in memory until
 // the file beside it is written, and the daemon makes the host copy in that same request.
-export const HOSTFS_BACKUP_SUFFIX = '.wnvim~';
+// Neovim cuts a long base name to NAME_MAX - 5 bytes, so the suffix must have at most 5 bytes.
+export const HOSTFS_BACKUP_SUFFIX = '.wnv~';
 
 const READ_AHEAD_BYTES = 1024 * 1024;
 // The daemon returns at most this many bytes per read.
@@ -38,8 +39,10 @@ interface MemoryBackup {
   bytes: Uint8Array;
   mode: number;
   mtime: Date;
-  /** A write asked the daemon for the host copy, so the host can have it. */
+  /** A write asked the daemon for the host copy. It asks only once. */
   sent: boolean;
+  /** The host file that the daemon confirmed. Only that one may be removed or renamed. */
+  hostPath?: string;
 }
 
 interface ReadWindow {
@@ -88,8 +91,10 @@ export function createHostFs(m: EmscriptenModule) {
   // An open that creates and does not truncate, as `uv_fs_copyfile` does.
   let inCopyCreate = false;
   const backups = new Set<HostNode>();
-  // A host copy failed here, so backups in these directories are real files again.
-  const hostBackupDirs = new Set<string>();
+  // Backup paths that the host reported as free and creatable.
+  const freeBackups = new Set<string>();
+  // The last file opened for reading only: the source, when `uv_fs_copyfile` opens its destination.
+  let lastReadNode: HostNode | null = null;
 
   const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
   const cache = new HostFsCache(revalidate);
@@ -129,6 +134,7 @@ export function createHostFs(m: EmscriptenModule) {
 
   function clearAll(): void {
     cache.clear();
+    freeBackups.clear();
     const keepNodes = collectOpenNodeAncestors();
     for (const rootNode of mountedRoots) {
       for (const child of Array.from(rootNode._hostChildren!.values())) {
@@ -206,8 +212,16 @@ export function createHostFs(m: EmscriptenModule) {
         HOSTFS_BACKUP_SUFFIX,
         (siblings) => cache.seedListing(parentDirOf(path), siblings),
         // Neovim asks for the backup of a file right after it reads the stat of the file.
-        () =>
-          cache.putStatError(path + HOSTFS_BACKUP_SUFFIX, false, HOSTFS_ERRNO.ENOENT),
+        (state) => {
+          const backup = path + HOSTFS_BACKUP_SUFFIX;
+          if (state === 'free') freeBackups.add(backup);
+          else freeBackups.delete(backup);
+          if (state !== 'present') {
+            cache.putStatError(backup, false, HOSTFS_ERRNO.ENOENT);
+          } else if (cache.stat(backup, false)?.ok === false) {
+            cache.drop(backup);
+          }
+        },
       );
       cache.putStat(path, follow, stat);
       return stat;
@@ -347,15 +361,17 @@ export function createHostFs(m: EmscriptenModule) {
     // The caller sees a failure, so a later retry would change the host file behind its back.
     stream._hostDirty = false;
     stream._hostFlushError = undefined;
-    const backup = takeBackup(stream.node);
+    const due = takeBackup(stream.node);
+    const backup = due && m.FS.getPath(due);
     try {
       const options = { created: stream._hostCreated, backup };
-      applyWriteMtime(stream, client.write(path, payload, options));
-    } catch (err) {
-      // A directory that refuses the host copy gets real backup files from Neovim instead.
-      if (backup !== undefined && errnoOf(err) === HOSTFS_ERRNO.EACCES) {
-        hostBackupDirs.add(parentDirOf(backup));
+      const { mtimeMs, backupName } = client.write(path, payload, options);
+      if (due && backupName !== undefined) {
+        due._backup!.hostPath = joinChild(parentDirOf(backup!), backupName);
+        cache.drop(due._backup!.hostPath);
       }
+      applyWriteMtime(stream, mtimeMs);
+    } catch (err) {
       stream._hostFlushError = err;
       throw err;
     } finally {
@@ -365,35 +381,41 @@ export function createHostFs(m: EmscriptenModule) {
     }
   }
 
-  /** The path of the host copy that the next write of `node` must make, once. */
-  function takeBackup(node: HostNode): string | undefined {
+  /** Whether `file` is the path of `node`, possibly through symlinks. */
+  function isPathOf(file: string, node: HostNode | null): boolean {
+    try {
+      return m.FS.lookupPath(file, { follow: true }).node === node;
+    } catch {
+      return false;
+    }
+  }
+
+  const backedUpFile = (backup: string): string => backup.slice(0, -HOSTFS_BACKUP_SUFFIX.length);
+
+  /** The held backup whose host copy the next write of `node` must make, once. */
+  function takeBackup(node: HostNode): HostNode | undefined {
     for (const held of backups) {
-      if (held._backup!.sent) continue;
-      const path = m.FS.getPath(held);
-      try {
-        const file = path.slice(0, -HOSTFS_BACKUP_SUFFIX.length);
-        if (m.FS.lookupPath(file, { follow: true }).node !== node) continue;
-      } catch {
-        continue;
+      if (!held._backup!.sent && isPathOf(backedUpFile(m.FS.getPath(held)), node)) {
+        held._backup!.sent = true;
+        return held;
       }
-      held._backup!.sent = true;
-      return path;
     }
     return undefined;
   }
 
-  /** Whether the new file `name` is a backup to keep in memory. */
+  /**
+   * Whether the new file `name` is a backup to keep in memory. It must be free on the host, and it
+   * must be a copy of the file beside it, so that the next write of that file makes the host copy.
+   * Otherwise it is an ordinary host file.
+   */
   function isMemoryBackup(parent: HostNode, name: string): boolean {
-    const file = name.slice(0, -HOSTFS_BACKUP_SUFFIX.length);
-    if (!inCopyCreate || file === '' || !name.endsWith(HOSTFS_BACKUP_SUFFIX)) return false;
-    // The host refuses longer names, and then Neovim uses another backup directory.
-    if (new TextEncoder().encode(name).length > 255) return false;
-    if (hostBackupDirs.has(m.FS.getPath(parent))) return false;
-    try {
-      return !m.FS.isDir(getCachedStat(childPath(parent, file), false).mode);
-    } catch {
-      return false;
-    }
+    const path = childPath(parent, name);
+    return (
+      inCopyCreate &&
+      name.endsWith(HOSTFS_BACKUP_SUFFIX) &&
+      freeBackups.has(path) &&
+      isPathOf(backedUpFile(path), lastReadNode)
+    );
   }
 
   function syncHostStream(stream: HostStream): void {
@@ -430,6 +452,12 @@ export function createHostFs(m: EmscriptenModule) {
     };
   }
 
+  function forgetBackup(path: string): void {
+    for (const held of backups) {
+      if (isPathOf(path, held)) destroyHostNode(held);
+    }
+  }
+
   function wrapOpenForHostFs(): void {
     const origOpen = m.FS.open.bind(m.FS);
     const flagModes: Record<string, number> = {
@@ -447,7 +475,12 @@ export function createHostFs(m: EmscriptenModule) {
       const prevPendingTrunc = pendingOpenTruncNode;
       const prevPendingCreated = pendingCreatedNode;
       const prevCopyCreate = inCopyCreate;
-      inCopyCreate = typeof numFlags === 'number' && (numFlags & 64) !== 0 && (numFlags & 512) === 0;
+      // O_CREAT without O_TRUNC or O_APPEND.
+      inCopyCreate = typeof numFlags === 'number' && (numFlags & (64 | 512 | 1024)) === 64;
+      // A write to a held backup is not Neovim's copy, so it goes to a host file.
+      if (typeof path === 'string' && path.endsWith(HOSTFS_BACKUP_SUFFIX) && backups.size > 0) {
+        if (typeof numFlags === 'number' && (numFlags & 3) !== 0) forgetBackup(path);
+      }
       deferOpenTruncate =
         typeof numFlags === 'number' && (numFlags & 512) !== 0 && (numFlags & 1024) === 0;
       inFsOpen = true;
@@ -631,7 +664,9 @@ export function createHostFs(m: EmscriptenModule) {
         return node;
       },
       rename(oldNode: HostNode, newDir: HostNode, newName: string): void {
-        const oldPath = m.FS.getPath(oldNode);
+        const held = oldNode._backup;
+        if (held && held.hostPath === undefined) throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
+        const oldPath = held?.hostPath ?? m.FS.getPath(oldNode);
         const newPath = childPath(newDir, newName);
         // Without a node, the destination is only believed to be absent. The host can have it.
         const noReplace = !newDir._hostChildren?.has(newName);
@@ -677,14 +712,11 @@ export function createHostFs(m: EmscriptenModule) {
         }
         const node = parent._hostChildren?.get(name);
         const held = node?._backup;
-        if (!held || held.sent) {
-          try {
-            client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
-          } catch (err) {
-            // The write that asked for the host copy did not make it.
-            if (!held || errnoOf(err) !== HOSTFS_ERRNO.ENOENT) throw err;
-          }
-          cache.drop(path);
+        // A held backup that the daemon did not confirm only leaves memory.
+        const hostPath = held ? held.hostPath : path;
+        if (hostPath !== undefined) {
+          client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(hostPath)}`);
+          cache.drop(hostPath);
         }
         if (node) backups.delete(node);
         parent._hostChildren?.delete(name);
@@ -762,6 +794,7 @@ export function createHostFs(m: EmscriptenModule) {
           stream._hostWriteLen = held.bytes.length;
         }
         stream._hostDirty = !stream._hostAppend && truncated;
+        if (!held && !stream.isWrite) lastReadNode = stream.node;
         stream._hostFlushError = undefined;
         stream._hostCopyTarget = Boolean(
           stream.isWrite && !stream._hostAppend && !truncated && !stream._hostCreated && !held,
@@ -835,7 +868,7 @@ export function createHostFs(m: EmscriptenModule) {
           if (length <= 0) return 0;
           const path = m.FS.getPath(stream.node);
           const payload = buffer.slice(offset, offset + length);
-          const mtimeMs = client.write(path, payload, {
+          const { mtimeMs } = client.write(path, payload, {
             append: true,
             created: stream._hostCreated,
           });

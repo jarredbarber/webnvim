@@ -203,8 +203,9 @@ where
 struct StatReply {
     #[serde(flatten)]
     stat: HostFsStat,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    sibling_absent: bool,
+    /// `free` or `absent` (it cannot be created). Left out when it exists or was not asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sibling: Option<&'static str>,
 }
 
 async fn stat_handler(State(state): State<AppState>, Query(q): Query<PathQuery>) -> Response {
@@ -215,18 +216,16 @@ async fn stat_handler(State(state): State<AppState>, Query(q): Query<PathQuery>)
         .map(|suffix| PathBuf::from(format!("{}{suffix}", q.path)));
     let path = PathBuf::from(q.path);
     let res = run_fs_blocking(move || {
-        let sibling_absent = sibling
-            .is_some_and(|p| fs.stat(&p, false).is_err_and(|err| err.errno == "ENOENT"));
+        let sibling = sibling
+            .and_then(|p| fs.absent_entry_is_creatable(&p))
+            .map(|creatable| if creatable { "free" } else { "absent" });
         let stat = fs.stat(&path, follow).map_err(|err| {
             let siblings = (err.errno == "ENOENT")
                 .then(|| fs.parent_listing(&path))
                 .flatten();
             (err, siblings)
         });
-        Ok(stat.map(|stat| StatReply {
-            stat,
-            sibling_absent,
-        }))
+        Ok(stat.map(|stat| StatReply { stat, sibling }))
     })
     .await;
     match res {

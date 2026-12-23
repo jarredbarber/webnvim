@@ -159,7 +159,7 @@ const read = (file: string): string => fs.readFileSync(file, 'utf8');
 const leftovers = (dir: string): string[] =>
   fs.readdirSync(dir).filter((name) => name.endsWith('~') || name.startsWith('.tmp'));
 /** Requests that can remove or empty a file. A backup (`name~`) may be created and removed. */
-const BACKUP = '.wnvim~';
+const BACKUP = '.wnv~';
 const DESTRUCTIVE = /\/api\/fs\/(rename|unlink|truncate|mknod|rmdir) .*[^~]$/;
 const isTargetWrite = (request: string): boolean => /\/api\/fs\/write .*[^~]$/.test(request);
 /** A failed save may leave the backup, which then holds the old content. */
@@ -531,29 +531,105 @@ test('E2E: a file that the user writes with the backup suffix is on the host', a
   });
 });
 
-test('E2E: :w works in a directory that refuses the host copy, from the second try', async ({
-  page,
-}) => {
+// A directory that another user owns looks writable to Neovim, because HOSTFS reports every file
+// as its own. A directory without write permission for its owner does not, so the test lies to
+// Neovim: it takes the write bit away only on the host, after Neovim has read the directory.
+test('E2E: the first :w works in a directory that takes no new file', async ({ page }) => {
   await withEditor(page, async (daemon, proxy) => {
-    const dir = path.join(daemon.workdir, 'sticky');
+    const dir = path.join(daemon.workdir, 'locked');
     fs.mkdirSync(dir);
     fs.writeFileSync(path.join(dir, 'f.txt'), 'old content\n');
-    await editWith(page, 'sticky/f.txt', 'new content');
-    // Neovim sees a writable directory, as it does for one that another user owns.
-    await runNvimLua(page, `vim.uv.fs_stat('sticky/f.txt')`);
-    proxy.beforeWrite = async () => {
-      proxy.beforeWrite = undefined;
-      fs.chmodSync(dir, 0o555);
-    };
+    await editWith(page, 'locked/f.txt', 'new content');
+    await expectLua(page, `return tostring(vim.uv.fs_stat('locked') ~= nil)`, 'true');
+    fs.chmodSync(dir, 0o555);
     try {
-      await expectLua(page, WRITE('write'), 'E512|true');
-      expect(read(path.join(dir, 'f.txt'))).toBe('old content\n');
-      // The restore changed the mtime, so a plain `:w` would ask first.
-      await expectLua(page, WRITE('write!'), 'ok|false');
+      proxy.log.length = 0;
+      await expectLua(page, WRITE('write'), 'ok|false');
       expect(read(path.join(dir, 'f.txt'))).toBe('new content\n');
+      expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
     } finally {
       fs.chmodSync(dir, 0o755);
     }
+  });
+});
+
+// The host creates the backup name after HOSTFS learned that it is free.
+for (const viaAutocmd of [true, false]) {
+  test(`E2E: :w keeps a host file that took the backup name (${viaAutocmd ? 'w' : 'noautocmd w'})`, async ({
+    page,
+  }) => {
+    await withEditor(page, async (daemon) => {
+      const taken = `${daemon.targetFile}${BACKUP}`;
+      await editWith(page, 'note.txt', 'new content');
+      await expectLua(page, `return tostring(vim.uv.fs_stat('note.txt') ~= nil)`, 'true');
+      fs.writeFileSync(taken, 'precious\n');
+      await expectLua(page, WRITE(viaAutocmd ? 'write' : 'noautocmd write'), 'ok|false');
+      expect(read(daemon.targetFile)).toBe('new content\n');
+      expect(read(taken)).toBe('precious\n');
+      expect(leftovers(daemon.workdir)).toEqual([`note.txt${BACKUP}`]);
+    });
+  });
+}
+
+// The backup directory holds a file with the same name, which is not the file that is saved.
+test("E2E: a user 'backupdir' with a same-named file still gets a host backup", async ({
+  page,
+}) => {
+  await withEditor(
+    page,
+    async (daemon, proxy) => {
+      await editWith(page, 'note.txt', 'new content');
+      proxy.failWrites('500');
+      proxy.log.length = 0;
+      await expectLua(page, WRITE('write'), 'E512|true');
+      expect(read(path.join(daemon.workdir, 'copies', `note.txt${BACKUP}`))).toBe('old content\n');
+      expect(read(path.join(daemon.workdir, 'copies', 'note.txt'))).toBe('unrelated\n');
+    },
+    (workdir) => {
+      fs.mkdirSync(path.join(workdir, 'copies'));
+      fs.writeFileSync(path.join(workdir, 'copies', 'note.txt'), 'unrelated\n');
+      initLua(`vim.o.backupdir = '${path.join(workdir, 'copies')}'`)(workdir);
+    },
+  );
+});
+
+for (const length of [248, 249, 254, 255]) {
+  test(`E2E: :w works for a file name of ${length} bytes`, async ({ page }) => {
+    const name = 'n'.repeat(length - 4) + '.txt';
+    await withEditor(
+      page,
+      async (daemon) => {
+        await runNvimCommand(page, `:edit ${name}`);
+        await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'new content' })`);
+        await expectLua(page, WRITE('write'), 'ok|false');
+        expect(read(path.join(daemon.workdir, name))).toBe('new content\n');
+      },
+      (workdir) => fs.writeFileSync(path.join(workdir, name), 'old content\n'),
+    );
+  });
+}
+
+test('E2E: writefile() to a backup that stayed in memory reaches the host', async ({ page }) => {
+  await withEditor(page, async (daemon, proxy) => {
+    await editWith(page, 'note.txt', 'new content');
+    proxy.failWrites('500');
+    await expectLua(page, WRITE('write'), 'E512|true');
+    await runNvimLua(page, `vim.fn.writefile({ 'mine' }, 'note.txt${BACKUP}')`);
+    await expect.poll(() => fs.existsSync(`${daemon.targetFile}${BACKUP}`)).toBe(true);
+    await expect.poll(() => read(`${daemon.targetFile}${BACKUP}`)).toBe('mine\n');
+  });
+});
+
+test('E2E: an append that creates a backup name is a host file', async ({ page }) => {
+  await withEditor(page, async (daemon) => {
+    await editWith(page, 'note.txt', 'new content');
+    await runNvimLua(
+      page,
+      `local f = assert(io.open('note.txt${BACKUP}', 'a')) f:write('mine\\n') f:close()`,
+    );
+    await expectLua(page, `return tostring(vim.uv.fs_stat('note.txt${BACKUP}').size)`, '5');
+    await expectLua(page, `return tostring(vim.fn.delete('note.txt${BACKUP}'))`, '0');
+    expect(fs.existsSync(`${daemon.targetFile}${BACKUP}`)).toBe(false);
   });
 });
 
