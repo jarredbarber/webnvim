@@ -451,6 +451,8 @@ test('loading overlay is visible at startup, hides on first redraw flush without
     const exitOverlay = page.locator('.editor-exit-overlay');
     await expect(loadingOverlay).toBeVisible({ timeout: 5_000 });
     await expect(loadingOverlay).toContainText('Loading Neovim...');
+    // The spinner would force a full-screen blur on every frame and starve Neovim startup.
+    await expect(loadingOverlay).toHaveCSS('backdrop-filter', 'none');
     await expect(exitOverlay).toBeHidden();
 
     // Release boot gate and wait for Neovim's first redraw flush + connection

@@ -14,6 +14,7 @@ import { bindUnloadGuard, type UnloadGuardTarget } from '../src/ui/unloadGuard';
 import {
   MockRpcTransport,
   openEditor,
+  readFileDuringSave,
   runNvimCommand,
   runNvimLua,
   startDaemon,
@@ -393,7 +394,7 @@ test('E2E: modified host-mounted file buffer triggers beforeunload, cancel keeps
     await runNvimCommand(page, ':w');
     await page.waitForFunction(() => window.__webnvim?.hasUnsavedWork() === false);
     await expect
-      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8'), { timeout: 10_000 })
+      .poll(() => readFileDuringSave(daemon.targetFile), { timeout: 10_000 })
       .toContain('CONTINUED_AFTER_CANCEL');
     expect(fs.readFileSync(daemon.targetFile, 'utf8')).toContain('UNSAVED_VFS_EDIT');
 

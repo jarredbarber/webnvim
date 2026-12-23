@@ -1,7 +1,7 @@
 import { decode as decodeMsgpack, encode as encodeMsgpack } from '@msgpack/msgpack';
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
-import { MockRpcTransport, openEditor, runNvimCommand, runNvimLua, startDaemon, waitForAnimationsSettled, waitForCanvasText } from './helpers';
+import { MockRpcTransport, openEditor, readFileDuringSave, runNvimCommand, runNvimLua, startDaemon, waitForAnimationsSettled, waitForCanvasText } from './helpers';
 import { KeyboardController } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, NVIM_PASTE, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
@@ -608,7 +608,7 @@ test('E2E: browser paste of >= 1 MB text via nvim_paste succeeds intact and leav
     await runNvimCommand(page, ':w');
 
     await expect
-      .poll(() => fs.readFileSync(daemon.targetFile, 'utf8').includes('ALIVE_AFTER_BROWSER_1MB'), {
+      .poll(() => readFileDuringSave(daemon.targetFile).includes('ALIVE_AFTER_BROWSER_1MB'), {
         timeout: 10_000,
       })
       .toBe(true);

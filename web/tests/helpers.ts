@@ -8,6 +8,19 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 export const DAEMON_BIN = path.join(REPO_ROOT, 'target', 'debug', 'webnvim-daemon');
 export const STATIC_DIR = path.join(REPO_ROOT, 'web', 'dist');
 
+/**
+ * Read a file that Neovim may be saving. `:w` renames the file away before it writes the new
+ * one (#273), so a missing file reads as '' to let `expect.poll` try again.
+ */
+export function readFileDuringSave(file: string): string {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw err;
+  }
+}
+
 export interface DaemonOptions {
   extraArgs?: string[];
   keepWorkdirOnStop?: boolean;
