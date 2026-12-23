@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_DIR="$ROOT_DIR/web/public/nvim-wasm"
 
 # Pinned Neovim wasm32-emscripten build (v0.14.0-dev), built by `scripts/nvim-wasm/build.sh`
-DEFAULT_URL="https://github.com/jarredbarber/webnvim/releases/download/nvim-wasm-v0.14.0-dev-1dd87260/nvim-wasm-emscripten.zip"
-DEFAULT_SHA256="1dd872607f0b6fae0369eda2c46bb2b4d24660f893564f067f79fe128152a46f"
+DEFAULT_URL="https://github.com/jarredbarber/webnvim/releases/download/nvim-wasm-v0.14.0-dev-5bd16768/nvim-wasm-emscripten.zip"
+DEFAULT_SHA256="5bd167682b2802b4d08e870a2a2b46edc2e42737c2621b321e832277bf97afd3"
 
 NVIM_WASM_URL="${NVIM_WASM_URL:-$DEFAULT_URL}"
 NVIM_WASM_SHA256="${NVIM_WASM_SHA256:-$DEFAULT_SHA256}"

@@ -1,0 +1,36 @@
+--- a/src/terminal/PageList.zig	2026-12-23 09:53:31
++++ b/src/terminal/PageList.zig	2026-12-23 09:53:31
+@@ -330,8 +330,23 @@
+ ///
+ /// Test builds use the native pool even on wasm so that pool memory goes
+ /// through the testing allocator and participates in leak detection.
+-const wasm_page_pool = builtin.target.cpu.arch.isWasm() and !builtin.is_test;
++const wasm_page_pool = builtin.target.cpu.arch.isWasm() and !builtin.is_test and
++    builtin.target.os.tag != .emscripten;
+ 
++/// Zig's WASM allocators grow the memory themselves, which Emscripten owns. Pages must be zeroed.
++const emscripten_page_allocator: Allocator = .{ .ptr = undefined, .vtable = &.{
++    .alloc = struct {
++        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
++            const ptr = std.heap.c_allocator.rawAlloc(len, alignment, ra) orelse return null;
++            @memset(ptr[0..len], 0);
++            return ptr;
++        }
++    }.alloc,
++    .resize = Allocator.noResize,
++    .remap = Allocator.noRemap,
++    .free = std.heap.c_allocator.vtable.free,
++} };
++
+ /// The memory pool we use for page memory buffers. We use a separate pool
+ /// so we can allocate these with a page allocator. We have to use a page
+ /// allocator because we need memory that is zero-initialized and page-aligned.
+@@ -588,6 +603,8 @@
+     // Native freestanding targets don't have an OS page allocator, so use
+     // the allocator provided by the embedder.
+     if (native_freestanding) return alloc;
++
++    if (builtin.target.os.tag == .emscripten) return emscripten_page_allocator;
+ 
+     // On non-macOS we use our standard Zig page allocator.
+     if (!builtin.target.os.tag.isDarwin()) return std.heap.page_allocator;
