@@ -2,6 +2,10 @@
 
 Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon (`jarredbarber/webnvim`).
 
+## North Star: Transparent Neovim
+
+For the user, webnvim should be no different from running `nvim` over ssh, as far as we can manage, plus add-ons such as the Markdown preview. A difference from that is a defect or a documented limit. The list of limits is in `README.md` under "What works"; update it when a change adds or removes one.
+
 ## Architecture & Single Sources of Truth
 
 - **Browser Neovim + GPU Renderer**:
@@ -34,6 +38,10 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
    - `wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg`
    - `cd web && npm run typecheck && npm run build`
    - `cargo test --workspace`
+
+## Frontend Dev Server
+
+After the WASM build, `scripts/fetch-nvim-wasm.sh` and `npm ci`, run `cargo run -p webnvim-daemon -- --workspace <dir>` and `cd web && npm run dev`, then open `http://localhost:5173`. Vite forwards `/ws` and `/api` to `127.0.0.1:3000` and keeps the `Host` and `Origin` headers, so no `--origin` is necessary. The daemon answers `403` to a page on another local port unless `--origin` lists its origin.
 
 ## Workflow Skills
 

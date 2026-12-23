@@ -1,85 +1,96 @@
 # webnvim
 
-Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateless host capability daemon (`webnvim-daemon`).
+Neovim in a browser tab, on the files of a remote or local machine. Neovim runs in your browser, so typing and motions do not wait for the network. A small server on the host, `webnvim-daemon`, gives it the files and runs commands.
 
-## Screenshot
+The goal is that webnvim feels like `nvim` over ssh, with extras such as a Markdown preview. It is not there yet: see [What works](#what-works).
 
 ![webnvim desktop view](docs/screenshots/desktop.png)
 
-## Features
+## Setup
 
-- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host filesystem at the same absolute paths through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua modules for [configuration](#configuration).
-- **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
-- **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands and host language servers.
-- **Markdown preview (`:WebnvimPreview`):** Toggles a live preview of the current buffer beside the editor, including unsaved edits. `:WebnvimPreview {file}` previews a file, and links to local Markdown files work. See [Preview](#preview).
+### Requirements
 
-## Getting Started
+- **Host:** macOS or Linux.
+- **Build:** Rust (`rustup` with the `wasm32-unknown-unknown` target), `wasm-pack`, Node.js 20 or later with `npm`, `curl` and `unzip`.
+- **Browser:** A current desktop browser with WebGL2. The automated tests run only in Chromium.
+- **Address:** Open the editor on `localhost` or over HTTPS. It does not start on plain HTTP to another machine.
 
-### Prerequisites
-
-- Rust toolchain (`rustup` + `wasm32-unknown-unknown` target) and `wasm-pack`
-- Node.js 20+ and `npm`
-- `curl` and `unzip` (used by `./scripts/fetch-nvim-wasm.sh`)
-
-### Build and Run
+### Build and run
 
 ```bash
 git clone https://github.com/jarredbarber/webnvim.git
 cd webnvim
 
-# 1. Fetch nvim-wasm assets and build the WASM core
 ./scripts/fetch-nvim-wasm.sh
 wasm-pack build crates/webnvim-wasm --target web --out-dir ../../web/src/wasm-pkg
-
-# 2. Build the web frontend
 (cd web && npm ci && npm run build)
-
-# 3. Build and run the daemon
 cargo build --release -p webnvim-daemon
-WEBNVIM_STATIC_DIR=web/dist ./target/release/webnvim-daemon
+
+WEBNVIM_HOME="$HOME" WEBNVIM_STATIC_DIR=web/dist \
+  ./target/release/webnvim-daemon --workspace /path/to/project
 ```
 
-### Host filesystem
+Then open `http://127.0.0.1:3000`. With `WEBNVIM_HOME="$HOME"`, Neovim uses your config, plugins and state on the host. Without it, `$HOME` is the workspace.
 
-With a daemon, the editor shows the whole host filesystem at the same absolute paths. **There is no sandbox:** a client that can reach the daemon can read and write each file that the daemon user can, and `:!` already runs any command.
+### Security
 
-- `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser. Cache, swap and `tempname()` files are under `/webnvim`, so host processes cannot see them.
-- Files directly in `/` are not shown, and you cannot create an entry there.
-- A directory that the host adds to `/` appears after you reload the page.
+**webnvim has no authentication and no sandbox.** A client that can reach the daemon can read and write each file that the daemon user can, and can run any command. The daemon listens on `127.0.0.1` by default. To use it from another machine, put it behind your own authentication, such as Cloudflare Tunnel with Access, Tailscale, or a reverse proxy with auth.
 
-By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it with CLI flags or environment variables:
+### Daemon options
 
-- `WEBNVIM_HOST` (default `127.0.0.1`)
-- `WEBNVIM_PORT` (default `3000`)
-- `WEBNVIM_WORKSPACE` (default `.`, host workspace root exposed to the client)
-- `WEBNVIM_HOME` (optional host directory to use as `$HOME` for Neovim config, plugins, and state; default is the workspace)
-- `WEBNVIM_STATIC_DIR` (path to `web/dist`)
-- `WEBNVIM_ORIGINS` (comma-separated allowed origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
-- `WEBNVIM_MAX_FILE_BYTES` (default `16777216`, maximum file size in bytes)
+Each variable also has a CLI flag, see `webnvim-daemon --help`.
 
-### Frontend Dev Server
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WEBNVIM_HOST` | `127.0.0.1` | Listen address |
+| `WEBNVIM_PORT` | `3000` | Listen port |
+| `WEBNVIM_WORKSPACE` | `.` | Directory that Neovim starts in |
+| `WEBNVIM_HOME` | the workspace | `$HOME` of Neovim |
+| `WEBNVIM_STATIC_DIR` | | Path to `web/dist` |
+| `WEBNVIM_ORIGINS` | | Allowed origins, comma-separated. Required when you open the daemon through a domain name. The flag is `--origin`. |
+| `WEBNVIM_MAX_FILE_BYTES` | `16777216` | Maximum file size in bytes |
 
-After steps 1 and 2 above, run the daemon and the Vite dev server in two terminals:
+## What works
 
-```bash
-# Terminal 1: daemon on 127.0.0.1:3000
-cargo run -p webnvim-daemon -- --workspace /path/to/project
+webnvim runs Neovim 0.14.0-dev.
 
-# Terminal 2: Vite on http://localhost:5173
-cd web && npm run dev
-```
+### Supported
 
-Open `http://localhost:5173`. Vite forwards `/ws` and `/api` to the daemon at `127.0.0.1:3000`. This setup does not need `--origin`, because Vite keeps the browser's `Host` and `Origin` headers and they match.
+- **Editing:** Modes, motions, registers, macros, splits, tabs, floating windows, folds, spell check, `:help` and `:Tutor`.
+- **Host files:** `:edit`, `:write`, netrw, completion of paths, undo files and ShaDa. Paths are the same as on the host.
+- **Config and plugins:** `init.lua`, colorschemes and Lua plugins that are already installed.
+- **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. Also `system()`, `vim.system()`, `jobstart()`, `io.popen()` and `os.execute()`. They run on the host. `:Run {cmd}` streams the output of a command into a split.
+- **LSP:** The built-in client, with language servers that are installed on the host.
+- **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
+- **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
+- **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
+- **Mouse:** Click, drag and scroll.
 
-The daemon rejects a page on any other local port with `403`, unless `WEBNVIM_ORIGINS` or `--origin` lists the origin of that page.
+### Not supported
 
-### Tests
+- **`:terminal`:** It does nothing. A job with `pty` or `term` gets no terminal.
+- **Plugin managers:** `vim.pack` and other managers cannot install or update plugins. Install them with Neovim on the host, in the same `$HOME`.
+- **`vim.uv.spawn()`:** The process never starts and the callback never runs. Plugins that use it do not work.
+- **Finding programs:** `executable()` returns 0 and `exepath()` returns nothing, also for programs on the host. Plugins that check for a program can refuse to run. `:Man` does not work.
+- **Shell commands from scripts:** `:!` and its relatives work when you type them, and in `vim.cmd()` with one line. From a Vimscript file, `:execute` or a `<Cmd>` mapping they stop with an error. `:!!` does not work. Commands cannot ask for input.
+- **Remote plugins:** There is no Python, Node or Ruby provider.
+- **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
+- **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
+- **Opening URLs:** `gx` and `vim.ui.open()` do not open a browser tab.
+- **GUI options:** `guifont`, `title` and the bell have no effect. Set the font size in [Configuration](#configuration).
+- **Command line:** You cannot pass files or options to `nvim`. Use `:edit`.
+- **Touch:** Touch input is ignored.
 
-To run all Rust, WASM, and Playwright E2E checks:
+### Differences from a terminal
 
-```bash
-./scripts/test-all.sh
-```
+- **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes.
+- **No crash recovery:** Swap files stay in the browser and are gone after a reload.
+- **Changes on disk:** webnvim checks for them when the tab gets focus. `autoread` is off at startup; set it in `init.lua` to reload changed files.
+- **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
+- **Command key:** `Cmd` and `Super` keys do not reach Neovim, so `<D-...>` mappings do not work.
+- **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
+- **Browser directories:** `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser, not to the host. Host commands cannot see `tempname()` files.
+- **Root directory:** Files directly in `/` are not shown, and you cannot create an entry there. A new directory in `/` appears after a reload.
 
 ## macOS app
 
@@ -130,7 +141,7 @@ local id = image.place("diagram.png", { line = 10 }) -- also: buf, max_cols, max
 image.clear(id) -- clear() removes all images of the current buffer
 ```
 
-The file must be in a directory that the daemon serves. The limits are 20 MiB for each file and 4096 × 4096 pixels. Images use virtual lines, so they do not wrap: a narrower split cuts an image off. An image keeps its size in cells when the window or the font size changes. Remote URLs and animations are not supported.
+The limits are 20 MiB for each file and 4096 × 4096 pixels. Images use virtual lines, so they do not wrap: a narrower split cuts an image off. An image keeps its size in cells when the window or the font size changes. Remote URLs and animations are not supported.
 
 webnvim also shows images that a plugin sends with the Kitty graphics protocol through `nvim_ui_send`, for example `snacks.image`. Only file transmission with Unicode placeholders is supported. `snacks.image` needs ImageMagick to convert other formats, so only PNG files work with it. If a plugin shows Markdown images, set `markdown_images = false` to prevent two copies.
 
@@ -160,7 +171,6 @@ vim.api.nvim_create_autocmd("FileType", {
 - **Same version:** Take the grammar and its queries from the same release. A query for another version can fail with `Invalid node type`. This also applies to the queries of `nvim-treesitter`, which follow its own grammar versions.
 - **Queries:** Some queries inherit from another language. JavaScript for example also has `highlights-jsx.scm` and `highlights-params.scm`.
 - **Not supported:** `:TSInstall` of `nvim-treesitter` needs a compiler.
-- **Build:** `scripts/nvim-wasm/build.sh` builds the `nvim-wasm` that loads grammars.
 
 ## Preview
 
@@ -174,7 +184,3 @@ The preview is a sandboxed frame. It cannot reach the daemon, the editor page or
 - **Network:** Remote images, stylesheets, scripts and links do not load. There is no opt-in.
 - **Scripts:** Scripts in Markdown do not run.
 - **Local assets:** Only `<img src>` and `<link rel="stylesheet">` load local files. The reference must be relative and point into the directory of the shown file or below it. Hidden names, `..` and symlinks are refused. Allowed types are png, jpg, jpeg, gif, webp, avif, bmp, ico, svg and css. The limits are 10 MiB for each file and 25 MiB for each render. `url()` and `@import` in CSS are not followed.
-
-## Authentication
-
-`webnvim` has no built-in authentication and binds to `127.0.0.1:3000` by default. If you expose it beyond localhost, wrap it in your own authentication layer, such as Cloudflare Tunnel with Access, Tailscale, or a reverse proxy like Caddy or Nginx with auth middleware.
