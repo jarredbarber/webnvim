@@ -12,6 +12,7 @@ let exitHandled = false;
 const WEBNVIM_RTP_DIR = '/webnvim/rtp';
 const DEFAULT_HOME_DIR = '/home/user';
 const MEMFS_CACHE_HOME = '/tmp/nvim-cache';
+const MEMFS_SWAP_DIR = '/tmp/nvim-swap';
 
 const HOSTFS_ERRNO = {
   EPERM: 63,
@@ -1184,6 +1185,7 @@ function ensureRuntimeDirsAndParserStubs(m, extraDirs) {
     ...extraDirs,
     MEMFS_CACHE_HOME,
     `${MEMFS_CACHE_HOME}/nvim`,
+    MEMFS_SWAP_DIR,
     '/runtime/parser',
     WEBNVIM_RTP_DIR,
   ].forEach((dir) => {
@@ -1426,7 +1428,14 @@ self.onmessage = async (ev) => {
       const baseArgs =
         Array.isArray(msg.args) && msg.args.length > 0
           ? [...msg.args]
-          : ['nvim', '--embed', '--cmd', 'set noautoread'];
+          : [
+              'nvim',
+              '--embed',
+              '--cmd',
+              'set noautoread',
+              '--cmd',
+              `set directory=${MEMFS_SWAP_DIR}//`,
+            ];
       if (
         hasWorkspace &&
         !baseArgs.some((a) => typeof a === 'string' && a.includes('WEBNVIM_WORKSPACE_ROOT'))
