@@ -723,37 +723,22 @@ test('E2E: default host_fs boots host config, lazy.nvim plugins (>512K & >16M), 
     await expect.poll(() => fs.existsSync(shadaFile)).toBe(true);
     await expect.poll(() => fs.existsSync(undoDir) && fs.readdirSync(undoDir).length > 0).toBe(true);
 
-    // 4. Edit host init.lua and webnvim.lua through Neovim and verify direct host persistence
+    // 4. Edit host init.lua through Neovim and verify direct host persistence
     await runNvimCommand(page, `:e ${initLuaFile}`);
     await waitForCanvasText(page, 'boot-v1');
     await runNvimLua(
       page,
-      "local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false); lines[2] = \"vim.g.host_boot_ver = 'boot-v2-edited'\"; vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)",
+      "local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false); lines[2] = \"vim.g.host_boot_ver = 'boot-v2-edited'\"; table.insert(lines, 'vim.g.webnvim = { font_size = 19 }'); vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)",
     );
     await runNvimCommand(page, ':w');
     await expect
       .poll(() => (fs.existsSync(initLuaFile) ? fs.readFileSync(initLuaFile, 'utf8') : ''))
       .toContain('boot-v2-edited');
 
-    await runNvimCommand(page, ':WebnvimSettings');
-    await waitForCanvasText(page, 'clipboard_sync');
-    await runNvimLua(
-      page,
-      "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'return {', '  font_size = 19,', '  backdrop_blur = false,', '}' })",
-    );
-    await runNvimCommand(page, ':w');
-    const hostWebnvimLua = path.join(dotfilesNvimDir, 'webnvim.lua');
-    await expect
-      .poll(() => (fs.existsSync(hostWebnvimLua) ? fs.readFileSync(hostWebnvimLua, 'utf8') : ''))
-      .toContain('font_size = 19');
-    await page.waitForFunction(
-      () => window.__webnvim?.fontSize() === 19 && window.__webnvim?.isBackdropBlurEnabled() === false,
-    );
-
     // Close open buffers cleanly after saving shada before the reload
     await runNvimCommand(page, ':wshada! | silent! %bwipeout!');
 
-    // 5. Full browser reload: verify init.lua edit, webnvim.lua, shada (register + oldfiles), and undofile survive reload
+    // 5. Full browser reload: verify init.lua edit, vim.g.webnvim, shada (register + oldfiles), and undofile survive reload
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForEditorConnected(page);
     await waitForSystemConnected(page);

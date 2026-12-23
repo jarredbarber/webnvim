@@ -8,7 +8,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 
 ## Features
 
-- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host workspace and `$HOME` directly through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua configuration (`:WebnvimSettings`) and `rg`-backed file picker/search (`:WebnvimFiles`, `:WebnvimSearch`).
+- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host workspace and `$HOME` directly through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua modules for [configuration](#configuration) and `rg`-backed file picker/search (`:WebnvimFiles`, `:WebnvimSearch`).
 - **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
 - **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands, `rg`, and host language servers.
 - **Native iOS client (`ios/`):** SwiftUI + `UITextView` client that connects directly to `webnvim-daemon` over `/api/fs/*` and `/ws`.
@@ -74,6 +74,25 @@ To run all Rust, WASM, and Playwright E2E checks:
 ```bash
 ./scripts/test-all.sh
 ```
+
+## Configuration
+
+Set `vim.g.webnvim` in your `init.lua`. Desktop Neovim ignores it, so a shared config needs no guard. All keys are optional:
+
+```lua
+vim.g.webnvim = {
+  font_size = 14,           -- CSS pixels, 8 to 72
+  line_height = 1.25,       -- multiplier, 1.0 to 2.5
+  smooth_scroll = true,     -- animate window scroll
+  cursor_animation = false, -- animate cursor movement
+  clipboard_sync = true,    -- sync the + and * registers with the browser clipboard
+  -- backdrop_blur = true,  -- blur behind translucent floating windows
+}
+```
+
+`backdrop_blur` has no default value. When you do not set it, blur is on unless the system asks for reduced transparency or reduced motion.
+
+To change settings while Neovim runs, call `require("webnvim").configure({ font_size = 16 })`. These values override `vim.g.webnvim` until you reload the page.
 
 ## Authentication
 

@@ -23,31 +23,6 @@ local BOOLEAN_KEYS = {
   "backdrop_blur",
 }
 
-local STARTER_TEMPLATE = {
-  "-- webnvim renderer and editor settings",
-  "-- Save (:w) to apply changes immediately.",
-  "return {",
-  "  -- Font size in CSS pixels (8..72)",
-  "  font_size = 14,",
-  "",
-  "  -- Line height multiplier (1.0..2.5)",
-  "  line_height = 1.25,",
-  "",
-  "  -- Smooth per-window scroll animation",
-  "  smooth_scroll = true,",
-  "",
-  "  -- Smooth cursor glide animation",
-  "  cursor_animation = false,",
-  "",
-  "  -- Sync '+' and '*' registers with browser clipboard",
-  "  clipboard_sync = true,",
-  "",
-  "  -- Blur backdrop behind translucent floating windows.",
-  "  -- Default: on, unless the system asks for reduced transparency.",
-  "  -- backdrop_blur = true,",
-  "}",
-}
-
 M._configured = {}
 M._setup_done = false
 M._last_resolved = nil
@@ -96,77 +71,13 @@ local function merge_layer(target, source)
   end
 end
 
-local function trim_trailing_slash(path)
-  if type(path) ~= "string" then
-    return ""
-  end
-  if #path > 1 and path:sub(-1) == "/" then
-    return path:sub(1, -2)
-  end
-  return path
-end
-
---- Returns `<stdpath("config")>/webnvim.lua`.
-function M.config_path()
-  local cfg_dir = trim_trailing_slash(vim.fn.stdpath("config"))
-  if cfg_dir == "" then
-    return ""
-  end
-  return cfg_dir .. "/webnvim.lua"
-end
-
---- Returns `<stdpath("config")>/webnvim.lua`.
-function M.editable_path()
-  return M.config_path()
-end
-
-local function is_settings_buf_name(name)
-  if type(name) ~= "string" or name == "" then
-    return false
-  end
-  local cfg = M.config_path()
-  if cfg ~= "" and (name == cfg or name == ("file://" .. cfg)) then
-    return true
-  end
-  local editable = M.editable_path()
-  if editable ~= "" and (name == editable or name == ("file://" .. editable)) then
-    return true
-  end
-  return name:match("%.config/nvim/webnvim%.lua$") ~= nil
-end
-
 --- Resolves settings in priority order:
 --- 1. Defaults
---- 2. `<stdpath("config")>/webnvim.lua` (returned table or `vim.g.webnvim`)
---- 3. `vim.g.webnvim` table
---- 4. Explicit `require("webnvim").configure(...)` overrides
+--- 2. `vim.g.webnvim` table
+--- 3. Explicit `require("webnvim").configure(...)` overrides
 function M.resolve()
   local resolved = copy_defaults()
-
-  local config_path = M.config_path()
-  if config_path ~= "" and vim.fn.filereadable(config_path) == 1 then
-    local prev_g = vim.g.webnvim
-    local ok, res = pcall(dofile, config_path)
-    if ok then
-      if type(res) == "table" then
-        merge_layer(resolved, res)
-      elseif type(vim.g.webnvim) == "table" and vim.g.webnvim ~= prev_g then
-        merge_layer(resolved, vim.g.webnvim)
-      end
-    else
-      vim.schedule(function()
-        vim.notify("webnvim.lua error: " .. tostring(res), vim.log.levels.WARN)
-      end)
-    end
-    if type(prev_g) == "table" then
-      vim.g.webnvim = prev_g
-    end
-  end
-
-  if type(vim.g.webnvim) == "table" then
-    merge_layer(resolved, vim.g.webnvim)
-  end
-
+  merge_layer(resolved, vim.g.webnvim)
   merge_layer(resolved, M._configured)
   return resolved
 end
@@ -190,58 +101,14 @@ function M.configure(opts)
   return M.resolve()
 end
 
-local function is_buffer_empty(bufnr)
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  return #lines == 0 or (#lines == 1 and lines[1] == "")
-end
-
---- Opens `webnvim.lua`, populating a starter template if the file does not exist yet.
-function M.open_settings()
-  local target_path = M.editable_path()
-  if target_path == "" then
-    vim.notify("webnvim: unable to determine webnvim.lua path", vim.log.levels.ERROR)
-    return
-  end
-
-  vim.cmd("silent edit " .. vim.fn.fnameescape(target_path))
-  local bufnr = vim.api.nvim_get_current_buf()
-
-  local exists_locally = vim.fn.filereadable(target_path) == 1
-
-  if not exists_locally and is_buffer_empty(bufnr) then
-    vim.bo[bufnr].modifiable = true
-    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, STARTER_TEMPLATE)
-    vim.bo[bufnr].filetype = "lua"
-  end
-
-  local buf_group = vim.api.nvim_create_augroup("WebnvimSettingsBuffer_" .. tostring(bufnr), { clear = true })
-  vim.api.nvim_create_autocmd("BufWritePre", {
-    group = buf_group,
-    buffer = bufnr,
-    callback = function()
-      local parent = vim.fn.fnamemodify(target_path, ":h")
-      if type(parent) == "string" and parent ~= "" then
-        pcall(vim.fn.mkdir, parent, "p")
-      end
-    end,
-  })
-  vim.api.nvim_create_autocmd("BufWritePost", {
-    group = buf_group,
-    buffer = bufnr,
-    callback = function()
-      M.apply()
-    end,
-  })
-end
-
---- Installs lifecycle autocmds and the `:WebnvimSettings` user command.
+--- Installs the autocmds that send the settings to the browser.
 function M.setup()
   if M._setup_done then
     return
   end
   M._setup_done = true
 
-  local group = vim.api.nvim_create_augroup("WebnvimSettings", { clear = true })
+  local group = vim.api.nvim_create_augroup("WebnvimDeviceSettings", { clear = true })
 
   vim.api.nvim_create_autocmd({ "VimEnter", "UIEnter" }, {
     group = group,
@@ -249,21 +116,6 @@ function M.setup()
       M.apply()
     end,
   })
-
-  vim.api.nvim_create_autocmd("BufWritePost", {
-    group = group,
-    pattern = { "*/webnvim.lua", "webnvim.lua" },
-    callback = function(ev)
-      local name = vim.api.nvim_buf_get_name(ev.buf)
-      if is_settings_buf_name(name) then
-        M.apply()
-      end
-    end,
-  })
-
-  vim.api.nvim_create_user_command("WebnvimSettings", function()
-    M.open_settings()
-  end, { nargs = 0 })
 end
 
 return M
