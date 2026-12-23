@@ -384,7 +384,6 @@ export class SessionLifecycle {
             if (!this.disposed && this.resync.isCurrentGeneration(gen) && this.rpc?.isOpen()) {
               this.connected = true;
               this.status = 'connected';
-              this.pushWorkspaceRootToLua(this.cachedWorkspaceRoot);
               this.options.onConnected?.();
             }
           })
@@ -750,18 +749,6 @@ export class SessionLifecycle {
     }
   }
 
-  private pushWorkspaceRootToLua(rootPath: string | null): void {
-    if (this.disposed || !rootPath || !this.connected || !this.rpc || !this.rpc.isOpen()) {
-      return;
-    }
-    void this.rpc
-      .sendRequest('nvim_exec_lua', [
-        'require("webnvim.vfs")._set_workspace_root(...)',
-        [rootPath],
-      ])
-      .catch(() => {});
-  }
-
   private fetchWithAbort(url: string): Promise<Response | null> {
     const fetchFn = this.fetchFn;
     if (!fetchFn || this.disposed || this.abortController.signal.aborted) {
@@ -829,7 +816,6 @@ export class SessionLifecycle {
             : [data.workspace_root];
           this.cachedHomeDir =
             typeof data.home_dir === 'string' && data.home_dir.length > 0 ? data.home_dir : null;
-          this.pushWorkspaceRootToLua(this.cachedWorkspaceRoot);
           return this.cachedWorkspaceRoot;
         }
       } catch {

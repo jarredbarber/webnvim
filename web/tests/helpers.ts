@@ -251,7 +251,7 @@ export async function openEditor(
   await waitForAnimationsSettled(page);
   if (options.openFile !== false) {
     const fileToOpen = options.openFile ?? 'note.txt';
-    await runNvimCommand(page, `:WebnvimOpen ${fileToOpen}`);
+    await runNvimCommand(page, `:edit ${fileToOpen}`);
   }
   if (options.expectedText !== undefined) {
     await waitForCanvasText(page, options.expectedText, { row: options.expectedRow });
