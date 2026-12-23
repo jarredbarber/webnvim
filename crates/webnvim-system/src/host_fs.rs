@@ -18,7 +18,7 @@ use crate::path_guard::{
 const MAX_READ_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_READDIR_ENTRIES: usize = 50_000;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
-pub const PREFETCH_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
