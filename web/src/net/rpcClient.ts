@@ -10,6 +10,8 @@ import {
 import { WorkerTransport, type RpcTransport } from './workerTransport';
 
 export const DEFAULT_PASTE_CHUNK_CHARS = 64 * 1024;
+/** Time without an answer to one `nvim_paste` request after which held input is released. */
+export const DEFAULT_PASTE_STALL_MS = 1000;
 
 /**
  * Splits paste text into bounded chunks without breaking UTF-16 surrogate pairs or `\r\n` pairs.
@@ -211,6 +213,8 @@ export interface RpcClientOptions {
   workspaceRoot?: string | null;
   fsRoots?: string[];
   homeDir?: string | null;
+  /** Overrides `DEFAULT_PASTE_STALL_MS`. */
+  pasteStallMs?: number;
   /**
    * Fast-path stream receiver. When provided, raw worker `stdout` byte chunks are handed
    * straight to `onStreamBytes` (e.g. `WebNvimCore.process_rpc_stream`) with zero JS heap
@@ -238,6 +242,9 @@ export class RpcClient {
   private unbindFns: Array<() => void> = [];
   private listenersBound = false;
   private pasteQueue: Promise<void> = Promise.resolve();
+  private pendingPastes = 0;
+  private pasteStalled = false;
+  private heldInput: Array<{ method: string; params: unknown[] }> = [];
 
   constructor(options: RpcClientOptions = {}) {
     this.options = options;
@@ -300,7 +307,31 @@ export class RpcClient {
   }
 
   sendInput(keys: string): void {
-    this.sendNotification('nvim_input', [keys]);
+    this.sendInputAfterPastes('nvim_input', [keys]);
+  }
+
+  /**
+   * Sends input in call order with pastes. Neovim handles input when it reads the message but
+   * defers `nvim_paste`, so input sent during a paste would be applied first. No key is special:
+   * an `<Esc>` directly after a paste would leave Insert mode before the text arrives.
+   *
+   * The hold ends after `pasteStallMs` without an answer. Neovim can wait for a key (`r`, the
+   * hit-enter prompt) before it answers `nvim_paste`, so a hold without a limit is a deadlock.
+   */
+  private sendInputAfterPastes(method: string, params: unknown[]): void {
+    if (this.pasteStalled || (this.pendingPastes === 0 && this.heldInput.length === 0)) {
+      this.sendNotification(method, params);
+      return;
+    }
+    const entry = { method, params };
+    this.heldInput.push(entry);
+    this.pasteQueue = this.pasteQueue.then(() => {
+      // A stall or the end of the session can remove the entry before its turn.
+      if (this.heldInput[0] === entry) {
+        this.heldInput.shift();
+        this.sendNotification(method, params);
+      }
+    });
   }
 
   paste(text: string): Promise<void> {
@@ -311,7 +342,14 @@ export class RpcClient {
       return Promise.reject(new Error('Worker transport is not open'));
     }
     const expectedGeneration = this.sessionGeneration;
-    const run = this.pasteQueue.then(() => this.executePaste(text, expectedGeneration));
+    this.pendingPastes += 1;
+    const run = this.pasteQueue.then(async () => {
+      try {
+        await this.executePaste(text, expectedGeneration);
+      } finally {
+        this.pendingPastes -= 1;
+      }
+    });
     this.pasteQueue = run.catch(() => {});
     return run;
   }
@@ -322,7 +360,7 @@ export class RpcClient {
     }
     const chunks = splitPasteChunks(text);
     if (chunks.length === 1) {
-      await this.sendRequest(NVIM_PASTE, [chunks[0], true, -1]);
+      await this.sendPasteChunk(chunks[0], -1);
       return;
     }
     for (let i = 0; i < chunks.length; i += 1) {
@@ -330,10 +368,25 @@ export class RpcClient {
         throw new Error('Worker transport closed');
       }
       const phase = i === 0 ? 1 : i === chunks.length - 1 ? 3 : 2;
-      const shouldContinue = await this.sendRequest(NVIM_PASTE, [chunks[i], true, phase]);
+      const shouldContinue = await this.sendPasteChunk(chunks[i], phase);
       if (shouldContinue === false) {
         return;
       }
+    }
+  }
+
+  private async sendPasteChunk(chunk: string, phase: number): Promise<unknown> {
+    const stallTimer = setTimeout(() => {
+      this.pasteStalled = true;
+      for (const { method, params } of this.heldInput.splice(0)) {
+        this.sendNotification(method, params);
+      }
+    }, this.options.pasteStallMs ?? DEFAULT_PASTE_STALL_MS);
+    try {
+      return await this.sendRequest(NVIM_PASTE, [chunk, true, phase]);
+    } finally {
+      clearTimeout(stallTimer);
+      this.pasteStalled = false;
     }
   }
 
@@ -423,7 +476,7 @@ export class RpcClient {
     row: number,
     col: number,
   ): void {
-    this.sendNotification(NVIM_INPUT_MOUSE, [button, action, modifier, grid, row, col]);
+    this.sendInputAfterPastes(NVIM_INPUT_MOUSE, [button, action, modifier, grid, row, col]);
   }
 
   /**
@@ -606,5 +659,7 @@ export class RpcClient {
       req.reject(new Error(message));
     }
     this.pending.clear();
+    // Every caller ends the session, so held input must not reach the next one.
+    this.heldInput = [];
   }
 }

@@ -5,7 +5,7 @@ import { MockRpcTransport, openEditor, readFileDuringSave, runNvimCommand, runNv
 import { KeyboardController } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, NVIM_PASTE, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
-import { RpcClient, splitPasteChunks } from '../src/net';
+import { DEFAULT_PASTE_CHUNK_CHARS, RpcClient, splitPasteChunks } from '../src/net';
 
 test('ClipboardBridge preserves v/V/b/b<width> regtypes and invalidates on external change, failure, or sync disabled', async () => {
   let syncEnabled = true;
@@ -435,6 +435,213 @@ test('RpcClient.paste sends single-shot (-1), streams large text (1 -> 2 -> 3), 
   rpc.close();
 });
 
+/** Lets every queued promise callback run. */
+const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** `RpcClient` on a mock transport, with sent frames shown as `paste(phase):text`, `key:k` or `mouse:action`. */
+function openPasteRpc(pasteStallMs = 10_000) {
+  const transport = new MockRpcTransport();
+  const rpc = new RpcClient({ transport, pasteStallMs });
+  rpc.connect();
+  transport.emitReady();
+
+  const frames = () => transport.sent.map((bytes) => decodeMsgpack(bytes) as unknown[]);
+  const log = () =>
+    frames().map((frame) => {
+      if (frame[0] === 0) {
+        const [text, , phase] = frame[3] as [string, boolean, number];
+        return `paste(${phase}):${text[0]}`;
+      }
+      const params = frame[2] as string[];
+      return frame[1] === 'nvim_input' ? `key:${params[0]}` : `mouse:${params[1]}`;
+    });
+  /** Answers the newest `nvim_paste` request and lets the client react. */
+  const answer = async (error: unknown = null, result: unknown = true) => {
+    const request = frames().filter((frame) => frame[0] === 0).at(-1)!;
+    transport.emitBytes(encodeMsgpack([1, request[1], error, result]));
+    await settle();
+  };
+  return { transport, rpc, log, answer };
+}
+
+/** Three chunks that start with `1`, `2` and `3`. */
+const THREE_CHUNKS = ['1', '2', '3'].map((c) => c.repeat(DEFAULT_PASTE_CHUNK_CHARS)).join('');
+
+test('RpcClient sends input synchronously when no paste is pending', async () => {
+  const { rpc, log, answer } = openPasteRpc();
+  rpc.sendInput('a');
+  expect(log()).toEqual(['key:a']);
+  rpc.sendMouseInput('left', 'press', '', 0, 1, 1);
+  expect(log()).toEqual(['key:a', 'mouse:press']);
+
+  const paste = rpc.paste('P');
+  await settle();
+  await answer();
+  await paste;
+  rpc.sendInput('b');
+  rpc.sendMouseInput('left', 'release', '', 0, 1, 1);
+  expect(log()).toEqual(['key:a', 'mouse:press', 'paste(-1):P', 'key:b', 'mouse:release']);
+  rpc.close();
+});
+
+test('RpcClient holds keyboard and mouse input in call order until a one-chunk paste is answered', async () => {
+  const { rpc, log, answer } = openPasteRpc();
+  void rpc.paste('P');
+  rpc.sendInput('<Esc>');
+  rpc.sendMouseInput('left', 'press', '', 0, 1, 1);
+  await settle();
+  rpc.sendInput('<C-c>');
+  await settle();
+  expect(log()).toEqual(['paste(-1):P']);
+
+  await answer();
+  expect(log()).toEqual(['paste(-1):P', 'key:<Esc>', 'mouse:press', 'key:<C-c>']);
+  rpc.close();
+});
+
+test('RpcClient holds input sent during any chunk until the last chunk is answered', async () => {
+  const { rpc, log, answer } = openPasteRpc();
+  void rpc.paste(THREE_CHUNKS);
+  rpc.sendInput('a');
+  await settle();
+  rpc.sendInput('b');
+  await answer();
+  rpc.sendInput('c');
+  await answer();
+  rpc.sendInput('d');
+  await settle();
+  expect(log()).toEqual(['paste(1):1', 'paste(2):2', 'paste(3):3']);
+
+  await answer();
+  expect(log().slice(3)).toEqual(['key:a', 'key:b', 'key:c', 'key:d']);
+  rpc.close();
+});
+
+test('RpcClient keeps the order paste A, key k, paste B', async () => {
+  const { rpc, log, answer } = openPasteRpc();
+  void rpc.paste('A');
+  rpc.sendInput('k');
+  void rpc.paste('B');
+  rpc.sendInput('j');
+  await settle();
+  expect(log()).toEqual(['paste(-1):A']);
+  await answer();
+  expect(log()).toEqual(['paste(-1):A', 'key:k', 'paste(-1):B']);
+  await answer();
+  expect(log()).toEqual(['paste(-1):A', 'key:k', 'paste(-1):B', 'key:j']);
+  rpc.close();
+});
+
+for (const key of ['<Esc>', '<C-c>']) {
+  test(`RpcClient releases a held ${key} when nvim_paste has no answer within the stall limit`, async () => {
+    const { rpc, log, answer } = openPasteRpc(50);
+    void rpc.paste(THREE_CHUNKS);
+    rpc.sendInput('a');
+    rpc.sendInput(key);
+    void rpc.paste('B');
+    rpc.sendMouseInput('left', 'press', '', 0, 1, 1); // called after a paste that is still queued
+    await settle();
+    expect(log()).toEqual(['paste(1):1']);
+
+    await expect.poll(() => log().length).toBeGreaterThan(1);
+    const released = ['paste(1):1', 'key:a', `key:${key}`, 'mouse:press'];
+    expect(log()).toEqual(released);
+
+    // Input goes out directly while the request is still unanswered.
+    rpc.sendInput('b');
+    expect(log()).toEqual([...released, 'key:b']);
+
+    // The paste continues after the answer. The next chunks and paste B hold input again.
+    await answer();
+    rpc.sendInput('c');
+    await answer();
+    await answer();
+    rpc.sendInput('d');
+    await settle();
+    expect(log().slice(5)).toEqual(['paste(2):2', 'paste(3):3', 'paste(-1):B']);
+    await answer();
+    expect(log().slice(8)).toEqual(['key:c', 'key:d']);
+    rpc.close();
+  });
+}
+
+test('RpcClient applies the stall limit to each chunk, not to the whole paste', async () => {
+  const { rpc, log, answer } = openPasteRpc(200);
+  void rpc.paste(THREE_CHUNKS);
+  rpc.sendInput('k');
+  for (let i = 0; i < 3; i += 1) {
+    await sleep(100);
+    expect(log()).toHaveLength(i + 1);
+    await answer();
+  }
+  expect(log()).toEqual(['paste(1):1', 'paste(2):2', 'paste(3):3', 'key:k']);
+  rpc.close();
+});
+
+test('RpcClient releases held input after an error answer, a false answer and a rejected send', async () => {
+  const { transport, rpc, log, answer } = openPasteRpc();
+  const failed = expect(rpc.paste('E')).rejects.toBe('boom');
+  rpc.sendInput('a');
+  await settle();
+  await answer('boom', null);
+  await failed;
+  rpc.sendInput('b');
+  expect(log()).toEqual(['paste(-1):E', 'key:a', 'key:b']);
+
+  const stopped = rpc.paste(THREE_CHUNKS);
+  rpc.sendInput('c');
+  await settle();
+  await answer(null, false);
+  await stopped;
+  rpc.sendInput('d');
+  expect(log().slice(3)).toEqual(['paste(1):1', 'key:c', 'key:d']);
+
+  transport.rejectNextSend = true;
+  const rejected = expect(rpc.paste('R')).rejects.toThrow('Failed to write RPC request');
+  rpc.sendInput('e');
+  await rejected;
+  await settle();
+  rpc.sendInput('f');
+  expect(log().slice(6)).toEqual(['key:e', 'key:f']);
+  rpc.close();
+});
+
+for (const [name, end] of [
+  ['close()', (rpc: RpcClient) => rpc.close()],
+  ['exit', (_rpc: RpcClient, transport: MockRpcTransport) => transport.emitExit(0)],
+  ['a fatal error', (_rpc: RpcClient, transport: MockRpcTransport) => transport.emitError('dead')],
+] as const) {
+  test(`RpcClient drops held input on ${name} and does not send it to a later session`, async () => {
+    const { transport, rpc, log, answer } = openPasteRpc(50);
+    const first = expect(rpc.paste('A')).rejects.toBeTruthy();
+    rpc.sendInput('old1');
+    const second = expect(rpc.paste('B')).rejects.toBeTruthy();
+    rpc.sendInput('old2');
+    await settle();
+
+    end(rpc, transport);
+    rpc.connect();
+    transport.emitReady();
+    await first;
+    await second;
+    await settle();
+    expect(log()).toEqual(['paste(-1):A']);
+
+    // The new session sends directly, holds during its own paste and sees no old stall timer.
+    rpc.sendInput('n');
+    expect(log()).toEqual(['paste(-1):A', 'key:n']);
+    await sleep(60);
+    void rpc.paste('N');
+    rpc.sendInput('m');
+    await settle();
+    expect(log().slice(2)).toEqual(['paste(-1):N']);
+    await answer();
+    expect(log().slice(2)).toEqual(['paste(-1):N', 'key:m']);
+    rpc.close();
+  });
+}
+
 test('E2E: browser paste via nvim_paste inserts literally in Normal, Insert (autoindent), Visual, and Command-line modes, and keeps <C-v> vs Ctrl+Shift+V', async ({
   page,
 }) => {
@@ -620,6 +827,47 @@ test('E2E: browser paste of >= 1 MB text via nvim_paste succeeds intact and leav
     expect(saved).toContain('END_BROWSER_1MB_PASTE');
     expect(saved).not.toContain('\r');
     await waitForAnimationsSettled(page);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: a key pressed directly after a multi-chunk paste is applied after the whole paste', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: '' });
+  try {
+    await openEditor(page, daemon.url, { width: 1024, height: 700, focusCanvas: true });
+
+    const payload = Array.from({ length: 4000 }, (_, i) => `line_${i}_0123456789abcdef0123456789abcdef`).join('\n');
+    expect(payload.length).toBeGreaterThan(2 * DEFAULT_PASTE_CHUNK_CHARS);
+
+    await page.keyboard.press('i');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'insert');
+    // Paste and key are dispatched in one task, so no chunk can be answered between them.
+    await page.evaluate((text) => {
+      const input = document.getElementById('editor-input');
+      if (!input) throw new Error('missing #editor-input');
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      input.dispatchEvent(
+        new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }),
+      );
+      input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Z', code: 'KeyZ', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    }, payload);
+
+    await waitForCanvasText(page, 'line_3999_', { timeout: 20_000 });
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => window.__webnvim?.mode() === 'normal');
+    await runNvimCommand(page, ':w');
+    await expect
+      .poll(() => readFileDuringSave(daemon.targetFile).length, { timeout: 10_000 })
+      .toBe(payload.length + 2);
+    const saved = fs.readFileSync(daemon.targetFile, 'utf8');
+    expect(saved.indexOf('Z')).toBe(payload.length);
+    expect(saved === `${payload}Z\n`).toBe(true);
   } finally {
     await daemon.stop();
   }
