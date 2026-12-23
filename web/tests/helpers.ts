@@ -1,4 +1,4 @@
-import { type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -719,4 +719,40 @@ export function createMockRpcClient(options: Omit<RpcClientOptions, 'onStreamByt
     onStreamBytes: (frame) => rpc.dispatchControlFrame(frame),
   });
   return rpc;
+}
+
+let chunkId = 0;
+
+/** Runs a Lua chunk from a file in the workspace, and returns the table that the chunk returns. */
+export async function runChunk<R = Record<string, unknown>>(
+  page: Page,
+  daemon: DaemonHandle,
+  body: string,
+  timeout = 15_000,
+): Promise<R> {
+  chunkId += 1;
+  const chunk = path.join(daemon.workdir, `.chunk-${chunkId}.lua`);
+  const out = path.join(daemon.workdir, `.chunk-${chunkId}.json`);
+  fs.writeFileSync(chunk, body, 'utf8');
+  // The host wrote the chunk, so the workspace listing in the HOSTFS cache may not have it.
+  await runNvimLua(
+    page,
+    `require('webnvim.vfs').clear_path(${JSON.stringify(chunk)}); local ok, res = xpcall(function() return dofile(${JSON.stringify(chunk)}) end, debug.traceback); vim.fn.writefile({ vim.json.encode(ok and res or { chunk_error = res }) }, ${JSON.stringify(out)}); vim.cmd('redraw!')`,
+  );
+  let parsed: unknown;
+  await expect
+    .poll(
+      () => {
+        try {
+          parsed = JSON.parse(fs.readFileSync(out, 'utf8'));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { timeout },
+    )
+    .toBe(true);
+  expect((parsed as { chunk_error?: string }).chunk_error).toBeUndefined();
+  return parsed as R;
 }

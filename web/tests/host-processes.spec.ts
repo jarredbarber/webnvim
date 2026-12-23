@@ -7,6 +7,7 @@ import {
   DAEMON_BIN,
   STATIC_DIR,
   openEditor,
+  runChunk as runHelperChunk,
   readFileDuringSave,
   runNvimCommand,
   runNvimLua,
@@ -31,39 +32,8 @@ function T.reset(lines)
 end
 `;
 
-let chunkId = 0;
-
-/** Runs a Lua chunk from a file in the workspace, and returns the table that the chunk returns. */
-async function runChunk<R = Record<string, unknown>>(
-  page: Page,
-  daemon: DaemonHandle,
-  body: string,
-): Promise<R> {
-  chunkId += 1;
-  const chunk = path.join(daemon.workdir, `.chunk-${chunkId}.lua`);
-  const out = path.join(daemon.workdir, `.chunk-${chunkId}.json`);
-  fs.writeFileSync(chunk, `${PRELUDE}\n${body}`, 'utf8');
-  // The host wrote the chunk, so the workspace listing in the HOSTFS cache may not have it.
-  await runNvimLua(
-    page,
-    `require('webnvim.vfs').clear_path(${JSON.stringify(chunk)}); local ok, res = xpcall(function() return dofile(${JSON.stringify(chunk)}) end, debug.traceback); vim.fn.writefile({ vim.json.encode(ok and res or { chunk_error = res }) }, ${JSON.stringify(out)}); vim.cmd('redraw!')`,
-  );
-  let parsed: unknown;
-  await expect
-    .poll(
-      () => {
-        try {
-          parsed = JSON.parse(fs.readFileSync(out, 'utf8'));
-          return true;
-        } catch {
-          return false;
-        }
-      },
-      { timeout: 15_000 },
-    )
-    .toBe(true);
-  expect((parsed as { chunk_error?: string }).chunk_error).toBeUndefined();
-  return parsed as R;
+function runChunk<R = Record<string, unknown>>(page: Page, daemon: DaemonHandle, body: string) {
+  return runHelperChunk<R>(page, daemon, `${PRELUDE}\n${body}`);
 }
 
 /** Starts a daemon and an editor in which messages never wait for a key. */
