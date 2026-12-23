@@ -15,4 +15,4 @@ tokio = { version = "1", features = ["full"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 pty-process = { version = "0.5", features = ["async"] }
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["termios", "process", "pty"] }

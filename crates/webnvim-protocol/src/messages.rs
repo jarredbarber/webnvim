@@ -108,6 +108,13 @@ pub struct SpawnExit {
     pub timed_out: bool,
 }
 
+/// Notification that a process on a pseudoterminal stopped or continued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnState {
+    pub stream_id: u64,
+    pub stopped: bool,
+}
+
 /// Address of a socket on the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,7 +193,12 @@ pub enum SystemRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "result", rename_all = "snake_case")]
 pub enum SystemResponse {
-    SpawnStarted { stream_id: u64 },
+    /// `pty_name` is the name of the slave of a pseudoterminal on the host, such as `/dev/pts/3`.
+    SpawnStarted {
+        stream_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pty_name: Option<String>,
+    },
     SpawnStdinAck { stream_id: u64 },
     SpawnOutput(SpawnOutput),
     SpawnKillAck { stream_id: u64 },
@@ -195,6 +207,8 @@ pub enum SystemResponse {
     /// the end of that output.
     SpawnProcessExit(SpawnExit),
     SpawnExit(SpawnExit),
+    /// A process on a pseudoterminal has stopped (`SIGSTOP`) or continued (`SIGCONT`).
+    SpawnState(SpawnState),
     SpawnResizeAck { stream_id: u64 },
     SpawnConsumedAck { stream_id: u64 },
     SpawnCloseOutputAck { stream_id: u64 },

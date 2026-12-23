@@ -368,11 +368,11 @@ async fn serve_ws(socket: WebSocket, state: AppState, mut shutdown: watch::Recei
                     match envelope.request {
                         SystemRequest::SpawnStart(start) => {
                             match spawn_manager.start_gated(start).await {
-                                Ok((stream_id, ready_tx)) => {
+                                Ok((stream_id, pty_name, ready_tx)) => {
                                     let _ = outbound_tx
                                         .send(SystemResponseEnvelope::new(
                                             Some(req_id),
-                                            SystemResponse::SpawnStarted { stream_id },
+                                            SystemResponse::SpawnStarted { stream_id, pty_name },
                                         ))
                                         .await;
                                     let _ = ready_tx.send(());

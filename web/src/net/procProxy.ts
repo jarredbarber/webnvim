@@ -14,6 +14,7 @@ import {
   PROC_SOCK_OPENED,
   PROC_SOCK_RESOLVED,
   PROC_STARTED,
+  PROC_STATE,
   PROC_STDERR,
   PROC_STDOUT,
   type ProcMessage,
@@ -252,6 +253,7 @@ export class ProcProxy {
           onProcessExit: (e) =>
             this.push(PROC_PROCESS_EXIT, pid, int32Body(e.exit_code ?? 0, e.signal ?? 0)),
           onExit: (e) => exit(e.exit_code ?? 0, e.signal ?? 0),
+          onState: (stopped) => this.push(PROC_STATE, pid, Uint8Array.of(stopped ? 1 : 0)),
           // Before the start, `started` rejects. After it, the connection is lost, and the daemon
           // kills the process.
           onError: (err) => {
@@ -262,9 +264,9 @@ export class ProcProxy {
         },
       );
       proc.handle.exit.catch(() => {});
-      await proc.handle.started;
+      const { ptyName } = await proc.handle.started;
       started = true;
-      this.push(PROC_STARTED, pid, new Uint8Array(0));
+      this.push(PROC_STARTED, pid, new TextEncoder().encode(ptyName ?? ''));
     } catch (err) {
       this.procs.delete(pid);
       const code = err instanceof SystemProtocolError ? err.code : null;

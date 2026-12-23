@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use webnvim_protocol::{
     ErrorCode, PTY_WINDOW_BYTES, ProtocolError, PtySize, SpawnCloseOutput, SpawnConsumed, SpawnExit, SpawnKill,
-    SpawnOutput, SpawnResize, SpawnSignal, SpawnStart, SpawnStdin, SystemResponse,
+    SpawnOutput, SpawnResize, SpawnSignal, SpawnStart, SpawnState, SpawnStdin, SystemResponse,
 };
 
 use crate::process_guard::{map_spawn_error, resolve_cwd, validate_command};
@@ -24,6 +24,8 @@ use crate::utf8_stream::{DEFAULT_STREAM_CHUNK_SIZE, read_stream};
 
 const STDIN_CHANNEL_CAP: usize = 256;
 const CONTROL_CHANNEL_CAP: usize = 32;
+/// How often the loop of a PTY process looks for a stop or continue of the process.
+const PTY_STATE_POLL: Duration = Duration::from_millis(50);
 const TIMEOUT_ESCALATION_GRACE: Duration = Duration::from_millis(500);
 const DISCONNECT_REAP_GRACE: Duration = Duration::from_millis(250);
 
@@ -45,6 +47,8 @@ pub enum SpawnEvent {
     /// The process has exited, and its output is still open. `Exit` follows.
     ProcessExit(SpawnExit),
     Exit(SpawnExit),
+    /// A process on a pseudoterminal stopped or continued.
+    State(SpawnState),
 }
 
 impl SpawnEvent {
@@ -54,6 +58,7 @@ impl SpawnEvent {
             Self::Output(output) => SystemResponse::SpawnOutput(output),
             Self::ProcessExit(exit) => SystemResponse::SpawnProcessExit(exit),
             Self::Exit(exit) => SystemResponse::SpawnExit(exit),
+            Self::State(state) => SystemResponse::SpawnState(state),
         }
     }
 }
@@ -87,6 +92,8 @@ type ProcessWriter = Box<dyn AsyncWrite + Unpin + Send>;
 
 /// The parts of a pseudoterminal that close it when they are dropped.
 struct PtyMaster {
+    /// The name of the slave on the host.
+    name: Option<String>,
     #[cfg(unix)]
     resize_fd: std::os::fd::OwnedFd,
 }
@@ -122,15 +129,17 @@ impl SpawnManager {
     }
 
     pub async fn start(&self, req: SpawnStart) -> Result<u64, SystemError> {
-        let (stream_id, ready_tx) = self.start_gated(req).await?;
+        let (stream_id, _, ready_tx) = self.start_gated(req).await?;
         let _ = ready_tx.send(());
         Ok(stream_id)
     }
 
+    /// Returns the stream id, the name of the slave of a pseudoterminal, and the gate that lets the
+    /// process loop run.
     pub async fn start_gated(
         &self,
         req: SpawnStart,
-    ) -> Result<(u64, oneshot::Sender<()>), SystemError> {
+    ) -> Result<(u64, Option<String>, oneshot::Sender<()>), SystemError> {
         validate_command(&req.command, &req.args).map_err(SystemError::from_protocol)?;
         validate_env(&req.env).map_err(SystemError::from_protocol)?;
 
@@ -171,6 +180,7 @@ impl SpawnManager {
             pty,
         } = spawned;
         let is_pty = pty.is_some();
+        let pty_name = pty.as_ref().and_then(|pty| pty.name.clone());
         let mut stdin_task = None;
         let stdin_tx = if need_stdin_pipe {
             let (tx, rx) = mpsc::channel::<StdinCommand>(STDIN_CHANNEL_CAP);
@@ -251,7 +261,7 @@ impl SpawnManager {
         );
         drop(guard);
 
-        Ok((stream_id, ready_tx))
+        Ok((stream_id, pty_name, ready_tx))
     }
 
     /// Enqueues a stdin write/EOF command in strict arrival order and returns a
@@ -614,6 +624,9 @@ fn spawn_on_pty(req: &SpawnStart, size: PtySize, cwd: &Path) -> Result<Spawned, 
         .as_fd()
         .try_clone_to_owned()
         .map_err(|e| pty_error(&e))?;
+    let pty_name = rustix::pty::ptsname(&resize_fd, Vec::new())
+        .ok()
+        .and_then(|name| name.into_string().ok());
 
     let mut cmd = pty_process::Command::new(&req.command)
         .args(&req.args)
@@ -638,7 +651,10 @@ fn spawn_on_pty(req: &SpawnStart, size: PtySize, cwd: &Path) -> Result<Spawned, 
         stdin: Some(Box::new(writer)),
         stdout: Some(Box::new(reader)),
         stderr: None,
-        pty: Some(PtyMaster { resize_fd }),
+        pty: Some(PtyMaster {
+            name: pty_name,
+            resize_fd,
+        }),
     })
 }
 
@@ -791,6 +807,13 @@ impl ProcessLoop {
                     self.stdout.close();
                     self.stderr.close();
                 }
+                // A new sleep for each turn, as for `PTY_DRAIN_IDLE`. Output does not delay it long.
+                () = tokio::time::sleep(PTY_STATE_POLL), if is_pty && !exited => {
+                    for stopped in self.take_state_changes() {
+                        let state = SpawnState { stream_id: self.stream_id, stopped };
+                        canceled |= self.events_tx.send(SpawnEvent::State(state)).await.is_err();
+                    }
+                }
                 res = self.child.wait(), if !exited => {
                     exited = true;
                     status = res.ok();
@@ -856,6 +879,35 @@ impl ProcessLoop {
         self.hangup();
         let exit = self.exit(status);
         let _ = self.events_tx.send(SpawnEvent::Exit(exit)).await;
+    }
+
+    /// Takes the stops and continues of the process since the last call. This is a poll and not a
+    /// blocking wait, because a blocked `waitid` does not wake for `SIGCONT` on macOS, and a
+    /// blocked thread cannot be canceled.
+    #[cfg(unix)]
+    fn take_state_changes(&self) -> Vec<bool> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        let Some(pid) = self.pid.and_then(|pid| i32::try_from(pid).ok()).and_then(Pid::from_raw)
+        else {
+            return Vec::new();
+        };
+        // Without `EXITED`, this call leaves the exit for the reaper of tokio.
+        let options = WaitIdOptions::STOPPED | WaitIdOptions::CONTINUED | WaitIdOptions::NOHANG;
+        let mut changes = Vec::new();
+        while let Ok(Some(status)) = waitid(WaitId::Pid(pid), options) {
+            if status.stopped() || status.continued() {
+                changes.push(status.stopped());
+            } else {
+                break;
+            }
+        }
+        changes
+    }
+
+    #[cfg(not(unix))]
+    fn take_state_changes(&self) -> Vec<bool> {
+        Vec::new()
     }
 
     fn exit(&self, status: Option<ExitStatus>) -> SpawnExit {
@@ -1295,5 +1347,186 @@ mod tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn pty_start(stream_id: u64, script: &str) -> SpawnStart {
+        SpawnStart {
+            stream_id,
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            clear_env: false,
+            timeout_ms: None,
+            close_stdin: false,
+            stdin_b64: None,
+            pty: Some(PtySize { cols: 80, rows: 24 }),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn next_event(rx: &mut mpsc::Receiver<SpawnEvent>) -> SpawnEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|e| panic!("no event: {e}"))
+            .unwrap_or_else(|| panic!("events ended"))
+    }
+
+    /// The next event that is not output.
+    #[cfg(unix)]
+    async fn next_state_or_exit(rx: &mut mpsc::Receiver<SpawnEvent>) -> SpawnEvent {
+        loop {
+            match next_event(rx).await {
+                SpawnEvent::Output(_) => {}
+                other => return other,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn kill_with(mgr: &SpawnManager, stream_id: u64, name: &str) {
+        mgr.kill(SpawnKill {
+            stream_id,
+            signal: Some(SpawnSignal::Name(name.to_owned())),
+        })
+        .await
+        .unwrap_or_else(|e| panic!("kill {name}: {e}"));
+    }
+
+    #[cfg(unix)]
+    async fn pid_of(rx: &mut mpsc::Receiver<SpawnEvent>) -> i32 {
+        let mut text = String::new();
+        loop {
+            if let SpawnEvent::Output(o) = next_event(rx).await {
+                let bytes = BASE64_STANDARD.decode(&o.data_b64).unwrap_or_default();
+                text.push_str(&String::from_utf8_lossy(&bytes));
+                if let Some(line) = text.lines().next().filter(|_| text.contains('\n')) {
+                    return line.trim().parse().unwrap_or_else(|e| panic!("pid {line:?}: {e}"));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_gone(pid: i32) {
+        for _ in 0..100 {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("process {pid} is still there");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_spawn_reports_the_slave_name_and_each_stop_and_continue_once() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon = tmp.path().canonicalize().unwrap_or_else(|e| panic!("canon: {e}"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let mgr = SpawnManager::new(canon, tx);
+
+        let (_, name, ready) = mgr
+            .start_gated(pty_start(1, "echo $$; read x"))
+            .await
+            .unwrap_or_else(|e| panic!("start: {e}"));
+        let _ = ready.send(());
+        let name = name.unwrap_or_else(|| panic!("no pty name"));
+        assert!(name.starts_with('/') && Path::new(&name).exists(), "{name}");
+        pid_of(&mut rx).await;
+
+        let state = |stopped| SpawnEvent::State(SpawnState { stream_id: 1, stopped });
+        for _ in 0..2 {
+            kill_with(&mgr, 1, "STOP").await;
+            assert_eq!(next_state_or_exit(&mut rx).await, state(true));
+            kill_with(&mgr, 1, "CONT").await;
+            assert_eq!(next_state_or_exit(&mut rx).await, state(false));
+        }
+
+        // Nothing repeats, and the exit still arrives with its signal.
+        tokio::time::sleep(PTY_STATE_POLL * 4).await;
+        kill_with(&mgr, 1, "TERM").await;
+        match next_state_or_exit(&mut rx).await {
+            SpawnEvent::Exit(exit) => assert_eq!(exit.signal, Some(SIGTERM_NUM)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_process_without_a_pty_has_no_name_and_no_state_events() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon = tmp.path().canonicalize().unwrap_or_else(|e| panic!("canon: {e}"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let mgr = SpawnManager::new(canon, tx);
+        let mut start = pty_start(2, "exec sleep 30");
+        start.pty = None;
+        let (_, name, ready) = mgr
+            .start_gated(start)
+            .await
+            .unwrap_or_else(|e| panic!("start: {e}"));
+        let _ = ready.send(());
+        assert_eq!(name, None);
+        kill_with(&mgr, 2, "STOP").await;
+        tokio::time::sleep(PTY_STATE_POLL * 4).await;
+        kill_with(&mgr, 2, "CONT").await;
+        tokio::time::sleep(PTY_STATE_POLL * 4).await;
+        kill_with(&mgr, 2, "TERM").await;
+        loop {
+            match next_event(&mut rx).await {
+                SpawnEvent::State(state) => panic!("unexpected {state:?}"),
+                SpawnEvent::Exit(exit) => {
+                    assert_eq!(exit.signal, Some(SIGTERM_NUM));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hangup_and_shutdown_end_a_stopped_pty_process() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let canon = tmp.path().canonicalize().unwrap_or_else(|e| panic!("canon: {e}"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let mgr = SpawnManager::new(canon, tx);
+        // A shell that waits in `read` has no `exec` that a stop could meet on macOS.
+        let script = "trap '' TERM; echo $$; read x";
+
+        // Closing the terminal sends `SIGHUP` and `SIGCONT` to the session leader.
+        mgr.start(pty_start(3, script))
+            .await
+            .unwrap_or_else(|e| panic!("start: {e}"));
+        let pid = pid_of(&mut rx).await;
+        kill_with(&mgr, 3, "STOP").await;
+        assert!(matches!(next_state_or_exit(&mut rx).await, SpawnEvent::State(_)));
+        mgr.send_stdin(SpawnStdin {
+            stream_id: 3,
+            data_b64: String::new(),
+            eof: true,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("hangup: {e}"));
+        loop {
+            if let SpawnEvent::Exit(exit) = next_event(&mut rx).await {
+                assert_eq!(exit.signal, Some(libc::SIGHUP));
+                break;
+            }
+        }
+        wait_until_gone(pid).await;
+
+        // A stop of the daemon kills it.
+        mgr.start(pty_start(4, script))
+            .await
+            .unwrap_or_else(|e| panic!("start: {e}"));
+        let pid = pid_of(&mut rx).await;
+        kill_with(&mgr, 4, "STOP").await;
+        assert!(matches!(next_state_or_exit(&mut rx).await, SpawnEvent::State(_)));
+        mgr.shutdown_all().await;
+        wait_until_gone(pid).await;
+        assert_eq!(mgr.active_count(), 0);
     }
 }
