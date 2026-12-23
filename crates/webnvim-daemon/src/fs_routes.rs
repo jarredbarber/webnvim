@@ -196,9 +196,28 @@ async fn stat_handler(State(state): State<AppState>, Query(q): Query<PathQuery>)
     let fs = state.host_fs.clone();
     let follow = q.follow.unwrap_or(1) != 0;
     let path = PathBuf::from(q.path);
-    match run_fs_blocking(move || fs.stat(&path, follow)).await {
-        Ok(stat) => Json(stat).into_response(),
-        Err(err) => fs_err_response(err),
+    let res = run_fs_blocking(move || {
+        Ok(fs.stat(&path, follow).map_err(|err| {
+            let siblings = (err.errno == "ENOENT")
+                .then(|| fs.parent_listing(&path))
+                .flatten();
+            (err, siblings)
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(stat)) => Json(stat).into_response(),
+        // Module lookups probe many names in one directory. The listing answers the next ones.
+        Ok(Err((err, Some(entries)))) => (
+            errno_status(err.errno),
+            Json(json!({
+                "errno": err.errno,
+                "error": err.message,
+                "parent_dir": entries,
+            })),
+        )
+            .into_response(),
+        Ok(Err((err, None))) | Err(err) => fs_err_response(err),
     }
 }
 

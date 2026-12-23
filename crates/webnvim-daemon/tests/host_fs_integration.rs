@@ -1402,3 +1402,59 @@ async fn api_fs_readdir_returns_metadata_and_read_routes_negotiate_gzip() {
         Some("gzip")
     );
 }
+
+#[tokio::test]
+async fn api_fs_stat_enoent_returns_capped_parent_listing() {
+    let srv = spawn_daemon(|_| {}).await;
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let client = reqwest::Client::new();
+    let stat = async |path: PathBuf| -> Value {
+        let resp = client
+            .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
+            .query(&[("path", path.to_string_lossy().as_ref())])
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("stat: {e}"));
+        resp.json()
+            .await
+            .unwrap_or_else(|e| panic!("stat json: {e}"))
+    };
+
+    let dir = srv.canon_root.join("probe");
+    std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    std::fs::write(dir.join("here.lua"), b"x").unwrap_or_else(|e| panic!("write: {e}"));
+
+    let body = stat(dir.join("gone.lua")).await;
+    assert_eq!(body.get("errno"), Some(&json!("ENOENT")));
+    let entries = body
+        .get("parent_dir")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("no parent_dir: {body}"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries.first().and_then(|e| e.pointer("/name")),
+        Some(&json!("here.lua"))
+    );
+    assert_eq!(
+        entries.first().and_then(|e| e.pointer("/stat/size")),
+        Some(&json!(1))
+    );
+
+    for i in 1..500 {
+        std::fs::write(dir.join(format!("f{i}")), b"").unwrap_or_else(|e| panic!("write: {e}"));
+    }
+    let body = stat(dir.join("gone.lua")).await;
+    let listed = body.get("parent_dir").and_then(Value::as_array);
+    assert_eq!(listed.map(Vec::len), Some(500));
+    std::fs::write(dir.join("one_more"), b"").unwrap_or_else(|e| panic!("write: {e}"));
+
+    for path in [
+        dir.join("gone.lua"),
+        dir.join("no_dir").join("gone.lua"),
+        outside.path().join("gone.lua"),
+    ] {
+        let body = stat(path.clone()).await;
+        assert!(body.get("errno").is_some(), "{path:?}: {body}");
+        assert!(body.get("parent_dir").is_none(), "{path:?}: {body}");
+    }
+}

@@ -1,10 +1,17 @@
 /** Synchronous requests to `/api/fs/*`, and the mapping of their failures to errno numbers. */
 import { HOSTFS_ERRNO, isErrnoName } from './errno';
+import { namedEntries, type HostDirEntry, type HostStat } from './hostFsCache';
 
 // An append passes on the buffer of the caller of `FS.write`, which in `nvim.js` is an `Int8Array`.
 type Body = string | Uint8Array | Int8Array | null;
 
-function parseHostFsErrno(xhr: XMLHttpRequest): number {
+interface HostFsErrorInfo {
+  errno: number;
+  /** The listing of the parent directory, which a failed `stat` can carry. */
+  parentEntries?: HostDirEntry[];
+}
+
+function parseHostFsError(xhr: XMLHttpRequest): HostFsErrorInfo {
   try {
     let text = '';
     if (xhr.responseType === 'arraybuffer' && xhr.response instanceof ArrayBuffer) {
@@ -16,24 +23,38 @@ function parseHostFsErrno(xhr: XMLHttpRequest): number {
       const parsed = JSON.parse(text);
       const name: unknown = parsed?.errno;
       if (typeof name === 'string' && isErrnoName(name)) {
-        return HOSTFS_ERRNO[name];
+        const parentEntries = Array.isArray(parsed.parent_dir)
+          ? namedEntries(parsed.parent_dir)
+          : undefined;
+        return { errno: HOSTFS_ERRNO[name], parentEntries };
       }
     }
   } catch {
     // Fall back to HTTP status mapping
   }
-  if (xhr.status === 404) return HOSTFS_ERRNO.ENOENT;
-  if (xhr.status === 403) return HOSTFS_ERRNO.EACCES;
-  if (xhr.status === 409) return HOSTFS_ERRNO.EEXIST;
-  if (xhr.status === 413) return HOSTFS_ERRNO.EFBIG;
-  if (xhr.status === 400) return HOSTFS_ERRNO.EINVAL;
-  if (xhr.status === 501) return HOSTFS_ERRNO.ENOSYS;
+  return { errno: errnoOfStatus(xhr.status) };
+}
+
+function errnoOfStatus(status: number): number {
+  if (status === 404) return HOSTFS_ERRNO.ENOENT;
+  if (status === 403) return HOSTFS_ERRNO.EACCES;
+  if (status === 409) return HOSTFS_ERRNO.EEXIST;
+  if (status === 413) return HOSTFS_ERRNO.EFBIG;
+  if (status === 400) return HOSTFS_ERRNO.EINVAL;
+  if (status === 501) return HOSTFS_ERRNO.ENOSYS;
   return HOSTFS_ERRNO.EIO;
 }
 
 export class HostFsClient {
   /** `errnoError` makes the error that Emscripten expects from a filesystem. */
   constructor(private readonly errnoError: (errno: number) => Error) {}
+
+  /** `onParentListing` gets the listing that can come with an ENOENT. */
+  stat(path: string, follow: boolean, onParentListing: (entries: HostDirEntry[]) => void): HostStat {
+    const url = `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`;
+    const xhr = this.send('GET', url, null, '', onParentListing);
+    return JSON.parse(xhr.responseText) as HostStat;
+  }
 
   json<T = object>(method: string, url: string, payload?: unknown): T {
     const body = payload !== undefined ? JSON.stringify(payload) : null;
@@ -79,6 +100,7 @@ export class HostFsClient {
     url: string,
     body: Body,
     responseType: XMLHttpRequestResponseType,
+    onParentListing?: (entries: HostDirEntry[]) => void,
   ): XMLHttpRequest {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url, false);
@@ -100,6 +122,8 @@ export class HostFsClient {
     if (xhr.status >= 200 && xhr.status < 300) {
       return xhr;
     }
-    throw this.errnoError(parseHostFsErrno(xhr));
+    const { errno, parentEntries } = parseHostFsError(xhr);
+    if (parentEntries) onParentListing?.(parentEntries);
+    throw this.errnoError(errno);
   }
 }
