@@ -13,7 +13,7 @@ The goal is that webnvim feels like `nvim` over ssh, with extras such as a Markd
 - **Host:** macOS or Linux.
 - **Build:** Rust (`rustup` with the `wasm32-unknown-unknown` target), `wasm-pack`, Node.js 20 or later with `npm`, `curl` and `unzip`.
 - **Browser:** A current desktop browser with WebGL2. The automated tests run only in Chromium.
-- **Address:** Open the editor on `localhost` or over HTTPS. It does not start on plain HTTP to another machine.
+- **Address:** Open the editor on `localhost` or over HTTPS. It does not start on plain HTTP to another machine. The [macOS app](#macos-app) is the exception.
 
 ### Build and run
 
@@ -111,7 +111,9 @@ open WebNvim.app
 
 You can also try to open the app once, then select **Open Anyway** in **System Settings > Privacy & Security**.
 
-At first launch, enter the server URL, such as `https://webnvim.example.com` or `http://127.0.0.1:3000`. Plain `http` works only for `localhost`, `127.0.0.1` and `::1`. Change the URL with **WebNvim > Change Server…** (Cmd+,). If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
+At first launch, the settings window asks for the server URL, such as `https://webnvim.example.com` or `http://192.168.1.10:3000`. Open it again with **WebNvim > Settings…** (Cmd+,). A load failure opens it with the error. If a proxy protects the server, log in on its page inside the app. The daemon needs `--origin` as it does for a browser.
+
+Plain `http` to another machine is unencrypted: files, keystrokes and command execution can be read or changed on the network. The app asks "Are you sure?" when you save such a URL. WebKit does not run the editor on such an origin, so the app listens on `127.0.0.1:47813`, forwards the TCP connections to your server and loads the page from there. `https`, and `http` to `localhost`, `127.0.0.1` or `::1`, load directly.
 
 `macos/build/WebNvim.app/Contents/MacOS/WebNvim --self-check` loads the server, prints whether the page is cross-origin isolated and Neovim is connected, and exits.
 
@@ -120,6 +122,9 @@ Limits:
 - Some identity providers, such as Google, refuse login in an embedded web view. Passkey login is likely to fail. These two limits are not verified.
 - When the proxy session expires, file and process requests fail until you reload and log in again. A reload restarts Neovim.
 - There is one window and one server. The app is signed ad hoc and is not notarized.
+- Over remote `http`, the server sees `Host: 127.0.0.1:47813`. A reverse proxy that routes by host name does not work.
+- While the app forwards, other processes on your Mac can connect to port 47813. Only one app can forward at a time.
+- Cookies ignore the port. Servers that you reach over remote `http` share the cookies of `127.0.0.1` with each other and with other local servers.
 
 ## Configuration
 
