@@ -42,6 +42,12 @@ export const PINS = {
     sha: 'd016443b1275c990cb7b278777e1129ee403191f',
     tools: ['git', 'tr'],
   },
+  'nvim-treesitter': {
+    // The frozen `master` branch, which has `:TSInstall` and the bundled queries.
+    repo: 'https://github.com/nvim-treesitter/nvim-treesitter',
+    sha: 'cf12346a3414fa1b06af75c79faebe7f76df080a',
+    tools: ['git'],
+  },
   'oil.nvim': {
     repo: 'https://github.com/stevearc/oil.nvim',
     sha: '4111fbea7a68b1f64527f3e531f78be895b286ee',

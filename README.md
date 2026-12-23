@@ -217,7 +217,7 @@ vim.api.nvim_create_autocmd("FileType", {
 - **Desktop Neovim:** It cannot load these files, so a config that you share with it needs another directory. Set `vim.opt.rtp:prepend(...)` under `if vim.env.WEBNVIM then`.
 - **Same version:** Take the grammar and its queries from the same release. A query for another version can fail with `Invalid node type`. This also applies to the queries of `nvim-treesitter`, which follow its own grammar versions.
 - **Queries:** Some queries inherit from another language. JavaScript for example also has `highlights-jsx.scm` and `highlights-params.scm`.
-- **Not supported:** `:TSInstall` of `nvim-treesitter` needs a compiler.
+- **`nvim-treesitter`:** Its queries and `highlight = { enable = true }` work with a `.wasm` grammar in `parser/`. `:TSInstall` runs on the host and builds a native `parser/<lang>.so` with the host compiler, but Neovim cannot load it (`need to see wasm magic number`). Native parsers are tracked in [#406](https://github.com/jarredbarber/webnvim/issues/406). Both results are checked by [`treesitter.spec.ts`](web/tests/plugins/treesitter.spec.ts), at a pinned commit of the frozen `master` branch.
 
 ## Preview
 
