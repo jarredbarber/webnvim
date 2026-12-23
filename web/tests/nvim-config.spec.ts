@@ -188,7 +188,7 @@ async function startConfiguredDaemon(): Promise<ConfigDaemonHandle> {
   };
 }
 
-test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, and ~/.config/nvim/webnvim.lua settings', async ({
+test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, and vim.g.webnvim settings', async ({
   page,
 }) => {
   const daemon = await startConfiguredDaemon();
@@ -199,8 +199,6 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
       errors.push(`console.error: ${msg.text()}`);
     }
   });
-
-  const hostWebnvimLua = path.join(path.dirname(daemon.initLuaFile), 'webnvim.lua');
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
@@ -241,7 +239,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
     await runNvimCommand(page, `:echo g:_luajit_compat`);
     await waitForCanvasText(page, 'compat-ok');
 
-    // 2. Default settings before any webnvim.lua or configure()
+    // 2. Default settings before vim.g.webnvim or configure()
     const defaults = await page.evaluate(() => ({
       fontSize: window.__webnvim?.fontSize(),
       lineHeight: window.__webnvim?.lineHeight(),
@@ -299,69 +297,36 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
     await waitForCanvasText(page, ':echo "keep word"');
     await page.keyboard.press('Escape');
 
-    // 2. :WebnvimSettings populates starter template without font_family, and :w with deprecated font_family persists + live-reloads cleanly
-    await runNvimCommand(page, `:WebnvimSettings`);
-    await waitForCanvasText(page, 'clipboard_sync');
-    const starterText = await page.evaluate(() => {
-      const w = window.__webnvim;
-      if (!w) return '';
-      const lines: string[] = [];
-      for (let r = 0; r < w.rows(); r += 1) {
-        lines.push(w.getRowText(r));
-      }
-      return lines.join('\n');
-    });
-    expect(starterText).not.toContain('font_family');
-
-    await runNvimLua(
-      page,
-      `vim.api.nvim_buf_set_lines(0, 0, -1, false, {'return {', '  font_size = 18,', '  font_family = "Fira Code",', '  line_height = 1.5,', '  smooth_scroll = false,', '  cursor_animation = true,', '  clipboard_sync = false,', '  backdrop_blur = false,', '}'})`,
+    // 3. vim.g.webnvim in the host init.lua applies at boot (deprecated font_family is ignored,
+    // and a webnvim.lua file is not read)
+    fs.writeFileSync(
+      path.join(path.dirname(daemon.initLuaFile), 'webnvim.lua'),
+      'return { line_height = 2 }\n',
+      'utf8',
     );
-    await runNvimCommand(page, `:w`);
-    await expect.poll(() => fs.existsSync(hostWebnvimLua)).toBe(true);
-    expect(fs.readFileSync(hostWebnvimLua, 'utf8')).toContain('font_size = 18');
-
-    await page.waitForFunction(
-      () =>
-        window.__webnvim?.fontSize() === 18 &&
-        window.__webnvim?.lineHeight() === 1.5 &&
-        window.__webnvim?.isBackdropBlurEnabled() === false &&
-        window.__webnvim?.animationState().cursorAnimationEnabled === true,
+    fs.appendFileSync(
+      daemon.initLuaFile,
+      'vim.g.webnvim = { font_size = 18, font_family = "Fira Code", smooth_scroll = false, cursor_animation = true, clipboard_sync = false, backdrop_blur = false }\n',
+      'utf8',
     );
-    const updatedSettings = await page.evaluate(() => window.__webnvim?.settings());
-    expect(updatedSettings).toEqual({
-      fontSize: 18,
-      lineHeight: 1.5,
-      smoothScroll: false,
-      cursorAnimation: true,
-      clipboardSync: false,
-      backdropBlur: false,
-    });
-    expect(updatedSettings).not.toHaveProperty('fontFamily');
-
-    // 3. Reload browser -> hydrated ~/.config/nvim/webnvim.lua applies settings on boot
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);
     await page.locator('#editor-canvas').click();
 
-    await page.waitForFunction(
-      () =>
-        window.__webnvim?.fontSize() === 18 &&
-        window.__webnvim?.lineHeight() === 1.5 &&
-        window.__webnvim?.isBackdropBlurEnabled() === false &&
-        window.__webnvim?.animationState().cursorAnimationEnabled === true,
-    );
+    await page.waitForFunction(() => window.__webnvim?.fontSize() === 18);
+    await expect
+      .poll(() => page.evaluate(() => window.__webnvim?.settings()))
+      .toEqual({
+        fontSize: 18,
+        lineHeight: 1.25,
+        smoothScroll: false,
+        cursorAnimation: true,
+        clipboardSync: false,
+        backdropBlur: false,
+      });
 
-    // 4. vim.g.webnvim overrides webnvim.lua, and require("webnvim").configure({...}) overrides both live (ignoring deprecated font_family)
-    await runNvimLua(
-      page,
-      `vim.g.webnvim = { font_size = 20, font_family = "Fira Code" }; require('webnvim.settings').apply()`,
-    );
-    await page.waitForFunction(() => window.__webnvim?.fontSize() === 20);
-    expect(await page.evaluate(() => window.__webnvim?.lineHeight())).toBe(1.5);
-    expect(await page.evaluate(() => window.__webnvim?.settings())).not.toHaveProperty('fontFamily');
-
+    // 4. require("webnvim").configure({...}) overrides vim.g.webnvim live
     await runNvimLua(
       page,
       `require('webnvim').configure({ font_size = 22, font_family = "Fira Code", line_height = 1.75, backdrop_blur = true, cursor_animation = false })`,
