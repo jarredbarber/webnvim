@@ -220,7 +220,7 @@ self.onmessage = async (ev: MessageEvent) => {
             m.FS.mkdirTree(mountRoot);
             m.FS.mount(hostFs, { root: mountRoot }, mountRoot);
           } catch (err) {
-            const reason = err instanceof Error && err.message ? err.message : err;
+            const reason = (err as ExitLike | null)?.message || err;
             if (isRequired) {
               postMessage({
                 type: 'error',

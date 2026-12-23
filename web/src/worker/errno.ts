@@ -45,5 +45,5 @@ export const HOSTFS_ERRNO = {
 };
 
 export function isErrnoName(name: string): name is keyof typeof HOSTFS_ERRNO {
-  return Object.prototype.hasOwnProperty.call(HOSTFS_ERRNO, name);
+  return (HOSTFS_ERRNO as Record<string, number | undefined>)[name] !== undefined;
 }

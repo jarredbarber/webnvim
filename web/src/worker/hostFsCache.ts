@@ -37,9 +37,9 @@ export interface PrefetchData {
   missing?: string[];
 }
 
-export type StatResult = { ok: true; stat: HostStat } | { ok: false; errno: number };
+type StatResult = { ok: true; stat: HostStat } | { ok: false; errno: number };
 
-export interface DirListing {
+interface DirListing {
   entries: HostDirEntry[];
   names: Set<string>;
   /** A complete listing proves that a name which it does not have does not exist. */
@@ -57,6 +57,10 @@ export function parentDirOf(path: string): string {
   if (!path || path === '/') return '/';
   const idx = path.lastIndexOf('/');
   return idx <= 0 ? '/' : path.slice(0, idx);
+}
+
+export function joinChild(dir: string, name: string): string {
+  return dir === '/' ? `/${name}` : `${dir}/${name}`;
 }
 
 export function namedEntries(raw: unknown): HostDirEntry[] {
@@ -165,7 +169,7 @@ export class HostFsCache {
   seedListing(dir: string, entries: HostDirEntry[]): void {
     this.putListing(dir, entries, entries.length < MAX_COMPLETE_ENTRIES);
     for (const entry of entries) {
-      const child = dir === '/' ? `/${entry.name}` : `${dir}/${entry.name}`;
+      const child = joinChild(dir, entry.name);
       if (isObject(entry.stat)) {
         this.putStat(child, false, entry.stat);
       }

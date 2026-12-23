@@ -4,6 +4,7 @@ import { HOSTFS_ERRNO } from './errno';
 import {
   HostFsCache,
   isLinkMode,
+  joinChild,
   namedEntries,
   parentDirOf,
   type HostDirEntry,
@@ -205,8 +206,7 @@ export function createHostFs(m: EmscriptenModule) {
   }
 
   function childPath(parent: HostNode, name: string): string {
-    const base = m.FS.getPath(parent);
-    return base === '/' ? `/${name}` : `${base}/${name}`;
+    return joinChild(m.FS.getPath(parent), name);
   }
 
   function createHostNode(
@@ -637,7 +637,7 @@ export function createHostFs(m: EmscriptenModule) {
       },
       write(
         stream: HostStream,
-        buffer: Uint8Array,
+        buffer: Uint8Array | Int8Array,
         offset: number,
         length: number,
         position: number,

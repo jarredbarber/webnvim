@@ -36,7 +36,7 @@ export interface FsAttr {
   dontFollow?: boolean;
 }
 
-export interface EmscriptenFs {
+interface EmscriptenFs {
   streams: (FsStream | null)[];
   ErrnoError: new (errno: number) => Error & { errno: number };
   isDir(mode: number): boolean;

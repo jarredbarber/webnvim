@@ -24,7 +24,7 @@ function sanitizeAttr(attr: FsAttr): FsAttr {
 }
 
 function isStdinLike(path: unknown): boolean {
-  const p = typeof path === 'string' ? path : '';
+  const p = (path || '') as string;
   return p.startsWith('pipe[') || p.includes('my_stdin') || p === '/dev/stdin';
 }
 

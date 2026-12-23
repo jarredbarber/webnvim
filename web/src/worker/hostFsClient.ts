@@ -1,6 +1,9 @@
 /** Synchronous requests to `/api/fs/*`, and the mapping of their failures to errno numbers. */
 import { HOSTFS_ERRNO, isErrnoName } from './errno';
 
+// An append passes on the buffer of the caller of `FS.write`, which in `nvim.js` is an `Int8Array`.
+type Body = string | Uint8Array | Int8Array | null;
+
 function parseHostFsErrno(xhr: XMLHttpRequest): number {
   try {
     let text = '';
@@ -53,7 +56,7 @@ export class HostFsClient {
   /** Returns the new mtime, when the daemon sends one. */
   write(
     path: string,
-    payload: Uint8Array,
+    payload: Uint8Array | Int8Array,
     { append = false, created = false }: { append?: boolean; created?: boolean },
   ): number | undefined {
     const xhr = this.send(
@@ -74,7 +77,7 @@ export class HostFsClient {
   private send(
     method: string,
     url: string,
-    body: string | Uint8Array | null,
+    body: Body,
     responseType: XMLHttpRequestResponseType,
   ): XMLHttpRequest {
     const xhr = new XMLHttpRequest();
@@ -85,7 +88,7 @@ export class HostFsClient {
     if (body !== null) {
       if (body instanceof Uint8Array) {
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-      } else {
+      } else if (typeof body === 'string') {
         xhr.setRequestHeader('Content-Type', 'application/json');
       }
     }
