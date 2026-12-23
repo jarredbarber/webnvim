@@ -2,15 +2,14 @@
 import type { EmscriptenModule, StdinStream, StdoutStream } from './emscripten';
 import { createHostFs, HOSTFS_BACKUP_SUFFIX } from './hostFs';
 import {
-  computeHostFsMountRoots,
   getDefaultPrefetchPaths,
   getRuntimeXdgDirs,
   normalizeMountPath,
-  pathsOverlap,
 } from './paths';
 import {
   MEMFS_CACHE_HOME,
   MEMFS_SWAP_DIR,
+  MEMFS_TMP_DIR,
   WEBNVIM_RTP_DIR,
   ensureRuntimeDirsAndParserStubs,
   installWebnvimRtp,
@@ -37,7 +36,6 @@ interface PageMessage {
   cap?: unknown;
   wasmBaseUrl?: unknown;
   workspaceRoot?: unknown;
-  fsRoots?: unknown;
   homeDir?: unknown;
   args?: unknown;
   rtpFiles?: unknown;
@@ -52,6 +50,9 @@ interface ExitLike {
 }
 
 const DEFAULT_HOME_DIR = '/home/user';
+
+/** Entries of `/` that stay in memory. */
+const GUEST_ROOT_NAMES = new Set(['dev', 'proc', 'runtime', 'webnvim']);
 
 let moduleRef: EmscriptenModule | null = null;
 let exitHandled = false;
@@ -123,6 +124,37 @@ self.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
   postMessage({ type: 'error', message: info });
 });
 
+/**
+ * Puts the host filesystem at the same absolute paths. Emscripten cannot mount at `/`, so each
+ * directory in `/` is a mount of its own. Files in `/` are not shown.
+ */
+function mountHost(m: EmscriptenModule, hostFs: ReturnType<typeof createHostFs>): void {
+  const entries = hostFs.listRoot();
+  // Emscripten's own empty directories, where the host can have symlinks.
+  for (const dir of ['/tmp', '/home/web_user', '/home']) {
+    m.FS.rmdir(dir);
+  }
+  for (const { name, mode, link_target: target } of entries) {
+    if (GUEST_ROOT_NAMES.has(name)) continue;
+    const path = `/${name}`;
+    try {
+      if (m.FS.isLink(mode) && target !== undefined) {
+        m.FS.symlink(target, path);
+      } else if (m.FS.isDir(mode)) {
+        m.FS.mkdirTree(path);
+        m.FS.mount(hostFs, { root: path }, path);
+      }
+    } catch (err) {
+      const reason = (err as ExitLike | null)?.message || err;
+      postMessage({ type: 'status', text: `[hostfs] mount ${path} skipped: ${reason}` });
+      // A directory without its mount would keep writes in memory.
+      if (m.FS.isDir(mode)) m.FS.rmdir(path);
+    }
+  }
+  // A new file in `/` must fail, not stay in memory.
+  m.FS.chmod('/', 0o555);
+}
+
 function makeArgv(m: EmscriptenModule, args: string[]) {
   const ptrs = args.map((s) => {
     const len = m.lengthBytesUTF8(s) + 1;
@@ -159,6 +191,14 @@ self.onmessage = async (ev: MessageEvent) => {
     const runtimeXdgDirs = getRuntimeXdgDirs(homeDir);
 
     try {
+      // Without this check, writes to such a path succeed but stay in memory.
+      const reserved = [workspaceRoot, homeDir].find(
+        (path) => hasWorkspace && GUEST_ROOT_NAMES.has(path.split('/')[1]),
+      );
+      if (reserved !== undefined) {
+        throw new Error(`[hostfs] ${reserved} is reserved by the browser; use another directory`);
+      }
+
       importScripts(wasmBaseUrl + 'nvim.js');
 
       const m = await createNvim({
@@ -178,6 +218,7 @@ self.onmessage = async (ev: MessageEvent) => {
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
             mod.ENV.XDG_STATE_HOME = `${homeDir}/.local/state`;
             mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
+            mod.ENV.TMPDIR = MEMFS_TMP_DIR;
             mod.ENV.VIMRUNTIME = '/runtime';
             mod.ENV.WEBNVIM = '1';
             if (hasWorkspace) {
@@ -199,46 +240,11 @@ self.onmessage = async (ev: MessageEvent) => {
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
       if (hasWorkspace) {
-        const reservedRoots = ['/runtime', '/webnvim', '/dev', '/proc'];
-        const requiredRoots = [workspaceRoot, homeDir];
-        const validExtraRoots = ((Array.isArray(msg.fsRoots) ? msg.fsRoots : []) as unknown[])
-          .map(normalizeMountPath)
-          .filter(
-            (r: string) =>
-              r.length > 0 &&
-              !reservedRoots.some((reserved) => pathsOverlap(r, reserved)),
-          );
-        const mountRoots = computeHostFsMountRoots([
-          ...requiredRoots,
-          ...validExtraRoots,
-        ]);
         const hostFs = createHostFs(m);
+        mountHost(m, hostFs);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));
-        for (const mountRoot of mountRoots) {
-          const isRequired = requiredRoots.some((req) => pathsOverlap(mountRoot, req));
-          try {
-            m.FS.mkdirTree(mountRoot);
-            m.FS.mount(hostFs, { root: mountRoot }, mountRoot);
-          } catch (err) {
-            const reason = (err as ExitLike | null)?.message || err;
-            if (isRequired) {
-              postMessage({
-                type: 'error',
-                message: `[hostfs] mount ${mountRoot} failed: ${reason}`,
-              });
-              throw err;
-            }
-            postMessage({
-              type: 'status',
-              text: `[hostfs] mount extra root ${mountRoot} skipped: ${reason}`,
-            });
-          }
-        }
-        try {
-          m.FS.chdir(workspaceRoot);
-        } catch (err) {
-          postMessage({ type: 'status', text: `[fs] chdir ${workspaceRoot} skipped: ${err}` });
-        }
+        // Throws, and so stops the start, if the workspace cannot be entered.
+        m.FS.chdir(workspaceRoot);
       }
 
       const baseArgs =

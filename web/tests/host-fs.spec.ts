@@ -10,6 +10,7 @@ import {
   MockWorker,
   STATIC_DIR,
   openEditor,
+  readFileDuringSave,
   runNvimCommand,
   runNvimLua,
   startDaemon,
@@ -21,7 +22,7 @@ import {
 } from './helpers';
 import { WorkerTransport } from '../src/net';
 
-test('WorkerTransport forwards workspaceRoot, fsRoots, and homeDir, and leaves them empty in standalone mode', () => {
+test('WorkerTransport forwards workspaceRoot and homeDir, and leaves them empty in standalone mode', () => {
   const standaloneWorker = new MockWorker();
   const standaloneTransport = new WorkerTransport({
     createWorker: () => standaloneWorker,
@@ -29,27 +30,22 @@ test('WorkerTransport forwards workspaceRoot, fsRoots, and homeDir, and leaves t
   standaloneTransport.connect();
   const standaloneInitMsg = standaloneWorker.posted[0] as {
     workspaceRoot?: string | null;
-    fsRoots?: string[];
   };
   expect(standaloneInitMsg.workspaceRoot).toBeNull();
-  expect(standaloneInitMsg.fsRoots).toEqual([]);
   standaloneTransport.close();
 
   const enabledWorker = new MockWorker();
   const enabledTransport = new WorkerTransport({
     createWorker: () => enabledWorker,
     workspaceRoot: '/tmp/ws',
-    fsRoots: ['/tmp/ws', '/tmp/ext'],
     homeDir: '/tmp/home',
   });
   enabledTransport.connect();
   const initMsg = enabledWorker.posted[0] as {
     workspaceRoot?: string | null;
-    fsRoots?: string[];
     homeDir?: string | null;
   };
   expect(initMsg.workspaceRoot).toBe('/tmp/ws');
-  expect(initMsg.fsRoots).toEqual(['/tmp/ws', '/tmp/ext']);
   expect(initMsg.homeDir).toBe('/tmp/home');
   enabledTransport.close();
 });
@@ -370,12 +366,11 @@ test('E2E: default host_fs warns on external host modification and preserves int
         'local root = vim.env.WEBNVIM_WORKSPACE_ROOT',
         "local _, e_noent, code_noent = uv.fs_open(root .. '/does_not_exist.txt', 'r', 438)",
         "local _, e_acces, code_acces = uv.fs_open(root .. '/readonly.txt', 'w', 438)",
-        "local _, e_esc, code_esc = uv.fs_symlink('../../etc/passwd', root .. '/bad_esc_link')",
-        "vim.g._errno_check = string.format('%s|%s|%s', tostring(code_noent or e_noent), tostring(code_acces or e_acces), tostring(code_esc or e_esc))",
+        "vim.g._errno_check = string.format('%s|%s', tostring(code_noent or e_noent), tostring(code_acces or e_acces))",
       ].join('; '),
     );
     await runNvimCommand(page, ':echo g:_errno_check');
-    await waitForCanvasText(page, 'ENOENT|EACCES|EACCES');
+    await waitForCanvasText(page, 'ENOENT|EACCES');
   } finally {
     for (const s of proxySockets) s.destroy();
     await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
@@ -1113,7 +1108,7 @@ test('E2E: webnvim adds no file or search commands and no leader mappings', asyn
   }
 });
 
-test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /api/fs/* requests for .cache/nvim', async ({
+test('E2E: XDG_CACHE_HOME resolves to MEMFS /webnvim/cache and triggers zero /api/fs/* requests for .cache/nvim', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'cache test\n' });
@@ -1126,8 +1121,8 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /a
       [
         "local cache = vim.fn.stdpath('cache')",
         "local env_cache = vim.env.XDG_CACHE_HOME or ''",
-        "assert(env_cache == '/tmp/nvim-cache', 'unexpected XDG_CACHE_HOME: ' .. env_cache)",
-        "assert(cache == '/tmp/nvim-cache/nvim', 'unexpected stdpath(cache): ' .. cache)",
+        "assert(env_cache == '/webnvim/cache', 'unexpected XDG_CACHE_HOME: ' .. env_cache)",
+        "assert(cache == '/webnvim/cache/nvim', 'unexpected stdpath(cache): ' .. cache)",
         "assert(vim.fn.isdirectory(cache) == 1, 'cache dir missing: ' .. cache)",
         "assert(vim.fn.mkdir(cache .. '/sub', 'p') == 1)",
         "local f = assert(io.open(cache .. '/sub/bytecode.luac', 'wb'))",
@@ -1137,19 +1132,25 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /a
         "local data = rf:read('*a')",
         'rf:close()',
         "assert(data == 'cached-payload', 'unexpected cache read: ' .. tostring(data))",
+        "local tmp = vim.fn.tempname()",
+        "assert(vim.startswith(tmp, '/webnvim/tmp/'), 'tempname: ' .. tmp)",
+        "assert(vim.fn.writefile({ 'x' }, tmp) == 0)",
+        "local run = vim.fn.stdpath('run')",
+        "assert(vim.startswith(run, '/webnvim/tmp/'), 'stdpath(run): ' .. run)",
         "vim.g._cache_check = env_cache .. '|' .. cache .. '|' .. data",
       ].join('; '),
     );
     await runNvimCommand(page, ':echo g:_cache_check');
-    await waitForCanvasText(page, '/tmp/nvim-cache|/tmp/nvim-cache/nvim|cached-payload');
+    await waitForCanvasText(page, '/webnvim/cache|/webnvim/cache/nvim|cached-payload');
 
     const cacheRequests = proxy.stats.requests.filter((entry) => {
       const decodedUrl = decodeURIComponent(entry.url);
       return (
         decodedUrl.includes('.cache/nvim') ||
         entry.body.includes('.cache/nvim') ||
-        decodedUrl.includes('/tmp/nvim-cache') ||
-        entry.body.includes('/tmp/nvim-cache')
+        // Paths only: the body of a log append can quote a guest path.
+        decodedUrl.includes('=/webnvim/') ||
+        entry.body.includes('"/webnvim/')
       );
     });
     expect(cacheRequests).toEqual([]);
@@ -1160,7 +1161,7 @@ test('E2E: XDG_CACHE_HOME resolves to MEMFS /tmp/nvim-cache and triggers zero /a
   }
 });
 
-test('E2E: swap files live in MEMFS /tmp/nvim-swap with zero /api/fs/* swap requests, and init.lua can override directory', async ({
+test('E2E: swap files live in MEMFS /webnvim/swap with zero /api/fs/* swap requests, and init.lua can override directory', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'swap test\n' });
@@ -1168,7 +1169,7 @@ test('E2E: swap files live in MEMFS /tmp/nvim-swap with zero /api/fs/* swap requ
   // With 'backupcopy=auto', `:w` creates and deletes `.4913.swp` beside the file to test directory
   // permissions. It is not a buffer swap file and does not use 'directory'.
   const isSwapRequest = (entry: { url: string; body: string }): boolean =>
-    /\.sw[a-p]\b|nvim\/swap|nvim-swap/.test(
+    /\.sw[a-p]\b|nvim\/swap|webnvim\/swap/.test(
       `${decodeURIComponent(entry.url)}\n${entry.body}`.replaceAll('/.4913.swp', ''),
     );
   // `//` puts the whole path into one swap file name. Neovim cuts the base name at 250 bytes, so
@@ -1185,8 +1186,8 @@ test('E2E: swap files live in MEMFS /tmp/nvim-swap with zero /api/fs/* swap requ
       checkFile,
       `
 local ok, err = pcall(function()
-  assert(vim.o.directory == '/tmp/nvim-swap//', 'directory: ' .. vim.o.directory)
-  assert(vim.fn.isdirectory('/tmp/nvim-swap') == 1, 'swap dir missing')
+  assert(vim.o.directory == '/webnvim/swap//', 'directory: ' .. vim.o.directory)
+  assert(vim.fn.isdirectory('/webnvim/swap') == 1, 'swap dir missing')
   for _, file in ipairs({ ${JSON.stringify(path.join(daemon.workdir, 'note.txt'))}, ${JSON.stringify(longFile)} }) do
     vim.v.errmsg = ''
     vim.cmd.edit(vim.fn.fnameescape(file))
@@ -1196,7 +1197,7 @@ local ok, err = pcall(function()
     local swap = vim.fn.swapname(buf)
     local name = file:gsub('/', '%%')
     name = name:sub(1, 250)
-    assert(swap == '/tmp/nvim-swap/' .. name .. '.swp', 'swapname: ' .. swap)
+    assert(swap == '/webnvim/swap/' .. name .. '.swp', 'swapname: ' .. swap)
     local f = assert(io.open(swap, 'rb'))
     local bytes = f:read('*a')
     f:close()
@@ -2385,6 +2386,62 @@ test('E2E: after a host process exits, cached contents, stats, listings and link
       'new.txt',
       ['link', 'new.txt', 'same.txt'],
     ]);
+  } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: reads and writes host files outside the workspace, but creates nothing in /', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  // On macOS, both of these paths go through a symlink in `/`.
+  const dirs = [os.tmpdir(), '/tmp'].map((base) =>
+    fs.mkdtempSync(path.join(base, 'webnvim-outside-')),
+  );
+  const files = dirs.map((dir) => path.join(dir, 'outside.txt'));
+  const resultFile = path.join(daemon.workdir, 'result.json');
+  try {
+    for (const file of files) fs.writeFileSync(file, 'host content\n', 'utf8');
+    await openEditor(page, daemon.url, { openFile: files[0], expectedText: 'host content' });
+
+    await runNvimLua(
+      page,
+      [
+        `for _, f in ipairs(vim.json.decode([=[${JSON.stringify(files)}]=])) do vim.cmd.edit(f); vim.api.nvim_buf_set_lines(0, -1, -1, false, { 'guest line' }); vim.cmd.write() end`,
+        "local ok, err = pcall(vim.cmd.write, '/webnvim-newfile-at-root')",
+        `vim.fn.writefile({ vim.json.encode({ ok = ok, err = tostring(err) }) }, '${resultFile}')`,
+      ].join('; '),
+    );
+
+    await expect.poll(() => readFileDuringSave(resultFile)).toContain('"ok":false');
+    expect(readFileDuringSave(resultFile)).toContain('E212');
+    for (const file of files) {
+      expect(fs.readFileSync(file, 'utf8')).toBe('host content\nguest line\n');
+    }
+    expect(fs.existsSync('/webnvim-newfile-at-root')).toBe(false);
+  } finally {
+    await daemon.stop();
+    for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('E2E: startup fails for a workspace or $HOME in a directory that stays in the browser', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    // The daemon cannot create these directories on every host, so fake its answer.
+    for (const health of [
+      { workspace_root: '/webnvim/ws', home_dir: null },
+      { workspace_root: daemon.workdir, home_dir: '/dev/shm/home' },
+    ]) {
+      await page.route('**/api/health', (route) => route.fulfill({ json: { status: 'ok', ...health } }));
+      await page.goto(daemon.url);
+      const reserved = health.home_dir ?? health.workspace_root;
+      await expect(page.getByText(`${reserved} is reserved`)).toBeVisible();
+      await page.unroute('**/api/health');
+    }
   } finally {
     await daemon.stop();
   }

@@ -1046,14 +1046,10 @@ async fn spawn_ws_disconnect_terminates_and_reaps_children() {
 }
 
 #[tokio::test]
-async fn daemon_optional_home_dir_mounts_extra_root_for_host_fs_while_preserving_isolation() {
+async fn daemon_optional_home_dir_is_exposed_in_health() {
     let home_tmp = TempDir::new().unwrap_or_else(|e| panic!("home tempdir: {e}"));
     let canon_home = std::fs::canonicalize(home_tmp.path())
         .unwrap_or_else(|e| panic!("canon home: {e}"));
-    let outside_tmp = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
-    let canon_outside = std::fs::canonicalize(outside_tmp.path())
-        .unwrap_or_else(|e| panic!("canon outside: {e}"));
-
     std::fs::create_dir_all(canon_home.join(".config/nvim"))
         .unwrap_or_else(|e| panic!("mkdir home config: {e}"));
     std::fs::write(
@@ -1061,9 +1057,6 @@ async fn daemon_optional_home_dir_mounts_extra_root_for_host_fs_while_preserving
         "vim.g.from_home = true\n",
     )
     .unwrap_or_else(|e| panic!("write init.lua: {e}"));
-    std::fs::write(canon_outside.join("secret.txt"), "secret\n")
-        .unwrap_or_else(|e| panic!("write outside: {e}"));
-
     let srv = spawn_daemon(|cfg| {
         cfg.home_dir = Some(canon_home.clone());
     })
@@ -1089,16 +1082,6 @@ async fn daemon_optional_home_dir_mounts_extra_root_for_host_fs_while_preserving
     .await
     .unwrap_or_else(|e| panic!("GET /api/fs/stat home: {e}"));
     assert_eq!(stat_resp.status().as_u16(), 200);
-
-    let outside_file = canon_outside.join("secret.txt");
-    let outside_resp = reqwest::get(format!(
-        "http://{}/api/fs/stat?path={}&follow=1",
-        srv.addr,
-        urlencoding_encode(&outside_file.to_string_lossy())
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("GET /api/fs/stat outside: {e}"));
-    assert_eq!(outside_resp.status().as_u16(), 403);
 }
 
 fn urlencoding_encode(input: &str) -> String {

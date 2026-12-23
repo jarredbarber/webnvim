@@ -440,7 +440,7 @@ test('spawn cwd follows :cd and :lcd, also outside the workspace', async ({ page
   const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-outside-')));
   fs.mkdirSync(path.join(outside, 'sub'));
   try {
-    await withEditor(page, { extraArgs: ['--fs-root', outside] }, async (daemon) => {
+    await withEditor(page, {}, async (daemon) => {
       const res = await runChunk(
         page,
         daemon,

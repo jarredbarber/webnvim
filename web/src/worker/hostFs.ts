@@ -503,7 +503,17 @@ export function createHostFs(m: EmscriptenModule) {
     };
   }
 
+  /** Asks the host for a directory listing, and caches it. */
+  function fetchListing(path: string): HostDirEntry[] {
+    const url = `/api/fs/readdir?path=${encodeURIComponent(path)}`;
+    const entries = namedEntries(client.json<{ entries?: unknown }>('GET', url).entries);
+    cache.seedListing(path, entries);
+    return entries;
+  }
+
   const HOSTFS = {
+    /** The host entries of `/`. The cache keeps their stats, so the mounts send no request. */
+    listRoot: (): HostDirEntry[] => fetchListing('/'),
     mount(mount: { mountpoint: string }): HostNode {
       const rootPath = mount.mountpoint;
       const stat = getCachedStat(rootPath, true);
@@ -741,12 +751,7 @@ export function createHostFs(m: EmscriptenModule) {
           syncReaddirChildren(node, cached.entries);
           return ['.', '..', ...cached.entries.map((e) => e.name)];
         }
-        const res = client.json<{ entries?: unknown }>(
-          'GET',
-          `/api/fs/readdir?path=${encodeURIComponent(path)}`,
-        );
-        const entries = namedEntries(res.entries);
-        cache.seedListing(path, entries);
+        const entries = fetchListing(path);
         syncReaddirChildren(node, entries);
         return ['.', '..', ...entries.map((e) => e.name)];
       },

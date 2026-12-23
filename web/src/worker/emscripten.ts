@@ -46,9 +46,11 @@ interface EmscriptenFs {
   createNode(parent: FsNode | null, name: string, mode: number, rdev: number): FsNode;
   destroyNode(node: FsNode): void;
   lookupPath(path: string, opts: { follow: boolean }): { node: FsNode };
-  chmod(node: FsNode, mode: number): void;
+  chmod(path: FsNode | string, mode: number): void;
   chdir(path: string): void;
   mkdirTree(path: string): void;
+  rmdir(path: string): void;
+  symlink(target: string, path: string): void;
   writeFile(path: string, data: string): void;
   mount(type: object, opts: { root: string }, mountpoint: string): void;
   lstat(path: unknown): FsAttr;
