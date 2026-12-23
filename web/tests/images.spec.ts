@@ -87,10 +87,11 @@ test('Markdown links show PNG and SVG images that scroll, clear and survive cont
   page.on('request', (req) => {
     if (req.url().includes('path=external')) external.push(req.url());
   });
+  fs.copyFileSync(path.join(daemon.workdir, 'red.png'), path.join(daemon.workdir, 'red_(1).png'));
   const filler = Array.from({ length: 80 }, (_, i) => `line ${i}`).join('\n');
   fs.writeFileSync(
     path.join(daemon.workdir, 'doc.md'),
-    `![red](red.png)\n![blue](<my blue.svg> "title")\n![remote](https://example.com/a.png)\n${filler}\n`,
+    `![red](red_(1).png)\n![blue](<my blue.svg> "title")\n![remote](https://example.com/a.png) \`![code](red.png)\`\n${filler}\n`,
   );
   await open(page, 'doc.md');
   await waitForImage(page);

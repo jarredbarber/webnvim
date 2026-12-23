@@ -661,6 +661,46 @@ mod tests {
     }
 
     #[test]
+    fn image_instances_return_after_reattach() {
+        let frame = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("hl_attr_define"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::Map(vec![(Value::from("foreground"), Value::from(5))]),
+                    Value::Map(vec![]),
+                    Value::Array(vec![]),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("grid_line"),
+                Value::Array(vec![
+                    Value::from(1),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::Array(vec![Value::Array(vec![
+                        Value::from("\u{10EEEE}\u{0305}\u{0305}"),
+                        Value::from(1),
+                    ])]),
+                    Value::from(false),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush"), Value::Array(vec![])]),
+        ]);
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        assert!(process_and_rebuild(&mut core, &frame));
+        assert_eq!(core.image_count(), 1);
+
+        core.prepare_reattach();
+        assert!(process_and_rebuild(&mut core, &frame));
+        assert_eq!(core.image_count(), 1);
+    }
+
+    #[test]
     fn decodes_redraw_grid_line_hl_cursor_and_packs_buffers() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
 

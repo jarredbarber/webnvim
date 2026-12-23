@@ -1714,9 +1714,9 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
   } as unknown as HTMLCanvasElement;
 
   const renderer = new WebGL2Renderer(mockCanvas, new WebAssembly.Memory({ initial: 1 }));
-  expect(createdPrograms).toHaveLength(5);
-  expect(createdVaos).toHaveLength(4);
-  expect(createdBuffers).toHaveLength(4);
+  expect(createdPrograms).toHaveLength(6);
+  expect(createdVaos).toHaveLength(5);
+  expect(createdBuffers).toHaveLength(5);
   expect(createdTextures).toHaveLength(1);
 
   renderer.dispose();
@@ -1731,9 +1731,9 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
 
   // Calling dispose() again must be a safe no-op
   renderer.dispose();
-  expect(deletedPrograms).toHaveLength(5);
-  expect(deletedVaos).toHaveLength(4);
-  expect(deletedBuffers).toHaveLength(4);
+  expect(deletedPrograms).toHaveLength(6);
+  expect(deletedVaos).toHaveLength(5);
+  expect(deletedBuffers).toHaveLength(5);
   expect(deletedTextures).toHaveLength(1);
 
   // Calling render() after dispose() must not access deleted GL objects

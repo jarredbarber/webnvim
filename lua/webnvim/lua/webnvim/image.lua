@@ -176,7 +176,9 @@ local function markdown_links(buf)
     if text:match("^%s*```") or text:match("^%s*~~~") then
       fenced = not fenced
     elseif not fenced then
-      for target in text:gmatch("!%[[^%]]*%]%(([^%)]+)%)") do
+      -- A link in an inline code span is only text. `%b()` keeps parentheses in file names.
+      for parens in text:gsub("`[^`]*`", ""):gmatch("!%[[^%]]*%](%b())") do
+        local target = parens:sub(2, -2)
         -- `<path with spaces>`, or a path with an optional title after it.
         local path = target:match("^%s*<([^>]+)>") or target:match("^%s*(%S+)")
         -- A scheme means a remote URL or `data:`, which are not shown.
