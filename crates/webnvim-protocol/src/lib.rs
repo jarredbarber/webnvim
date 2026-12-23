@@ -64,6 +64,7 @@ pub const REDRAW_METHOD: &str = "redraw";
 /// Custom webnvim RPC notification identifiers (shared contract with Lua companion).
 pub const NOTIFY_CLIPBOARD_SET: &str = "webnvim_clipboard_set";
 pub const NOTIFY_IMAGE: &str = "webnvim_image";
+pub const NOTIFY_OPEN_URL: &str = "webnvim_open_url";
 pub const NOTIFY_PREVIEW: &str = "webnvim_preview";
 
 /// Custom webnvim RPC request identifiers (shared contract with Lua companion).
@@ -83,6 +84,7 @@ export const REDRAW_METHOD = '{REDRAW_METHOD}';\n\
 export const FS_ROUTE_PREFIX = '{FS_ROUTE_PREFIX}';\n\
 export const NOTIFY_CLIPBOARD_SET = '{NOTIFY_CLIPBOARD_SET}';\n\
 export const NOTIFY_IMAGE = '{NOTIFY_IMAGE}';\n\
+export const NOTIFY_OPEN_URL = '{NOTIFY_OPEN_URL}';\n\
 export const NOTIFY_PREVIEW = '{NOTIFY_PREVIEW}';\n\
 export const REQUEST_CLIPBOARD_GET = '{REQUEST_CLIPBOARD_GET}';\n"
     )
@@ -112,6 +114,7 @@ mod tests {
             ("clipboard_set", NOTIFY_CLIPBOARD_SET),
             ("clipboard_get", REQUEST_CLIPBOARD_GET),
             ("image", NOTIFY_IMAGE),
+            ("open_url", NOTIFY_OPEN_URL),
             ("preview", NOTIFY_PREVIEW),
         ];
         for (key, value) in expected_entries {

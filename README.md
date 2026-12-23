@@ -66,6 +66,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
 - **Mouse:** Click, drag and scroll.
+- **Opening URLs:** `gx` and `vim.ui.open()` open `http` and `https` URLs in a new browser tab, and in your default browser from the macOS app. If the browser does not allow a new tab, a notice shows the link. Paths and other schemes behave as over ssh.
 
 ### Not supported
 
@@ -75,7 +76,6 @@ webnvim runs Neovim 0.14.0-dev.
 - **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host. Each process stops when the page closes.
 - **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
-- **Opening URLs:** `gx` and `vim.ui.open()` do not open a browser tab.
 - **GUI options:** `guifont`, `title` and the bell have no effect. Set the font size in [Configuration](#configuration).
 - **Command line:** You cannot pass files or options to `nvim`. Use `:edit`.
 - **Touch:** Touch input is ignored.

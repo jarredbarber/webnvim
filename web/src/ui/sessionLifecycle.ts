@@ -2,6 +2,7 @@ import {
   API_HEALTH_ROUTE,
   ClipboardBridge,
   NOTIFY_IMAGE,
+  NOTIFY_OPEN_URL,
   NOTIFY_PREVIEW,
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
@@ -66,6 +67,8 @@ export interface SessionLifecycleOptions {
   onModeChange?: (mode: string) => void;
   onNotification?: (method: string, params: unknown[]) => void;
   onPreview?: (payload: PreviewPayload) => void;
+  /** The URL is untrusted text. */
+  onOpenUrl?: (url: string) => void;
   onConnected?: () => void;
   onExit?: (code: number) => void;
   onClose?: () => void;
@@ -304,6 +307,12 @@ export class SessionLifecycle {
             if (parsed) {
               this.options.onPreview?.(parsed);
             }
+          }
+          return;
+        }
+        if (method === NOTIFY_OPEN_URL) {
+          if (typeof params[0] === 'string') {
+            this.options.onOpenUrl?.(params[0]);
           }
           return;
         }

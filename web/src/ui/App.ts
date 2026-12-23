@@ -19,6 +19,7 @@ import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import { LoadingOverlay } from './loadingOverlay';
 import { PreviewPane } from './previewPane';
 import { SessionLifecycle } from './sessionLifecycle';
+import { UrlOpener } from './urlOpener';
 import { bindUnloadGuard } from './unloadGuard';
 
 export interface WebNvimLayerInfo {
@@ -296,6 +297,7 @@ export async function mountEditorView(
     let rafId: number | null = null;
     let keyboard: KeyboardController | null = null;
     let preview: PreviewPane | null = null;
+    const urls = new UrlOpener(shell, () => keyboard?.focus());
 
     loadingOverlay.show();
 
@@ -323,6 +325,7 @@ export async function mountEditorView(
       }
       keyboard?.blur();
       preview?.dispose();
+      urls.dispose();
       overlay.show(
         describeSessionEnd({
           status: session.getStatus(),
@@ -343,6 +346,9 @@ export async function mountEditorView(
       onPreview: (payload) => {
         preview?.update(payload);
       },
+      onOpenUrl: (url) => {
+        urls.open(url);
+      },
       onExit: () => {
         showTerminalOverlay();
       },
@@ -362,6 +368,7 @@ export async function mountEditorView(
         activeSession = null;
       }
       preview?.dispose();
+      urls.dispose();
       cleanupUi?.();
       cleanupUi = null;
       session.dispose();
