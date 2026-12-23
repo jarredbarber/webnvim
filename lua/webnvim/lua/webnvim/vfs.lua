@@ -96,7 +96,12 @@ local function invalidate_worker_host_fs_cache(mode)
   local root = ensure_workspace_root()
   if uv and type(root) == "string" and root ~= "" then
     local base = root == "/" and "" or trim_trailing_slash(root)
-    local marker = mode == "stat" and "/.__webnvim_invalidate_stat__" or "/.__webnvim_invalidate_all__"
+    local marker = "/.__webnvim_invalidate_all__"
+    if mode == "stat" then
+      marker = "/.__webnvim_invalidate_stat__"
+    elseif mode == "focus" then
+      marker = "/.__webnvim_invalidate_focus__"
+    end
     pcall(uv.fs_lstat, base .. marker)
   end
 end
@@ -580,7 +585,7 @@ function M.setup()
   vim.api.nvim_create_autocmd("FocusGained", {
     group = cache_group,
     callback = function()
-      invalidate_worker_host_fs_cache("all")
+      invalidate_worker_host_fs_cache("focus")
     end,
   })
 

@@ -95,7 +95,9 @@ function createHostFs(m) {
   const readdirCache = new Map();
   const readCache = new Map();
   const completeDirs = new Set();
+  const prefetchedRoots = new Set();
   const mountedRoots = new Set();
+  const STREAM_READ_AHEAD_MAX_BYTES = 2 * 1024 * 1024;
 
   function readHostFsCacheGen() {
     return hostFsControl ? Atomics.load(hostFsControl, 0) : 0;
@@ -170,9 +172,35 @@ function createHostFs(m) {
     completeDirs.delete(parent);
   }
 
-  function invalidatePositiveStats() {
+  function isUnderPrefetchedRoot(path) {
+    for (const root of prefetchedRoots) {
+      if (root === '/' || path === root || path.startsWith(`${root}/`)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isPrefetchedAncestor(path) {
+    if (path === '/') {
+      return prefetchedRoots.size > 0;
+    }
+    const prefix = `${path}/`;
+    for (const root of prefetchedRoots) {
+      if (root.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function shouldPreserveOnFocus(path, includeAncestors) {
+    return isUnderPrefetchedRoot(path) || (includeAncestors && isPrefetchedAncestor(path));
+  }
+
+  function invalidatePositiveStats(preservePrefetched = false) {
     for (const [key, entry] of Array.from(statCache.entries())) {
-      if (entry.ok) {
+      if (entry.ok && (!preservePrefetched || !shouldPreserveOnFocus(key.slice(2), true))) {
         statCache.delete(key);
       }
     }
@@ -192,13 +220,48 @@ function createHostFs(m) {
     return keep;
   }
 
-  function pruneHostChildren(node, keepNodes) {
+  function pruneHostChildren(node, keepNodes, preservePrefetched = false) {
     if (!node || !node._hostChildren) return;
     for (const child of Array.from(node._hostChildren.values())) {
-      pruneHostChildren(child, keepNodes);
-      if (!keepNodes.has(child)) {
+      pruneHostChildren(child, keepNodes, preservePrefetched);
+      if (
+        !keepNodes.has(child) &&
+        (!preservePrefetched || !shouldPreserveOnFocus(m.FS.getPath(child), true))
+      ) {
         destroyHostNode(child);
       }
+    }
+  }
+
+  function invalidateFocusCaches() {
+    for (const key of Array.from(statCache.keys())) {
+      if (!shouldPreserveOnFocus(key.slice(2), true)) {
+        statCache.delete(key);
+      }
+    }
+    for (const key of Array.from(readlinkCache.keys())) {
+      if (!shouldPreserveOnFocus(key, false)) {
+        readlinkCache.delete(key);
+      }
+    }
+    for (const key of Array.from(readdirCache.keys())) {
+      if (!shouldPreserveOnFocus(key, false)) {
+        readdirCache.delete(key);
+      }
+    }
+    for (const key of Array.from(readCache.keys())) {
+      if (!shouldPreserveOnFocus(key, false)) {
+        readCache.delete(key);
+      }
+    }
+    for (const key of Array.from(completeDirs)) {
+      if (!shouldPreserveOnFocus(key, false)) {
+        completeDirs.delete(key);
+      }
+    }
+    const keepNodes = collectOpenNodeAncestors();
+    for (const rootNode of mountedRoots) {
+      pruneHostChildren(rootNode, keepNodes, true);
     }
   }
 
@@ -210,7 +273,7 @@ function createHostFs(m) {
     completeDirs.clear();
     const keepNodes = collectOpenNodeAncestors();
     for (const rootNode of mountedRoots) {
-      pruneHostChildren(rootNode, keepNodes);
+      pruneHostChildren(rootNode, keepNodes, false);
     }
   }
 
@@ -218,7 +281,7 @@ function createHostFs(m) {
     const gen = readHostFsCacheGen();
     if (gen !== lastCacheGen) {
       lastCacheGen = gen;
-      invalidateAllCaches();
+      invalidateFocusCaches();
     }
   }
 
@@ -395,6 +458,7 @@ function createHostFs(m) {
     if (stream._hostLoaded) {
       return;
     }
+    stream._hostReadBuf = null;
     const path = m.FS.getPath(stream.node);
     const stat = getCachedStat(path, true);
     const size = typeof stat.size === 'number' && stat.size > 0 ? stat.size : 0;
@@ -576,7 +640,11 @@ function createHostFs(m) {
       lookup(parent, name) {
         checkCacheGen();
         if (name === '.__webnvim_invalidate_stat__') {
-          invalidatePositiveStats();
+          invalidatePositiveStats(true);
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
+        }
+        if (name === '.__webnvim_invalidate_focus__') {
+          invalidateFocusCaches();
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.ENOENT);
         }
         if (name === '.__webnvim_invalidate_all__') {
@@ -706,6 +774,7 @@ function createHostFs(m) {
     },
     stream_ops: {
       open(stream) {
+        stream._hostReadBuf = null;
         stream._hostCreated = pendingCreatedNode === stream.node;
         if (pendingCreatedNode === stream.node) {
           pendingCreatedNode = null;
@@ -733,7 +802,35 @@ function createHostFs(m) {
           buffer.set(stream._hostWriteBuf.subarray(position, position + size), offset);
           return size;
         }
-        const bytes = hostFsReadBytes(m.FS.getPath(stream.node), position, length);
+        if (stream._hostReadBuf) {
+          if (position >= stream._hostReadBuf.length) return 0;
+          const size = Math.min(stream._hostReadBuf.length - position, length);
+          buffer.set(stream._hostReadBuf.subarray(position, position + size), offset);
+          return size;
+        }
+        const path = m.FS.getPath(stream.node);
+        if (position === 0 && !readCache.has(path)) {
+          try {
+            const stat = getCachedStat(path, true);
+            if (
+              stat &&
+              typeof stat.size === 'number' &&
+              stat.size > length &&
+              stat.size <= STREAM_READ_AHEAD_MAX_BYTES
+            ) {
+              const fullBytes = hostFsReadBytes(path, 0, stat.size);
+              stream._hostReadBuf = fullBytes;
+              const size = Math.min(fullBytes.length, length);
+              if (size > 0) {
+                buffer.set(fullBytes.subarray(0, size), offset);
+              }
+              return size;
+            }
+          } catch {
+            // Fall back to direct range read
+          }
+        }
+        const bytes = hostFsReadBytes(path, position, length);
         if (bytes.length > 0) {
           buffer.set(bytes, offset);
         }
@@ -807,6 +904,7 @@ function createHostFs(m) {
         return 0;
       },
       close(stream) {
+        stream._hostReadBuf = null;
         if (stream._hostDirty) {
           flushHostWriteStream(stream);
         }
@@ -832,6 +930,12 @@ function createHostFs(m) {
         return;
       }
       checkCacheGen();
+      for (const reqPath of paths) {
+        const normalized = normalizeMountPath(reqPath);
+        if (normalized.length > 0) {
+          prefetchedRoots.add(normalized);
+        }
+      }
       const lstats = data.lstats && typeof data.lstats === 'object' ? data.lstats : {};
       const stats = data.stats && typeof data.stats === 'object' ? data.stats : {};
       for (const [path, stat] of Object.entries(lstats)) {
@@ -855,6 +959,7 @@ function createHostFs(m) {
       const dirs = data.dirs && typeof data.dirs === 'object' ? data.dirs : {};
       for (const [dirPath, rawEntries] of Object.entries(dirs)) {
         if (!Array.isArray(rawEntries)) continue;
+        prefetchedRoots.add(dirPath);
         const entries = rawEntries.filter((e) => e && typeof e.name === 'string');
         const names = new Set(entries.map((e) => e.name));
         readdirCache.set(dirPath, {
@@ -917,7 +1022,11 @@ function getRuntimeXdgDirs(homeDir) {
 }
 
 function getDefaultPrefetchPaths(homeDir) {
-  return [joinPath(homeDir, '.config/nvim'), joinPath(homeDir, '.local/share/nvim')];
+  return [
+    joinPath(homeDir, '.config/nvim'),
+    joinPath(homeDir, '.local/share/nvim'),
+    joinPath(homeDir, '.local/state/nvim/shada'),
+  ];
 }
 
 function unreadCount() {

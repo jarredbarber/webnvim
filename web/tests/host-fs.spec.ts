@@ -1505,40 +1505,63 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     await runNvimCommand(page, ':echo g:_local_inv_ok');
     await waitForCanvasText(page, 'LOCAL_INV_OK');
 
-    // 3. External host edit + focus/:checktime invalidates readCache and completeDirs
-    fs.writeFileSync(pluginSub, "return { ver = 'ext-v3' }\n", 'utf8');
-    const extCreated = path.join(pluginLuaDir, 'created_ext.lua');
-    fs.writeFileSync(extCreated, 'return 3\n', 'utf8');
+    // 3. window.focus keeps prefetched plugin/config roots cached while invalidating non-prefetched workspace files
+    const workNote = path.join(daemon.workdir, 'work_note.txt');
+    fs.writeFileSync(workNote, 'work-v1\n', 'utf8');
+    await runNvimLua(
+      page,
+      [
+        "local wf = assert(io.open(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/work_note.txt', 'rb'))",
+        "assert(wf:read('*a'):find('work-v1', 1, true))",
+        'wf:close()',
+      ].join('; '),
+    );
+    fs.writeFileSync(workNote, 'work-v2\n', 'utf8');
+    fs.writeFileSync(pluginInit, "-- ext-v3\nreturn {}\n", 'utf8');
 
-    // Clear Lua module cache, trigger focus (invalidates SAB cache gen -> invalidateAllCaches), and verify fresh reads
+    proxy.stats.reset();
     await page.evaluate(() => {
       window.dispatchEvent(new Event('focus'));
     });
     await runNvimLua(
       page,
       [
-        "local sub_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/sub.lua'",
-        'local uv = vim.uv or vim.loop',
-        'local rf = assert(io.open(sub_path, "rb"))',
-        'local content = rf:read("*a")',
-        'rf:close()',
-        "assert(content:find('ext-v3', 1, true), 'read after focus: ' .. content)",
-        "local ext_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/created_ext.lua'",
-        'assert(uv.fs_stat(ext_path) ~= nil)',
+        "local wf = assert(io.open(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/work_note.txt', 'rb'))",
+        'local wcontent = wf:read("*a")',
+        'wf:close()',
+        "assert(wcontent:find('work-v2', 1, true), 'workspace read after focus: ' .. wcontent)",
         "vim.g._ext_focus_ok = 'EXT_FOCUS_OK'",
       ].join('; '),
     );
     await runNvimCommand(page, ':echo g:_ext_focus_ok');
     await waitForCanvasText(page, 'EXT_FOCUS_OK');
 
-    // Also verify :checktime invalidates readCache without needing window focus event
-    fs.writeFileSync(pluginSub, "return { ver = 'ext-v4' }\n", 'utf8');
+    // Re-reading an untouched prefetched plugin file after focus still hits readCache (0 XHRs)
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      [
+        "local init_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/init.lua'",
+        'local rf = assert(io.open(init_path, "rb"))',
+        'local content = rf:read("*a")',
+        'rf:close()',
+        "assert(content:find('demo_plug_ok', 1, true), 'prefetched cache across focus: ' .. content)",
+        "vim.g._focus_prefetched_ok = 'FOCUS_PREFETCH_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_focus_prefetched_ok');
+    await waitForCanvasText(page, 'FOCUS_PREFETCH_OK');
+    const postFocusPluginReads = proxy.stats.requests.filter((r) => r.url.includes('demo_plug'));
+    expect(postFocusPluginReads.length).toBe(0);
+
+    // 4. Explicit :checktime invalidates ALL caches including prefetched files
+    fs.writeFileSync(pluginInit, "-- ext-v4\nreturn {}\n", 'utf8');
     await runNvimCommand(page, ':checktime');
     await runNvimLua(
       page,
       [
-        "local sub_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/sub.lua'",
-        'local rf = assert(io.open(sub_path, "rb"))',
+        "local init_path = vim.fn.stdpath('data') .. '/lazy/demo_plug/lua/demo_plug/init.lua'",
+        'local rf = assert(io.open(init_path, "rb"))',
         'local content = rf:read("*a")',
         'rf:close()',
         "assert(content:find('ext-v4', 1, true), 'read after checktime: ' .. content)",
@@ -1547,6 +1570,27 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     );
     await runNvimCommand(page, ':echo g:_ext_checktime_ok');
     await waitForCanvasText(page, 'EXT_CHECKTIME_OK');
+
+    // 5. Stream read-ahead fetches a 32 KiB workspace file in 1 /api/fs/read XHR
+    const bigFile = path.join(daemon.workdir, 'big_readahead.txt');
+    const bigPayload = 'A'.repeat(32 * 1024);
+    fs.writeFileSync(bigFile, bigPayload, 'utf8');
+    await runNvimCommand(page, ':checktime');
+    proxy.stats.reset();
+    await runNvimLua(
+      page,
+      [
+        "local bf = assert(io.open(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/big_readahead.txt', 'rb'))",
+        'local bdata = bf:read("*a")',
+        'bf:close()',
+        'assert(#bdata == 32768, "expected 32768 bytes, got " .. tostring(#bdata))',
+        "vim.g._readahead_ok = 'READAHEAD_OK'",
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_readahead_ok');
+    await waitForCanvasText(page, 'READAHEAD_OK');
+    const bigReads = proxy.stats.requests.filter((r) => r.url.includes('/api/fs/read?path=') && r.url.includes('big_readahead.txt'));
+    expect(bigReads.length).toBe(1);
   } finally {
     await proxy.close();
     await daemon.stop();
