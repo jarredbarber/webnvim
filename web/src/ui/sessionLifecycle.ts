@@ -54,7 +54,6 @@ export interface SessionRuntime {
 
 export interface SessionHostProbes {
   workspaceRoot: string | null;
-  fsRoots: string[];
   homeDir: string | null;
 }
 
@@ -97,7 +96,6 @@ export class SessionLifecycle {
   private unbindFocusListeners: Array<() => void> = [];
 
   private cachedWorkspaceRoot: string | null = null;
-  private cachedFsRoots: string[] = [];
   private cachedHomeDir: string | null = null;
   private workspaceRootPromise: Promise<string | null> | null = null;
   private initialProbesPromise: Promise<SessionHostProbes> | null = null;
@@ -172,7 +170,6 @@ export class SessionLifecycle {
     if (this.disposed) {
       return Promise.resolve({
         workspaceRoot: this.cachedWorkspaceRoot,
-        fsRoots: this.cachedFsRoots,
         homeDir: this.cachedHomeDir,
       });
     }
@@ -183,7 +180,6 @@ export class SessionLifecycle {
       this.initialProbesPromise = this.fetchWorkspaceRoot().then((workspaceRoot) => {
         const result: SessionHostProbes = {
           workspaceRoot,
-          fsRoots: this.cachedFsRoots,
           homeDir: this.cachedHomeDir,
         };
         if (!this.disposed) {
@@ -214,7 +210,6 @@ export class SessionLifecycle {
       workerUrl: this.options.workerUrl,
       wasmBaseUrl: this.options.wasmBaseUrl,
       workspaceRoot: probes.workspaceRoot,
-      fsRoots: probes.fsRoots,
       homeDir: probes.homeDir,
       onOpen: () => {
         if (this.disposed || !this.rpc) return;
@@ -648,9 +643,6 @@ export class SessionLifecycle {
           data.workspace_root.length > 0
         ) {
           this.cachedWorkspaceRoot = data.workspace_root;
-          this.cachedFsRoots = Array.isArray(data.fs_roots)
-            ? data.fs_roots.filter((r): r is string => typeof r === 'string' && r.length > 0)
-            : [data.workspace_root];
           this.cachedHomeDir =
             typeof data.home_dir === 'string' && data.home_dir.length > 0 ? data.home_dir : null;
           return this.cachedWorkspaceRoot;

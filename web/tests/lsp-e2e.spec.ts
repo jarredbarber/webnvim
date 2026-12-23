@@ -26,7 +26,6 @@ function getArg(name) {
 const pidFile = getArg('--pid-file');
 const insideTarget = getArg('--inside-target');
 const outsideTarget = getArg('--outside-target');
-const disallowedTarget = getArg('--disallowed-target');
 const stubborn = args.includes('--stubborn');
 
 if (pidFile) {
@@ -142,13 +141,6 @@ function handleMessage(msg) {
       });
       return;
     }
-    if (line.includes('go_disallowed') && disallowedTarget) {
-      sendResponse(msg.id, {
-        uri: pathToFileURL(disallowedTarget).href,
-        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
-      });
-      return;
-    }
     sendResponse(msg.id, null);
     return;
   }
@@ -201,11 +193,9 @@ interface LspDaemonFixture {
   url: string;
   workdir: string;
   extraDir: string;
-  disallowedDir: string;
   mainFile: string;
   insideTarget: string;
   outsideTarget: string;
-  disallowedTarget: string;
   lspScript: string;
   stop: () => Promise<void>;
 }
@@ -220,14 +210,10 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
 
   const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-lsp-ws-')));
   const extraDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-lsp-ext-')));
-  const disallowedDir = fs.realpathSync(
-    fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-lsp-disallowed-')),
-  );
 
   const mainFile = path.join(workdir, 'main.lua');
   const insideTarget = path.join(workdir, 'inside_target.lua');
   const outsideTarget = path.join(extraDir, 'outside_target.lua');
-  const disallowedTarget = path.join(disallowedDir, 'secret.lua');
   const lspScript = path.join(workdir, '.fake-lsp.cjs');
 
   fs.writeFileSync(
@@ -236,7 +222,6 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
       'local x = BAD_SYMBOL',
       'local y = go_inside()',
       'local z = go_outside()',
-      'local w = go_disallowed()',
       '',
     ].join('\n'),
     'utf8',
@@ -267,7 +252,6 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
     ].join('\n'),
     'utf8',
   );
-  fs.writeFileSync(disallowedTarget, '-- SECRET_OUTSIDE_ALL_ROOTS\nreturn "NOPE"\n', 'utf8');
   fs.writeFileSync(lspScript, FAKE_LSP_SOURCE, 'utf8');
 
   const child: ChildProcess = spawn(
@@ -279,8 +263,6 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
       '0',
       '--workspace',
       workdir,
-      '--fs-root',
-      extraDir,
       '--static-dir',
       STATIC_DIR,
     ],
@@ -317,11 +299,9 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
     url,
     workdir,
     extraDir,
-    disallowedDir,
     mainFile,
     insideTarget,
     outsideTarget,
-    disallowedTarget,
     lspScript,
     stop: async () => {
       child.kill('SIGTERM');
@@ -334,7 +314,6 @@ async function startLspDaemon(): Promise<LspDaemonFixture> {
       });
       fs.rmSync(workdir, { recursive: true, force: true });
       fs.rmSync(extraDir, { recursive: true, force: true });
-      fs.rmSync(disallowedDir, { recursive: true, force: true });
     },
   };
 }
@@ -371,7 +350,7 @@ test('E2E: default host_fs built-in vim.lsp attaches, updates diagnostics, jumps
       page,
       `vim.lsp.start({
         name = 'fake-lsp',
-        cmd = { ${JSON.stringify(process.execPath)}, ${JSON.stringify(fixture.lspScript)}, '--pid-file', ${JSON.stringify(pidFile)}, '--inside-target', ${JSON.stringify(fixture.insideTarget)}, '--outside-target', ${JSON.stringify(fixture.outsideTarget)}, '--disallowed-target', ${JSON.stringify(fixture.disallowedTarget)} },
+        cmd = { ${JSON.stringify(process.execPath)}, ${JSON.stringify(fixture.lspScript)}, '--pid-file', ${JSON.stringify(pidFile)}, '--inside-target', ${JSON.stringify(fixture.insideTarget)}, '--outside-target', ${JSON.stringify(fixture.outsideTarget)} },
         root_dir = vim.env.WEBNVIM_WORKSPACE_ROOT,
       })`,
     );
@@ -432,40 +411,11 @@ test('E2E: default host_fs built-in vim.lsp attaches, updates diagnostics, jumps
     await runNvimLua(page, 'vim.api.nvim_win_set_cursor(0, { 2, 11 }); vim.lsp.buf.definition()');
     await waitForCanvasText(page, 'INSIDE_TARGET_OK', { timeout: 10_000 });
 
-    // 4b. Go-to-definition outside workspace (mounted via --fs-root extra root)
+    // 4b. Go-to-definition outside workspace (no daemon flag needed)
     await runNvimCommand(page, ':e main.lua');
     await waitForCanvasText(page, 'go_outside');
     await runNvimLua(page, 'vim.api.nvim_win_set_cursor(0, { 3, 11 }); vim.lsp.buf.definition()');
     await waitForCanvasText(page, 'OUTSIDE_TARGET_OK', { timeout: 10_000 });
-
-    // 4c. Disallowed outside-all-roots path remains rejected by daemon /api/fs/* and unreadable in Neovim
-    const disallowedResp = await page.request.get(
-      `${fixture.url}/api/fs/read?path=${encodeURIComponent(fixture.disallowedTarget)}`,
-    );
-    expect(disallowedResp.status()).toBe(403);
-    const disallowedJson = (await disallowedResp.json()) as { errno?: string };
-    expect(disallowedJson.errno).toBe('EACCES');
-
-    await runNvimCommand(page, ':e main.lua');
-    await waitForCanvasText(page, 'go_disallowed');
-    await runNvimLua(
-      page,
-      `local ok = vim.fn.filereadable(${JSON.stringify(fixture.disallowedTarget)}); vim.g._disallowed_readable = tostring(ok)`,
-    );
-    await runNvimCommand(page, ':echo "READABLE:" .. g:_disallowed_readable');
-    await waitForCanvasText(page, 'READABLE:0');
-
-    // Also verify Location pointing to disallowedTarget does not load SECRET_OUTSIDE_ALL_ROOTS
-    await runNvimLua(page, 'vim.api.nvim_win_set_cursor(0, { 4, 11 }); vim.lsp.buf.definition()');
-    await waitForAnimationsSettled(page);
-    const hasSecret = await page.evaluate(() => {
-      const w = window.__webnvim!;
-      for (let r = 0; r < w.rows(); r += 1) {
-        if (w.getRowText(r).includes('SECRET_OUTSIDE_ALL_ROOTS')) return true;
-      }
-      return false;
-    });
-    expect(hasSecret).toBe(false);
 
     // 5. Language server stops and is reaped on Neovim exit (:qa!)
     await runNvimCommand(page, ':qa!');

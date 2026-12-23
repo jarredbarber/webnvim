@@ -21,7 +21,6 @@ use crate::ws::{validate_host, ws_upgrade_handler};
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub workspace_root: PathBuf,
-    pub extra_roots: Vec<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub static_dir: Option<PathBuf>,
     pub allowed_origins: Vec<String>,
@@ -33,7 +32,6 @@ impl DaemonConfig {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             workspace_root,
-            extra_roots: Vec::new(),
             home_dir: None,
             static_dir: None,
             allowed_origins: Vec::new(),
@@ -64,24 +62,16 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: DaemonConfig) -> anyhow::Result<Self> {
         let canon_workspace_root = canonicalize_dir_root("workspace_root", &config.workspace_root)?;
-        let mut canon_extra_roots = Vec::with_capacity(config.extra_roots.len() + 1);
         let canon_home_dir = match config.home_dir.as_deref() {
             Some(home) if !home.as_os_str().is_empty() => {
-                let canon = canonicalize_dir_root("home_dir", home)?;
-                canon_extra_roots.push(canon.clone());
-                Some(canon)
+                Some(canonicalize_dir_root("home_dir", home)?)
             }
             _ => None,
         };
-        for root in &config.extra_roots {
-            if root.as_os_str().is_empty() {
-                continue;
-            }
-            canon_extra_roots.push(canonicalize_dir_root("extra fs root", root)?);
-        }
         let host_fs = HostFsService::from_canon_roots(
             canon_workspace_root.clone(),
-            canon_extra_roots,
+            // The whole host filesystem: `spawn_*` already runs commands anywhere.
+            vec![PathBuf::from("/")],
             config.max_file_bytes,
         );
         Ok(Self {
@@ -200,16 +190,9 @@ pub(crate) fn resolve_static_dir(configured: Option<&PathBuf>) -> Option<PathBuf
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let fs_roots: Vec<String> = state
-        .host_fs
-        .canon_roots()
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
     Json(json!({
         "status": "ok",
         "workspace_root": state.canon_workspace_root.to_string_lossy(),
-        "fs_roots": fs_roots,
         "home_dir": state.canon_home_dir.as_ref().map(|p| p.to_string_lossy()),
     }))
 }
@@ -239,36 +222,20 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn app_state_validates_and_deduplicates_extra_roots() {
+    async fn app_state_validates_roots() {
         let ws = TempDir::new().unwrap_or_else(|e| panic!("ws tempdir: {e}"));
-        let ext = TempDir::new().unwrap_or_else(|e| panic!("ext tempdir: {e}"));
         let file_path = ws.path().join("not_a_dir.txt");
         std::fs::write(&file_path, b"hi").unwrap_or_else(|e| panic!("write file: {e}"));
 
-        let home = TempDir::new().unwrap_or_else(|e| panic!("home tempdir: {e}"));
         let mut bad_home = DaemonConfig::new(ws.path().to_path_buf());
-        bad_home.home_dir = Some(file_path.clone());
+        bad_home.home_dir = Some(file_path);
         assert!(AppState::new(bad_home).is_err());
 
-        let mut bad_missing = DaemonConfig::new(ws.path().to_path_buf());
-        bad_missing.extra_roots = vec![ws.path().join("does_not_exist")];
-        assert!(AppState::new(bad_missing).is_err());
-
-        let mut bad_file = DaemonConfig::new(ws.path().to_path_buf());
-        bad_file.extra_roots = vec![file_path];
-        assert!(AppState::new(bad_file).is_err());
-
-        let mut dup_cfg = DaemonConfig::new(ws.path().to_path_buf());
-        dup_cfg.home_dir = Some(home.path().to_path_buf());
-        dup_cfg.extra_roots = vec![
-            PathBuf::new(),
-            ws.path().to_path_buf(),
-            home.path().to_path_buf(),
-            ext.path().to_path_buf(),
-            ext.path().to_path_buf(),
-        ];
-        let state = AppState::new(dup_cfg).unwrap_or_else(|e| panic!("app state: {e}"));
-        assert_eq!(state.host_fs.canon_roots().len(), 3);
-        assert!(state.canon_home_dir.is_some());
+        let state = AppState::new(DaemonConfig::new(ws.path().to_path_buf()))
+            .unwrap_or_else(|e| panic!("app state: {e}"));
+        assert_eq!(
+            state.host_fs.canon_roots(),
+            [state.canon_workspace_root.clone(), PathBuf::from("/")]
+        );
     }
 }

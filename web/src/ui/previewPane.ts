@@ -12,7 +12,6 @@ type OpenPayload = Extract<PreviewPayload, { open: true }>;
 export interface PreviewPaneOptions {
   /** The pane goes after this element. */
   anchor: Element;
-  fsRoots: readonly string[];
   focusEditor: () => void;
   callLua: (code: string, args: unknown[]) => void;
 }
@@ -81,7 +80,7 @@ export class PreviewPane {
     this.rendering = true;
     const content = await buildPreviewContent(
       text,
-      documentDirectory(path, this.options.fsRoots),
+      documentDirectory(path),
       isStale,
     );
     if (isStale()) return;

@@ -30,7 +30,6 @@ export interface WorkerTransportOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
-  fsRoots?: string[];
   homeDir?: string | null;
   args?: string[];
   rtpFiles?: Record<string, string>;
@@ -199,7 +198,6 @@ export class WorkerTransport implements RpcTransport {
       cap: this.cap,
       wasmBaseUrl,
       workspaceRoot: this.options.workspaceRoot ?? null,
-      fsRoots: this.options.fsRoots ?? [],
       homeDir: this.options.homeDir ?? null,
       args: this.options.args,
       rtpFiles,

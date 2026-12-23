@@ -58,7 +58,6 @@ export interface RpcClientOptions {
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
-  fsRoots?: string[];
   homeDir?: string | null;
   /** Overrides `DEFAULT_PASTE_STALL_MS`. */
   pasteStallMs?: number;
@@ -98,7 +97,6 @@ export class RpcClient {
         workerUrl: options.workerUrl,
         wasmBaseUrl: options.wasmBaseUrl,
         workspaceRoot: options.workspaceRoot,
-        fsRoots: options.fsRoots,
         homeDir: options.homeDir,
       });
   }

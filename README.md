@@ -8,7 +8,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 
 ## Features
 
-- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host workspace and `$HOME` directly through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua modules for [configuration](#configuration).
+- **Browser Neovim (`nvim-wasm`):** Runs Neovim (`ext_multigrid`) inside a dedicated Web Worker using `SharedArrayBuffer`, mounting the host filesystem at the same absolute paths through Emscripten `HOSTFS` over `/api/fs/*` with companion Lua modules for [configuration](#configuration).
 - **WebGL2 + Rust/WASM renderer:** Decodes Msgpack-RPC frames, shapes text with ligatures and Nerd Font fallback (`rustybuzz` + `swash`), and renders smoothly via instanced WebGL2 with optional backdrop blur behind floating windows.
 - **Stateless host daemon (`webnvim-daemon`):** Serves the web bundle with required `COOP`/`COEP` headers, provides `/api/fs/*` endpoints for `HOSTFS`, and exposes `/ws` JSON-RPC process streaming (`spawn_*`) for shell commands and host language servers.
 - **Markdown preview (`:WebnvimPreview`):** Toggles a live preview of the current buffer beside the editor, including unsaved edits. `:WebnvimPreview {file}` previews a file, and links to local Markdown files work. See [Preview](#preview).
@@ -39,13 +39,20 @@ cargo build --release -p webnvim-daemon
 WEBNVIM_STATIC_DIR=web/dist ./target/release/webnvim-daemon
 ```
 
+### Host filesystem
+
+With a daemon, the editor shows the whole host filesystem at the same absolute paths. **There is no sandbox:** a client that can reach the daemon can read and write each file that the daemon user can, and `:!` already runs any command.
+
+- `/dev`, `/proc`, `/runtime` and `/webnvim` belong to the browser. Cache, swap and `tempname()` files are under `/webnvim`, so host processes cannot see them.
+- Files directly in `/` are not shown, and you cannot create an entry there.
+- A directory that the host adds to `/` appears after you reload the page.
+
 By default, `webnvim-daemon` listens on `http://127.0.0.1:3000`. Configure it with CLI flags or environment variables:
 
 - `WEBNVIM_HOST` (default `127.0.0.1`)
 - `WEBNVIM_PORT` (default `3000`)
 - `WEBNVIM_WORKSPACE` (default `.`, host workspace root exposed to the client)
-- `WEBNVIM_FS_ROOTS` (optional comma-separated extra host directories mounted for `HOSTFS`)
-- `WEBNVIM_HOME` (optional host `$HOME` directory mounted for Neovim config, plugins, and state)
+- `WEBNVIM_HOME` (optional host directory to use as `$HOME` for Neovim config, plugins, and state; default is the workspace)
 - `WEBNVIM_STATIC_DIR` (path to `web/dist`)
 - `WEBNVIM_ORIGINS` (comma-separated allowed origins, such as `https://webnvim.example.com`; required when you open the daemon through a domain name)
 - `WEBNVIM_MAX_FILE_BYTES` (default `16777216`, maximum file size in bytes)

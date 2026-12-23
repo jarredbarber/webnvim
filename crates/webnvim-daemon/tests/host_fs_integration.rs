@@ -342,20 +342,6 @@ async fn api_fs_crud_binary_permissions_and_errno_mapping() {
         Some("sub/moved.sh")
     );
 
-    // Escaping symlink rejected
-    let esc_sym = client
-        .post(format!("{}{FS_SYMLINK_ROUTE}", base_url(srv.addr)))
-        .json(&json!({ "target": "../../etc/passwd", "link_path": root.join("bad_sym") }))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("esc symlink: {e}"));
-    assert_eq!(esc_sym.status(), reqwest::StatusCode::FORBIDDEN);
-    let esc_json: Value = esc_sym
-        .json()
-        .await
-        .unwrap_or_else(|e| panic!("esc json: {e}"));
-    assert_eq!(esc_json.get("errno").and_then(Value::as_str), Some("EACCES"));
-
     // Unlink symlink does NOT delete target; ENOENT/EISDIR/ENOTDIR checks
     let unlink_sym = client
         .delete(format!("{}{FS_UNLINK_ROUTE}", base_url(srv.addr)))
@@ -659,7 +645,6 @@ async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symli
     use std::os::unix::fs::symlink;
 
     let srv = spawn_daemon(|_| {}).await;
-    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
     let client = reqwest::Client::new();
     let root = srv.canon_root.clone();
 
@@ -752,181 +737,37 @@ async fn api_fs_rename_and_symlink_preserve_nofollow_semantics_on_existing_symli
         sym_over_dangling_json.get("errno").and_then(Value::as_str),
         Some("EEXIST")
     );
-
-    // 4. Escaping parent symlinks and `..` traversal on new_path or link_path fail with EACCES
-    symlink(outside.path(), root.join("esc_parent"))
-        .unwrap_or_else(|e| panic!("symlink esc_parent: {e}"));
-
-    for (route, body) in [
-        (
-            FS_RENAME_ROUTE,
-            json!({ "old_path": target_file, "new_path": root.join("esc_parent/out.txt") }),
-        ),
-        (
-            FS_RENAME_ROUTE,
-            json!({ "old_path": target_file, "new_path": root.join("../out.txt") }),
-        ),
-        (
-            FS_SYMLINK_ROUTE,
-            json!({ "target": "target.txt", "link_path": root.join("esc_parent/link") }),
-        ),
-        (
-            FS_SYMLINK_ROUTE,
-            json!({ "target": "target.txt", "link_path": root.join("../link") }),
-        ),
-    ] {
-        let resp = client
-            .post(format!("{}{route}", base_url(srv.addr)))
-            .json(&body)
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("escape request: {e}"));
-        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
-        let err_json: Value = resp.json().await.unwrap_or_else(|e| panic!("err json: {e}"));
-        assert_eq!(err_json.get("errno").and_then(Value::as_str), Some("EACCES"));
-    }
 }
 
 #[tokio::test]
-async fn api_fs_multi_root_allows_extra_roots_exposes_health_and_rejects_unmounted_and_cross_origin()
-{
-    let extra_dir = TempDir::new().unwrap_or_else(|e| panic!("extra tempdir: {e}"));
-    let canon_extra = std::fs::canonicalize(extra_dir.path())
-        .unwrap_or_else(|e| panic!("canonicalize extra: {e}"));
-    let extra_file = canon_extra.join("dep.lua");
-    std::fs::write(&extra_file, "-- external dependency\nreturn 42\n")
-        .unwrap_or_else(|e| panic!("write extra_file: {e}"));
-
-    let disallowed_dir = TempDir::new().unwrap_or_else(|e| panic!("disallowed tempdir: {e}"));
-    let canon_disallowed = std::fs::canonicalize(disallowed_dir.path())
-        .unwrap_or_else(|e| panic!("canonicalize disallowed: {e}"));
-    let disallowed_file = canon_disallowed.join("secret.lua");
-    std::fs::write(&disallowed_file, "-- secret\n")
-        .unwrap_or_else(|e| panic!("write disallowed_file: {e}"));
-
-    let extra_path_for_cfg = extra_dir.path().to_path_buf();
-    let srv = spawn_daemon(|cfg| {
-        cfg.extra_roots = vec![extra_path_for_cfg];
-        cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
-    })
-    .await;
+async fn api_fs_serves_paths_outside_workspace_and_rejects_cross_origin() {
+    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
+    let file = outside.path().join("dep.lua");
+    std::fs::write(&file, "return 42\n").unwrap_or_else(|e| panic!("write file: {e}"));
+    let srv = spawn_daemon(|_| {}).await;
     let client = reqwest::Client::new();
-
-    // 1. /api/health exposes canonical workspace_root and fs_roots (workspace + extra_root)
-    let health_resp: Value = client
-        .get(format!("{}/api/health", base_url(srv.addr)))
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("health: {e}"))
-        .json()
-        .await
-        .unwrap_or_else(|e| panic!("health json: {e}"));
-    let fs_roots = health_resp
-        .get("fs_roots")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("fs_roots array missing in health: {health_resp}"));
-    let fs_root_strs: Vec<&str> = fs_roots.iter().filter_map(Value::as_str).collect();
-    assert!(
-        fs_root_strs.contains(&srv.canon_root.to_string_lossy().as_ref()),
-        "fs_roots must include workspace_root: {fs_root_strs:?}"
-    );
-    assert!(
-        fs_root_strs.contains(&canon_extra.to_string_lossy().as_ref()),
-        "fs_roots must include canonical extra root: {fs_root_strs:?}"
-    );
-
-    // 2. /api/fs/stat, /api/fs/readdir, /api/fs/read work on extra_root
-    let stat_extra = client
-        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
-        .query(&[("path", extra_file.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("stat extra: {e}"));
-    assert_eq!(stat_extra.status(), reqwest::StatusCode::OK);
-
-    let readdir_extra = client
-        .get(format!("{}{FS_READDIR_ROUTE}", base_url(srv.addr)))
-        .query(&[("path", canon_extra.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("readdir extra: {e}"));
-    assert_eq!(readdir_extra.status(), reqwest::StatusCode::OK);
-
-    let read_extra = client
-        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
-        .query(&[("path", extra_file.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("read extra: {e}"));
-    assert_eq!(read_extra.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        read_extra
-            .bytes()
-            .await
-            .unwrap_or_else(|e| panic!("read extra bytes: {e}"))
-            .as_ref(),
-        b"-- external dependency\nreturn 42\n"
-    );
-
-    // 3. Unmounted outside path is rejected with 403 / EACCES
-    let disallowed_stat = client
-        .get(format!("{}{FS_STAT_ROUTE}", base_url(srv.addr)))
-        .query(&[("path", disallowed_file.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("stat disallowed: {e}"));
-    assert_eq!(disallowed_stat.status(), reqwest::StatusCode::FORBIDDEN);
-    let disallowed_json: Value = disallowed_stat
-        .json()
-        .await
-        .unwrap_or_else(|e| panic!("disallowed json: {e}"));
-    assert_eq!(
-        disallowed_json.get("errno").and_then(Value::as_str),
-        Some("EACCES")
-    );
-
-    // 4. Escaping symlink inside extra_root pointing to disallowed_file is rejected with 403 / EACCES
-    #[cfg(unix)]
-    {
-        let escape_link = canon_extra.join("escape.lua");
-        std::os::unix::fs::symlink(&disallowed_file, &escape_link)
-            .unwrap_or_else(|e| panic!("symlink escape: {e}"));
-        let esc_read = client
+    let read = || {
+        client
             .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
-            .query(&[("path", escape_link.to_string_lossy().as_ref())])
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("read escape symlink: {e}"));
-        assert_eq!(esc_read.status(), reqwest::StatusCode::FORBIDDEN);
+            .query(&[("path", file.to_string_lossy().as_ref())])
+    };
+
+    let ok = read().send().await.unwrap_or_else(|e| panic!("read: {e}"));
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    let bytes = ok.bytes().await.unwrap_or_else(|e| panic!("read bytes: {e}"));
+    assert_eq!(bytes.as_ref(), b"return 42\n");
+
+    for request in [
+        read().header("Origin", "https://evil.example"),
+        read().header("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let resp = request.send().await.unwrap_or_else(|e| panic!("cross: {e}"));
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     }
-
-    // 5. Cross-origin / Sec-Fetch-Site: cross-site targeting extra_root -> 403
-    let evil_origin = client
-        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
-        .header("Origin", "https://evil.example")
-        .query(&[("path", extra_file.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("evil origin extra: {e}"));
-    assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
-
-    let cross_site = client
-        .get(format!("{}{FS_READ_ROUTE}", base_url(srv.addr)))
-        .header("Sec-Fetch-Site", "cross-site")
-        .query(&[("path", extra_file.to_string_lossy().as_ref())])
-        .send()
-        .await
-        .unwrap_or_else(|e| panic!("cross-site extra: {e}"));
-    assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn api_fs_prefetch_walks_symlink_trees_skips_ignored_dirs_caps_sizes_and_guards_origin() {
-    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
-    let outside_secret = outside.path().join("secret.lua");
-    std::fs::write(&outside_secret, "-- secret\n")
-        .unwrap_or_else(|e| panic!("write outside: {e}"));
-
     let srv = spawn_daemon(|cfg| {
         cfg.allowed_origins = vec!["https://webnvim.example".to_owned()];
     })
@@ -973,16 +814,10 @@ async fn api_fs_prefetch_walks_symlink_trees_skips_ignored_dirs_caps_sizes_and_g
     }
 
     let missing_path = root.join(".local/share/nvim");
-    let outside_escape = root.join("outside_escape");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&outside_secret, &outside_escape)
-        .unwrap_or_else(|e| panic!("symlink escape: {e}"));
 
     let req_paths = vec![
         root.join(".config/nvim").to_string_lossy().into_owned(),
         missing_path.to_string_lossy().into_owned(),
-        outside_secret.to_string_lossy().into_owned(),
-        outside_escape.to_string_lossy().into_owned(),
     ];
 
     let resp = client
@@ -1047,11 +882,9 @@ async fn api_fs_prefetch_walks_symlink_trees_skips_ignored_dirs_caps_sizes_and_g
     assert!(!parsed.stats.contains_key(&git_file.to_string_lossy().into_owned()));
     assert!(!parsed.stats.contains_key(&nm_file.to_string_lossy().into_owned()));
 
-    // 4. Missing paths inside root reported; outside paths never leaked into missing or stats
+    // 4. Missing paths reported
     let missing_key = missing_path.to_string_lossy().into_owned();
     assert_eq!(parsed.missing, vec![missing_key]);
-    assert!(!parsed.stats.contains_key(&outside_secret.to_string_lossy().into_owned()));
-    assert!(!parsed.files.contains_key(&outside_secret.to_string_lossy().into_owned()));
 
     // 5. Gzip compression negotiated when Accept-Encoding: gzip is sent
     let gz_resp = client
@@ -1254,7 +1087,7 @@ async fn api_fs_readdir_returns_metadata_and_read_routes_negotiate_gzip() {
             .unwrap_or_else(|e| panic!("symlink in root: {e}"));
         std::os::unix::fs::symlink("missing_target.txt", dir.join("link_dangling"))
             .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
-        std::os::unix::fs::symlink(&outside_secret, dir.join("link_escape"))
+        std::os::unix::fs::symlink(&outside_secret, dir.join("link_outside"))
             .unwrap_or_else(|e| panic!("symlink escape: {e}"));
     }
 
@@ -1324,13 +1157,13 @@ async fn api_fs_readdir_returns_metadata_and_read_routes_negotiate_gzip() {
         );
         assert!(dangling_entry.get("target_stat").is_none());
 
-        let escape_entry = find_entry("link_escape");
-        assert!(escape_entry.get("stat").is_some());
+        let outside_entry = find_entry("link_outside");
+        assert!(outside_entry.get("stat").is_some());
         assert_eq!(
-            escape_entry.get("link_target").and_then(Value::as_str),
+            outside_entry.get("link_target").and_then(Value::as_str),
             Some(outside_secret.to_string_lossy().as_ref())
         );
-        assert!(escape_entry.get("target_stat").is_none());
+        assert!(outside_entry.get("target_stat").is_some());
     }
 
     // 2. POST /api/fs/prefetch omits optional per-entry stat/link_target/target_stat in dirs
@@ -1415,7 +1248,6 @@ async fn api_fs_readdir_returns_metadata_and_read_routes_negotiate_gzip() {
 #[tokio::test]
 async fn api_fs_stat_enoent_returns_capped_parent_listing() {
     let srv = spawn_daemon(|_| {}).await;
-    let outside = TempDir::new().unwrap_or_else(|e| panic!("outside tempdir: {e}"));
     let client = reqwest::Client::new();
     let stat = async |path: PathBuf| -> Value {
         let resp = client
@@ -1460,7 +1292,6 @@ async fn api_fs_stat_enoent_returns_capped_parent_listing() {
     for path in [
         dir.join("gone.lua"),
         dir.join("no_dir").join("gone.lua"),
-        outside.path().join("gone.lua"),
     ] {
         let body = stat(path.clone()).await;
         assert!(body.get("errno").is_some(), "{path:?}: {body}");

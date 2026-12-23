@@ -391,7 +391,7 @@ export async function mountEditorView(
       throw err;
     }
 
-    const { fsRoots } = await probesPromise;
+    await probesPromise;
 
     if (
       outerDisposed ||
@@ -604,7 +604,6 @@ export async function mountEditorView(
 
     preview = new PreviewPane({
       anchor: canvas,
-      fsRoots,
       focusEditor: () => keyboard?.focus(),
       callLua: (code, args) => session.execLua(code, args),
     });

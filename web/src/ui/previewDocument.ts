@@ -110,11 +110,10 @@ function assetSegments(ref: string): string[] | null {
   return allowed && !isUnsafe(segments.join('/')) ? segments : null;
 }
 
-/** The directory of the document, if it is an absolute path inside a host filesystem root. */
-export function documentDirectory(path: string, fsRoots: readonly string[]): string | null {
+/** The directory of the document, if its path is absolute and has no `.` or `..`. */
+export function documentDirectory(path: string): string | null {
   const segments = path.split('/');
   if (!path.startsWith('/') || segments.includes('..') || segments.includes('.')) return null;
-  if (!fsRoots.some((root) => path.startsWith(`${root.replace(/\/+$/, '')}/`))) return null;
   return segments.slice(0, -1).join('/');
 }
 

@@ -2,8 +2,10 @@
 import type { EmscriptenModule, FsAttr } from './emscripten';
 
 export const WEBNVIM_RTP_DIR = '/webnvim/rtp';
-export const MEMFS_CACHE_HOME = '/tmp/nvim-cache';
-export const MEMFS_SWAP_DIR = '/tmp/nvim-swap';
+// Guest scratch is under `/webnvim`, so that `/tmp` is free for the host.
+export const MEMFS_CACHE_HOME = '/webnvim/cache';
+export const MEMFS_SWAP_DIR = '/webnvim/swap';
+export const MEMFS_TMP_DIR = '/webnvim/tmp';
 
 function sanitizeAttr(attr: FsAttr): FsAttr {
   attr.dev = attr.dev ?? 1;
@@ -51,6 +53,7 @@ export function ensureRuntimeDirsAndParserStubs(m: EmscriptenModule, extraDirs: 
     MEMFS_CACHE_HOME,
     `${MEMFS_CACHE_HOME}/nvim`,
     MEMFS_SWAP_DIR,
+    MEMFS_TMP_DIR,
     '/runtime/parser',
     WEBNVIM_RTP_DIR,
   ].forEach((dir) => {
