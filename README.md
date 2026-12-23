@@ -77,7 +77,7 @@ webnvim runs Neovim 0.14.0-dev.
 ### Not supported
 
 - **Windows hosts:** `:terminal` and `pty` jobs need a Unix host.
-- **Plugin managers:** `lazy.nvim` cannot install or update plugins ([#417](https://github.com/jarredbarber/webnvim/issues/417)). Install plugins with Neovim on the host, in the same `$HOME`. Other managers are not tested.
+- **Plugin managers:** `lazy.nvim` and `vim.pack` install plugins with the `git` of the host. Other managers are not tested.
 - **Remote plugins:** The Ruby and Perl providers have tests ([`remote-providers-extra.spec.ts`](web/tests/remote-providers-extra.spec.ts)) that have not run on a host with the `neovim` gem or `Neovim::Ext` yet ([#423](https://github.com/jarredbarber/webnvim/issues/423)). Treat them as untested.
 - **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host, also not in a terminal. Each process stops when the page closes, the connection is lost or the daemon stops, and a reload cannot attach to it again. A process that detaches, for example with `setsid` or with `nohup` in a terminal, keeps running. With about 250 open files, pipes and sockets, a new process or socket fails.
 - **Sockets:** A Unix socket listens as soon as you `bind` it, and a Unix socket cannot be in `/dev`, `/proc`, `/runtime` or `/webnvim`. UDP sockets work for IP addresses only. A host name resolves with IPv4 addresses first. Sockets need a Unix host for `serverstart()` with a path.

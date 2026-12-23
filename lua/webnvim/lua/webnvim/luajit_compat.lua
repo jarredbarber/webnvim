@@ -297,10 +297,58 @@ local function install_uv_fs_async_shims()
   end
 end
 
+-- Lua 5.1 cannot yield across pcall, which LuaJIT allows. lazy.nvim runs each task inside a
+-- pcall in a coroutine and yields from there. Inside a coroutine, these versions run the call in
+-- an inner coroutine and pass its yields on to the outer one (the Coxpcall method).
+local function install_yieldable_pcall()
+  local running, create, resume, yield, status =
+    coroutine.running, coroutine.create, coroutine.resume, coroutine.yield, coroutine.status
+  local orig_pcall, orig_xpcall = _G.pcall, _G.xpcall
+  local owner = setmetatable({}, { __mode = "k" })
+
+  -- Code that compares coroutine.running() with its own thread must see the outer coroutine.
+  coroutine.running = function()
+    local co, main = running()
+    return owner[co] or co, main
+  end
+
+  local function finish(co, handler, ok, ...)
+    if status(co) == "dead" then
+      if ok or not handler then
+        return ok, ...
+      end
+      return false, handler((...))
+    end
+    return finish(co, handler, resume(co, yield(...)))
+  end
+
+  local function run(handler, f, ...)
+    if running() == nil then
+      if handler then
+        return orig_xpcall(f, handler, ...)
+      end
+      return orig_pcall(f, ...)
+    end
+    local co = create(function(...)
+      return f(...)
+    end)
+    owner[co] = owner[running()] or running()
+    return finish(co, handler, resume(co, ...))
+  end
+
+  _G.pcall = function(f, ...)
+    return run(nil, f, ...)
+  end
+  _G.xpcall = function(f, handler, ...)
+    return run(handler, f, ...)
+  end
+end
+
 --- Installs LuaJIT compatibility shims (`jit`, `ffi`, Lua 5.2-style `env` loaders, and async `vim.uv.fs_*`) on Lua 5.1 WASM builds.
 function M.setup()
   if _G.jit == nil then
     install_load_env_shims()
+    install_yieldable_pcall()
 
     -- Lua 5.1 converts the seed to a 32-bit integer, which gives one constant seed for every value
     -- out of range, such as uv.hrtime(). LuaJIT uses the full number.

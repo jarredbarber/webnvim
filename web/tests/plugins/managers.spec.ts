@@ -27,17 +27,16 @@ return { surround = vim.api.nvim_get_current_line(), loaded = require('lazy.core
   expect(res).toEqual({ surround: '"foo" bar', loaded: true });
 });
 
-// Known limit, #417: the clone task of lazy.nvim yields across a C-call boundary on Lua 5.1.
 pluginTest(
   'lazy.nvim installs a plugin with host git and loads it',
-  { pins: ['lazy.nvim', 'mini.nvim'], fixme: 'lazy.nvim cannot install on Lua 5.1, see #417' },
+  { pins: ['lazy.nvim', 'mini.nvim'] },
   async (ctx) => {
   const lazy = ctx.installStart('lazy.nvim');
   const mini = ctx.checkout('mini.nvim');
   ctx.writeInit(`vim.opt.rtp:prepend(${JSON.stringify(lazy)})
 require('lazy').setup({
   { name = 'mini.nvim', url = ${JSON.stringify(`file://${mini}`)}, commit = '0ba9b9911720938f22d7c0bbdd6fd116888f6ddd', lazy = true },
-}, { lockfile = vim.fn.stdpath('state') .. '/lazy-lock.json', install = { missing = false }, checker = { enabled = false }, change_detection = { enabled = false }, rocks = { enabled = false } })
+}, { lockfile = vim.fn.stdpath('state') .. '/lazy-lock.json', install = { missing = false }, git = { filter = false }, checker = { enabled = false }, change_detection = { enabled = false }, rocks = { enabled = false } })
 `);
   await ctx.open();
   const res = await runChunk<{ installed: boolean; surround: string; head: string }>(
