@@ -22,7 +22,7 @@ Local-first Neovim in the browser (`nvim-wasm` + WebGL2), paired with a stateles
 - **Companion Lua Bridge**:
   - `lua/webnvim/` — Companion Lua modules for `HOSTFS` cache invalidation, host process spawning (`vim.system` / `job*` / `:Run` / Ex shell commands such as `:!` over `spawn_*`), clipboard sync, inline images (`image.lua`), unsaved-buffer tracking, renderer settings (`vim.g.webnvim`), `:WebnvimPreview`, and LuaJIT compatibility shims.
 - `scripts/` — `test-all.sh` (full-stack local verification across Rust, WASM, web build, and Playwright E2E).
-- `scripts/nvim-wasm/` — `build.sh` builds `nvim.wasm` from pinned Neovim, Zig, and Emscripten versions. Change `nvim.wasm` only with a patch in `neovim/`, `libuv/`, or `emscripten/`, then publish a new release and update `scripts/fetch-nvim-wasm.sh`.
+- `scripts/nvim-wasm/` — `build.sh` builds `nvim.wasm` from pinned Neovim, Zig, and Emscripten versions. Change `nvim.wasm` only with a patch in `neovim/`, `libuv/`, `ghostty/`, or `emscripten/`, then publish a new release and update `scripts/fetch-nvim-wasm.sh`.
 
 ## Repo Invariants & Testing Conventions
 

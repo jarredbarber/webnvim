@@ -4,6 +4,7 @@
 # It applies these patches in file name order. To change the build, add a patch.
 #   neovim/      to the pinned Neovim commit
 #   libuv/       to the libuv dependency of Neovim
+#   ghostty/     to the libghostty dependency of Neovim
 #   emscripten/  to a private Emscripten SDK
 #
 # The toolchain and the build cache go to NVIM_WASM_BUILD_DIR (about 4 GB). You can delete it.
@@ -14,6 +15,8 @@ shopt -s nullglob
 NEOVIM_COMMIT=177799fc012d7cdd5ec445ec84849224112217c2
 # The Zig package of libuv that `build.zig` of this commit uses. Change it with NEOVIM_COMMIT.
 LIBUV_PACKAGE=N-V-__8AAJDFRwBAOnHfjLo8JKU56CoS83XDbuaNIxTM_WXo
+# The Zig package of libghostty. Change it with NEOVIM_COMMIT.
+GHOSTTY_PACKAGE=ghostty-1.4.1-dev-5UdBC6pyWwE3CxH7xzVwS5nlqRIJPdlJDMjbbByB7orq
 EMSDK_VERSION=6.0.2
 ZIG_VERSION=0.17.1
 
@@ -82,17 +85,21 @@ zig_build() {
   )
 }
 
-# Zig fetches libuv when it configures the build, and unpacks it into `zig-pkg`. Listing the steps
-# only configures. A fresh copy of libuv gets the patches.
-rm -rf "$SRC/zig-pkg/$LIBUV_PACKAGE"
+# Zig fetches libuv and libghostty when it configures the build, and unpacks them into `zig-pkg`.
+# Listing the steps only configures. A fresh copy of each package gets its patches.
+rm -rf "$SRC/zig-pkg/$LIBUV_PACKAGE" "$SRC/zig-pkg/$GHOSTTY_PACKAGE"
 zig_build --list-steps >/dev/null
-if [[ ! -d "$SRC/zig-pkg/$LIBUV_PACKAGE" ]]; then
-  echo "error: libuv package $LIBUV_PACKAGE not found in $SRC/zig-pkg" >&2
-  exit 1
-fi
-for p in "$HERE"/libuv/*.patch; do
-  patch -p1 -d "$SRC/zig-pkg/$LIBUV_PACKAGE" <"$p"
-done
+patch_package() {
+  if [[ ! -d "$SRC/zig-pkg/$2" ]]; then
+    echo "error: $1 package $2 not found in $SRC/zig-pkg" >&2
+    exit 1
+  fi
+  for p in "$HERE/$1"/*.patch; do
+    patch -p1 -d "$SRC/zig-pkg/$2" <"$p"
+  done
+}
+patch_package libuv "$LIBUV_PACKAGE"
+patch_package ghostty "$GHOSTTY_PACKAGE"
 zig_build
 
 OUT="$BUILD_DIR/out"
