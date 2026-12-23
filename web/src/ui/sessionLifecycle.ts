@@ -2,17 +2,20 @@ import {
   API_HEALTH_ROUTE,
   ClipboardBridge,
   NOTIFY_IMAGE,
+  NOTIFY_PREVIEW,
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   RpcClient,
   SystemBridge,
   SystemWsClient,
   parseImagePayload,
+  parsePreviewPayload,
   parseUnsavedStatePayload,
   type DaemonHealthInfo,
   type ImagePayload,
   type MouseAction,
   type MouseButton,
+  type PreviewPayload,
   type RpcTransport,
 } from '../net';
 import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
@@ -63,6 +66,7 @@ export interface SessionLifecycleOptions {
   systemWsClient?: SystemWsClient;
   onModeChange?: (mode: string) => void;
   onNotification?: (method: string, params: unknown[]) => void;
+  onPreview?: (payload: PreviewPayload) => void;
   onConnected?: () => void;
   onExit?: (code: number) => void;
   onClose?: () => void;
@@ -293,6 +297,15 @@ export class SessionLifecycle {
             const parsed = parseUnsavedStatePayload(params);
             if (parsed) {
               this.unsavedWork = parsed.hasUnsaved;
+            }
+          }
+          return;
+        }
+        if (method === NOTIFY_PREVIEW) {
+          if (this.status !== 'exited' && this.status !== 'closed' && this.status !== 'error') {
+            const parsed = parsePreviewPayload(params);
+            if (parsed) {
+              this.options.onPreview?.(parsed);
             }
           }
           return;

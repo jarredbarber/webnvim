@@ -21,6 +21,7 @@ export {
   type ClipboardBridgeOptions,
 } from './clipboard';
 export { getWebnvimLuaFiles } from './luaBundle';
+export { encodeBase64 } from './base64';
 export {
   API_HEALTH_ROUTE,
   JSONRPC_VERSION,
@@ -67,6 +68,7 @@ export {
   FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
+  NOTIFY_PREVIEW,
   NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   NVIM_INPUT_MOUSE,
@@ -81,9 +83,11 @@ export {
   parseClipboardSetPayload,
   parseImagePayload,
   type ImagePayload,
+  parsePreviewPayload,
   parseUnsavedStatePayload,
   textToClipboardPasteResult,
   type ClipboardGetResult,
   type ClipboardSetPayload,
+  type PreviewPayload,
   type UnsavedStatePayload,
 } from './protocol';

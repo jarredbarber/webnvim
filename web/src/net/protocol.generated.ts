@@ -8,4 +8,5 @@ export const REDRAW_METHOD = 'redraw';
 export const FS_ROUTE_PREFIX = '/api/fs';
 export const NOTIFY_CLIPBOARD_SET = 'webnvim_clipboard_set';
 export const NOTIFY_IMAGE = 'webnvim_image';
+export const NOTIFY_PREVIEW = 'webnvim_preview';
 export const REQUEST_CLIPBOARD_GET = 'webnvim_clipboard_get';
