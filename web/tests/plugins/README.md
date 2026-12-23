@@ -34,4 +34,4 @@ Each commit is fetched once with `git` into `$TMPDIR/webnvim-plugin-cache`. Set 
 
 ## Not yet covered
 
-Native-code plugins are in #406. Pickers: `telescope.nvim` (#431) and `fzf-lua` (#432) are marked `fixme`, and `telescope-fzf-native.nvim` needs #406. LSP and completion: `nvim-lspconfig` with `clangd` and `nvim-cmp` with `cmp-nvim-lsp` are covered, other servers are #419. Tree-sitter: #420. Terminal, git and UI plugins: #421. CI: #422. Ruby and Perl on a host that has them: #423.
+Native-code plugins are in #406. Pickers: `telescope.nvim` (#431) is marked `fixme`, and `telescope-fzf-native.nvim` needs #406. LSP and completion: `nvim-lspconfig` with `clangd` and `nvim-cmp` with `cmp-nvim-lsp` are covered. Tree-sitter: covered. CI: #422. Ruby and Perl on a host that has them: #423.
