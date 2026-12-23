@@ -34,6 +34,10 @@ struct Cli {
 
     #[arg(long, env = "WEBNVIM_MAX_FILE_BYTES", default_value_t = DEFAULT_MAX_FILE_BYTES)]
     max_file_bytes: u64,
+
+    /// Exit when stdin closes, so that the daemon does not outlive the program that started it.
+    #[arg(long)]
+    exit_on_stdin_eof: bool,
 }
 
 #[tokio::main]
@@ -61,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
     info!("webnvim-daemon listening on http://{local_addr}");
 
     axum::serve(with_tcp_nodelay(listener), app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(cli.exit_on_stdin_eof))
         .await?;
 
     Ok(())
@@ -79,7 +83,23 @@ fn with_tcp_nodelay(
     })
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(exit_on_stdin_eof: bool) {
+    // A plain thread: a blocked read in `tokio::io::stdin` would delay the runtime shutdown.
+    let (stdin_tx, stdin_closed) = tokio::sync::oneshot::channel::<()>();
+    if exit_on_stdin_eof {
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = stdin_tx.send(());
+        });
+    }
+    let stdin_closed = async {
+        if exit_on_stdin_eof {
+            let _ = stdin_closed.await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -101,6 +121,7 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+        _ = stdin_closed => {}
     }
 }
 
