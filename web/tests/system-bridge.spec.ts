@@ -17,12 +17,10 @@ class MockWebSocket implements WebSocketLike {
   onmessage: ((ev: MessageEvent) => void) | null = null;
   readonly sent: string[] = [];
   readonly url: string;
-  readonly protocols?: string | string[];
   closeCalls: Array<{ code?: number; reason?: string }> = [];
 
-  constructor(url: string, protocols?: string | string[]) {
+  constructor(url: string) {
     this.url = url;
-    this.protocols = protocols;
   }
 
   send(data: string): void {
@@ -49,20 +47,15 @@ class MockWebSocket implements WebSocketLike {
   }
 }
 
-test('SystemWsClient correlates spawn requests, auth, protocol errors, and reconnects with backoff', async () => {
+test('SystemWsClient correlates spawn requests, protocol errors, and reconnects with backoff', async () => {
   const sockets: MockWebSocket[] = [];
   const client = new SystemWsClient({
     url: 'ws://127.0.0.1:3000/ws',
-    auth: {
-      token: 'secret-tok',
-      queryParam: 'token',
-      subprotocolPrefix: 'bearer.',
-    },
     initialReconnectDelayMs: 25,
     maxReconnectDelayMs: 100,
     jitterRatio: 0,
-    createWebSocket: (url, protocols) => {
-      const ws = new MockWebSocket(url, protocols);
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
       sockets.push(ws);
       return ws;
     },
@@ -70,8 +63,7 @@ test('SystemWsClient correlates spawn requests, auth, protocol errors, and recon
 
   client.connect();
   await expect.poll(() => sockets.length).toBe(1);
-  expect(sockets[0].url).toBe('ws://127.0.0.1:3000/ws?token=secret-tok');
-  expect(sockets[0].protocols).toEqual(['bearer.secret-tok']);
+  expect(sockets[0].url).toBe('ws://127.0.0.1:3000/ws');
 
   sockets[0].emitOpen();
   expect(client.isOpen()).toBe(true);

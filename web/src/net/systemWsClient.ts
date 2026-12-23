@@ -28,28 +28,15 @@ export interface WebSocketLike {
   close(code?: number, reason?: string): void;
 }
 
-export interface SystemWsAuthConfig {
-  token?: string;
-  /** Query parameter name for token auth (default `'token'`; set `false` to disable). */
-  queryParam?: string | false;
-  /** Optional WebSocket subprotocol prefix, e.g. `'bearer.'` -> `bearer.<token>`. */
-  subprotocolPrefix?: string;
-  /** Explicit WebSocket subprotocols override. */
-  protocols?: string | string[];
-}
-
 export interface SystemWsClientOptions {
   url?: string;
-  auth?: SystemWsAuthConfig;
-  getAuth?: () => SystemWsAuthConfig | Promise<SystemWsAuthConfig | null | undefined> | null | undefined;
-  protocols?: string | string[];
   autoReconnect?: boolean;
   initialReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
   backoffFactor?: number;
   jitterRatio?: number;
   requestTimeoutMs?: number;
-  createWebSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
+  createWebSocket?: (url: string) => WebSocketLike;
   random?: () => number;
 }
 
@@ -104,17 +91,6 @@ interface OpenWaiter {
   resolve: () => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
-}
-
-function appendTokenToUrl(baseUrl: string, queryParam: string, token: string): string {
-  try {
-    const parsed = new URL(baseUrl, typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1');
-    parsed.searchParams.set(queryParam, token);
-    return parsed.toString();
-  } catch {
-    const sep = baseUrl.includes('?') ? '&' : '?';
-    return `${baseUrl}${sep}${encodeURIComponent(queryParam)}=${encodeURIComponent(token)}`;
-  }
 }
 
 export function computeReconnectDelayMs(
@@ -196,7 +172,7 @@ export class SystemWsClient {
     this.clearReconnectTimer();
     const generation = ++this.connectGeneration;
     this.connecting = true;
-    void this.openSocketForGeneration(generation);
+    this.openSocketForGeneration(generation);
   }
 
   async waitUntilOpen(timeoutMs = 5_000): Promise<void> {
@@ -472,59 +448,19 @@ export class SystemWsClient {
     });
   }
 
-  private async openSocketForGeneration(generation: number): Promise<void> {
-    let url = this.options.url ?? resolveDefaultSystemWsUrl();
-    let protocols = this.options.protocols;
+  private openSocketForGeneration(generation: number): void {
+    const url = this.options.url ?? resolveDefaultSystemWsUrl();
 
     try {
-      const resolvedAuth = this.options.getAuth ? await this.options.getAuth() : this.options.auth;
-      if (this.disposed || this.manualClose || generation !== this.connectGeneration) {
-        return;
-      }
-      if (resolvedAuth) {
-        if (resolvedAuth.protocols !== undefined) {
-          protocols = resolvedAuth.protocols;
-        }
-        if (resolvedAuth.token) {
-          if (resolvedAuth.queryParam !== false) {
-            url = appendTokenToUrl(url, resolvedAuth.queryParam ?? 'token', resolvedAuth.token);
-          }
-          if (resolvedAuth.subprotocolPrefix) {
-            const bearerProto = `${resolvedAuth.subprotocolPrefix}${resolvedAuth.token}`;
-            if (Array.isArray(protocols)) {
-              protocols = [...protocols, bearerProto];
-            } else if (typeof protocols === 'string') {
-              protocols = [protocols, bearerProto];
-            } else {
-              protocols = [bearerProto];
-            }
-          }
-        }
-      }
-
       const socket = this.options.createWebSocket
-        ? this.options.createWebSocket(url, protocols)
-        : protocols !== undefined
-          ? new WebSocket(url, protocols)
-          : new WebSocket(url);
-
-      if (this.disposed || this.manualClose || generation !== this.connectGeneration) {
-        try {
-          socket.close(1000, 'stale connect');
-        } catch {
-          // Ignore stale close error
-        }
-        return;
-      }
+        ? this.options.createWebSocket(url)
+        : new WebSocket(url);
 
       this.ws = socket;
       this.connecting = false;
       this.bindSocketHandlers(socket, generation);
     } catch (err) {
       this.connecting = false;
-      if (this.disposed || this.manualClose || generation !== this.connectGeneration) {
-        return;
-      }
       const error = err instanceof Error ? err : new Error(String(err));
       this.emitError(error);
       this.scheduleReconnect(generation);

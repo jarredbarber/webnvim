@@ -6,9 +6,6 @@ import {
   type SystemWsClient,
 } from './systemWsClient';
 
-export const REQUEST_SYS_SPAWN_START = 'webnvim_sys_spawn_start' as const;
-export const REQUEST_SYS_SPAWN_STDIN = 'webnvim_sys_spawn_stdin' as const;
-export const REQUEST_SYS_SPAWN_KILL = 'webnvim_sys_spawn_kill' as const;
 export const NOTIFY_SYS_SPAWN_START = 'webnvim_sys_spawn_start' as const;
 export const NOTIFY_SYS_SPAWN_STDIN = 'webnvim_sys_spawn_stdin' as const;
 export const NOTIFY_SYS_SPAWN_KILL = 'webnvim_sys_spawn_kill' as const;
@@ -17,12 +14,6 @@ export interface SystemBridgeOptions {
   client: SystemWsClient;
   ensureConnected: () => Promise<void>;
   execLua: (code: string, args: unknown[]) => Promise<unknown>;
-}
-
-export interface SystemBridgeRequestResult {
-  handled: boolean;
-  error?: string;
-  result?: unknown;
 }
 
 function payloadRecord(params: unknown[]): Record<string, unknown> {
@@ -130,33 +121,6 @@ export class SystemBridge {
     return false;
   }
 
-  async handleRequest(method: string, params: unknown[]): Promise<SystemBridgeRequestResult> {
-    const rec = payloadRecord(params);
-
-    if (method === REQUEST_SYS_SPAWN_START) {
-      const jobId = this.startSpawn(rec);
-      if (jobId === null) {
-        return { handled: true, error: 'invalid_request: missing job_id or command' };
-      }
-      return { handled: true, result: { job_id: jobId } };
-    }
-
-    if (method === REQUEST_SYS_SPAWN_STDIN) {
-      const promise = this.writeSpawnStdin(rec);
-      if (!promise) {
-        return { handled: true, result: false };
-      }
-      await promise;
-      return { handled: true, result: true };
-    }
-
-    if (method === REQUEST_SYS_SPAWN_KILL) {
-      return { handled: true, result: this.killSpawn(rec) !== null };
-    }
-
-    return { handled: false };
-  }
-
   private enqueueSpawnLua(entry: ActiveSpawnEntry, payload: Record<string, unknown>): void {
     entry.luaChain = entry.luaChain
       .then(() => this.execLua('require("webnvim.exec")._on_event(...)', [payload]))
@@ -215,11 +179,11 @@ export class SystemBridge {
     }
   }
 
-  private startSpawn(rec: Record<string, unknown>): SpawnJobId | null {
+  private startSpawn(rec: Record<string, unknown>): void {
     const jobId = parseJobId(rec.job_id);
     const command = asString(rec.command);
     if (jobId === null) {
-      return null;
+      return;
     }
 
     let resolveReady!: (handle: SpawnHandle) => void;
@@ -253,7 +217,7 @@ export class SystemBridge {
         code: 'invalid_request',
         error: err.message,
       });
-      return null;
+      return;
     }
 
     const args = parseSpawnArgs(rec.args);
@@ -330,18 +294,16 @@ export class SystemBridge {
         this.emitSpawnError(jobId, entry, error);
       }
     })();
-
-    return jobId;
   }
 
-  private writeSpawnStdin(rec: Record<string, unknown>): Promise<void> | null {
+  private writeSpawnStdin(rec: Record<string, unknown>): void {
     const jobId = parseJobId(rec.job_id);
     if (jobId === null) {
-      return null;
+      return;
     }
     const entry = this.activeSpawns.get(jobId);
     if (!entry || entry.exited) {
-      return null;
+      return;
     }
 
     const payload: Uint8Array | string =
@@ -356,20 +318,19 @@ export class SystemBridge {
       .then(() => entry.readyPromise)
       .then((handle) => handle.write(payload, eof))
       .catch(() => undefined);
-    return entry.stdinChain;
   }
 
-  private killSpawn(rec: Record<string, unknown>): Promise<void> | null {
+  private killSpawn(rec: Record<string, unknown>): void {
     const jobId = parseJobId(rec.job_id);
     if (jobId === null) {
-      return null;
+      return;
     }
     const entry = this.activeSpawns.get(jobId);
     if (!entry || entry.exited) {
-      return null;
+      return;
     }
     const signal = parseSpawnSignal(rec.signal);
-    return entry.readyPromise
+    void entry.readyPromise
       .then((handle) => handle.kill(signal))
       .catch(() => undefined);
   }

@@ -173,7 +173,6 @@ pub struct GlyphAtlas {
     pub height: u32,
     pub pages: Vec<AtlasPage>,
     pub dirty: bool,
-    pub needs_full_upload: bool,
     pub generation: u64,
     access_tick: u64,
     entries: HashMap<GlyphKey, GlyphEntry>,
@@ -230,7 +229,6 @@ impl GlyphAtlas {
             height: INITIAL_ATLAS_SIZE,
             pages: vec![AtlasPage::new(INITIAL_ATLAS_SIZE, 1)],
             dirty: true,
-            needs_full_upload: true,
             generation: 0,
             access_tick: 1,
             entries: HashMap::new(),
@@ -276,16 +274,6 @@ impl GlyphAtlas {
     #[inline]
     pub fn page_count(&self) -> usize {
         self.pages.len()
-    }
-
-    #[inline]
-    pub fn dirty_y_min(&self) -> u32 {
-        self.page_dirty_y_min(0)
-    }
-
-    #[inline]
-    pub fn dirty_y_max(&self) -> u32 {
-        self.page_dirty_y_max(0)
     }
 
     #[inline]
@@ -516,7 +504,6 @@ impl GlyphAtlas {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
-        self.needs_full_upload = false;
         for page in &mut self.pages {
             page.clear_dirty();
         }
@@ -532,7 +519,6 @@ impl GlyphAtlas {
         self.pending_fallbacks.clear();
         self.pending_fallback_set.clear();
         self.dirty = true;
-        self.needs_full_upload = true;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -789,7 +775,6 @@ impl GlyphAtlas {
                 let alloc = new_page.try_alloc(self.width, self.height, gw, gh);
                 let new_idx = self.pages.len();
                 self.pages.push(new_page);
-                self.needs_full_upload = true;
                 placement = alloc.map(|(ax, ay)| (new_idx, ax, ay));
             } else {
                 // Evict least-recently-used page (keeping page 0 if possible when pages > 1)
@@ -937,15 +922,15 @@ mod tests {
     fn dirty_row_bounds_track_partial_rasterization_and_reset_on_growth() {
         let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
         assert!(atlas.dirty);
-        assert!(atlas.needs_full_upload);
-        assert_eq!(atlas.dirty_y_min(), 0);
-        assert_eq!(atlas.dirty_y_max(), atlas.height);
+        assert!(atlas.page_needs_full_upload(0));
+        assert_eq!(atlas.page_dirty_y_min(0), 0);
+        assert_eq!(atlas.page_dirty_y_max(0), atlas.height);
 
         atlas.clear_dirty();
         assert!(!atlas.dirty);
-        assert!(!atlas.needs_full_upload);
-        assert_eq!(atlas.dirty_y_min(), 0);
-        assert_eq!(atlas.dirty_y_max(), 0);
+        assert!(!atlas.page_needs_full_upload(0));
+        assert_eq!(atlas.page_dirty_y_min(0), 0);
+        assert_eq!(atlas.page_dirty_y_max(0), 0);
 
         // Rasterizing an already-cached ASCII glyph leaves atlas clean.
         let cached = atlas.get_or_rasterize('A');
@@ -956,21 +941,21 @@ mod tests {
         let g1 = atlas.get_or_rasterize('\u{00E9}');
         assert!(g1.width > 0 && g1.height > 0);
         assert!(atlas.dirty);
-        assert!(!atlas.needs_full_upload);
+        assert!(!atlas.page_needs_full_upload(0));
         let y0_first = (g1.v0 * atlas.height as f32).round() as u32;
         let y1_first = (g1.v1 * atlas.height as f32).round() as u32;
-        assert_eq!(atlas.dirty_y_min(), y0_first);
-        assert_eq!(atlas.dirty_y_max(), y1_first);
-        assert!(atlas.dirty_y_max() < atlas.height);
+        assert_eq!(atlas.page_dirty_y_min(0), y0_first);
+        assert_eq!(atlas.page_dirty_y_max(0), y1_first);
+        assert!(atlas.page_dirty_y_max(0) < atlas.height);
 
         // Rasterizing a second newly seen glyph expands the dirty band cleanly.
         let g2 = atlas.get_or_rasterize('\u{00F1}');
         assert!(g2.width > 0 && g2.height > 0);
-        assert!(!atlas.needs_full_upload);
+        assert!(!atlas.page_needs_full_upload(0));
         let y0_second = (g2.v0 * atlas.height as f32).round() as u32;
         let y1_second = (g2.v1 * atlas.height as f32).round() as u32;
-        assert_eq!(atlas.dirty_y_min(), y0_first.min(y0_second));
-        assert_eq!(atlas.dirty_y_max(), y1_first.max(y1_second));
+        assert_eq!(atlas.page_dirty_y_min(0), y0_first.min(y0_second));
+        assert_eq!(atlas.page_dirty_y_max(0), y1_first.max(y1_second));
 
         // Force atlas growth from 1024 -> 2048 at 110px font size -> must trigger full upload.
         let mut big = GlyphAtlas::new(110.0, 1.25, 1.0);
@@ -981,9 +966,9 @@ mod tests {
         }
         assert_eq!(big.width, 2048);
         assert!(big.dirty);
-        assert!(big.needs_full_upload);
-        assert_eq!(big.dirty_y_min(), 0);
-        assert_eq!(big.dirty_y_max(), 2048);
+        assert!(big.page_needs_full_upload(0));
+        assert_eq!(big.page_dirty_y_min(0), 0);
+        assert_eq!(big.page_dirty_y_max(0), 2048);
     }
 
     #[test]

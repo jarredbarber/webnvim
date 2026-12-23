@@ -1,6 +1,4 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
@@ -9,15 +7,13 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
 use webnvim_protocol::{
-    DEFAULT_WS_HEARTBEAT_SECS, ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest, SystemRequestEnvelope,
+    DEFAULT_WS_HEARTBEAT_SECS, ErrorCode, JSONRPC_VERSION, ProtocolError, SystemRequest, SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope,
-};
-use webnvim_system::task_guard::{
-    DoneGuard, TokenCleanupGuard, TrackedTask, cancel_all_tracked_sync,
 };
 use webnvim_system::{SpawnEvent, SpawnManager, ws_payload_limit};
 
@@ -25,47 +21,6 @@ use crate::AppState;
 
 const OUTBOUND_CHANNEL_CAP: usize = 512;
 const SPAWN_EVENT_CHANNEL_CAP: usize = 512;
-
-fn spawn_tracked_request<F, Fut>(
-    active_requests: &Arc<Mutex<HashMap<RequestId, TrackedTask>>>,
-    next_token: &AtomicU64,
-    req_id: RequestId,
-    make_future: F,
-) where
-    F: FnOnce(RequestId, watch::Receiver<bool>) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let token = next_token.fetch_add(1, Ordering::Relaxed);
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (done_tx, done_rx) = watch::channel(false);
-    let active_clone = Arc::clone(active_requests);
-    let id_for_task = req_id.clone();
-    let fut = make_future(id_for_task.clone(), cancel_rx);
-
-    let replaced = {
-        let mut guard = active_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let join_handle = tokio::spawn(async move {
-            let _done = DoneGuard::new(done_tx);
-            let _cleanup = TokenCleanupGuard::new(active_clone, id_for_task, token);
-            fut.await;
-        });
-        guard.insert(
-            req_id,
-            TrackedTask {
-                token,
-                cancel_tx,
-                done_rx,
-                abort_handle: join_handle.abort_handle(),
-                extra: (),
-            },
-        )
-    };
-    if let Some(prev) = replaced {
-        prev.cancel_and_abort();
-    }
-}
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -335,11 +290,11 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
         }
     });
 
-    let active_requests: Arc<Mutex<HashMap<RequestId, TrackedTask>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let next_task_token = AtomicU64::new(1);
+    // Dropping the set on disconnect aborts the replies that are still pending.
+    let mut replies = JoinSet::new();
 
     while let Some(msg_res) = ws_receiver.next().await {
+        while replies.try_join_next().is_some() {}
         let msg = match msg_res {
             Ok(m) => m,
             Err(err) => {
@@ -411,32 +366,27 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                         match spawn_manager.enqueue_stdin(stdin_req) {
                             Ok((stream_id, reply_rx)) => {
                                 let outbound_clone = outbound_tx.clone();
-                                spawn_tracked_request(
-                                    &active_requests,
-                                    &next_task_token,
-                                    req_id,
-                                    |id_for_task, _cancel_rx| async move {
-                                        let response = match reply_rx.await {
-                                            Ok(Ok(())) => SystemResponse::SpawnStdinAck { stream_id },
-                                            Ok(Err(err)) => {
-                                                SystemResponse::Error(err.to_protocol_error())
-                                            }
-                                            Err(_) => SystemResponse::Error(ProtocolError {
-                                                code: ErrorCode::IoError,
-                                                message: format!(
-                                                    "spawn stream {stream_id} stdin is closed"
-                                                ),
-                                                retryable: false,
-                                            }),
-                                        };
-                                        let _ = outbound_clone
-                                            .send(SystemResponseEnvelope::new(
-                                                Some(id_for_task),
-                                                response,
-                                            ))
-                                            .await;
-                                    },
-                                );
+                                replies.spawn(async move {
+                                    let response = match reply_rx.await {
+                                        Ok(Ok(())) => SystemResponse::SpawnStdinAck { stream_id },
+                                        Ok(Err(err)) => {
+                                            SystemResponse::Error(err.to_protocol_error())
+                                        }
+                                        Err(_) => SystemResponse::Error(ProtocolError {
+                                            code: ErrorCode::IoError,
+                                            message: format!(
+                                                "spawn stream {stream_id} stdin is closed"
+                                            ),
+                                            retryable: false,
+                                        }),
+                                    };
+                                    let _ = outbound_clone
+                                        .send(SystemResponseEnvelope::new(
+                                            Some(req_id),
+                                            response,
+                                        ))
+                                        .await;
+                                });
                             }
                             Err(err) => {
                                 let _ = outbound_tx
@@ -451,20 +401,15 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                     SystemRequest::SpawnKill(kill_req) => {
                         let spawn_clone = spawn_manager.clone();
                         let outbound_clone = outbound_tx.clone();
-                        spawn_tracked_request(
-                            &active_requests,
-                            &next_task_token,
-                            req_id,
-                            |id_for_task, _cancel_rx| async move {
-                                let response = match spawn_clone.kill(kill_req).await {
-                                    Ok(stream_id) => SystemResponse::SpawnKillAck { stream_id },
-                                    Err(err) => SystemResponse::Error(err.to_protocol_error()),
-                                };
-                                let _ = outbound_clone
-                                    .send(SystemResponseEnvelope::new(Some(id_for_task), response))
-                                    .await;
-                            },
-                        );
+                        replies.spawn(async move {
+                            let response = match spawn_clone.kill(kill_req).await {
+                                Ok(stream_id) => SystemResponse::SpawnKillAck { stream_id },
+                                Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                            };
+                            let _ = outbound_clone
+                                .send(SystemResponseEnvelope::new(Some(req_id), response))
+                                .await;
+                        });
                     }
                 }
             }
@@ -474,7 +419,7 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
     }
 
     spawn_manager.shutdown_all().await;
-    cancel_all_tracked_sync(&active_requests);
+    drop(replies);
     spawn_forwarder.abort();
     writer_task.abort();
 }
@@ -795,89 +740,6 @@ mod tests {
         assert_eq!(parse_origin("http://example.com /"), None);
         assert_eq!(parse_origin("http://example.com/path"), None);
         assert_eq!(parse_origin("http://user@example.com"), None);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spawn_tracked_request_cleans_up_fast_and_replaced_tasks() {
-        let active_requests: Arc<Mutex<HashMap<RequestId, TrackedTask>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let next_task_token = AtomicU64::new(1);
-
-        let (tx, mut rx) = mpsc::channel::<u64>(256);
-        for i in 1..=200_u64 {
-            let tx_clone = tx.clone();
-            spawn_tracked_request(
-                &active_requests,
-                &next_task_token,
-                RequestId::Number(i),
-                move |_, _| async move {
-                    let _ = tx_clone.send(i).await;
-                },
-            );
-        }
-        drop(tx);
-        let mut completed = 0_usize;
-        while rx.recv().await.is_some() {
-            completed = completed.saturating_add(1);
-        }
-        assert_eq!(completed, 200);
-
-        for _ in 0..20 {
-            let len = active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len();
-            if len == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            0
-        );
-
-        // Replacing an active RequestId must not allow the old task to remove the new one.
-        let (done_tx, mut done_rx) = mpsc::channel::<()>(2);
-        spawn_tracked_request(
-            &active_requests,
-            &next_task_token,
-            RequestId::Number(777),
-            |_, _| async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            },
-        );
-        spawn_tracked_request(
-            &active_requests,
-            &next_task_token,
-            RequestId::Number(777),
-            move |_, _| async move {
-                let _ = done_tx.send(()).await;
-            },
-        );
-        let _ = done_rx.recv().await;
-        for _ in 0..20 {
-            let len = active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len();
-            if len == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            active_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            0
-        );
     }
 
     #[tokio::test(start_paused = true)]

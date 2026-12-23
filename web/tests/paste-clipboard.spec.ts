@@ -1,7 +1,7 @@
 import { decode as decodeMsgpack, encode as encodeMsgpack } from '@msgpack/msgpack';
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
-import { MockRpcTransport, openEditor, readFileDuringSave, runNvimCommand, runNvimLua, startDaemon, waitForAnimationsSettled, waitForCanvasText } from './helpers';
+import { MockRpcTransport, openEditor, readFileDuringSave, runNvimCommand, runNvimLua, startDaemon, waitForAnimationsSettled, waitForCanvasText , createMockRpcClient } from './helpers';
 import { KeyboardController } from '../src/input';
 import { ClipboardBridge } from '../src/net/clipboard';
 import { NOTIFY_CLIPBOARD_SET, NVIM_PASTE, REQUEST_CLIPBOARD_GET } from '../src/net/protocol';
@@ -367,7 +367,7 @@ test('splitPasteChunks avoids splitting UTF-16 surrogate pairs and CRLF boundari
 
 test('RpcClient.paste sends single-shot (-1), streams large text (1 -> 2 -> 3), aborts on false, and serializes concurrent pastes', async () => {
   const transport = new MockRpcTransport();
-  const rpc = new RpcClient({ transport });
+  const rpc = createMockRpcClient({ transport });
 
   await expect(rpc.paste('not-open')).rejects.toThrow('Worker transport is not open');
 
@@ -442,7 +442,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /** `RpcClient` on a mock transport, with sent frames shown as `paste(phase):text`, `key:k` or `mouse:action`. */
 function openPasteRpc(pasteStallMs = 10_000) {
   const transport = new MockRpcTransport();
-  const rpc = new RpcClient({ transport, pasteStallMs });
+  const rpc = createMockRpcClient({ transport, pasteStallMs });
   rpc.connect();
   transport.emitReady();
 

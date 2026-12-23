@@ -39,49 +39,6 @@ export function clampLineHeight(lineHeight: number): number {
   return Math.max(MIN_LINE_HEIGHT, Math.min(MAX_LINE_HEIGHT, lineHeight));
 }
 
-function isValidFontSize(size: number): boolean {
-  return Number.isFinite(size) && size >= MIN_FONT_SIZE && size <= MAX_FONT_SIZE;
-}
-
-function isValidLineHeight(lineHeight: number): boolean {
-  return Number.isFinite(lineHeight) && lineHeight >= MIN_LINE_HEIGHT && lineHeight <= MAX_LINE_HEIGHT;
-}
-
-export class DeviceSettingsValidationError extends Error {
-  readonly errors: string[];
-
-  constructor(errors: string[]) {
-    super(errors.join(' '));
-    this.name = 'DeviceSettingsValidationError';
-    this.errors = errors;
-  }
-}
-
-export function normalizeDeviceSettings(settings: DeviceSettings): DeviceSettings {
-  return {
-    clipboardSync: Boolean(settings.clipboardSync),
-    fontSize: Number(settings.fontSize),
-    lineHeight: Number(settings.lineHeight),
-    smoothScroll: Boolean(settings.smoothScroll),
-    cursorAnimation: Boolean(settings.cursorAnimation),
-    backdropBlur: settings.backdropBlur,
-  };
-}
-
-export function validateDeviceSettings(settings: DeviceSettings): string[] {
-  const errors: string[] = [];
-
-  if (!isValidFontSize(settings.fontSize)) {
-    errors.push(`Font size must be between ${MIN_FONT_SIZE} and ${MAX_FONT_SIZE} px.`);
-  }
-
-  if (!isValidLineHeight(settings.lineHeight)) {
-    errors.push(`Line height must be between ${MIN_LINE_HEIGHT} and ${MAX_LINE_HEIGHT}.`);
-  }
-
-  return errors;
-}
-
 export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings | null {
   const raw = params[0];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -145,13 +102,7 @@ export function resetDeviceSettings(): DeviceSettings {
 }
 
 export function saveDeviceSettings(next: DeviceSettings): DeviceSettings {
-  const normalized = normalizeDeviceSettings(next);
-  const errors = validateDeviceSettings(normalized);
-  if (errors.length > 0) {
-    throw new DeviceSettingsValidationError(errors);
-  }
-
-  cachedDeviceSettings = { ...normalized };
+  cachedDeviceSettings = { ...next };
   const snapshot = { ...cachedDeviceSettings };
   for (const listener of deviceListeners) {
     listener(snapshot);

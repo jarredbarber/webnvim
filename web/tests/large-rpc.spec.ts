@@ -13,8 +13,9 @@ import {
   startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
+  createMockRpcClient,
 } from './helpers';
-import { RPC_RESPONSE, RpcClient, WorkerTransport } from '../src/net';
+import { RPC_RESPONSE, WorkerTransport } from '../src/net';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 
@@ -191,7 +192,7 @@ test('RpcClient sends [1, msgid, error, null] fallback when reply delivery or ha
   const mockTransport = new MockRpcTransport();
   const errors: string[] = [];
 
-  const rpc = new RpcClient({
+  const rpc = createMockRpcClient({
     transport: mockTransport,
     onError: (msg) => errors.push(msg),
     onRequest: (_msgid, method, _params, reply) => {
@@ -323,7 +324,7 @@ test('WorkerTransport partial-frame drain timeout (offset > 0) closes transport,
   });
   transport.onError((msg) => errors.push(msg));
 
-  const rpc = new RpcClient({ transport });
+  const rpc = createMockRpcClient({ transport });
   rpc.connect();
   const w = workers[0];
   const initMsg = w.posted[0] as { sab: SharedArrayBuffer };
@@ -430,7 +431,7 @@ test('WorkerTransport worker exited event clears pending outbound queue without 
     },
   });
 
-  const rpc = new RpcClient({ transport });
+  const rpc = createMockRpcClient({ transport });
   rpc.connect();
   const w = workers[0];
   const initMsg = w.posted[0] as { sab: SharedArrayBuffer };

@@ -2,7 +2,6 @@ import { decode, encode } from '@msgpack/msgpack';
 import {
   NVIM_INPUT_MOUSE,
   NVIM_PASTE,
-  REDRAW_METHOD,
   RPC_NOTIFICATION,
   RPC_REQUEST,
   RPC_RESPONSE,
@@ -44,158 +43,6 @@ export function splitPasteChunks(text: string, maxChunkChars = DEFAULT_PASTE_CHU
   return chunks;
 }
 
-const REDRAW_PREFIX = [0x93, RPC_NOTIFICATION, 0xa6, 0x72, 0x65, 0x64, 0x72, 0x61, 0x77];
-
-function isRedrawNotificationFrame(bytes: Uint8Array): boolean {
-  if (bytes.length < REDRAW_PREFIX.length) {
-    return false;
-  }
-  for (let i = 0; i < REDRAW_PREFIX.length; i += 1) {
-    if (bytes[i] !== REDRAW_PREFIX[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/**
- * Iterative Msgpack frame-boundary scanner used only when `RpcClient` runs without
- * WASM-side `onStreamBytes` slicing (e.g. unit tests).
- */
-function scanMsgpackFrameLen(buf: Uint8Array, start = 0): number | null {
-  let pos = start;
-  let remaining = 1;
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-
-  while (remaining > 0) {
-    if (pos >= buf.length) return null;
-    const marker = buf[pos];
-    pos += 1;
-    remaining -= 1;
-
-    if (marker <= 0x7f || marker >= 0xe0 || marker === 0xc0 || marker === 0xc2 || marker === 0xc3) {
-      continue;
-    }
-    if (marker === 0xc1) {
-      throw new Error('invalid msgpack marker 0xc1');
-    }
-    if (marker === 0xcc || marker === 0xd0) {
-      if (pos + 1 > buf.length) return null;
-      pos += 1;
-      continue;
-    }
-    if (marker === 0xcd || marker === 0xd1) {
-      if (pos + 2 > buf.length) return null;
-      pos += 2;
-      continue;
-    }
-    if (marker === 0xca || marker === 0xce || marker === 0xd2) {
-      if (pos + 4 > buf.length) return null;
-      pos += 4;
-      continue;
-    }
-    if (marker === 0xcb || marker === 0xcf || marker === 0xd3) {
-      if (pos + 8 > buf.length) return null;
-      pos += 8;
-      continue;
-    }
-    if (marker >= 0xa0 && marker <= 0xbf) {
-      const len = marker & 0x1f;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker === 0xc4 || marker === 0xd9) {
-      if (pos + 1 > buf.length) return null;
-      const len = buf[pos];
-      pos += 1;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker === 0xc5 || marker === 0xda) {
-      if (pos + 2 > buf.length) return null;
-      const len = view.getUint16(pos, false);
-      pos += 2;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker === 0xc6 || marker === 0xdb) {
-      if (pos + 4 > buf.length) return null;
-      const len = view.getUint32(pos, false);
-      pos += 4;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker >= 0xd4 && marker <= 0xd8) {
-      const payloadLen = 1 << (marker - 0xd4);
-      if (pos + 1 + payloadLen > buf.length) return null;
-      pos += 1 + payloadLen;
-      continue;
-    }
-    if (marker === 0xc7) {
-      if (pos + 2 > buf.length) return null;
-      const len = buf[pos];
-      pos += 2;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker === 0xc8) {
-      if (pos + 3 > buf.length) return null;
-      const len = view.getUint16(pos, false);
-      pos += 3;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker === 0xc9) {
-      if (pos + 5 > buf.length) return null;
-      const len = view.getUint32(pos, false);
-      pos += 5;
-      if (pos + len > buf.length) return null;
-      pos += len;
-      continue;
-    }
-    if (marker >= 0x90 && marker <= 0x9f) {
-      remaining += marker & 0x0f;
-      continue;
-    }
-    if (marker === 0xdc) {
-      if (pos + 2 > buf.length) return null;
-      remaining += view.getUint16(pos, false);
-      pos += 2;
-      continue;
-    }
-    if (marker === 0xdd) {
-      if (pos + 4 > buf.length) return null;
-      remaining += view.getUint32(pos, false);
-      pos += 4;
-      continue;
-    }
-    if (marker >= 0x80 && marker <= 0x8f) {
-      remaining += (marker & 0x0f) * 2;
-      continue;
-    }
-    if (marker === 0xde) {
-      if (pos + 2 > buf.length) return null;
-      remaining += view.getUint16(pos, false) * 2;
-      pos += 2;
-      continue;
-    }
-    if (marker === 0xdf) {
-      if (pos + 4 > buf.length) return null;
-      remaining += view.getUint32(pos, false) * 2;
-      pos += 4;
-      continue;
-    }
-  }
-
-  return pos - start;
-}
-
 export type MouseButton = 'left' | 'right' | 'middle' | 'wheel' | 'move' | 'x1' | 'x2';
 export type MouseAction = 'press' | 'drag' | 'release' | 'up' | 'down' | 'left' | 'right';
 
@@ -216,13 +63,11 @@ export interface RpcClientOptions {
   /** Overrides `DEFAULT_PASTE_STALL_MS`. */
   pasteStallMs?: number;
   /**
-   * Fast-path stream receiver. When provided, raw worker `stdout` byte chunks are handed
+   * Stream receiver. Raw worker `stdout` byte chunks are handed
    * straight to `onStreamBytes` (e.g. `WebNvimCore.process_rpc_stream`) with zero JS heap
    * churn on `redraw`, and non-`redraw` frames are fed back via `dispatchControlFrame`.
    */
-  onStreamBytes?: (chunk: Uint8Array) => void;
-  /** Fallback binary frame handler used when `onStreamBytes` is omitted. */
-  onBinaryFrame?: (bytes: Uint8Array) => void;
+  onStreamBytes: (chunk: Uint8Array) => void;
   onNotification?: (method: string, params: unknown[]) => void;
   onRequest?: (msgid: number, method: string, params: unknown[], reply: RpcReplyFn) => void;
   onOpen?: () => void;
@@ -238,7 +83,6 @@ export class RpcClient {
   private sessionGeneration = 0;
   private nextMsgId = 1;
   private pending = new Map<number, PendingRequest>();
-  private streamBuffer = new Uint8Array(0);
   private unbindFns: Array<() => void> = [];
   private listenersBound = false;
   private pasteQueue: Promise<void> = Promise.resolve();
@@ -246,7 +90,7 @@ export class RpcClient {
   private pasteStalled = false;
   private heldInput: Array<{ method: string; params: unknown[] }> = [];
 
-  constructor(options: RpcClientOptions = {}) {
+  constructor(options: RpcClientOptions) {
     this.options = options;
     this.transport =
       options.transport ??
@@ -481,15 +325,9 @@ export class RpcClient {
 
   /**
    * Decodes and dispatches a single complete Msgpack-RPC frame (response, request, or
-   * non-`redraw` notification). Used both by the standalone fallback slicer and by `App.ts`
-   * for control frames popped from `WebNvimCore.pop_non_redraw_frame()`.
+   * non-`redraw` notification), popped from `WebNvimCore.pop_non_redraw_frame()`.
    */
   dispatchControlFrame(bytes: Uint8Array, generation = this.sessionGeneration): void {
-    if (isRedrawNotificationFrame(bytes)) {
-      this.options.onBinaryFrame?.(bytes);
-      return;
-    }
-
     if (
       bytes.length >= 3 &&
       ((bytes[0] === 0x94 && (bytes[1] === RPC_RESPONSE || bytes[1] === RPC_REQUEST)) ||
@@ -512,10 +350,6 @@ export class RpcClient {
             return;
           }
           if (decoded[0] === RPC_NOTIFICATION && typeof decoded[1] === 'string') {
-            if (decoded[1] === REDRAW_METHOD) {
-              this.options.onBinaryFrame?.(bytes);
-              return;
-            }
             const params = Array.isArray(decoded[2]) ? decoded[2] : [];
             this.options.onNotification?.(decoded[1], params);
             return;
@@ -547,15 +381,13 @@ export class RpcClient {
           }
         }
       } catch {
-        // Fall through to raw binary frame handler if present
+        // Ignore a frame that does not decode
       }
     }
-    this.options.onBinaryFrame?.(bytes);
   }
 
   close(): void {
     this.sessionGeneration += 1;
-    this.streamBuffer = new Uint8Array(0);
     this.rejectAllPending('Worker transport closed');
     this.transport.close();
     this.unbindTransportListeners();
@@ -569,25 +401,19 @@ export class RpcClient {
     this.unbindFns.push(
       this.transport.onReady(() => {
         this.sessionGeneration += 1;
-        this.streamBuffer = new Uint8Array(0);
         this.options.onOpen?.();
       }),
     );
 
     this.unbindFns.push(
       this.transport.onBytes((chunk) => {
-        if (this.options.onStreamBytes) {
-          this.options.onStreamBytes(chunk);
-          return;
-        }
-        this.handleFallbackStreamChunk(chunk);
+        this.options.onStreamBytes(chunk);
       }),
     );
 
     this.unbindFns.push(
       this.transport.onExit((code) => {
         this.sessionGeneration += 1;
-        this.streamBuffer = new Uint8Array(0);
         this.rejectAllPending(`nvim-wasm exited with code ${code}`);
         this.options.onExit?.(code);
         this.options.onClose?.();
@@ -607,7 +433,6 @@ export class RpcClient {
         this.transport.onError((message) => {
           if (!this.transport.isOpen()) {
             this.sessionGeneration += 1;
-            this.streamBuffer = new Uint8Array(0);
             this.rejectAllPending(message);
           }
           this.options.onError?.(message);
@@ -622,36 +447,6 @@ export class RpcClient {
     }
     this.unbindFns = [];
     this.listenersBound = false;
-  }
-
-  private handleFallbackStreamChunk(chunk: Uint8Array): void {
-    let data: Uint8Array;
-    if (this.streamBuffer.length === 0) {
-      data = chunk;
-    } else {
-      data = new Uint8Array(this.streamBuffer.length + chunk.length);
-      data.set(this.streamBuffer, 0);
-      data.set(chunk, this.streamBuffer.length);
-    }
-
-    let pos = 0;
-    try {
-      while (pos < data.length) {
-        const len = scanMsgpackFrameLen(data, pos);
-        if (len === null || len <= 0) {
-          break;
-        }
-        const frame = data.subarray(pos, pos + len);
-        this.dispatchControlFrame(frame, this.sessionGeneration);
-        pos += len;
-      }
-    } catch (err) {
-      this.streamBuffer = new Uint8Array(0);
-      this.options.onError?.(err instanceof Error ? err.message : String(err));
-      return;
-    }
-
-    this.streamBuffer = pos < data.length ? data.slice(pos) : new Uint8Array(0);
   }
 
   private rejectAllPending(message: string): void {

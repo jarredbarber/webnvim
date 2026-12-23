@@ -63,24 +63,6 @@ fn read_handle(c: &mut MsgpackCursor<'_>) -> Result<u64, MsgpackError> {
     Ok(c.read_u64()?.unwrap_or(0))
 }
 
-/// Returns `true` if `bytes` encodes a Msgpack-RPC `redraw` notification (`[2, "redraw", ...]`).
-pub fn is_redraw_notification(bytes: &[u8]) -> bool {
-    let mut c = MsgpackCursor::new(bytes);
-    let Ok(Some(arr_len)) = c.read_array_len() else {
-        return false;
-    };
-    if arr_len < 3 {
-        return false;
-    }
-    let Ok(Some(msg_type)) = c.read_u64() else {
-        return false;
-    };
-    if msg_type != RPC_NOTIFICATION {
-        return false;
-    }
-    matches!(c.read_str(), Ok(Some(method)) if method == REDRAW_METHOD)
-}
-
 /// Decodes a single Msgpack-RPC binary frame and updates `EditorState` for `redraw` notifications
 /// using zero-copy slice streaming without allocating an intermediate `Value` tree.
 pub fn decode_rpc_frame(bytes: &[u8], state: &mut EditorState) -> Result<FrameKind, String> {
@@ -125,10 +107,6 @@ fn decode_rpc_frame_inner(bytes: &[u8], state: &mut EditorState) -> Result<Frame
                 return Ok(FrameKind::Notification {
                     method: method.to_string(),
                 });
-            }
-
-            if state.pending_resync {
-                state.reset_for_resync();
             }
 
             let events_len = c
@@ -197,9 +175,7 @@ fn apply_redraw_event(
             let Some(cells_len) = c.read_array_len()? else {
                 return c.skip_values(args_len - consumed);
             };
-            let entry = state.ensure_grid_entry(grid_id);
-            entry.has_received_lines = true;
-            let grid = &mut entry.grid;
+            let grid = state.ensure_grid(grid_id);
             let mut current_hl = 0_u64;
             for _ in 0..cells_len {
                 let Some(cell_len) = c.read_array_len()? else {
@@ -274,7 +250,6 @@ fn apply_redraw_event(
                 state.grids.remove(&grid_id);
                 state.viewports.remove(&grid_id);
                 state.viewport_margins.remove(&grid_id);
-                state.pending_placements.remove(&grid_id);
                 state.batch_scroll.remove(&grid_id);
                 state.removed_anim_grids.push(grid_id);
             }
@@ -289,7 +264,6 @@ fn apply_redraw_event(
             consumed = 6;
             if grid_id != 0 {
                 state.ensure_grid(grid_id);
-                state.pending_placements.remove(&grid_id);
                 state.placements.insert(
                     grid_id,
                     WindowPlacement {
@@ -336,7 +310,6 @@ fn apply_redraw_event(
             if grid_id != 0 {
                 let order = state.next_seq();
                 state.ensure_grid(grid_id);
-                state.pending_placements.remove(&grid_id);
                 state.placements.insert(
                     grid_id,
                     WindowPlacement {
@@ -363,7 +336,6 @@ fn apply_redraw_event(
             let win = read_handle(c)?;
             consumed = 2;
             if grid_id > 1 {
-                state.pending_placements.remove(&grid_id);
                 state.placements.insert(
                     grid_id,
                     WindowPlacement {
@@ -389,7 +361,6 @@ fn apply_redraw_event(
             consumed = 1;
             if grid_id > 1 {
                 state.placements.remove(&grid_id);
-                state.pending_placements.remove(&grid_id);
                 state.batch_scroll.remove(&grid_id);
                 state.removed_anim_grids.push(grid_id);
             }
@@ -471,7 +442,6 @@ fn apply_redraw_event(
             if grid_id > 1 {
                 let order = state.next_seq();
                 state.ensure_grid(grid_id);
-                state.pending_placements.remove(&grid_id);
                 state.placements.insert(
                     grid_id,
                     WindowPlacement {
@@ -925,8 +895,6 @@ mod tests {
             decode_rpc_frame(&initial, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
 
         // Split-flush Frame 1 (:vsplit): grid_resize(3) -> flush without win_pos yet
         let vsplit_resize_only = encode_val(&Value::Array(vec![
@@ -945,11 +913,6 @@ mod tests {
             decode_rpc_frame(&vsplit_resize_only, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        // Transiently unplaced between split-flush frames; grid 2 remains placed
-        assert!(state.has_unplaced_grids());
-        assert!(state.needs_multigrid_resync());
-        assert!(!state.pending_placements.contains(&2));
-        assert!(state.pending_placements.contains(&3));
 
         // Split-flush Frame 2: win_pos(3) + grid_line(3) -> flush
         let vsplit_place_and_draw = encode_val(&Value::Array(vec![
@@ -989,8 +952,6 @@ mod tests {
             decode_rpc_frame(&vsplit_place_and_draw, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
         assert!(state.grid(2).unwrap().row_text(0).starts_with("LEFT"));
         assert!(state.grid(3).unwrap().row_text(0).starts_with("RIGHT"));
         assert_eq!(state.visible_layers().len(), 3);
@@ -1011,8 +972,6 @@ mod tests {
             decode_rpc_frame(&float_resize_only, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        assert!(state.has_unplaced_grids());
-        assert!(state.needs_multigrid_resync());
 
         // Split-flush Float Frame 2: win_float_pos(4) + grid_line(4) -> flush
         let float_place_and_draw = encode_val(&Value::Array(vec![
@@ -1052,8 +1011,6 @@ mod tests {
             decode_rpc_frame(&float_place_and_draw, &mut state).unwrap(),
             FrameKind::Redraw { flushed: true }
         );
-        assert!(!state.has_unplaced_grids());
-        assert!(!state.needs_multigrid_resync());
         assert!(state.grid(4).unwrap().row_text(0).starts_with("FLT"));
         assert_eq!(state.visible_layers().len(), 4);
     }
@@ -1154,7 +1111,6 @@ mod tests {
             FrameKind::Redraw { flushed: true }
         );
         let entry = state.grids.get(&9).unwrap();
-        assert!(entry.has_received_lines);
         assert_eq!(entry.grid.cell(0, 1).unwrap().as_str(), "H");
         assert_eq!(entry.grid.cell(0, 1).unwrap().hl_id, 2);
         assert_eq!(entry.grid.cell(0, 2).unwrap().as_str(), "i");

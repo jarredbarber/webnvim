@@ -255,12 +255,6 @@ impl AnimationState {
 
     /// Processes accumulated redraw events at `flush` to update scroll and cursor springs.
     pub fn on_redraw_flush(&mut self, state: &mut EditorState, cw: f32, ch: f32) {
-        if state.pending_anim_reset {
-            state.pending_anim_reset = false;
-            self.scrolls.clear();
-            self.cursor = CursorSpring::default();
-        }
-
         for gid in state.removed_anim_grids.drain(..) {
             self.scrolls.remove(&gid);
         }

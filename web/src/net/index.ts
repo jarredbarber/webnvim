@@ -46,12 +46,8 @@ export {
   NOTIFY_SYS_SPAWN_KILL,
   NOTIFY_SYS_SPAWN_START,
   NOTIFY_SYS_SPAWN_STDIN,
-  REQUEST_SYS_SPAWN_KILL,
-  REQUEST_SYS_SPAWN_START,
-  REQUEST_SYS_SPAWN_STDIN,
   SystemBridge,
   type SystemBridgeOptions,
-  type SystemBridgeRequestResult,
 } from './systemBridge';
 export {
   SystemProtocolError,
@@ -63,7 +59,6 @@ export {
   computeReconnectDelayMs,
   type SpawnCallbacks,
   type SpawnHandle,
-  type SystemWsAuthConfig,
   type SystemWsClientOptions,
   type WebSocketLike,
 } from './systemWsClient';

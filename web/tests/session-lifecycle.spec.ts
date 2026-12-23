@@ -65,18 +65,13 @@ class MockWebSocket implements WebSocketLike {
 
 function createMockCore(): SessionCoreTarget & {
   clearStreamCalls: number;
-  prepareReattachCalls: number;
 } {
   const controlFrames: Uint8Array[] = [];
   return {
     clearStreamCalls: 0,
-    prepareReattachCalls: 0,
     clear_rpc_stream() {
       this.clearStreamCalls += 1;
       controlFrames.length = 0;
-    },
-    prepare_reattach() {
-      this.prepareReattachCalls += 1;
     },
     process_rpc_stream(chunk: Uint8Array) {
       if (chunk.length > 0) {
@@ -95,9 +90,6 @@ function createMockCore(): SessionCoreTarget & {
     },
     mode_name() {
       return 'normal';
-    },
-    needs_multigrid_resync() {
-      return false;
     },
   };
 }
@@ -380,7 +372,7 @@ test('SessionLifecycle tracks exit and close state cleanly', async () => {
   expect(session.getExitCode()).toBe(42);
   expect(session.getStatus()).toBe('exited');
   expect(session.isConnected()).toBe(false);
-  expect(core.clearStreamCalls).toBe(2); // once on open, once on close
+  expect(core.clearStreamCalls).toBe(1); // once on close
 
   session.dispose();
   expect(session.getStatus()).toBe('disposed');

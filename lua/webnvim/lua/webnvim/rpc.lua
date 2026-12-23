@@ -33,12 +33,6 @@ function M.notify(method, payload, chan)
   return pcall(vim.rpcnotify, target_chan, method, payload)
 end
 
---- Broadcasts a fire-and-forget custom RPC notification on channel 0 to all RPC clients
---- (including daemon-side session listeners when no UI client is attached).
-function M.broadcast(method, payload)
-  return pcall(vim.rpcnotify, 0, method, payload)
-end
-
 --- Issues a synchronous custom RPC request to the active attached UI channel.
 --- Returns `false, reason` immediately when no UI channel is attached so Neovim never hangs.
 function M.request(method, payload)
