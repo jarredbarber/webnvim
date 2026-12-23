@@ -1,8 +1,11 @@
 # webnvim
 
-Neovim in a browser tab, on the files of a remote or local machine. Neovim runs in your browser, so typing and motions do not wait for the network. A small server on the host, `webnvim-daemon`, gives it the files and runs commands.
+Neovim in a browser tab, enabling the same editing workflow on a remote machine from anywhere without the lag of an ssh connection. 
 
-The goal is that webnvim feels like `nvim` over ssh, with extras such as a Markdown preview. It is not there yet: see [What works](#what-works).
+- Small remote daemon proxies filesystem and shell commands
+- Connect from anywhere (bring your own auth)
+- Use the browser or a native Mac app. Native app supports ssh connections and local connections (making it a self-contained neovim UI)
+- Renders images and Markdown preview
 
 ![webnvim desktop view](docs/screenshots/desktop.png)
 
