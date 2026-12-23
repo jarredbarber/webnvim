@@ -14,8 +14,15 @@ func originString(_ scheme: String, _ host: String, _ port: Int) -> String {
 func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
     guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
           let scheme = url.scheme?.lowercased(), url.host != nil
-    else { return (nil, "Enter a full URL, such as https://webnvim.example.com.") }
-    guard ["http", "https"].contains(scheme) else { return (nil, "The URL must start with https:// or http://.") }
+    else { return (nil, "Enter a full URL, such as https://webnvim.example.com or ssh://user@host.") }
+    guard ["http", "https", "ssh"].contains(scheme)
+    else { return (nil, "The URL must start with https://, http:// or ssh://.") }
+    // Nothing else reaches ssh. A password would also be saved as plain text.
+    if scheme == "ssh" {
+        guard let host = url.host, !host.isEmpty, !host.hasPrefix("-"), url.user?.hasPrefix("-") != true,
+              url.password == nil, ["", "/"].contains(url.path), url.query == nil, url.fragment == nil
+        else { return (nil, "Use the form ssh://[user@]host[:daemonPort].") }
+    }
     return (url, "")
 }
 
@@ -23,6 +30,8 @@ func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
 func isRemoteHTTP(_ url: URL) -> Bool {
     url.scheme?.lowercased() == "http" && !["localhost", "127.0.0.1", "::1"].contains(url.host?.lowercased())
 }
+
+func isSSH(_ url: URL) -> Bool { url.scheme?.lowercased() == "ssh" }
 
 /// These context menu items leave the editor without the unsaved-work prompt.
 final class EditorWebView: WKWebView {
@@ -49,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     /// The origin the web view loads. It is a loopback origin when the `Forwarder` is in use.
     private var loadOrigin: String?
     private var forwarder: Forwarder?
+    private var tunnel: SSHTunnel?
     private var settings: NSWindow!
     private let urlField = NSTextField(frame: NSRect(x: 20, y: 98, width: 400, height: 24))
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -96,6 +106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         pageURL = nil
         makeWebView()
         forwarder?.forward(to: nil)
+        if serverURL.map(isSSH) != true {
+            tunnel?.stop()
+            tunnel = nil
+        }
         if let url = serverURL {
             daemon.stop()
             return show(url)
@@ -109,6 +123,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard let host = url.host else { return }
         loadingURL = url
         var target = url
+        if isSSH(url) {
+            // Loads again when the tunnel is ready.
+            guard let tunnel, tunnel.url == url, tunnel.isReady, tunnel.isRunning
+            else { return startTunnel(url) { self.load() } }
+            target = SSHTunnel.page
+        }
         if isRemoteHTTP(url) {
             do {
                 let forwarder = try forwarder ?? Forwarder()
@@ -142,6 +162,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.load(URLRequest(url: target))
     }
 
+    private func startTunnel(_ url: URL, then ready: @escaping () -> Void = {}) {
+        tunnel?.stop()
+        do {
+            tunnel = try SSHTunnel(url: url, ready: ready) { self.openSettings($0) }
+        } catch {
+            openSettings("Cannot run ssh: \(error.localizedDescription)")
+        }
+    }
+
     /// False if the error is one to ignore.
     @discardableResult
     private func loadFailed(_ error: Error) -> Bool {
@@ -149,7 +178,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         // A newer navigation replaced this one, or WebKit handed it off.
         if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return false }
         let cause = forwarder?.lastError.map { " (\($0.localizedDescription))" } ?? ""
-        openSettings("Cannot load \(loadingURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)")
+        let message = "Cannot load \(loadingURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)"
+        if let tunnel {
+            // ssh reports a refused connection to the daemon on stderr, which can arrive after this error.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                if tunnel === self.tunnel { self.openSettings("\(message)\n\(tunnel.errors)") }
+            }
+        } else {
+            openSettings(message)
+        }
         return true
     }
 
@@ -198,7 +235,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let parsed = parseServerURL(urlField.stringValue)
         guard let url = parsed.url else { return errorLabel.stringValue = parsed.reason }
         errorLabel.stringValue = ""
-        if url == pageURL { return save(url) }
+        if url == pageURL {
+            save(url)
+            // Only the tunnel starts again. A new load of the page would restart Neovim.
+            if isSSH(url), tunnel?.isRunning != true { startTunnel(url) }
+            return
+        }
         let replace = {
             self.confirmDiscard("Changing the server") { proceed in
                 guard proceed else { return }
@@ -207,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 self.pageURL = nil
                 self.makeWebView()
                 self.forwarder?.forward(to: nil)
-                // Forwarded servers share one origin. A cached page or service worker of the old one must go.
+                // Forwarded servers share one origin, and so do SSH servers. A cached page or service worker of the old one must go.
                 self.webView.configuration.websiteDataStore.removeData(
                     ofTypes: [
                         WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache,
@@ -379,7 +421,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // MARK: Self-check
 
     /// `--self-check`: waits for the editor, prints the result and exits.
-    private func runSelfCheck() {
+    private func runSelfCheck(waited: Int = 0) {
+        // An SSH tunnel delays the load. A script that runs before the commit is lost with the blank page.
+        if pageURL == nil, waited < 60 {
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.runSelfCheck(waited: waited + 1) }
+        }
         let script = """
             for (let i = 0; i < 300 && !window.__webnvim?.isConnected(); i++) {
               await new Promise((resolve) => setTimeout(resolve, 100));
