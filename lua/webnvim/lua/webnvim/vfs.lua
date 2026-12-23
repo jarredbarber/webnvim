@@ -26,7 +26,30 @@ function M.focus_checktime()
   end)
 end
 
---- Installs HOSTFS cache invalidation autocmds.
+local saved_modes = {}
+
+local function restore_modes()
+  for path, mode in pairs(saved_modes) do
+    vim.uv.fs_chmod(path, mode)
+  end
+  saved_modes = {}
+end
+
+-- This Neovim build has no `:w!` step that makes a read-only file writable. Without it the open
+-- fails, and Neovim then removes the file and creates an empty one in its place.
+local function make_writable(path)
+  local stat = vim.uv.fs_stat(path)
+  if not stat or stat.type ~= "file" or math.floor(stat.mode / 128) % 2 == 1 then
+    return
+  end
+  local mode = stat.mode % 4096
+  assert(vim.uv.fs_chmod(path, mode + 128))
+  saved_modes[path] = mode
+  -- BufWritePost does not run when the write fails.
+  vim.schedule(restore_modes)
+end
+
+--- Installs HOSTFS cache invalidation and write autocmds.
 function M.setup()
   if M._setup_done then
     return
@@ -50,7 +73,15 @@ function M.setup()
       if vim.uv.fs_stat(ev.match) then
         M.clear_path(ev.match)
       end
+      if vim.v.cmdbang == 1 then
+        make_writable(ev.match)
+      end
     end,
+  })
+  -- Restore before `:wq!` exits.
+  vim.api.nvim_create_autocmd({ "BufWritePost", "FileWritePost" }, {
+    group = cache_group,
+    callback = restore_modes,
   })
   -- A shada write merges with the file on disk, which must not be the prefetched copy.
   vim.api.nvim_create_autocmd("VimEnter", {

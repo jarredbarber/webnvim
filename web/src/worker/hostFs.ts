@@ -43,6 +43,8 @@ interface HostStream extends FsStream {
   _hostWriteBuf: Uint8Array | null;
   _hostWriteLen: number;
   _hostDirty: boolean;
+  /** Set when a flush failed. Later `fsync` and `close` report it and do not send again. */
+  _hostFlushError: unknown;
   _hostReadWindow: ReadWindow | null;
 }
 
@@ -305,10 +307,26 @@ export function createHostFs(m: EmscriptenModule) {
     const payload = stream._hostWriteBuf
       ? stream._hostWriteBuf.slice(0, stream._hostWriteLen)
       : new Uint8Array(0);
-    const mtimeMs = client.write(path, payload, { created: stream._hostCreated });
+    // The caller sees a failure, so a later retry would change the host file behind its back.
     stream._hostDirty = false;
-    cache.drop(path);
-    applyWriteMtime(stream, mtimeMs);
+    stream._hostFlushError = undefined;
+    try {
+      applyWriteMtime(stream, client.write(path, payload, { created: stream._hostCreated }));
+    } catch (err) {
+      stream._hostFlushError = err;
+      throw err;
+    } finally {
+      // After a failure the host state is unknown.
+      cache.drop(path);
+    }
+  }
+
+  function syncHostStream(stream: HostStream): void {
+    if (stream._hostDirty) {
+      flushHostWriteStream(stream);
+    } else if (stream._hostFlushError !== undefined) {
+      throw stream._hostFlushError;
+    }
   }
 
   // Emscripten and the daemon both refuse to truncate a 0444 file. The stream that created it may.
@@ -426,7 +444,7 @@ export function createHostFs(m: EmscriptenModule) {
             const follow = !attr.dontFollow;
             const stat = client.json<HostStat>('POST', '/api/fs/chmod', {
               path,
-              mode: attr.mode & 0o777,
+              mode: attr.mode & 0o7777,
               follow,
             });
             node.mode = stat.mode;
@@ -601,6 +619,7 @@ export function createHostFs(m: EmscriptenModule) {
         stream._hostWriteBuf = stream._hostLoaded ? new Uint8Array(0) : null;
         stream._hostWriteLen = 0;
         stream._hostDirty = !stream._hostAppend && truncated;
+        stream._hostFlushError = undefined;
         stream._hostReadWindow = null;
       },
       read(
@@ -753,16 +772,12 @@ export function createHostFs(m: EmscriptenModule) {
         return position;
       },
       fsync(stream: HostStream): number {
-        if (stream._hostDirty) {
-          flushHostWriteStream(stream);
-        }
+        syncHostStream(stream);
         return 0;
       },
       close(stream: HostStream): void {
         stream._hostReadWindow = null;
-        if (stream._hostDirty) {
-          flushHostWriteStream(stream);
-        }
+        syncHostStream(stream);
       },
     },
     async prefetch(paths: string[]): Promise<void> {

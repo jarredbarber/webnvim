@@ -170,26 +170,55 @@ fn write_atomic_temp(
     parent_dir: &Path,
     target: &Path,
     bytes: &[u8],
-    preserve_permissions: Option<std::fs::Permissions>,
+    original: Option<&std::fs::Metadata>,
 ) -> io::Result<()> {
     let mut tmp = NamedTempFile::new_in(parent_dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    if let Some(perms) = preserve_permissions {
-        tmp.as_file().set_permissions(perms)?;
+    if let Some(meta) = original {
+        // The owner goes first, because a change of owner clears the setuid and setgid bits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let new = tmp.as_file().metadata()?;
+            if (new.uid(), new.gid()) != (meta.uid(), meta.gid()) {
+                std::os::unix::fs::fchown(tmp.as_file(), Some(meta.uid()), Some(meta.gid()))?;
+            }
+        }
+        tmp.as_file().set_permissions(meta.permissions())?;
     }
+    tmp.as_file().sync_all()?;
     tmp.persist(target)
         .map_err(|err| err.error)?;
     Ok(())
 }
 
-/// Keeps the inode, so hard links and extended attributes survive, but a crash can leave a partial file.
-fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).open(target)?;
+fn overwrite(mut file: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
     file.write_all(bytes)?;
     file.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     file.sync_all()
+}
+
+/// Keeps the inode, so hard links and extended attributes survive. A failed write restores the old
+/// bytes, but a crash during the write can leave a partial file.
+fn write_in_place(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_in_place_with(target, bytes, overwrite)
+}
+
+fn write_in_place_with(
+    target: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&std::fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(target)?;
+    let mut old = Vec::new();
+    file.read_to_end(&mut old)?;
+    write(&file, bytes).inspect_err(|_| {
+        // Free the added length first, so that a full disk has room for the old bytes.
+        let _ = file.set_len(u64::try_from(old.len()).unwrap_or(u64::MAX));
+        let _ = overwrite(&file, &old);
+    })
 }
 
 fn append_to_file(target: &Path, bytes: &[u8]) -> io::Result<std::fs::Metadata> {
@@ -697,21 +726,25 @@ impl HostFsService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let (preserve_permissions, hard_linked) = match std::fs::metadata(&target) {
+        let original = match std::fs::metadata(&target) {
             Ok(meta) => {
                 Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                (Some(meta.permissions()), metadata_to_stat(&meta).nlink > 1)
+                Some(meta)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (None, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(HostFsError::from_io(&err)),
         };
+        let hard_linked = original
+            .as_ref()
+            .is_some_and(|meta| metadata_to_stat(meta).nlink > 1);
 
         if hard_linked {
             write_in_place(&target, bytes)?;
         } else {
-            let exists = preserve_permissions.is_some();
-            match write_atomic_temp(&parent_dir, &target, bytes, preserve_permissions) {
-                // The directory does not allow a new file, but the target itself can be writable.
+            let exists = original.is_some();
+            match write_atomic_temp(&parent_dir, &target, bytes, original.as_ref()) {
+                // The directory does not allow a new file, or the new file cannot get the owner of
+                // the target, but the target itself can be writable.
                 Err(err)
                     if exists && err.kind() == io::ErrorKind::PermissionDenied =>
                 {
@@ -870,7 +903,7 @@ impl HostFsService {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(mode & 0o777))?;
+            std::fs::set_permissions(&resolved, std::fs::Permissions::from_mode(mode & 0o7777))?;
         }
         #[cfg(not(unix))]
         {
@@ -1735,6 +1768,82 @@ mod tests {
         saved.unwrap_or_else(|e| panic!("save: {e}"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"new".as_slice()));
         assert_eq!(created.err().map(|e| e.errno), Some("EACCES"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_preserves_mode_and_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("f.sh");
+        std::fs::write(&file, b"old").unwrap_or_else(|e| panic!("write: {e}"));
+        let inherited = std::fs::metadata(&file).map_or(0, |m| m.gid());
+        let groups = std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .unwrap_or_else(|e| panic!("id: {e}"));
+        let Some(gid) = String::from_utf8_lossy(&groups.stdout)
+            .split_whitespace()
+            .filter_map(|g| g.parse::<u32>().ok())
+            .find(|&g| g != inherited && std::os::unix::fs::chown(&file, None, Some(g)).is_ok())
+        else {
+            return; // No supplementary group.
+        };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o2750))
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+
+        svc.write(&file, b"new", false)
+            .unwrap_or_else(|e| panic!("save: {e}"));
+        let meta = std::fs::metadata(&file).unwrap_or_else(|e| panic!("stat: {e}"));
+        assert_eq!((meta.gid(), meta.mode() & 0o7777), (gid, 0o2750));
+
+        let stat = svc
+            .chmod(&file, 0o4755, true)
+            .unwrap_or_else(|e| panic!("chmod: {e}"));
+        assert_eq!(stat.mode & 0o7777, 0o4755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_before_rename_keeps_the_original_and_no_temp_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"old content").unwrap_or_else(|e| panic!("write: {e}"));
+        // A file of root as the original: only root can give the temp file that owner.
+        let foreign = std::fs::metadata("/").unwrap_or_else(|e| panic!("stat: {e}"));
+        if std::fs::metadata(&file).map_or(0, |m| m.uid()) == foreign.uid() {
+            return;
+        }
+
+        let err = write_atomic_temp(root.path(), &file, b"new", Some(&foreign))
+            .err()
+            .unwrap_or_else(|| panic!("expected EPERM"));
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"old content".as_slice()));
+        assert_eq!(std::fs::read_dir(root.path()).map_or(0, Iterator::count), 1);
+    }
+
+    #[test]
+    fn failed_in_place_write_restores_the_old_content() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let file = root.path().join("f.txt");
+        std::fs::write(&file, b"old content").unwrap_or_else(|e| panic!("write: {e}"));
+
+        // One failure after the file got longer, one after it got shorter.
+        for partial in [b"NEW BYTES THAT GO PAST THE OLD END".as_slice(), b"x"] {
+            let err = write_in_place_with(&file, partial, |f, bytes| {
+                overwrite(f, bytes)?;
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected the simulated failure"));
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"old content".as_slice()));
+        }
     }
 
     #[test]

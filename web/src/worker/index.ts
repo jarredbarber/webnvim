@@ -249,6 +249,10 @@ self.onmessage = async (ev: MessageEvent) => {
               '--embed',
               '--cmd',
               'set noautoread',
+              // Each save is one atomic PUT. A backup copy needs many requests and leaves the
+              // target missing or empty between them.
+              '--cmd',
+              'set nowritebackup',
               '--cmd',
               `set directory=${MEMFS_SWAP_DIR}//`,
             ];
