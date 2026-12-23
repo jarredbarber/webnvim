@@ -50,9 +50,10 @@ function sanitize(root: ParentNode): boolean {
     el.remove();
   };
   // `noscript` parses differently with scripting on, which the frame has and `DOMParser` has not.
-  root
-    .querySelectorAll('base, meta[http-equiv], noscript, script[type="speculationrules" i]')
-    .forEach(remove);
+  root.querySelectorAll('base, meta[http-equiv], noscript').forEach(remove);
+  root.querySelectorAll('script[type]').forEach((el) => {
+    if (el.getAttribute('type')!.trim().toLowerCase() === 'speculationrules') remove(el);
+  });
   root.querySelectorAll('link').forEach((el) => {
     if (el.getAttribute('rel')?.trim().toLowerCase() !== 'stylesheet') remove(el);
   });
@@ -113,7 +114,9 @@ async function readAsset(
 ): Promise<string | null> {
   const segments = assetSegments(ref);
   if (!segments) return null;
-  const type = types.get(segments[segments.length - 1].split('.').pop()!.toLowerCase());
+  const name = segments[segments.length - 1];
+  const dot = name.lastIndexOf('.');
+  const type = dot < 0 ? undefined : types.get(name.slice(dot + 1).toLowerCase());
   if (!type) return null;
 
   let path = directory;

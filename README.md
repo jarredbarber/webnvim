@@ -109,7 +109,7 @@ The file must be in a directory that the daemon serves. The limits are 20 MiB fo
 
 ## Preview
 
-`:WebnvimPreview` opens or closes the pane for a `markdown` or `html` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim.
+`:WebnvimPreview` opens or closes the pane for a `markdown` or `html` buffer. `Escape` in the pane, or a click on the editor, gives the keys back to Neovim. For an HTML file, the pane then reloads and loses its scroll position.
 
 The preview is a sandboxed frame. It cannot reach the daemon, the editor page or the network.
 
@@ -117,7 +117,11 @@ The preview is a sandboxed frame. It cannot reach the daemon, the editor page or
 - **Scripts:** Scripts in Markdown do not run. Inline scripts in an HTML file run inside the sandbox.
 - **Local assets:** Only `<img src>` and `<link rel="stylesheet">` load local files. The reference must be relative and point into the directory of the document or below it. Hidden names, `..` and symlinks are refused. Allowed types are png, jpg, jpeg, gif, webp, avif, bmp, ico, svg and css. The limits are 10 MiB for each file and 25 MiB for each render. `url()` and `@import` in CSS are not followed.
 
-Some limits remain for HTML files with scripts. WebRTC and DNS hints that a script adds are not covered by the Content Security Policy. Such a script can send only what the frame holds: the document and its inlined images and CSS. After you click in the frame, its script can take keyboard focus until the next edit reloads it. A script with an endless loop may freeze the tab.
+Some limits remain for HTML files with scripts:
+
+- While the pane has the keyboard, its script receives the keys that you type. After one click in the pane, the script can also take the keyboard by itself. A click on the editor gets it back. A script can disable `Escape`.
+- The Content Security Policy does not cover WebRTC or DNS hints that a script adds. Through them, a script can send the document, its inlined images and CSS, and the keys that it received.
+- A script with an endless loop may freeze the tab.
 
 ## Authentication
 

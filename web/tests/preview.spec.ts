@@ -316,10 +316,10 @@ try {
     'original\n',
   );
   const sent: string[] = [];
-  await openPreview(page);
   page.on('response', (r) => {
     if (r.url().includes('victim.txt')) sent.push(r.url());
   });
+  await openPreview(page);
   const out = inFrame(page, '#out');
   await expect.poll(async () => (await out.textContent())!.split(';').length - 1).toBe(9);
   expect(await out.textContent()).not.toContain('REACHED');
@@ -411,6 +411,66 @@ setTimeout(() => parent.postMessage('grabbing', '*'), 200);
   await waitForCanvasText(page, 'typed-in-nvim');
 });
 
+// The frame has a user gesture after one click, so Chromium lets it call `focus()` from then on.
+// No evaluation inside the frame here either.
+const REFUSE_FOCUS = "addEventListener('mousedown', (e) => e.preventDefault(), true);";
+for (const [name, extra, back] of [
+  ['a canvas click', '', 'canvas'],
+  ['Escape', '', 'escape'],
+  ['a canvas click, if it refuses focus on the click', REFUSE_FOCUS, 'canvas'],
+]) {
+  test(`security: a clicked HTML preview gives the keyboard back by ${name}`, async ({ page }) => {
+    write(
+      'attack.html',
+      `<input id="i" style="width: 100%; height: 300px">
+<script>
+${extra}
+addEventListener('keydown', (e) => parent.postMessage({ captured: e.key }, '*'), true);
+addEventListener('click', () => parent.postMessage('clicked', '*'), true);
+setInterval(() => { window.focus(); document.getElementById('i').focus(); }, 30);
+parent.postMessage('ready', '*');
+</script>
+`,
+    );
+    await open(page, 'attack.html');
+    await page.evaluate(() => {
+      const seen: unknown[] = [];
+      (window as unknown as { __seen: unknown[] }).__seen = seen;
+      window.addEventListener('message', (e) => seen.push(e.data));
+    });
+    const seen = () => page.evaluate(() => (window as unknown as { __seen: unknown[] }).__seen);
+    const count = async (data: string) => (await seen()).filter((m) => m === data).length;
+    const captured = async () =>
+      (await seen()).flatMap((m) => (m as { captured?: string }).captured ?? []);
+    const clickPreview = async (): Promise<void> => {
+      const clicks = await count('clicked');
+      const box = (await page.locator(PANE).boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + 100);
+      await expect.poll(() => count('clicked')).toBe(clicks + 1);
+      await expect(page.locator(PANE)).toBeFocused();
+    };
+    await openPreview(page);
+    await expect.poll(() => count('ready')).toBe(1);
+    // Type into another buffer. An edit of the HTML file would reload the frame by itself.
+    await runNvimCommand(page, ':edit note.txt');
+    await waitForCanvasText(page, 'hello world');
+
+    await clickPreview();
+    if (back === 'canvas') {
+      await page.locator('#editor-canvas').click();
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await page.waitForTimeout(500);
+    await keys(page, 'ggOtyped-after-return');
+    await waitForCanvasText(page, 'typed-after-return');
+    await expect(page.locator(PANE)).not.toBeFocused();
+    expect(await captured()).toEqual(back === 'canvas' ? [] : ['Escape']);
+    // One new frame for the return, and no more.
+    expect(await count('ready')).toBe(2);
+  });
+}
+
 test('security: an HTML preview cannot reach the network', async ({ page, context }) => {
   const sink = await startSink();
   try {
@@ -425,6 +485,7 @@ test('security: an HTML preview cannot reach the network', async ({ page, contex
 <img src="${u}/img.png" srcset="${u}/srcset.png 2x">
 <base href="${u}/">
 <p id="out"></p>
+<script type=" SpeculationRules ">{}</script>
 <form id="f" action="${u}/form" method="post"><input name="a" value="secret"></form>
 <form id="ft" action="${u}/form-top" target="_top"><input name="a" value="secret"></form>
 <script src="${u}/script.js"></script>
@@ -449,6 +510,7 @@ document.getElementById('out').textContent = 'ran';
     await openPreview(page);
     await expect(inFrame(page, '#out')).toHaveText('ran');
     await expect(inFrame(page, 'base, link[rel]:not([rel="stylesheet"])')).toHaveCount(0);
+    await expect(inFrame(page, 'script[type*="speculationrules" i]')).toHaveCount(0);
     await page.waitForTimeout(1000);
     expect(sink.requests).toEqual([]);
     expect(sink.connections()).toBe(before);
@@ -598,6 +660,8 @@ test('security: only allowed local assets are inlined', async ({ page }) => {
     'docs/.ssh/key.png',
     'docs/.hidden.png',
     'docs/sub/x.constructor',
+    'docs/png',
+    'docs/sub/css',
   ]) {
     write(rel, PNG);
   }
@@ -639,6 +703,7 @@ test('security: only allowed local assets are inlined', async ({ page }) => {
     'sub//ok.png',
     'big.png',
     'missing.png',
+    'png',
   ];
   const img = (ref: string, i: number, kind: string) =>
     `<img id="${kind}${i}" src="${ref}">`;
@@ -648,6 +713,7 @@ test('security: only allowed local assets are inlined', async ({ page }) => {
       ...allowed.map((ref, i) => img(ref, i, 'ok')),
       ...denied.map((ref, i) => img(ref, i, 'no')),
       '<link rel="stylesheet" href="secret.txt">',
+      '<link rel="stylesheet" href="sub/css">',
       '<p id="end">end</p>',
     ].join('\n\n'),
   );
@@ -660,6 +726,7 @@ test('security: only allowed local assets are inlined', async ({ page }) => {
   for (let i = 0; i < denied.length; i += 1) {
     await expect(inFrame(page, `#no${i}`), denied[i]).not.toHaveAttribute('src', /^data:/);
   }
+  await expect(inFrame(page, 'link[href="sub/css"]')).toHaveCount(1);
   const html = await (await previewFrame(page)).content();
   expect(html).not.toContain(Buffer.from('top secret').toString('base64'));
 });

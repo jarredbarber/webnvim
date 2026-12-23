@@ -29,6 +29,8 @@ export class PreviewPane {
   /** Makes a finished render stale after a newer one starts or the pane closes. */
   private generation = 0;
   private rendering = false;
+  /** True when the current HTML frame has had focus, and so maybe a user gesture. */
+  private frameHadFocus = false;
   private disposed = false;
 
   constructor(private readonly options: PreviewPaneOptions) {}
@@ -64,7 +66,10 @@ export class PreviewPane {
     this.shown = null;
     this.frame?.remove();
     this.frame = null;
+    this.frameHadFocus = false;
     window.removeEventListener('message', this.onMessage);
+    window.removeEventListener('blur', this.onBlur);
+    window.removeEventListener('focus', this.onFocus, true);
   }
 
   private async render({ filetype, path, text }: OpenPayload): Promise<void> {
@@ -108,11 +113,15 @@ export class PreviewPane {
     this.frameLoaded = false;
     this.sentContent = content;
     this.sentLine = null;
+    this.frameHadFocus = false;
     if (this.frame) {
       this.frame.replaceWith(frame);
     } else {
       this.options.anchor.after(frame);
       window.addEventListener('message', this.onMessage);
+      window.addEventListener('blur', this.onBlur);
+      // Capture: also sees `focus` of each element of this page.
+      window.addEventListener('focus', this.onFocus, true);
     }
     this.frame = frame;
   }
@@ -137,5 +146,22 @@ export class PreviewPane {
     if (event.source === this.frame?.contentWindow && event.data === ESCAPE_MESSAGE) {
       this.options.focusEditor();
     }
+  };
+
+  /** Focus left this window. Only an HTML frame runs script from the source. */
+  private readonly onBlur = (): void => {
+    if (this.shown?.filetype === 'html' && document.activeElement === this.frame) {
+      this.frameHadFocus = true;
+    }
+  };
+
+  /**
+   * Focus is back on this page. After one click in the frame, its script can call `focus()` at any
+   * time and so take the keys again. A new document has no user gesture, so it cannot. `inert`
+   * does not stop `focus()`.
+   */
+  private readonly onFocus = (): void => {
+    if (!this.frameHadFocus || !this.shown || document.activeElement === this.frame) return;
+    this.load(this.shown.filetype, this.shown.content);
   };
 }
