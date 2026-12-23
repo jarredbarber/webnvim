@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -12,10 +13,11 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::debug;
 use webnvim_protocol::{
-    DEFAULT_WS_HEARTBEAT_SECS, ErrorCode, JSONRPC_VERSION, ProtocolError, SystemRequest, SystemRequestEnvelope,
+    DEFAULT_WS_HEARTBEAT_SECS, ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SystemRequest,
+    SystemRequestEnvelope,
     SystemResponse, SystemResponseEnvelope,
 };
-use webnvim_system::{SpawnEvent, SpawnManager, ws_payload_limit};
+use webnvim_system::{SpawnEvent, SpawnManager, SystemError, ws_payload_limit};
 
 use crate::AppState;
 
@@ -264,6 +266,24 @@ async fn write_outbound<S: Sink<Message> + Unpin>(
     }
 }
 
+/// Sends the reply from a task, so that a full channel does not stop the request loop.
+fn reply_later(
+    replies: &mut JoinSet<()>,
+    outbound_tx: &mpsc::Sender<SystemResponseEnvelope>,
+    req_id: RequestId,
+    result: impl Future<Output = Result<SystemResponse, SystemError>> + Send + 'static,
+) {
+    let outbound = outbound_tx.clone();
+    replies.spawn(async move {
+        let response = result
+            .await
+            .unwrap_or_else(|err| SystemResponse::Error(err.to_protocol_error()));
+        let _ = outbound
+            .send(SystemResponseEnvelope::new(Some(req_id), response))
+            .await;
+    });
+}
+
 async fn serve_ws(socket: WebSocket, state: AppState) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -399,16 +419,27 @@ async fn serve_ws(socket: WebSocket, state: AppState) {
                         }
                     }
                     SystemRequest::SpawnKill(kill_req) => {
-                        let spawn_clone = spawn_manager.clone();
-                        let outbound_clone = outbound_tx.clone();
-                        replies.spawn(async move {
-                            let response = match spawn_clone.kill(kill_req).await {
-                                Ok(stream_id) => SystemResponse::SpawnKillAck { stream_id },
-                                Err(err) => SystemResponse::Error(err.to_protocol_error()),
-                            };
-                            let _ = outbound_clone
-                                .send(SystemResponseEnvelope::new(Some(req_id), response))
-                                .await;
+                        let manager = spawn_manager.clone();
+                        reply_later(&mut replies, &outbound_tx, req_id, async move {
+                            let result = manager.kill(kill_req).await;
+                            result.map(|stream_id| SystemResponse::SpawnKillAck { stream_id })
+                        });
+                    }
+                    SystemRequest::SpawnResize(resize_req) => {
+                        // Not from a task, so that resizes apply in the order of the requests.
+                        let response = match spawn_manager.resize(resize_req).await {
+                            Ok(stream_id) => SystemResponse::SpawnResizeAck { stream_id },
+                            Err(err) => SystemResponse::Error(err.to_protocol_error()),
+                        };
+                        let _ = outbound_tx
+                            .send(SystemResponseEnvelope::new(Some(req_id), response))
+                            .await;
+                    }
+                    SystemRequest::SpawnConsumed(consumed_req) => {
+                        let manager = spawn_manager.clone();
+                        reply_later(&mut replies, &outbound_tx, req_id, async move {
+                            let result = manager.consumed(consumed_req).await;
+                            result.map(|stream_id| SystemResponse::SpawnConsumedAck { stream_id })
                         });
                     }
                 }

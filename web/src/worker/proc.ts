@@ -13,6 +13,7 @@ import {
   PROC_STDOUT,
   type ProcMessage,
   type ProcSpawn,
+  type PtySize,
 } from '../net/procFrames';
 import type { EmscriptenModule } from './emscripten';
 import { MEMFS_TMP_DIR } from './runtime';
@@ -24,6 +25,15 @@ const O_NONBLOCK = 0o4000;
 const EAGAIN = 6;
 const ESRCH = 71;
 const SIGPIPE = 13;
+/** Output of a pseudoterminal that is read before the daemon hears of it. */
+const CONSUMED_REPORT_BYTES = 32 * 1024;
+/** A terminal that prints all the time must not keep the HOSTFS cache empty. */
+const TERMINAL_CHANGE_INTERVAL_MS = 250;
+/** Signal numbers differ between hosts, so send the name. These are the numbers of Emscripten. */
+const SIGNAL_NAMES: Record<number, string> = {
+  1: 'HUP', 2: 'INT', 3: 'QUIT', 9: 'KILL', 10: 'USR1', 12: 'USR2', 15: 'TERM', 18: 'CONT',
+  19: 'STOP', 28: 'WINCH',
+};
 /** The page waits for the connection and for the daemon. This is only a last resort. */
 const BLOCK_TIMEOUT_MS = 40_000;
 
@@ -54,6 +64,8 @@ interface Proc {
   /** A process of `which`, which does not change host files. */
   internal?: boolean;
   failed?: number;
+  /** On a pseudoterminal: the output that Neovim has read and the daemon has not heard of. */
+  consumed?: number;
   exit?: { code: number; signal: number };
 }
 
@@ -61,8 +73,8 @@ export interface ProcOptions {
   /** Without a host connection, no program exists. */
   enabled: boolean;
   sab: SharedArrayBuffer;
-  /** Called after a host process ends. */
-  onExit: () => void;
+  /** Called when a host process can have changed files: it has ended, or a terminal has output. */
+  onHostChange: () => void;
 }
 
 /**
@@ -88,6 +100,9 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const inherited = inheritedStream();
   let nextPid = PID_BASE;
   let nextDevice = 1;
+  /** Terminal output that `onHostChange` has not been called for, and the time of the last call. */
+  let terminalOutput = false;
+  let lastChange = 0;
   const major: number = FS.makedev(80, 0);
 
   // `uv_browser_shared_state_t` of libuv: generation, readable[256], writable[256].
@@ -123,6 +138,14 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       }
       s.queued -= n;
       setReadable(s);
+      const proc = procs.get(s.pid);
+      if (proc?.consumed !== undefined && proc.out === s) {
+        proc.consumed += n;
+        if (proc.consumed >= CONSUMED_REPORT_BYTES || s.queued === 0) {
+          if (proc.consumed > 0) send(s.pid, { op: 'consumed', bytes: proc.consumed });
+          proc.consumed = 0;
+        }
+      }
       if (n === 0 && !s.eof) throw new FS.ErrnoError(EAGAIN);
       return n;
     },
@@ -139,9 +162,12 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       streams.delete(stream.fd);
       s.fd = -1;
       s.closed = true;
-      // Closing the stream that feeds stdin of a process is the end of its input.
+      // Closing the stream that feeds stdin of a process is the end of its input. A terminal stays
+      // open until `hangup`.
       const proc = procs.get(s.pid);
-      if (proc && proc.out !== s && proc.err !== s) sendStdin(s.pid, new Uint8Array(0), true);
+      if (proc && proc.consumed === undefined && proc.out !== s && proc.err !== s) {
+        sendStdin(s.pid, new Uint8Array(0), true);
+      }
     },
   });
   function openStream(): number {
@@ -168,6 +194,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   function poll(): number {
     let tail = Atomics.load(head, 1);
     const end = Atomics.load(head, 0);
+    let changed = false;
     while (tail !== end) {
       const header = new DataView(ringBytes(tail, PROC_FRAME_HEADER_BYTES).buffer);
       const length = header.getUint32(0, true);
@@ -188,15 +215,27 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
           s.eof = true;
           setReadable(s);
         }
-        if (!proc.internal) options.onExit();
+        changed ||= !proc.internal;
       } else {
         const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
-        // SIGPIPE, as for a process that writes to a closed pipe.
-        if (s?.closed) send(header.getUint32(5, true), { op: 'kill', signal: SIGPIPE });
-        else if (s) enqueue(s, body);
+        // SIGPIPE, as for a process that writes to a closed pipe. A terminal has no pipe, and
+        // ends with `hangup`, so drop its output.
+        if (s?.closed) {
+          if (proc.consumed === undefined) {
+            send(header.getUint32(5, true), { op: 'kill', signal: SIGPIPE });
+          }
+        } else if (s) enqueue(s, body);
+        // A command in a shell that still runs can have changed files.
+        terminalOutput ||= proc.consumed !== undefined;
       }
     }
     Atomics.store(head, 1, tail);
+    // Neovim polls before it handles input, so a later call sees output that waits here.
+    if (changed || (terminalOutput && Date.now() - lastChange >= TERMINAL_CHANGE_INTERVAL_MS)) {
+      terminalOutput = false;
+      lastChange = Date.now();
+      options.onHostChange();
+    }
     return end;
   }
 
@@ -252,6 +291,7 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
         streams.get(fd)?.peer ?? streams.get(fd) ?? (fd === 1 || fd === 2 ? inherited : undefined);
       const stdin = target(fin);
       const proc: Proc = { out: target(fout), err: target(ferr), started: false };
+      if (spawn.pty) proc.consumed = 0;
       const pid = start(spawn, !stdin, proc);
       for (const s of [stdin, proc.out, proc.err]) if (s) s.pid = pid;
       return waitForStart(pid, proc);
@@ -278,8 +318,14 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     },
     kill(pid: number, signal: number): number {
       if (!procs.has(pid)) return -ESRCH;
-      if (signal !== 0) send(pid, { op: 'kill', signal });
+      if (signal !== 0) send(pid, { op: 'kill', signal: SIGNAL_NAMES[signal] ?? signal });
       return 0;
+    },
+    resize(pid: number, size: PtySize): void {
+      if (procs.has(pid)) send(pid, { op: 'resize', size });
+    },
+    hangup(pid: number): void {
+      if (procs.has(pid)) send(pid, { op: 'hangup' });
     },
   };
 }

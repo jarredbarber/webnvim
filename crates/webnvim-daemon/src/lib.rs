@@ -219,6 +219,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "home_dir": state.canon_home_dir.as_ref().map(|p| p.to_string_lossy()),
         // Neovim in the browser searches and extends this, not a `PATH` of its own.
         "path": std::env::var("PATH").ok(),
+        // The default of `'shell'`.
+        "shell": std::env::var("SHELL").ok(),
     }))
 }
 

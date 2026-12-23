@@ -17,8 +17,8 @@ use webnvim_daemon::{
     build_router,
 };
 use webnvim_protocol::{
-    ErrorCode, RequestId, SpawnExit, SpawnKill, SpawnSignal, SpawnStart, SpawnStdin,
-    SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri,
+    ErrorCode, PTY_WINDOW_BYTES, PtySize, RequestId, SpawnConsumed, SpawnExit, SpawnKill,
+    SpawnResize, SpawnSignal, SpawnStart, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, Uri,
 };
 
 type WsStream =
@@ -159,6 +159,14 @@ async fn rpc_call(ws: &mut WsStream, id: u64, request: SystemRequest) -> SystemR
             }
         }
     }
+}
+
+async fn send_request(ws: &mut WsStream, id: u64, request: SystemRequest) {
+    let env = SystemRequestEnvelope::new(RequestId::Number(id), request);
+    let text = serde_json::to_string(&env).unwrap_or_else(|e| panic!("serialize req: {e}"));
+    ws.send(Message::Text(text.into()))
+        .await
+        .unwrap_or_else(|e| panic!("ws send: {e}"));
 }
 
 async fn recv_next_ws_envelope(ws: &mut WsStream, timeout: Duration) -> SystemResponseEnvelope {
@@ -660,6 +668,7 @@ while True:
             timeout_ms: None,
             close_stdin: false,
             stdin_b64: None,
+            pty: None,
         }),
     )
     .await
@@ -787,6 +796,7 @@ fn cwd_spawn(stream_id: u64, cwd: &std::path::Path, script: &str) -> SystemReque
         timeout_ms: None,
         close_stdin: true,
         stdin_b64: None,
+        pty: None,
     })
 }
 
@@ -863,6 +873,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
             timeout_ms: None,
             close_stdin: true,
             stdin_b64: None,
+            pty: None,
         }),
     )
     .await
@@ -907,6 +918,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
             timeout_ms: Some(120),
             close_stdin: true,
             stdin_b64: None,
+            pty: None,
         }),
     )
     .await
@@ -947,6 +959,7 @@ async fn spawn_cwd_env_timeout_and_kill_signals() {
             timeout_ms: None,
             close_stdin: true,
             stdin_b64: None,
+            pty: None,
         }),
     )
     .await
@@ -1011,6 +1024,7 @@ async fn spawn_ws_disconnect_terminates_and_reaps_children() {
             timeout_ms: None,
             close_stdin: true,
             stdin_b64: None,
+            pty: None,
         }),
     )
     .await
@@ -1097,4 +1111,219 @@ fn urlencoding_encode(input: &str) -> String {
         }
     }
     out
+}
+
+fn pty_spawn(stream_id: u64, cwd: &std::path::Path, script: &str) -> SystemRequest {
+    SystemRequest::SpawnStart(SpawnStart {
+        stream_id,
+        command: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned()],
+        cwd: Some(file_uri(cwd)),
+        env: BTreeMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]),
+        clear_env: false,
+        timeout_ms: None,
+        close_stdin: false,
+        stdin_b64: None,
+        pty: Some(PtySize { cols: 100, rows: 30 }),
+    })
+}
+
+/// Collects PTY output until it contains `needle`, or returns the exit event.
+async fn read_pty(ws: &mut WsStream, out: &mut Vec<u8>, needle: Option<&str>) -> Option<SpawnExit> {
+    loop {
+        let env = recv_next_ws_envelope(ws, Duration::from_secs(5)).await;
+        match env.response {
+            SystemResponse::SpawnOutput(o) => {
+                assert!(!o.is_stderr, "a PTY has one output stream");
+                out.extend(
+                    BASE64_STANDARD
+                        .decode(&o.data_b64)
+                        .unwrap_or_else(|e| panic!("b64: {e}")),
+                );
+                if needle.is_some_and(|n| String::from_utf8_lossy(out).contains(n)) {
+                    return None;
+                }
+            }
+            SystemResponse::SpawnExit(exit) => return Some(exit),
+            _ => {}
+        }
+    }
+}
+
+fn pty_input(stream_id: u64, data: &[u8], eof: bool) -> SystemRequest {
+    SystemRequest::SpawnStdin(SpawnStdin {
+        stream_id,
+        data_b64: BASE64_STANDARD.encode(data),
+        eof,
+    })
+}
+
+#[tokio::test]
+async fn pty_spawn_has_a_terminal_and_resizes_and_takes_signals() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+
+    let script = "[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo tty-$TERM; stty size; pwd; \
+                  read x; stty size; read y; exit 7";
+    let started = rpc_call(&mut ws, 1, pty_spawn(700, &srv.canon_root, script)).await;
+    assert_eq!(started, SystemResponse::SpawnStarted { stream_id: 700 });
+    let mut out = Vec::new();
+    let pwd = srv.canon_root.to_string_lossy().into_owned();
+    assert_eq!(read_pty(&mut ws, &mut out, Some(&pwd)).await, None);
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(text.contains("tty-xterm-256color\r\n30 100\r\n"), "{text:?}");
+
+    let resized = rpc_call(
+        &mut ws,
+        2,
+        SystemRequest::SpawnResize(SpawnResize {
+            stream_id: 700,
+            size: PtySize { cols: 61, rows: 17 },
+        }),
+    )
+    .await;
+    assert_eq!(resized, SystemResponse::SpawnResizeAck { stream_id: 700 });
+    send_request(&mut ws, 3, pty_input(700, b"\n", false)).await;
+    assert_eq!(read_pty(&mut ws, &mut out, Some("17 61")).await, None);
+    send_request(&mut ws, 4, pty_input(700, b"\n", false)).await;
+    let exit = read_pty(&mut ws, &mut out, None).await;
+    assert_eq!(exit.map(|e| (e.exit_code, e.signal)), Some((Some(7), None)));
+
+    // Ctrl-C on the input is SIGINT for the foreground process.
+    rpc_call(&mut ws, 5, pty_spawn(701, &srv.canon_root, "echo up; sleep 30")).await;
+    assert_eq!(read_pty(&mut ws, &mut out, Some("up")).await, None);
+    send_request(&mut ws, 6, pty_input(701, b"\x03", false)).await;
+    let exit = read_pty(&mut ws, &mut out, None).await;
+    assert_eq!(exit.and_then(|e| e.signal), Some(2));
+}
+
+#[tokio::test]
+async fn pty_hangup_and_disconnect_end_the_processes() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+    let mut out = Vec::new();
+
+    // Stdin `eof` closes the terminal, so a shell that ignores SIGTERM gets SIGHUP.
+    let script = "trap '' TERM; echo up; exec sleep 30";
+    rpc_call(&mut ws, 1, pty_spawn(710, &srv.canon_root, script)).await;
+    assert_eq!(read_pty(&mut ws, &mut out, Some("up")).await, None);
+    send_request(&mut ws, 2, pty_input(710, b"", true)).await;
+    let exit = read_pty(&mut ws, &mut out, None).await;
+    assert_eq!(exit.and_then(|e| e.signal), Some(1));
+
+    // A background process that keeps the terminal open does not delay the exit.
+    let script = "trap '' HUP; sleep 30 & echo bye";
+    rpc_call(&mut ws, 3, pty_spawn(711, &srv.canon_root, script)).await;
+    let exit = read_pty(&mut ws, &mut out, None).await;
+    assert_eq!(exit.and_then(|e| e.exit_code), Some(0));
+
+    // A lost connection ends the job in the foreground of an interactive shell.
+    let pid_file = srv.canon_root.join("fg.pid");
+    let script = "set -m; sh -c 'echo $$ > fg.pid; echo up; exec sleep 30'; true";
+    rpc_call(&mut ws, 4, pty_spawn(712, &srv.canon_root, script)).await;
+    assert_eq!(read_pty(&mut ws, &mut out, Some("up")).await, None);
+    let pid = std::fs::read_to_string(&pid_file).unwrap_or_else(|e| panic!("pid: {e}"));
+    drop(ws);
+    let pid: u32 = pid.trim().parse().unwrap_or_else(|e| panic!("pid {pid:?}: {e}"));
+    for _ in 0..100 {
+        if !is_pid_alive(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the foreground job {pid} outlived the connection");
+}
+
+#[tokio::test]
+async fn pty_output_stops_at_the_window_until_the_client_consumes_it() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+    let script = "stty -opost; head -c 2000000 /dev/zero; echo done";
+    rpc_call(&mut ws, 1, pty_spawn(720, &srv.canon_root, script)).await;
+
+    let mut total = 0_usize;
+    while let Ok(Some(Ok(Message::Text(text)))) =
+        tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+    {
+        let env: SystemResponseEnvelope =
+            serde_json::from_str(&text).unwrap_or_else(|e| panic!("json: {e}"));
+        if let SystemResponse::SpawnOutput(o) = env.response {
+            total += BASE64_STANDARD
+                .decode(&o.data_b64)
+                .unwrap_or_else(|e| panic!("b64: {e}"))
+                .len();
+        }
+    }
+    let window = PTY_WINDOW_BYTES as usize;
+    assert!((window..window + 64 * 1024).contains(&total), "{total}");
+
+    // Each report lets the daemon read that much more.
+    let consumed = |bytes: usize| {
+        SystemRequest::SpawnConsumed(SpawnConsumed {
+            stream_id: 720,
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+        })
+    };
+    send_request(&mut ws, 2, consumed(total)).await;
+    let mut rest = 0_usize;
+    let exit = loop {
+        match recv_next_ws_envelope(&mut ws, Duration::from_secs(5))
+            .await
+            .response
+        {
+            SystemResponse::SpawnOutput(o) => {
+                let n = BASE64_STANDARD
+                    .decode(&o.data_b64)
+                    .unwrap_or_else(|e| panic!("b64: {e}"))
+                    .len();
+                rest += n;
+                send_request(&mut ws, 3, consumed(n)).await;
+            }
+            SystemResponse::SpawnExit(exit) => break exit,
+            _ => {}
+        }
+    };
+    assert_eq!(exit.exit_code, Some(0));
+    assert_eq!(total + rest, 2_000_000 + "done\n".len());
+}
+
+#[tokio::test]
+async fn pty_output_left_at_exit_is_kept_for_a_late_consumer() {
+    let srv = spawn_daemon(|_| {}).await;
+    let mut ws = connect_ws(srv.addr, None)
+        .await
+        .unwrap_or_else(|code| panic!("ws connect: {code}"));
+    // The window is exactly full, so the last bytes stay in the kernel while the process exits.
+    // macOS does not let the process exit before they are read, so only Linux can lose them.
+    let window = PTY_WINDOW_BYTES as usize;
+    let script = format!("stty -opost; head -c {window} /dev/zero; sleep 0.3; printf END");
+    rpc_call(&mut ws, 1, pty_spawn(730, &srv.canon_root, &script)).await;
+
+    let mut total = 0_usize;
+    while total < window {
+        let env = recv_next_ws_envelope(&mut ws, Duration::from_secs(5)).await;
+        if let SystemResponse::SpawnOutput(o) = env.response {
+            total += BASE64_STANDARD
+                .decode(&o.data_b64)
+                .unwrap_or_else(|e| panic!("b64: {e}"))
+                .len();
+        }
+    }
+    // Much later than the drain time after the exit.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let consumed = SystemRequest::SpawnConsumed(SpawnConsumed {
+        stream_id: 730,
+        bytes: PTY_WINDOW_BYTES,
+    });
+    send_request(&mut ws, 2, consumed).await;
+    let mut rest = Vec::new();
+    let exit = read_pty(&mut ws, &mut rest, None).await;
+    assert_eq!(exit.and_then(|e| e.exit_code), Some(0));
+    assert_eq!(String::from_utf8_lossy(&rest), "END");
 }

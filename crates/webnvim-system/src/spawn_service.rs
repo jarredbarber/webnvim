@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use tokio::io::{AsyncRead, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 use webnvim_protocol::{
-    ErrorCode, ProtocolError, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart,
-    SpawnStdin, SystemResponse,
+    ErrorCode, PTY_WINDOW_BYTES, ProtocolError, PtySize, SpawnConsumed, SpawnExit, SpawnKill,
+    SpawnOutput, SpawnResize, SpawnSignal, SpawnStart, SpawnStdin, SystemResponse,
 };
 
 use crate::process_guard::{map_spawn_error, resolve_cwd, validate_command};
@@ -22,9 +23,13 @@ use crate::task_guard::{CANCEL_REAP_TIMEOUT, DoneGuard, TokenCleanupGuard, Track
 use crate::utf8_stream::{DEFAULT_STREAM_CHUNK_SIZE, read_stream};
 
 const STDIN_CHANNEL_CAP: usize = 256;
-const SIGNAL_CHANNEL_CAP: usize = 32;
+const CONTROL_CHANNEL_CAP: usize = 32;
 const TIMEOUT_ESCALATION_GRACE: Duration = Duration::from_millis(500);
 const DISCONNECT_REAP_GRACE: Duration = Duration::from_millis(250);
+
+/// Output of a PTY that is read after its process has exited. A process in the background can
+/// keep the terminal open and write without end.
+const PTY_DRAIN_IDLE: Duration = Duration::from_millis(100);
 
 /// Unsolicited streaming events emitted by [`SpawnManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +54,37 @@ struct StdinCommand {
     reply_tx: Option<oneshot::Sender<Result<(), SystemError>>>,
 }
 
+/// What the loop of a process does on request.
+enum Control {
+    Signal(i32),
+    Resize(PtySize),
+    Consumed(u32),
+    /// Closes the pseudoterminal, so the kernel sends `SIGHUP` to its processes.
+    Hangup,
+}
+
 #[derive(Clone)]
 struct ActiveSpawnHandles {
     stdin_tx: Option<mpsc::Sender<StdinCommand>>,
-    signal_tx: mpsc::Sender<i32>,
+    control_tx: mpsc::Sender<Control>,
+    pty: bool,
+}
+
+type ProcessReader = Box<dyn AsyncRead + Unpin + Send>;
+type ProcessWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// The parts of a pseudoterminal that close it when they are dropped.
+struct PtyMaster {
+    #[cfg(unix)]
+    resize_fd: std::os::fd::OwnedFd,
+}
+
+struct Spawned {
+    child: Child,
+    stdin: Option<ProcessWriter>,
+    stdout: Option<ProcessReader>,
+    stderr: Option<ProcessReader>,
+    pty: Option<PtyMaster>,
 }
 
 type ActiveSpawnTask = TrackedTask<ActiveSpawnHandles>;
@@ -114,36 +146,20 @@ impl SpawnManager {
 
         let need_stdin_pipe = !req.close_stdin || initial_stdin.is_some();
 
-        let mut cmd = Command::new(&req.command);
-        cmd.args(&req.args)
-            .current_dir(&resolved_cwd)
-            .stdin(if need_stdin_pipe {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let spawned = match req.pty {
+            Some(size) => spawn_on_pty(&req, size, &resolved_cwd)?,
+            None => spawn_on_pipes(&req, need_stdin_pipe, &resolved_cwd)?,
+        };
 
-        if req.clear_env {
-            cmd.env_clear();
-        }
-        for (key, value) in &req.env {
-            cmd.env(key, value);
-        }
-
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| SystemError::from_protocol(map_spawn_error(&req.command, &err)))?;
-
-        let stdin_opt = child.stdin.take();
-        let stdout_opt = child.stdout.take();
-        let stderr_opt = child.stderr.take();
-
+        let Spawned {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            pty,
+        } = spawned;
+        let is_pty = pty.is_some();
+        let mut stdin_task = None;
         let stdin_tx = if need_stdin_pipe {
             let (tx, rx) = mpsc::channel::<StdinCommand>(STDIN_CHANNEL_CAP);
             if let Some(initial_bytes) = initial_stdin {
@@ -153,13 +169,13 @@ impl SpawnManager {
                     reply_tx: None,
                 });
             }
-            tokio::spawn(run_stdin_loop(stdin_opt, rx));
+            stdin_task = Some(tokio::spawn(run_stdin_loop(stdin, rx)).abort_handle());
             if req.close_stdin { None } else { Some(tx) }
         } else {
             None
         };
 
-        let (signal_tx, signal_rx) = mpsc::channel::<i32>(SIGNAL_CHANNEL_CAP);
+        let (control_tx, control_rx) = mpsc::channel::<Control>(CONTROL_CHANNEL_CAP);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
@@ -186,16 +202,23 @@ impl SpawnManager {
             let _done = DoneGuard::new(done_tx);
             let _cleanup = TokenCleanupGuard::new(streams_ref, stream_id, token);
             let _ = ready_rx.await;
-            run_spawn_stdio_loop(
+            let process = ProcessLoop {
                 stream_id,
                 child,
-                stdout_opt,
-                stderr_opt,
-                timeout_ms,
+                stdout: RawPipe::new(stdout),
+                stderr: RawPipe::new(stderr),
+                pty,
+                stdin_task,
+                credit: i64::from(PTY_WINDOW_BYTES),
                 events_tx,
-                signal_rx,
+                control_rx,
                 cancel_rx,
-            )
+                timeout_deadline: timeout_ms
+                    .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms)),
+                escalation_deadline: None,
+                timed_out: false,
+            };
+            process.run()
             .await;
         });
 
@@ -208,7 +231,8 @@ impl SpawnManager {
                 abort_handle: join_handle.abort_handle(),
                 extra: ActiveSpawnHandles {
                     stdin_tx,
-                    signal_tx,
+                    control_tx,
+                    pty: is_pty,
                 },
             },
         );
@@ -229,21 +253,19 @@ impl SpawnManager {
             decode_b64(&req.data_b64, "data_b64")?
         };
 
-        let stdin_tx = {
-            let guard = self
-                .streams
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = guard.get(&req.stream_id).ok_or_else(|| {
-                SystemError::from_protocol(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: format!("spawn stream {} not found", req.stream_id),
-                    retryable: false,
-                })
+        let handles = self.handles(req.stream_id)?;
+        if handles.pty && req.eof {
+            // Not through the stdin queue, which waits while the process does not read.
+            handles.control_tx.try_send(Control::Hangup).map_err(|_| {
+                stdin_closed_error(req.stream_id)
             })?;
-            entry.extra.stdin_tx.clone()
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let _ = reply_tx.send(Ok(()));
+            return Ok((req.stream_id, reply_rx));
         }
-        .ok_or_else(|| stdin_closed_error(req.stream_id))?;
+        let stdin_tx = handles
+            .stdin_tx
+            .ok_or_else(|| stdin_closed_error(req.stream_id))?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         stdin_tx
@@ -285,32 +307,44 @@ impl SpawnManager {
 
     pub async fn kill(&self, req: SpawnKill) -> Result<u64, SystemError> {
         let sig = resolve_signal(req.signal.as_ref()).map_err(SystemError::from_protocol)?;
-        let signal_tx = {
-            let guard = self
-                .streams
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .get(&req.stream_id)
-                .map(|entry| entry.extra.signal_tx.clone())
-        }
-        .ok_or_else(|| {
+        self.control(req.stream_id, Control::Signal(sig)).await
+    }
+
+    pub async fn resize(&self, req: SpawnResize) -> Result<u64, SystemError> {
+        validate_pty_size(req.size).map_err(SystemError::from_protocol)?;
+        self.control(req.stream_id, Control::Resize(req.size)).await
+    }
+
+    pub async fn consumed(&self, req: SpawnConsumed) -> Result<u64, SystemError> {
+        self.control(req.stream_id, Control::Consumed(req.bytes))
+            .await
+    }
+
+    fn handles(&self, stream_id: u64) -> Result<ActiveSpawnHandles, SystemError> {
+        self.streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&stream_id)
+            .map(|entry| entry.extra.clone())
+            .ok_or_else(|| {
+                SystemError::from_protocol(ProtocolError {
+                    code: ErrorCode::NotFound,
+                    message: format!("spawn stream {stream_id} not found"),
+                    retryable: false,
+                })
+            })
+    }
+
+    async fn control(&self, stream_id: u64, control: Control) -> Result<u64, SystemError> {
+        let control_tx = self.handles(stream_id)?.control_tx;
+        control_tx.send(control).await.map_err(|_| {
             SystemError::from_protocol(ProtocolError {
                 code: ErrorCode::NotFound,
-                message: format!("spawn stream {} not found", req.stream_id),
+                message: format!("spawn stream {stream_id} already exited"),
                 retryable: false,
             })
         })?;
-
-        signal_tx.send(sig).await.map_err(|_| {
-            SystemError::from_protocol(ProtocolError {
-                code: ErrorCode::NotFound,
-                message: format!("spawn stream {} already exited", req.stream_id),
-                retryable: false,
-            })
-        })?;
-
-        Ok(req.stream_id)
+        Ok(stream_id)
     }
 
     pub async fn shutdown_all(&self) {
@@ -423,6 +457,7 @@ fn parse_signal_name(raw: &str) -> Option<i32> {
         "USR2" => Some(libc::SIGUSR2),
         "STOP" => Some(libc::SIGSTOP),
         "CONT" => Some(libc::SIGCONT),
+        "WINCH" => Some(libc::SIGWINCH),
         _ => None,
     }
 }
@@ -476,8 +511,123 @@ fn exit_status_parts(status: ExitStatus) -> (Option<i32>, Option<i32>) {
     (status.code(), None)
 }
 
+fn spawn_on_pipes(
+    req: &SpawnStart,
+    need_stdin_pipe: bool,
+    cwd: &Path,
+) -> Result<Spawned, SystemError> {
+    let mut cmd = Command::new(&req.command);
+    cmd.args(&req.args)
+        .current_dir(cwd)
+        .stdin(if need_stdin_pipe {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if req.clear_env {
+        cmd.env_clear();
+    }
+    cmd.envs(&req.env);
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| SystemError::from_protocol(map_spawn_error(&req.command, &err)))?;
+
+    Ok(Spawned {
+        stdin: child.stdin.take().map(|s| Box::new(s) as ProcessWriter),
+        stdout: child.stdout.take().map(|s| Box::new(s) as ProcessReader),
+        stderr: child.stderr.take().map(|s| Box::new(s) as ProcessReader),
+        child,
+        pty: None,
+    })
+}
+
+fn validate_pty_size(size: PtySize) -> Result<(), ProtocolError> {
+    if size.cols == 0 || size.rows == 0 {
+        return Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "a terminal needs at least one column and one row".to_owned(),
+            retryable: false,
+        });
+    }
+    Ok(())
+}
+
+/// Variables that describe the terminal of the daemon, not the new one. This is the list that
+/// Neovim removes for a `pty` job. The client sets the ones that it wants.
+#[cfg(unix)]
+const PTY_IGNORED_ENV: [&str; 5] = ["COLUMNS", "LINES", "TERMCAP", "COLORTERM", "COLORFGBG"];
+
+#[cfg(unix)]
+fn spawn_on_pty(req: &SpawnStart, size: PtySize, cwd: &Path) -> Result<Spawned, SystemError> {
+    use std::os::fd::AsFd as _;
+
+    validate_pty_size(size).map_err(SystemError::from_protocol)?;
+    let pty_error = |err: &dyn std::fmt::Display| {
+        SystemError::from_protocol(ProtocolError {
+            code: ErrorCode::IoError,
+            message: format!("failed to open a pseudoterminal: {err}"),
+            retryable: false,
+        })
+    };
+    let (pty, pts) = pty_process::open().map_err(|e| pty_error(&e))?;
+    pty.resize(pty_process::Size::new(size.rows, size.cols))
+        .map_err(|e| pty_error(&e))?;
+    // So that erase in canonical mode removes a whole UTF-8 character.
+    let mut termios = rustix::termios::tcgetattr(&pts).map_err(|e| pty_error(&e))?;
+    termios.input_modes |= rustix::termios::InputModes::IUTF8;
+    rustix::termios::tcsetattr(&pts, rustix::termios::OptionalActions::Now, &termios)
+        .map_err(|e| pty_error(&e))?;
+    let resize_fd = pty
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| pty_error(&e))?;
+
+    let mut cmd = pty_process::Command::new(&req.command)
+        .args(&req.args)
+        .current_dir(cwd)
+        .kill_on_drop(true);
+    if req.clear_env {
+        cmd = cmd.env_clear();
+    }
+    for key in PTY_IGNORED_ENV {
+        cmd = cmd.env_remove(key);
+    }
+    let child = cmd.envs(&req.env).spawn(pts).map_err(|err| match err {
+        pty_process::Error::Io(err) => {
+            SystemError::from_protocol(map_spawn_error(&req.command, &err))
+        }
+        err => pty_error(&err),
+    })?;
+
+    let (reader, writer) = pty.into_split();
+    Ok(Spawned {
+        child,
+        stdin: Some(Box::new(writer)),
+        stdout: Some(Box::new(reader)),
+        stderr: None,
+        pty: Some(PtyMaster { resize_fd }),
+    })
+}
+
+#[cfg(not(unix))]
+fn spawn_on_pty(_: &SpawnStart, _: PtySize, _: &Path) -> Result<Spawned, SystemError> {
+    Err(SystemError::from_protocol(ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: "pseudoterminals need a Unix host".to_owned(),
+        retryable: false,
+    }))
+}
+
 async fn run_stdin_loop(
-    mut stdin_opt: Option<ChildStdin>,
+    mut stdin_opt: Option<ProcessWriter>,
     mut stdin_rx: mpsc::Receiver<StdinCommand>,
 ) {
     while let Some(cmd) = stdin_rx.recv().await {
@@ -536,6 +686,10 @@ impl<R, const BUF_SIZE: usize> RawPipe<R, BUF_SIZE> {
     const fn is_open(&self) -> bool {
         self.reader.is_some()
     }
+
+    fn close(&mut self) {
+        self.reader = None;
+    }
 }
 
 impl<R: AsyncRead + Unpin, const BUF_SIZE: usize> RawPipe<R, BUF_SIZE> {
@@ -557,141 +711,155 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_spawn_stdio_loop(
+/// Streams the output of one process and reports its exit.
+struct ProcessLoop {
     stream_id: u64,
-    mut child: Child,
-    stdout_opt: Option<tokio::process::ChildStdout>,
-    stderr_opt: Option<tokio::process::ChildStderr>,
-    timeout_ms: Option<u64>,
+    child: Child,
+    stdout: RawPipe<ProcessReader>,
+    stderr: RawPipe<ProcessReader>,
+    pty: Option<PtyMaster>,
+    stdin_task: Option<AbortHandle>,
+    /// PTY output that the client can still take. See [`PTY_WINDOW_BYTES`].
+    credit: i64,
     events_tx: mpsc::Sender<SpawnEvent>,
-    mut signal_rx: mpsc::Receiver<i32>,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let mut stdout: RawPipe<_> = RawPipe::new(stdout_opt);
-    let mut stderr: RawPipe<_> = RawPipe::new(stderr_opt);
+    control_rx: mpsc::Receiver<Control>,
+    cancel_rx: watch::Receiver<bool>,
+    timeout_deadline: Option<tokio::time::Instant>,
+    escalation_deadline: Option<tokio::time::Instant>,
+    timed_out: bool,
+}
 
-    let mut timeout_deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
-    let mut escalation_deadline: Option<tokio::time::Instant> = None;
-    let mut timed_out = false;
-    let mut canceled = *cancel_rx.borrow();
-    let mut escalate_break = false;
+impl ProcessLoop {
+    async fn run(mut self) {
+        let is_pty = self.pty.is_some();
+        let mut canceled = *self.cancel_rx.borrow();
+        let mut status: Option<ExitStatus> = None;
+        let mut exited = false;
+        let mut drain_budget = i64::from(PTY_WINDOW_BYTES);
 
-    while !canceled && !escalate_break && (stdout.is_open() || stderr.is_open()) {
-        tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    canceled = true;
-                }
-            }
-            sig_opt = signal_rx.recv() => {
-                if let Some(sig) = sig_opt {
-                    send_signal_to_child(&mut child, sig);
-                }
-            }
-            () = sleep_until_opt(timeout_deadline), if timeout_deadline.is_some() => {
-                timed_out = true;
-                timeout_deadline = None;
-                send_signal_to_child(&mut child, SIGTERM_NUM);
-                escalation_deadline = Some(tokio::time::Instant::now() + TIMEOUT_ESCALATION_GRACE);
-            }
-            () = sleep_until_opt(escalation_deadline), if escalation_deadline.is_some() => {
-                escalation_deadline = None;
-                send_signal_to_child(&mut child, SIGKILL_NUM);
-                escalate_break = true;
-            }
-            chunk_opt = stdout.next_chunk(), if stdout.is_open() => {
-                if let Some(bytes) = chunk_opt {
-                    if events_tx.send(SpawnEvent::Output(SpawnOutput {
-                        stream_id,
-                        is_stderr: false,
-                        data_b64: BASE64_STANDARD.encode(&bytes),
-                    })).await.is_err() {
+        // A process with pipes ends when they close. A PTY ends when its leader exits.
+        while !canceled && (!exited || self.stdout.is_open() || self.stderr.is_open()) {
+            let readable = !is_pty || self.credit > 0;
+            let pipes_open = self.stdout.is_open() || self.stderr.is_open();
+            tokio::select! {
+                changed = self.cancel_rx.changed() => {
+                    if changed.is_err() || *self.cancel_rx.borrow() {
                         canceled = true;
                     }
                 }
-            }
-            chunk_opt = stderr.next_chunk(), if stderr.is_open() => {
-                if let Some(bytes) = chunk_opt {
-                    if events_tx.send(SpawnEvent::Output(SpawnOutput {
-                        stream_id,
-                        is_stderr: true,
-                        data_b64: BASE64_STANDARD.encode(&bytes),
-                    })).await.is_err() {
-                        canceled = true;
+                Some(control) = self.control_rx.recv() => self.control(control),
+                () = sleep_until_opt(self.timeout_deadline), if self.timeout_deadline.is_some() => {
+                    self.timed_out = true;
+                    self.timeout_deadline = None;
+                    send_signal_to_child(&mut self.child, SIGTERM_NUM);
+                    self.escalation_deadline =
+                        Some(tokio::time::Instant::now() + TIMEOUT_ESCALATION_GRACE);
+                }
+                () = sleep_until_opt(self.escalation_deadline), if self.escalation_deadline.is_some() => {
+                    self.escalation_deadline = None;
+                    send_signal_to_child(&mut self.child, SIGKILL_NUM);
+                    // Another process can keep a pipe open.
+                    self.stdout.close();
+                    self.stderr.close();
+                }
+                res = self.child.wait(), if !exited && (is_pty || !pipes_open) => {
+                    exited = true;
+                    status = res.ok();
+                }
+                // A new sleep for each turn of the loop, so it counts only idle time in which
+                // the output can be read.
+                () = tokio::time::sleep(PTY_DRAIN_IDLE), if exited && is_pty && readable => {
+                    self.stdout.close();
+                }
+                chunk = self.stdout.next_chunk(), if readable && self.stdout.is_open() => {
+                    if let Some(bytes) = chunk {
+                        let used = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+                        self.credit = self.credit.saturating_sub(used);
+                        if exited && is_pty {
+                            drain_budget = drain_budget.saturating_sub(used);
+                            if drain_budget <= 0 {
+                                self.stdout.close();
+                            }
+                        }
+                        canceled |= !self.send(false, &bytes).await;
+                    }
+                }
+                chunk = self.stderr.next_chunk(), if self.stderr.is_open() => {
+                    if let Some(bytes) = chunk {
+                        canceled |= !self.send(true, &bytes).await;
                     }
                 }
             }
         }
+
+        if canceled {
+            self.hangup();
+            terminate_and_reap(&mut self.child).await;
+            return;
+        }
+
+        self.hangup();
+        let (exit_code, signal) = status.map_or((None, None), exit_status_parts);
+        let _ = self
+            .events_tx
+            .send(SpawnEvent::Exit(SpawnExit {
+                stream_id: self.stream_id,
+                exit_code,
+                signal,
+                timed_out: self.timed_out,
+            }))
+            .await;
     }
 
-    if canceled {
-        terminate_and_reap(&mut child).await;
-        return;
+    async fn send(&mut self, is_stderr: bool, bytes: &[u8]) -> bool {
+        self.events_tx
+            .send(SpawnEvent::Output(SpawnOutput {
+                stream_id: self.stream_id,
+                is_stderr,
+                data_b64: BASE64_STANDARD.encode(bytes),
+            }))
+            .await
+            .is_ok()
     }
 
-    let status = wait_for_exit(
-        &mut child,
-        &mut signal_rx,
-        &mut cancel_rx,
-        &mut timeout_deadline,
-        &mut escalation_deadline,
-        &mut timed_out,
-        &mut canceled,
-    )
-    .await;
-
-    if canceled {
-        return;
-    }
-
-    let (exit_code, signal) = status.map_or((None, None), exit_status_parts);
-    let _ = events_tx
-        .send(SpawnEvent::Exit(SpawnExit {
-            stream_id,
-            exit_code,
-            signal,
-            timed_out,
-        }))
-        .await;
-}
-
-async fn wait_for_exit(
-    child: &mut Child,
-    signal_rx: &mut mpsc::Receiver<i32>,
-    cancel_rx: &mut watch::Receiver<bool>,
-    timeout_deadline: &mut Option<tokio::time::Instant>,
-    escalation_deadline: &mut Option<tokio::time::Instant>,
-    timed_out: &mut bool,
-    canceled: &mut bool,
-) -> Option<ExitStatus> {
-    loop {
-        tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    *canceled = true;
-                    terminate_and_reap(child).await;
-                    return None;
+    fn control(&mut self, control: Control) {
+        match control {
+            Control::Signal(sig) => send_signal_to_child(&mut self.child, sig),
+            Control::Resize(size) => {
+                #[cfg(unix)]
+                if let Some(pty) = &self.pty {
+                    // The kernel sends `SIGWINCH`. There is nothing to do if this fails.
+                    let _ = rustix::termios::tcsetwinsize(
+                        &pty.resize_fd,
+                        rustix::termios::Winsize {
+                            ws_row: size.rows,
+                            ws_col: size.cols,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        },
+                    );
                 }
+                #[cfg(not(unix))]
+                let _ = size;
             }
-            sig_opt = signal_rx.recv() => {
-                if let Some(sig) = sig_opt {
-                    send_signal_to_child(child, sig);
-                }
+            Control::Consumed(bytes) => {
+                self.credit = self
+                    .credit
+                    .saturating_add(i64::from(bytes))
+                    .min(i64::from(PTY_WINDOW_BYTES));
             }
-            () = sleep_until_opt(*timeout_deadline), if timeout_deadline.is_some() => {
-                *timed_out = true;
-                *timeout_deadline = None;
-                send_signal_to_child(child, SIGTERM_NUM);
-                *escalation_deadline = Some(tokio::time::Instant::now() + TIMEOUT_ESCALATION_GRACE);
-            }
-            () = sleep_until_opt(*escalation_deadline), if escalation_deadline.is_some() => {
-                *escalation_deadline = None;
-                send_signal_to_child(child, SIGKILL_NUM);
-            }
-            res = child.wait() => {
-                return res.ok();
-            }
+            Control::Hangup => self.hangup(),
+        }
+    }
+
+    /// Drops every handle of the pseudoterminal master. Does nothing for pipes.
+    fn hangup(&mut self) {
+        if self.pty.take().is_none() {
+            return;
+        }
+        self.stdout.close();
+        if let Some(task) = self.stdin_task.take() {
+            task.abort();
         }
     }
 }
@@ -753,6 +921,7 @@ mod tests {
                 timeout_ms: None,
                 close_stdin: false,
                 stdin_b64: None,
+                pty: None,
             })
             .await
             .unwrap_or_else(|e| panic!("start: {e}"));
@@ -834,6 +1003,7 @@ mod tests {
                 timeout_ms: None,
                 close_stdin: true,
                 stdin_b64: None,
+                pty: None,
             })
             .await
         {
@@ -854,6 +1024,7 @@ mod tests {
                 timeout_ms: None,
                 close_stdin: true,
                 stdin_b64: Some("!!!not-base64!!!".to_owned()),
+                pty: None,
             })
             .await
         {
@@ -875,6 +1046,7 @@ mod tests {
             timeout_ms: None,
             close_stdin: true,
             stdin_b64: None,
+            pty: None,
         })
         .await
         .unwrap_or_else(|e| panic!("start env: {e}"));
@@ -908,6 +1080,7 @@ mod tests {
             timeout_ms: None,
             close_stdin: true,
             stdin_b64: Some(BASE64_STANDARD.encode(b"one-shot-\xff\x00")),
+            pty: None,
         })
         .await
         .unwrap_or_else(|e| panic!("start cat: {e}"));

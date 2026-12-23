@@ -663,3 +663,191 @@ vim.fn.writefile({ vim.json.encode(res) }, ${JSON.stringify(resultFile)})
     await daemon.stop();
   }
 });
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Types a line in Terminal mode. */
+async function typeLine(page: Page, line: string): Promise<void> {
+  await page.keyboard.type(line);
+  await page.keyboard.press('Enter');
+}
+
+test(':terminal is an interactive shell of the host, with resize and exit status', async ({
+  page,
+}) => {
+  await withEditor(page, {}, async (daemon) => {
+    await runNvimCommand(page, ':terminal');
+    await page.keyboard.press('i');
+    // The output must not be in the command, which the terminal also shows.
+    await typeLine(page, 'test -t 0 && test -t 1 && echo tty-$((6*7))-$TERM');
+    await waitForCanvasText(page, 'tty-42-xterm-256color');
+    await typeLine(page, 'pwd; echo "sh=$SHELL"; echo shot > made-in-term.txt');
+    await waitForCanvasText(page, ['sh=/bin/sh', daemon.workdir.slice(-12)]);
+    await page.keyboard.press('Control+\\');
+    await page.keyboard.press('Control+n');
+
+    // A file that the shell made is visible while the shell still runs.
+    const before = await runChunk<{ width: number; made: string; shell: string }>(
+      page,
+      daemon,
+      `
+_G.term = vim.api.nvim_get_current_buf()
+return {
+  width = vim.api.nvim_win_get_width(0) - vim.fn.getwininfo(vim.api.nvim_get_current_win())[1].textoff,
+  made = table.concat(vim.fn.readfile('made-in-term.txt'), ','),
+  shell = vim.o.shell,
+}`,
+    );
+    expect(before.made).toBe('shot');
+    expect(before.shell).toBe('/bin/sh');
+
+    await runNvimCommand(page, ':vsplit');
+    await page.keyboard.press('i');
+    await typeLine(page, 'sleep 0.5; stty size > size.txt');
+    await expect
+      .poll(() => readFileDuringSave(path.join(daemon.workdir, 'size.txt')), { timeout: 10_000 })
+      .toMatch(/^\d+ \d+\n$/);
+    const cols = Number(fs.readFileSync(path.join(daemon.workdir, 'size.txt'), 'utf8').split(' ')[1]);
+    expect(cols).toBeLessThan(before.width * 0.6);
+    expect(cols).toBeGreaterThan(before.width * 0.3);
+
+    await typeLine(page, 'exit 3');
+    await waitForCanvasText(page, '[Process exited 3]');
+  });
+});
+
+test('terminal jobs run full-screen programs and report output, signals and exit status', async ({
+  page,
+}) => {
+  await withEditor(page, {}, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = {}
+local function lines() return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\\n') end
+local function has(pattern) return vim.wait(5000, function() return lines():find(pattern, 1, true) ~= nil end, 20) end
+-- \`jobwait()\` rejects a job that has ended or that \`jobstop()\` stopped, so record each exit.
+local codes = {}
+local function on_exit(id, code) codes[id] = code end
+local function wait(id) vim.wait(5000, function() return codes[id] ~= nil end, 20) return codes[id] end
+
+-- What toggleterm.nvim does.
+vim.cmd('enew!')
+local id = vim.fn.jobstart('echo "$TERM $FOO $(pwd)"; read x; echo got-$x', { term = true, env = { FOO = 'bar' }, cwd = '/tmp', on_exit = on_exit })
+res.first = has('xterm-256color bar ') and (has('/tmp') or has('/private/tmp'))
+res.buftype = vim.bo.buftype
+vim.fn.chansend(id, 'line\\r')
+res.got = has('got-line')
+res.exit = wait(id)
+
+-- A pty job with a callback, and resize.
+local out = ''
+id = vim.fn.jobstart({ 'sh', '-c', 'trap "stty size" WINCH; stty size; while :; do sleep 0.05; done' }, {
+  pty = true, width = 33, height = 11, on_exit = on_exit,
+  on_stdout = function(_, data) out = out .. table.concat(data, '\\n') end,
+})
+res.size = vim.wait(5000, function() return out:find('11 33', 1, true) ~= nil end, 20)
+vim.fn.jobresize(id, 44, 12)
+res.resized = vim.wait(5000, function() return out:find('12 44', 1, true) ~= nil end, 20)
+res.stopped = { vim.fn.jobstop(id), wait(id) }
+
+-- Signals by number and by name.
+id = vim.fn.jobstart({ 'sh', '-c', 'trap "exit 9" USR1; echo up; while :; do sleep 0.05; done' }, {
+  pty = true, on_exit = on_exit, on_stdout = function(_, data) out = out .. table.concat(data) end,
+})
+vim.wait(5000, function() return out:find('up', 1, true) ~= nil end, 20)
+vim.uv.kill(vim.fn.jobpid(id), 'sigusr1')
+res.usr1 = wait(id)
+
+-- A full-screen program on the alternate screen.
+vim.fn.writefile(vim.tbl_map(function(i) return 'row ' .. i end, vim.fn.range(1, 500)), 'rows.txt')
+vim.cmd('enew!')
+id = vim.fn.jobstart({ 'less', 'rows.txt' }, { term = true, on_exit = on_exit })
+res.less = has('row 1\\nrow 2')
+vim.fn.chansend(id, 'G')
+res.less_end = has('row 500')
+vim.fn.chansend(id, 'q')
+res.less_exit = wait(id)
+
+-- All output of a process that exits is kept.
+vim.cmd('enew!')
+id = vim.fn.jobstart('seq 100000', { term = true, on_exit = on_exit })
+res.seq_exit = wait(id)
+res.seq = has('\\n100000\\n')
+
+-- Ctrl-C stops a flood at once.
+vim.cmd('enew!')
+id = vim.fn.jobstart({ 'yes' }, { term = true, on_exit = on_exit })
+has('y\\ny')
+vim.wait(1000)
+local start = vim.uv.hrtime()
+vim.fn.chansend(id, '\\3')
+res.flood_exit = wait(id)
+res.flood_fast = (vim.uv.hrtime() - start) / 1e9 < 2
+return res
+`,
+    );
+    expect(res).toEqual({
+      first: true,
+      buftype: 'terminal',
+      got: true,
+      exit: 0,
+      size: true,
+      resized: true,
+      stopped: [1, 129],
+      usr1: 9,
+      less: true,
+      less_end: true,
+      less_exit: 0,
+      seq_exit: 0,
+      seq: true,
+      flood_exit: 130,
+      flood_fast: true,
+    });
+  });
+});
+
+test('closing the terminal buffer or the page ends the host processes', async ({ page }) => {
+  await withEditor(page, {}, async (daemon) => {
+    const pids = () =>
+      ['a', 'b'].map((n) => Number(readFileDuringSave(path.join(daemon.workdir, `${n}.pid`))));
+    // An interactive shell ignores SIGTERM, and its job has a process group of its own.
+    for (const name of ['a', 'b']) {
+      await runNvimCommand(page, ':terminal');
+      await page.keyboard.press('i');
+      await typeLine(page, `sh -c 'echo $$ > ${name}.pid; exec sleep 60'`);
+      await page.keyboard.press('Control+\\');
+      await page.keyboard.press('Control+n');
+      await expect.poll(() => fs.existsSync(path.join(daemon.workdir, `${name}.pid`))).toBe(true);
+    }
+    await expect.poll(() => pids().every((pid) => pid > 0 && isAlive(pid))).toBe(true);
+    const [a, b] = pids();
+
+    await runNvimCommand(page, ':bwipeout!');
+    await expect.poll(() => isAlive(b)).toBe(false);
+    expect(isAlive(a)).toBe(true);
+
+    await page.close();
+    await expect.poll(() => isAlive(a)).toBe(false);
+  });
+});
+
+test(':qa! with a running terminal exits Neovim and ends the process', async ({ page }) => {
+  await withEditor(page, {}, async (daemon) => {
+    const pidFile = path.join(daemon.workdir, 'c.pid');
+    await runNvimCommand(page, ':terminal echo $$ > c.pid; exec sleep 60');
+    await expect.poll(() => Number(readFileDuringSave(pidFile))).toBeGreaterThan(0);
+    const pid = Number(readFileDuringSave(pidFile));
+    await runNvimCommand(page, ':qa!');
+    await page.waitForFunction(() => window.__webnvim?.isConnected() === false);
+    await expect.poll(() => isAlive(pid)).toBe(false);
+  });
+});

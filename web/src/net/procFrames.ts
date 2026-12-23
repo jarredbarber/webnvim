@@ -19,7 +19,14 @@ export const PROC_ENOENT = -1;
 export const PROC_EACCES = -2;
 export const PROC_EIO = -3;
 
+export interface PtySize {
+  cols: number;
+  rows: number;
+}
+
 export interface ProcSpawn {
+  /** Run on a pseudoterminal of the daemon. Its output is all `stdout`. */
+  pty?: PtySize;
   command: string;
   args: string[];
   /** Absolute guest path, which is the same path on the host. */
@@ -32,5 +39,10 @@ export interface ProcSpawn {
 export type ProcMessage = { type: 'proc'; pid: number } & (
   | ({ op: 'spawn'; closeStdin: boolean } & ProcSpawn)
   | { op: 'stdin'; data: Uint8Array; eof: boolean }
-  | { op: 'kill'; signal: number }
+  | { op: 'kill'; signal: number | string }
+  | { op: 'resize'; size: PtySize }
+  /** Closes the pseudoterminal. */
+  | { op: 'hangup' }
+  /** Neovim has read this much output of a pseudoterminal. */
+  | { op: 'consumed'; bytes: number }
 );

@@ -56,6 +56,7 @@ export interface SessionHostProbes {
   workspaceRoot: string | null;
   homeDir: string | null;
   hostPath: string | null;
+  hostShell: string | null;
 }
 
 export interface SessionLifecycleOptions {
@@ -98,6 +99,7 @@ export class SessionLifecycle {
   private cachedWorkspaceRoot: string | null = null;
   private cachedHomeDir: string | null = null;
   private cachedHostPath: string | null = null;
+  private cachedHostShell: string | null = null;
   private workspaceRootPromise: Promise<string | null> | null = null;
   private initialProbesPromise: Promise<SessionHostProbes> | null = null;
   private initialProbesResult: SessionHostProbes | null = null;
@@ -173,6 +175,7 @@ export class SessionLifecycle {
         workspaceRoot: this.cachedWorkspaceRoot,
         homeDir: this.cachedHomeDir,
         hostPath: this.cachedHostPath,
+        hostShell: this.cachedHostShell,
       });
     }
     if (this.initialProbesResult) {
@@ -184,6 +187,7 @@ export class SessionLifecycle {
           workspaceRoot,
           homeDir: this.cachedHomeDir,
           hostPath: this.cachedHostPath,
+          hostShell: this.cachedHostShell,
         };
         if (!this.disposed) {
           this.initialProbesResult = result;
@@ -215,6 +219,7 @@ export class SessionLifecycle {
       workspaceRoot: probes.workspaceRoot,
       homeDir: probes.homeDir,
       hostPath: probes.hostPath,
+      hostShell: probes.hostShell,
       systemClient: this.systemWs,
       onOpen: () => {
         if (this.disposed || !this.rpc) return;
@@ -635,6 +640,7 @@ export class SessionLifecycle {
           this.cachedHomeDir =
             typeof data.home_dir === 'string' && data.home_dir.length > 0 ? data.home_dir : null;
           this.cachedHostPath = data.path ?? null;
+          this.cachedHostShell = data.shell ?? null;
           return this.cachedWorkspaceRoot;
         }
       } catch {

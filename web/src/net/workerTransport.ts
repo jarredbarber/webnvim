@@ -37,6 +37,7 @@ export interface WorkerTransportOptions {
   workspaceRoot?: string | null;
   homeDir?: string | null;
   hostPath?: string | null;
+  hostShell?: string | null;
   args?: string[];
   rtpFiles?: Record<string, string>;
   ringCapacity?: number;
@@ -210,6 +211,7 @@ export class WorkerTransport implements RpcTransport {
       workspaceRoot: this.options.workspaceRoot ?? null,
       homeDir: this.options.homeDir ?? null,
       hostPath: this.options.hostPath ?? null,
+      hostShell: this.options.hostShell ?? null,
       args: this.options.args,
       rtpFiles,
     });

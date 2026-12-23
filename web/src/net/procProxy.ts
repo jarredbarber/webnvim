@@ -23,6 +23,7 @@ interface Proc {
   stdin: Uint8Array[];
   eof: boolean;
   writing: boolean;
+  pty: boolean;
 }
 
 function int32Body(...values: number[]): Uint8Array {
@@ -64,8 +65,21 @@ export class ProcProxy {
     }
     const proc = this.procs.get(msg.pid);
     if (!proc) return;
+    // The process can exit first. There is then nothing to do.
     if (msg.op === 'kill') {
       void proc.handle?.kill(msg.signal).catch(() => {});
+      return;
+    }
+    if (msg.op === 'resize') {
+      void proc.handle?.resize(msg.size).catch(() => {});
+      return;
+    }
+    if (msg.op === 'consumed') {
+      void proc.handle?.consumed(msg.bytes).catch(() => {});
+      return;
+    }
+    if (msg.op === 'hangup') {
+      this.hangup(proc);
       return;
     }
     if (msg.data.length > 0) proc.stdin.push(msg.data);
@@ -77,8 +91,11 @@ export class ProcProxy {
   dispose(): void {
     this.disposed = true;
     this.pending.length = 0;
-    for (const { handle } of this.procs.values()) {
+    for (const proc of this.procs.values()) {
+      const { handle } = proc;
       if (!handle) continue;
+      // An interactive shell ignores SIGTERM.
+      if (proc.pty) this.hangup(proc);
       void handle.kill(15).catch(() => {});
       // For a process that ignores SIGTERM. The daemon rejects this if the process has exited.
       setTimeout(() => void handle.kill(9).catch(() => {}), 500);
@@ -86,9 +103,14 @@ export class ProcProxy {
     this.procs.clear();
   }
 
+  /** Not through the stdin queue, which waits while the process does not read. */
+  private hangup(proc: Proc): void {
+    void proc.handle?.write(new Uint8Array(0), true).catch(() => {});
+  }
+
   private async spawn(msg: Extract<ProcMessage, { op: 'spawn' }>): Promise<void> {
     const { pid } = msg;
-    const proc: Proc = { handle: null, stdin: [], eof: false, writing: false };
+    const proc: Proc = { handle: null, stdin: [], eof: false, writing: false, pty: msg.pty !== undefined };
     this.procs.set(pid, proc);
     let started = false;
     const exit = (code: number, signal: number): void => {
@@ -111,6 +133,7 @@ export class ProcProxy {
           env: Object.fromEntries(env),
           clearEnv: msg.clearEnv,
           closeStdin: msg.closeStdin,
+          pty: msg.pty,
         },
         {
           onStdout: (data) => this.push(PROC_STDOUT, pid, data),

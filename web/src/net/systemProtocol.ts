@@ -6,6 +6,10 @@ export type RequestId = number | string;
 
 export type SpawnSignal = number | string;
 
+import type { PtySize } from './procFrames';
+
+export type { PtySize };
+
 export interface SpawnStart {
   stream_id: number;
   command: string;
@@ -16,6 +20,7 @@ export interface SpawnStart {
   timeout_ms: number | null;
   close_stdin: boolean;
   stdin_b64: string | null;
+  pty: PtySize | null;
 }
 
 export interface SpawnStdin {
@@ -60,7 +65,9 @@ export interface ProtocolError {
 export type SystemRequest =
   | { method: 'spawn_start'; params: SpawnStart }
   | { method: 'spawn_stdin'; params: SpawnStdin }
-  | { method: 'spawn_kill'; params: SpawnKill };
+  | { method: 'spawn_kill'; params: SpawnKill }
+  | { method: 'spawn_resize'; params: { stream_id: number; size: PtySize } }
+  | { method: 'spawn_consumed'; params: { stream_id: number; bytes: number } };
 
 export type SystemRequestEnvelope = SystemRequest & {
   jsonrpc: typeof JSONRPC_VERSION;
@@ -73,6 +80,8 @@ export type SystemResponse =
   | { kind: 'spawn_output'; result: SpawnOutput }
   | { kind: 'spawn_kill_ack'; result: { stream_id: number } }
   | { kind: 'spawn_exit'; result: SpawnExit }
+  | { kind: 'spawn_resize_ack'; result: { stream_id: number } }
+  | { kind: 'spawn_consumed_ack'; result: { stream_id: number } }
   | { kind: 'error'; result: ProtocolError };
 
 export type SystemResponseEnvelope = SystemResponse & {
@@ -90,6 +99,7 @@ export interface SpawnRequestParams {
   closeStdin?: boolean;
   stdin?: Uint8Array | string | null;
   stdinB64?: string | null;
+  pty?: PtySize | null;
 }
 
 export interface DaemonHealthInfo {
@@ -97,6 +107,7 @@ export interface DaemonHealthInfo {
   workspace_root: string;
   home_dir?: string | null;
   path?: string | null;
+  shell?: string | null;
 }
 
 export function resolveDefaultSystemWsUrl(route = SYSTEM_WS_ROUTE): string {

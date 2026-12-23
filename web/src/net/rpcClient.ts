@@ -61,6 +61,7 @@ export interface RpcClientOptions {
   workspaceRoot?: string | null;
   homeDir?: string | null;
   hostPath?: string | null;
+  hostShell?: string | null;
   systemClient?: SystemWsClient | null;
   /** Overrides `DEFAULT_PASTE_STALL_MS`. */
   pasteStallMs?: number;
@@ -102,6 +103,7 @@ export class RpcClient {
         workspaceRoot: options.workspaceRoot,
         homeDir: options.homeDir,
         hostPath: options.hostPath,
+        hostShell: options.hostShell,
         systemClient: options.systemClient,
       });
   }

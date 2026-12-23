@@ -65,6 +65,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Shell commands:** `:!`, `:%!`, `:r !`, `:w !`, `:make` and `:grep`. They run on the host.
 - **Processes:** `system()`, `jobstart()`, `vim.system()`, `vim.uv.spawn()`, `io.popen()` and `os.execute()` run programs on the host, from Vimscript and Lua. `executable()` and `exepath()` search the `PATH` of the host. A terminal shows the stderr of `io.popen()` and `os.execute()` commands over the screen. In webnvim, that output goes to the browser console.
 - **Remote plugins:** The Python and Node providers run on the host. Install [`pynvim`](https://pypi.org/project/pynvim/) so that `pynvim-python` is on the `PATH` of the daemon (for example `uv tool install pynvim`), or set `g:python3_host_prog`. For Node, run `npm install -g neovim`. Then run `:UpdateRemotePlugins`.
+- **Terminal:** `:terminal`, `:terminal {cmd}`, and jobs with `term` or `pty`, such as those of `toggleterm.nvim`. They run on a pseudoterminal of the host, with resize, signals and exit status. `'shell'` starts as the `$SHELL` of the daemon.
 - **LSP:** The built-in client, with language servers that are installed on the host.
 - **Tree-sitter:** The grammars that come with Neovim, and [grammars that you add](#tree-sitter-grammars).
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
@@ -74,10 +75,11 @@ webnvim runs Neovim 0.14.0-dev.
 
 ### Not supported
 
-- **`:terminal`:** It does not work. A job with `pty` or `term` does not start a terminal.
+- **Windows hosts:** `:terminal` and `pty` jobs need a Unix host.
 - **Plugin managers:** `vim.pack` and other managers are not tested. Install plugins with Neovim on the host, in the same `$HOME`.
 - **Remote plugins:** The Ruby and Perl providers are not tested.
-- **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host. Each process stops when the page closes.
+- **Process options:** No interactive input for `:!`, no `detached`, `uid` or `gid`, at most 3 stdio pipes, and process IDs are not those of the host, also not in a terminal. Each process stops when the page closes or the connection is lost, and a reload cannot attach to it again.
+- **Terminal details:** `nvim_get_chan_info()` reports an empty `pty` name. A terminal process that receives `SIGSTOP` is not shown as suspended. `$NVIM` in a terminal does not connect to Neovim.
 - **Sockets:** `serverstart()` and `sockconnect()` do not work, so `--remote` and tools that connect to Neovim do not work.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
 - **GUI options:** `guifont`, `title` and the bell have no effect. Set the font size in [Configuration](#configuration).

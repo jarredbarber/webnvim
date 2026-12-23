@@ -42,6 +42,7 @@ interface PageMessage {
   workspaceRoot?: unknown;
   homeDir?: unknown;
   hostPath?: unknown;
+  hostShell?: unknown;
   args?: unknown;
   rtpFiles?: unknown;
 }
@@ -219,6 +220,10 @@ self.onmessage = async (ev: MessageEvent) => {
             if (typeof msg.hostPath === 'string') {
               mod.ENV.PATH = msg.hostPath;
             }
+            // `'shell'` starts as the shell of the host.
+            if (typeof msg.hostShell === 'string') {
+              mod.ENV.SHELL = msg.hostShell;
+            }
             mod.ENV.HOME = homeDir;
             mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
@@ -240,7 +245,7 @@ self.onmessage = async (ev: MessageEvent) => {
       installProc(m, {
         enabled: hasWorkspace,
         sab: msg.procSab!,
-        onExit: () => hostFs?.clearAll(),
+        onHostChange: () => hostFs?.clearAll(),
       });
 
       const stdinStream = m.FS.streams[0] as StdinStream | null;
