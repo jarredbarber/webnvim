@@ -308,6 +308,14 @@ local function install_uv_fs_async_shims_on(uv)
   end
   wrapped_uv_tables[uv] = true
 
+  -- luv returns uv.hrtime() as a lua_Integer, which has 32 bits on wasm32. The value wraps every
+  -- 4.3 s and can be negative, so vim.wait() runs past its timeout. clock_gettime() reads the same
+  -- clock and returns seconds and nanoseconds separately.
+  uv.hrtime = function()
+    local now = uv.clock_gettime("monotonic")
+    return now.sec * 1e9 + now.nsec
+  end
+
   -- In nvim-wasm, uv.new_fs_event() returns ENOSYS, which causes Neovim's
   -- built-in vim._watch / autoread OptionSet handler to error on `:set autoread`.
   local orig_new_fs_event = uv.new_fs_event
@@ -402,6 +410,13 @@ end
 function M.setup()
   if _G.jit == nil then
     install_load_env_shims()
+
+    -- Lua 5.1 converts the seed to a 32-bit integer, which gives one constant seed for every value
+    -- out of range, such as uv.hrtime(). LuaJIT uses the full number.
+    local orig_randomseed = math.randomseed
+    math.randomseed = function(seed)
+      orig_randomseed(tobit(seed))
+    end
 
     _G.jit = {
       version = "Lua 5.1 (webnvim)",
