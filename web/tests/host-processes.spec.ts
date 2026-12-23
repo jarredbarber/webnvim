@@ -146,7 +146,7 @@ test('programs are found on the host, and a missing one fails at once', async ({
       daemon,
       `
 local res = {
-  executable = { vim.fn.executable('sh'), vim.fn.executable('nosuchcmd'), vim.fn.executable('export') },
+  executable = { vim.fn.executable('sh'), vim.fn.executable('nosuchcmd'), vim.fn.executable('export'), vim.fn.executable('/bin/sh') },
   exepath = vim.fn.exepath('sh'):match('/sh$') ~= nil,
   system = { pcall(vim.system, { 'nosuchcmd' }) },
   spawn = { vim.uv.spawn('nosuchcmd', {}, function() end) },
@@ -158,17 +158,32 @@ res.jobstart = res.jobstart[1]
 vim.env.WEBNVIM_E2E = 'from-vim-env'
 res.env = vim.system({ 'sh', '-c', 'printf "%s|%s|%s" "$WEBNVIM_E2E" "$VIMRUNTIME" "$PATH"' }):wait().stdout
 res.cwd = vim.fn.system('pwd')
+-- Appending to PATH keeps the programs of the host.
+vim.env.PATH = vim.env.PATH .. ':/nowhere'
+res.appended = vim.system({ 'sh', '-c', 'printf %s "$PATH"' }):wait().stdout
+-- Output that is still unread when the process exits is not lost.
+local big = 'head -c 3000000 /dev/zero | tr "[:cntrl:]" a'
+res.big = #vim.fn.system(big)
+vim.cmd('enew!')
+vim.cmd('r !' .. big)
+res.big_read = #vim.api.nvim_buf_get_lines(0, 1, 2, false)[1]
+-- Input that is larger than one WebSocket frame.
+res.big_in = vim.trim(vim.system({ 'wc', '-c' }, { stdin = string.rep('a', 30000000) }):wait().stdout)
 return res
 `,
     );
-    const { env, ...rest } = res as { env: string };
+    const { env, appended, ...rest } = res as { env: string; appended: string };
+    expect(appended).toBe(`${process.env.PATH}:/nowhere`);
     expect(rest).toEqual({
-      executable: [1, 0, 0],
+      executable: [1, 0, 0, 1],
       exepath: true,
       system: [false, true],
       spawn: [true, true],
       jobstart: false,
       cwd: `${daemon.workdir}\n`,
+      big: 3000000,
+      big_read: 3000000,
+      big_in: '30000000',
     });
     // The host keeps its own `PATH`, and does not get the `VIMRUNTIME` of the browser.
     expect(env).toBe(`from-vim-env|${process.env.VIMRUNTIME ?? ''}|${process.env.PATH}`);

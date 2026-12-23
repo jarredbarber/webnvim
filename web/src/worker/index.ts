@@ -41,6 +41,7 @@ interface PageMessage {
   wasmBaseUrl?: unknown;
   workspaceRoot?: unknown;
   homeDir?: unknown;
+  hostPath?: unknown;
   args?: unknown;
   rtpFiles?: unknown;
 }
@@ -214,6 +215,10 @@ self.onmessage = async (ev: MessageEvent) => {
         preRun: [
           (mod: EmscriptenModule) => {
             mod.ENV.TERM = 'xterm-256color';
+            // The host `PATH`, so that `vim.env.PATH` can extend it for host processes.
+            if (typeof msg.hostPath === 'string') {
+              mod.ENV.PATH = msg.hostPath;
+            }
             mod.ENV.HOME = homeDir;
             mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;

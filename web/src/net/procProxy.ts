@@ -150,9 +150,16 @@ export class ProcProxy {
         length += proc.stdin[count++].length;
       }
       const data = concat(proc.stdin.splice(0, count), length);
-      closed = proc.eof && proc.stdin.length === 0;
-      // The process can exit or close its stdin first. The data then has no reader.
-      await proc.handle.write(data, closed).catch(() => {});
+      const last = proc.eof && proc.stdin.length === 0;
+      // A WebSocket frame has a size limit, so a large chunk goes in several writes.
+      let at = 0;
+      do {
+        const part = data.subarray(at, at + MAX_BODY_BYTES);
+        at += part.length;
+        closed = last && at >= data.length;
+        // The process can exit or close its stdin first. The data then has no reader.
+        await proc.handle.write(part, closed).catch(() => {});
+      } while (at < data.length);
     }
     proc.writing = false;
   }

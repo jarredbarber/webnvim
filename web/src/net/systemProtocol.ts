@@ -96,6 +96,7 @@ export interface DaemonHealthInfo {
   status: string;
   workspace_root: string;
   home_dir?: string | null;
+  path?: string | null;
 }
 
 export function resolveDefaultSystemWsUrl(route = SYSTEM_WS_ROUTE): string {

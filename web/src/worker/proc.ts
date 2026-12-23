@@ -27,10 +27,8 @@ const ESRCH = 71;
 const BLOCK_TIMEOUT_MS = 40_000;
 
 /** `command -v` also reports shell builtins, which `executable()` must not. */
-const WHICH = `case $1 in
-*/*) [ -f "$1" ] && [ -x "$1" ] && { printf %s "$1"; exit; } ;;
-*) IFS=:; for d in $PATH; do p=\${d:-.}/$1; [ -f "$p" ] && [ -x "$p" ] && { printf %s "$p"; exit; }; done ;;
-esac
+const WHICH = `IFS=:
+for d in $PATH; do p=\${d:-.}/$1; [ -f "$p" ] && [ -x "$p" ] && { printf %s "$p"; exit; }; done
 exit 1`;
 
 /** Where the bytes of a pipe go. `fd` is -1 for the output that this module reads itself. */

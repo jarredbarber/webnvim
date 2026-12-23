@@ -1,8 +1,8 @@
 diff --git a/build.zig b/build.zig
-index d53c4c1..c8f093e 100644
+index c5ed724..4cd1bbd 100644
 --- a/build.zig
 +++ b/build.zig
-@@ -659,6 +659,8 @@ pub fn build(b: *std.Build) !void {
+@@ -658,6 +658,8 @@ pub fn build(b: *std.Build) !void {
          emcc.step.dependOn(&install_static_runtime.step);
          emcc.step.dependOn(&install_gen_runtime.step);
  
@@ -11,27 +11,45 @@ index d53c4c1..c8f093e 100644
          emcc.addArg("--pre-js");
          emcc.addFileArg(b.path("src/wasm/side_module.js"));
          // Zig does not see all inputs of the link: the patched Emscripten libraries and the content
+diff --git a/src/nvim/event/proc.c b/src/nvim/event/proc.c
+index 8da6cfd..73e7861 100644
+--- a/src/nvim/event/proc.c
++++ b/src/nvim/event/proc.c
+@@ -356,8 +356,9 @@ static void flush_stream(Proc *proc, RStream *stream)
+   }
+ 
+   size_t max_bytes = SIZE_MAX;
+-#ifdef MSWIN
+-  if (true) {
++#if defined(MSWIN) || defined(__EMSCRIPTEN__)
++  // Emscripten: the output of an exited host process is all in memory, and no more can arrive.
++  if (proc->type == kProcTypePty) {
+ #else
+   // Don't limit remaining data size of PTY master unless when tearing down, as it may
+   // have more remaining data than system buffer size (at least on Linux). #3030
 diff --git a/src/nvim/os/fs.c b/src/nvim/os/fs.c
-index 63c559c..f63551a 100644
+index 63c559c..06b56c9 100644
 --- a/src/nvim/os/fs.c
 +++ b/src/nvim/os/fs.c
-@@ -241,6 +241,20 @@ int os_exepath(char *buffer, size_t *size)
+@@ -241,6 +241,22 @@ int os_exepath(char *buffer, size_t *size)
  bool os_can_exe(const char *name, char **abspath, bool use_path)
    FUNC_ATTR_NONNULL_ARG(1)
  {
 +#ifdef __EMSCRIPTEN__
-+  // Programs are on the host, so ask it.
-+  extern char **environ;
-+  extern int webnvim_which(const char *name, char **env, char *path, int size);
-+  char path[MAXPATHL];
-+  if ((!use_path && gettail_dir(name) == name)
-+      || !webnvim_which(name, environ, path, sizeof(path))) {
-+    return false;
++  // Only the host can search its `PATH`. A name with a directory is checked through HOSTFS below,
++  // because a request for each file makes command line completion slow.
++  if (use_path && gettail_dir(name) == name) {
++    extern char **environ;
++    extern int webnvim_which(const char *name, char **env, char *path, int size);
++    char path[MAXPATHL];
++    if (!webnvim_which(name, environ, path, sizeof(path))) {
++      return false;
++    }
++    if (abspath != NULL) {
++      *abspath = xstrdup(path);
++    }
++    return true;
 +  }
-+  if (abspath != NULL) {
-+    *abspath = xstrdup(path);
-+  }
-+  return true;
 +#endif
    if (!use_path || gettail_dir(name) != name) {
  #ifdef MSWIN
