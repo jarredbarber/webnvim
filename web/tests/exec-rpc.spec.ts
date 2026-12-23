@@ -645,6 +645,7 @@ uv.hrtime = function()
 end
 res.sync_out = vim.fn.system('sleep 1; echo finished')
 res.sync_code = vim.v.shell_error
+calls = 0
 res.wait_code = vim.system({ 'sleep', '1' }):wait().code
 uv.hrtime = real
 
