@@ -226,6 +226,25 @@ async fn api_fs_crud_binary_permissions_and_errno_mapping() {
         .unwrap_or_else(|e| panic!("mkdir: {e}"));
     assert_eq!(mk.status(), reqwest::StatusCode::OK);
 
+    let kept = sub_dir.join("kept.txt");
+    std::fs::write(&kept, "keep").unwrap_or_else(|e| panic!("write kept: {e}"));
+    let refused = client
+        .post(format!("{}{FS_RENAME_ROUTE}", base_url(srv.addr)))
+        .json(&json!({ "old_path": file_path, "new_path": kept, "no_replace": true }))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("rename onto kept: {e}"));
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    let refused_json: Value = refused
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("refused json: {e}"));
+    assert_eq!(
+        refused_json.get("errno").and_then(Value::as_str),
+        Some("EEXIST")
+    );
+    std::fs::remove_file(&kept).unwrap_or_else(|e| panic!("remove kept: {e}"));
+
     let renamed = sub_dir.join("moved.sh");
     let ren = client
         .post(format!("{}{FS_RENAME_ROUTE}", base_url(srv.addr)))

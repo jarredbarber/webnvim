@@ -77,6 +77,8 @@ struct UtimeBody {
 struct RenameBody {
     old_path: String,
     new_path: String,
+    #[serde(default)]
+    no_replace: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -364,7 +366,7 @@ async fn rename_handler(State(state): State<AppState>, Json(body): Json<RenameBo
     let fs = state.host_fs.clone();
     let old_path = PathBuf::from(body.old_path);
     let new_path = PathBuf::from(body.new_path);
-    match run_fs_blocking(move || fs.rename(&old_path, &new_path)).await {
+    match run_fs_blocking(move || fs.rename(&old_path, &new_path, body.no_replace)).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(err) => fs_err_response(err),
     }

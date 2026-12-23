@@ -401,6 +401,45 @@ fn metadata_to_stat(meta: &std::fs::Metadata) -> HostFsStat {
     }
 }
 
+/// Atomic where the file system supports it. Otherwise a host process can create `new` between
+/// the check and the rename.
+fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let old_c = std::ffi::CString::new(old.as_os_str().as_bytes())?;
+        let new_c = std::ffi::CString::new(new.as_os_str().as_bytes())?;
+        // SAFETY: both pointers are NUL-terminated strings that outlive the call.
+        #[cfg(target_os = "linux")]
+        let status = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                old_c.as_ptr(),
+                libc::AT_FDCWD,
+                new_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        // SAFETY: as above.
+        #[cfg(target_os = "macos")]
+        let status = unsafe { libc::renamex_np(old_c.as_ptr(), new_c.as_ptr(), libc::RENAME_EXCL) };
+        if status == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // These say that the file system does not have the flag. Some Linux network and FUSE
+        // file systems give EINVAL.
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
+            return Err(err);
+        }
+    }
+    if std::fs::symlink_metadata(new).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(old, new)
+}
+
 fn lexically_normalize(path: &Path) -> Result<PathBuf, HostFsError> {
     if path.to_string_lossy().contains('\0') {
         return Err(HostFsError::new("EINVAL", "path contains NUL byte"));
@@ -880,7 +919,13 @@ impl HostFsService {
         Ok(())
     }
 
-    pub fn rename(&self, old_path: &Path, new_path: &Path) -> Result<(), HostFsError> {
+    /// With `no_replace`, fails with EEXIST if `new_path` exists.
+    pub fn rename(
+        &self,
+        old_path: &Path,
+        new_path: &Path,
+        no_replace: bool,
+    ) -> Result<(), HostFsError> {
         let old_resolved = resolve_nofollow_within_canon_roots(&self.canon_roots, old_path)?;
         if self.is_root(&old_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot rename root directory"));
@@ -890,7 +935,11 @@ impl HostFsService {
         if self.is_root(&new_resolved) {
             return Err(HostFsError::new("EBUSY", "cannot overwrite root directory"));
         }
-        std::fs::rename(&old_resolved, &new_resolved)?;
+        if no_replace {
+            rename_no_replace(&old_resolved, &new_resolved)?;
+        } else {
+            std::fs::rename(&old_resolved, &new_resolved)?;
+        }
         Ok(())
     }
 
@@ -1448,7 +1497,7 @@ mod tests {
         std::fs::write(&target_file, b"keep-me").unwrap_or_else(|e| panic!("write target: {e}"));
         symlink(&target_file, &live_link).unwrap_or_else(|e| panic!("symlink live: {e}"));
 
-        svc.rename(&src_live, &live_link)
+        svc.rename(&src_live, &live_link, false)
             .unwrap_or_else(|e| panic!("rename onto live symlink: {e}"));
 
         assert!(!src_live.exists(), "source should be moved");
@@ -1474,7 +1523,7 @@ mod tests {
         symlink("nonexistent.txt", &dangling_link)
             .unwrap_or_else(|e| panic!("symlink dangling: {e}"));
 
-        svc.rename(&src_dangling, &dangling_link)
+        svc.rename(&src_dangling, &dangling_link, false)
             .unwrap_or_else(|e| panic!("rename onto dangling symlink: {e}"));
 
         assert!(!src_dangling.exists(), "source should be moved");
@@ -1485,6 +1534,47 @@ mod tests {
             std::fs::read(&dangling_link).unwrap_or_else(|e| panic!("read dangling: {e}")),
             b"replacement-dangling"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_no_replace_keeps_an_existing_destination() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let canon = std::fs::canonicalize(root.path()).unwrap_or_else(|e| panic!("canon: {e}"));
+        let src = canon.join("src");
+        let file = canon.join("file");
+        let dangling = canon.join("dangling");
+        let dir = canon.join("dir");
+        std::fs::write(&src, b"src").unwrap_or_else(|e| panic!("write src: {e}"));
+        std::fs::write(&file, b"keep").unwrap_or_else(|e| panic!("write file: {e}"));
+        symlink("missing", &dangling).unwrap_or_else(|e| panic!("symlink: {e}"));
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+
+        // An empty directory is the one that a plain rename of a directory replaces.
+        let empty_src = canon.join("empty_src");
+        std::fs::create_dir(&empty_src).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        for (from, to) in [(&src, &file), (&src, &dangling), (&empty_src, &dir)] {
+            let err = svc
+                .rename(from, to, true)
+                .err()
+                .unwrap_or_else(|| panic!("expected EEXIST for {}", to.display()));
+            assert_eq!(err.errno, "EEXIST");
+            assert!(from.exists(), "source stays");
+        }
+        assert_eq!(
+            std::fs::read(&file).unwrap_or_else(|e| panic!("read: {e}")),
+            b"keep"
+        );
+        assert!(std::fs::read_link(&dangling).is_ok());
+
+        svc.rename(&src, &canon.join("new"), true)
+            .unwrap_or_else(|e| panic!("rename to an absent name: {e}"));
+        // A host that ignores case sees the destination as the source.
+        svc.rename(&dir, &canon.join("DIR"), true)
+            .unwrap_or_else(|e| panic!("case-only rename: {e}"));
     }
 
     #[cfg(unix)]
@@ -1533,7 +1623,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("symlink esc_dir: {e}"));
 
         let rename_esc = svc
-            .rename(&src, &canon.join("esc_dir/out.txt"))
+            .rename(&src, &canon.join("esc_dir/out.txt"), false)
             .err()
             .unwrap_or_else(|| panic!("expected EACCES on parent escape rename"));
         assert_eq!(rename_esc.errno, "EACCES");
@@ -1545,7 +1635,7 @@ mod tests {
         assert_eq!(symlink_esc.errno, "EACCES");
 
         let rename_root = svc
-            .rename(&src, &canon)
+            .rename(&src, &canon, false)
             .err()
             .unwrap_or_else(|| panic!("expected EBUSY on rename onto root"));
         assert_eq!(rename_root.errno, "EBUSY");

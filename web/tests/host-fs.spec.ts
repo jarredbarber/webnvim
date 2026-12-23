@@ -1792,6 +1792,43 @@ test('E2E: :w in a new-file buffer does not overwrite a file that the host creat
   }
 });
 
+test('E2E: a rename does not overwrite a file that the host created since the listing was read', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  try {
+    const dir = path.join(daemon.workdir, 'mv');
+    fs.mkdirSync(dir);
+    const file = (name: string): string => path.join(dir, name);
+    for (const name of ['src', 'known', 'src2', 'CaseName']) {
+      fs.writeFileSync(file(name), name, 'utf8');
+    }
+    await openEditor(page, daemon.url, { openFile: false });
+    const rename = (from: string, to: string): Promise<[boolean | null, string?]> =>
+      evalLua(page, daemon, `{ vim.uv.fs_rename('${file(from)}', '${file(to)}') }`);
+    await runNvimLua(page, `vim.fn.readdir('${dir}')`);
+    fs.writeFileSync(file('dest'), 'from host', 'utf8');
+
+    const refused = await rename('src', 'dest');
+    expect(refused[1]).toContain('EEXIST');
+    expect(fs.readFileSync(file('dest'), 'utf8')).toBe('from host');
+    expect(fs.readFileSync(file('src'), 'utf8')).toBe('src');
+
+    // The retry sees the file, so it replaces it, as with a fresh cache.
+    expect((await rename('src', 'dest'))[0]).toBe(true);
+    expect(fs.readFileSync(file('dest'), 'utf8')).toBe('src');
+    expect((await rename('src2', 'known'))[0]).toBe(true);
+    expect(fs.readFileSync(file('known'), 'utf8')).toBe('src2');
+
+    // A case-only rename works also where the host ignores case.
+    await runNvimLua(page, `vim.fn.readdir('${dir}')`);
+    expect((await rename('CaseName', 'casename'))[0]).toBe(true);
+    expect(fs.readdirSync(dir)).toContain('casename');
+  } finally {
+    await daemon.stop();
+  }
+});
+
 test('E2E: :e! on a symlink reads the current target, also after the host retargets the link', async ({
   page,
 }) => {
