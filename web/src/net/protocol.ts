@@ -2,6 +2,7 @@ export {
   FS_ROUTE_PREFIX,
   NOTIFY_CLIPBOARD_SET,
   NOTIFY_IMAGE,
+  NOTIFY_PREVIEW,
   NVIM_INPUT_MOUSE,
   NVIM_PASTE,
   REDRAW_METHOD,
@@ -68,6 +69,37 @@ export function parseImagePayload(params: unknown[]): ImagePayload | null {
     return null;
   }
   return { id, path, maxCols: max_cols, maxRows: max_rows, cellSpan: cell_span };
+}
+
+export type PreviewPayload =
+  | { open: false }
+  | {
+      open: true;
+      path: string;
+      filetype: 'markdown' | 'html';
+      text: string;
+      cursorLine: number | null;
+    };
+
+export function parsePreviewPayload(params: unknown[]): PreviewPayload | null {
+  const first = params[0];
+  if (!first || typeof first !== 'object') {
+    return null;
+  }
+  const record = first as Record<string, unknown>;
+  if (record.open === false) {
+    return { open: false };
+  }
+  const { path, filetype, text, cursor_line: line } = record;
+  if (
+    record.open !== true ||
+    typeof path !== 'string' ||
+    typeof text !== 'string' ||
+    (filetype !== 'markdown' && filetype !== 'html')
+  ) {
+    return null;
+  }
+  return { open: true, path, filetype, text, cursorLine: typeof line === 'number' ? line : null };
 }
 
 export function parseClipboardSetPayload(params: unknown[]): ClipboardSetPayload | null {

@@ -17,6 +17,7 @@ import {
 } from './settingsStore';
 import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import { LoadingOverlay } from './loadingOverlay';
+import { PreviewPane } from './previewPane';
 import { SessionLifecycle } from './sessionLifecycle';
 import { bindUnloadGuard } from './unloadGuard';
 
@@ -294,6 +295,7 @@ export async function mountEditorView(
     let cleanupUi: (() => void) | null = null;
     let rafId: number | null = null;
     let keyboard: KeyboardController | null = null;
+    let preview: PreviewPane | null = null;
 
     loadingOverlay.show();
 
@@ -320,6 +322,7 @@ export async function mountEditorView(
         rafId = null;
       }
       keyboard?.blur();
+      preview?.dispose();
       overlay.show(
         describeSessionEnd({
           status: session.getStatus(),
@@ -337,6 +340,9 @@ export async function mountEditorView(
       systemWsClient: options?.systemWsClient,
       onModeChange: options?.onModeChange,
       onNotification: options?.onNotification,
+      onPreview: (payload) => {
+        preview?.update(payload);
+      },
       onExit: () => {
         showTerminalOverlay();
       },
@@ -355,6 +361,7 @@ export async function mountEditorView(
       if (activeSession === session) {
         activeSession = null;
       }
+      preview?.dispose();
       cleanupUi?.();
       cleanupUi = null;
       session.dispose();
@@ -384,7 +391,7 @@ export async function mountEditorView(
       throw err;
     }
 
-    await probesPromise;
+    const { fsRoots } = await probesPromise;
 
     if (
       outerDisposed ||
@@ -593,6 +600,12 @@ export async function mountEditorView(
         applyCanvasMetrics(true);
       }
       syncAnimationPrefs();
+    });
+
+    preview = new PreviewPane({
+      anchor: canvas,
+      fsRoots,
+      focusEditor: () => keyboard?.focus(),
     });
 
     cleanupUi = (): void => {

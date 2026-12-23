@@ -5,6 +5,7 @@ M.methods = {
   clipboard_set = "webnvim_clipboard_set",
   clipboard_get = "webnvim_clipboard_get",
   image = "webnvim_image",
+  preview = "webnvim_preview",
   settings = "webnvim_settings",
   unsaved_state = "webnvim_unsaved_state",
   sys_spawn_start = "webnvim_sys_spawn_start",
