@@ -70,6 +70,11 @@ interface HostStream extends FsStream {
 /** A stream that holds the whole file. */
 type LoadedStream = HostStream & { _hostWriteBuf: Uint8Array };
 
+// An inode for a node that the host gave none. It is above the small host inodes and below the
+// large ones that the daemon maps to bit 52. An equal real inode makes `uv_fs_copyfile` report
+// success without a copy.
+const syntheticIno = (node: FsNode): number => 2 ** 51 + node.id;
+
 function errnoOf(err: unknown): number | undefined {
   return (err as { errno?: number } | null | undefined)?.errno;
 }
@@ -512,7 +517,7 @@ export function createHostFs(m: EmscriptenModule) {
         if (held) {
           return {
             dev: 1,
-            ino: node.id,
+            ino: syntheticIno(node),
             mode: held.mode,
             nlink: 1,
             uid: 0,
@@ -546,7 +551,7 @@ export function createHostFs(m: EmscriptenModule) {
         node.rdev = stat.rdev || 0;
         return {
           dev: 1,
-          ino: stat.ino || node.id,
+          ino: stat.ino || syntheticIno(node),
           mode: stat.mode,
           nlink: stat.nlink || 1,
           uid: 0,

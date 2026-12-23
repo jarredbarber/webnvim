@@ -30,6 +30,8 @@ interface SaveProxy {
   beforeWrite?: () => Promise<void>;
   /** Forwards the next write, then answers it with an error. */
   loseResponse: boolean;
+  /** Replaces the first inode number with the second one in each response. */
+  fakeIno?: [number, number];
   close: () => Promise<void>;
 }
 
@@ -64,6 +66,8 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
       }
       return reject(500, 'EIO');
     }
+    // A rewrite needs a body that is not compressed.
+    if (result.fakeIno) delete req.headers['accept-encoding'];
     const upstream = http.request(
       { ...upstreamAddr, path: req.url, method: req.method, headers: req.headers },
       (up) => {
@@ -73,8 +77,20 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
           up.on('end', () => reject(500, 'EIO'));
           return;
         }
-        res.writeHead(up.statusCode ?? 500, up.headers);
-        up.pipe(res);
+        const fake = result.fakeIno;
+        if (!fake) {
+          res.writeHead(up.statusCode ?? 500, up.headers);
+          up.pipe(res);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        up.on('data', (chunk: Buffer) => chunks.push(chunk));
+        up.on('end', () => {
+          const body = Buffer.concat(chunks).toString('latin1');
+          const { 'content-length': _, 'transfer-encoding': __, ...headers } = up.headers;
+          res.writeHead(up.statusCode ?? 500, headers);
+          res.end(body.replaceAll(`"ino":${fake[0]},`, `"ino":${fake[1]},`), 'latin1');
+        });
       },
     );
     upstream.on('error', () => res.destroy());
@@ -617,6 +633,37 @@ test('E2E: writefile() to a backup that stayed in memory reaches the host', asyn
     await runNvimLua(page, `vim.fn.writefile({ 'mine' }, 'note.txt${BACKUP}')`);
     await expect.poll(() => fs.existsSync(`${daemon.targetFile}${BACKUP}`)).toBe(true);
     await expect.poll(() => read(`${daemon.targetFile}${BACKUP}`)).toBe('mine\n');
+  });
+});
+
+// `uv_fs_copyfile` reports success without a copy if both files have the same inode.
+test('E2E: a host file can have the number of a backup in memory as its inode', async ({ page }) => {
+  await withEditor(page, async (daemon, proxy) => {
+    await editWith(page, 'note.txt', 'new content');
+    proxy.failWrites('500');
+    await expectLua(page, WRITE('write'), 'E512|true');
+    // Lua shows the low 32 bits of an inode, which are the number of the HOSTFS node.
+    await runNvimLua(page, `vim.g._ino = vim.uv.fs_stat('note.txt${BACKUP}').ino`);
+    await runNvimCommand(page, `:echo 'I=' .. g:_ino .. ';'`);
+    await waitForCanvasText(page, 'I=');
+    const screen = await page.evaluate(() => {
+      const w = window.__webnvim!;
+      return Array.from({ length: w.rows() }, (_, r) => w.getRowText(r)).join('\n');
+    });
+    const id = Number(/I=(\d+);/.exec(screen)![1]);
+
+    const decoy = path.join(daemon.workdir, 'decoy.txt');
+    fs.writeFileSync(decoy, 'decoy\n');
+    proxy.fakeIno = [fs.statSync(decoy).ino, id];
+    proxy.failWrites('500', 0);
+    await runNvimLua(page, `require('webnvim.vfs').clear_path(vim.fn.fnamemodify('decoy.txt', ':p'))`);
+    await expectLua(page, `return tostring(vim.uv.fs_stat('decoy.txt').ino)`, String(id));
+    await expectLua(
+      page,
+      `local ok, err = vim.uv.fs_copyfile('note.txt${BACKUP}', 'decoy.txt') return tostring(ok or err)`,
+      'true',
+    );
+    await expect.poll(() => read(decoy)).toBe('old content\n');
   });
 });
 
