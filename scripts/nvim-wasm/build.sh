@@ -47,11 +47,13 @@ fi
 # shellcheck disable=SC1091
 source "$BUILD_DIR/emsdk/emsdk_env.sh"
 
-# A patch that is applied already stays applied.
+# Patch a fresh copy of the libraries on each run.
+LIB="$EMSDK/upstream/emscripten/src/lib"
+[[ -d "$LIB.orig" ]] || cp -R "$LIB" "$LIB.orig"
+rm -rf "$LIB"
+cp -R "$LIB.orig" "$LIB"
 for p in "$HERE"/emscripten/*.patch; do
-  if ! patch -p1 -R -f --dry-run -s -d "$EMSDK/upstream/emscripten" <"$p" >/dev/null 2>&1; then
-    patch -p1 -N -d "$EMSDK/upstream/emscripten" <"$p"
-  fi
+  patch -p1 -d "$EMSDK/upstream/emscripten" <"$p"
 done
 
 SRC="$BUILD_DIR/neovim"
@@ -60,7 +62,8 @@ if [[ ! -d "$SRC/.git" ]]; then
 fi
 git -C "$SRC" fetch -q --depth 1 https://github.com/neovim/neovim.git "$NEOVIM_COMMIT"
 git -C "$SRC" checkout -qf FETCH_HEAD
-git -C "$SRC" clean -qfd -e zig-out
+git -C "$SRC" clean -qfd
+rm -rf "$SRC/zig-out"
 for p in "$HERE"/neovim/*.patch; do
   git -C "$SRC" apply "$p"
 done

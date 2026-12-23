@@ -1,13 +1,16 @@
 diff --git a/build.zig b/build.zig
-index c28ba51..bd97532 100644
+index c28ba51..d53c4c1 100644
 --- a/build.zig
 +++ b/build.zig
-@@ -659,11 +659,22 @@ pub fn build(b: *std.Build) !void {
+@@ -659,11 +659,25 @@ pub fn build(b: *std.Build) !void {
          emcc.step.dependOn(&install_static_runtime.step);
          emcc.step.dependOn(&install_gen_runtime.step);
  
 +        emcc.addArg("--pre-js");
 +        emcc.addFileArg(b.path("src/wasm/side_module.js"));
++        // Zig does not see all inputs of the link: the patched Emscripten libraries and the content
++        // of the preloaded runtime. Link every time, so that a patch cannot leave a stale result.
++        emcc.has_side_effects = true;
 +
          emcc.addArgs(&.{
              b.fmt("--sysroot={s}", .{s}),
