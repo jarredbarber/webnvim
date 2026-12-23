@@ -249,10 +249,14 @@ self.onmessage = async (ev: MessageEvent) => {
               '--embed',
               '--cmd',
               'set noautoread',
-              // Each save is one atomic PUT. A backup copy needs many requests and leaves the
-              // target missing or empty between them.
+              // Neovim restores its backup when a write fails or Ctrl-C stops it half way. A copy
+              // keeps the target in place, where the default for a plain file renames it away.
               '--cmd',
-              'set nowritebackup',
+              'set backupcopy=yes',
+              // `:w!` must not remove a read-only file that it cannot open. `vfs.lua` makes the
+              // file writable first, so that `:w!` still writes it.
+              '--cmd',
+              'set cpoptions+=W',
               '--cmd',
               `set directory=${MEMFS_SWAP_DIR}//`,
             ];

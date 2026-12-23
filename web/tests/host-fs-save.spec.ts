@@ -1,4 +1,4 @@
-/** `:w` with default options: few requests, and no request that can damage the file. */
+/** `:w` with default options: no request and no failure can remove, empty or truncate the file. */
 import { test, expect, type Page } from '@playwright/test';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,12 +17,16 @@ type Fault = '500' | 'abort';
 
 interface SaveProxy {
   url: string;
-  /** `METHOD /api/fs/route` of each request, in order. */
+  /** `METHOD /api/fs/route name` of each request, in order. */
   log: string[];
-  /** Makes the next `count` writes fail before they reach the daemon. */
-  failWrites: (fault: Fault, count?: number) => void;
-  /** Makes each chmod fail. */
+  /** Makes the next `count` writes fail before they reach the daemon. Backups (`name~`) pass. */
+  failWrites: (fault: Fault, count?: number, after?: number) => void;
+  /** Makes each chmod of the file fail. */
   failChmod: boolean;
+  /** Fails each read of the file from now on. */
+  failReads: boolean;
+  /** Runs before the backup is forwarded, while Neovim waits for the response. */
+  beforeBackup?: () => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -33,25 +37,28 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
   const log: string[] = [];
   let fault: Fault = '500';
   let faults = 0;
-  const server = http.createServer((req, res) => {
-    const route = (req.url ?? '/').split('?')[0];
-    if (route.startsWith('/api/fs/')) log.push(`${req.method} ${route}`);
-    if (route === '/api/fs/chmod' && result.failChmod) {
+  let passes = 0;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', targetUrl);
+    const route = url.pathname;
+    const file = path.basename(url.searchParams.get('path') ?? '');
+    const isBackup = file.endsWith('~');
+    if (route.startsWith('/api/fs/')) log.push(`${req.method} ${route} ${file}`.trim());
+    const reject = (status: number, errno: string): void => {
       req.resume();
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ errno: 'EPERM', error: 'not the owner' }));
-      return;
-    }
-    if (route === '/api/fs/write' && faults > 0) {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ errno, error: 'simulated failure' }));
+    };
+    if (route === '/api/fs/chmod' && result.failChmod) return reject(403, 'EPERM');
+    if (route === '/api/fs/read' && result.failReads && !isBackup) return reject(500, 'EIO');
+    if (route === '/api/fs/write' && isBackup) await result.beforeBackup?.();
+    if (route === '/api/fs/write' && !isBackup && faults > 0 && passes-- <= 0) {
       faults -= 1;
       if (fault === 'abort') {
         req.socket.destroy();
-      } else {
-        req.resume();
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ errno: 'EIO', error: 'simulated write failure' }));
+        return;
       }
-      return;
+      return reject(500, 'EIO');
     }
     const upstream = http.request(
       { ...upstreamAddr, path: req.url, method: req.method, headers: req.headers },
@@ -81,10 +88,12 @@ async function startSaveProxy(targetUrl: string): Promise<SaveProxy> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const result: SaveProxy = {
     failChmod: false,
+    failReads: false,
     url: `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`,
     log,
-    failWrites(kind, count = Number.POSITIVE_INFINITY) {
+    failWrites(kind, count = Number.POSITIVE_INFINITY, after = 0) {
       fault = kind;
+      passes = after;
       faults = count;
     },
     async close() {
@@ -138,9 +147,15 @@ const mode = (file: string): number => fs.statSync(file).mode & 0o7777;
 const read = (file: string): string => fs.readFileSync(file, 'utf8');
 const leftovers = (dir: string): string[] =>
   fs.readdirSync(dir).filter((name) => name.endsWith('~') || name.startsWith('.tmp'));
-const DESTRUCTIVE = /\/api\/fs\/(rename|unlink|truncate|mknod|rmdir)$/;
+/** Requests that can remove or empty a file. A backup (`name~`) may be created and removed. */
+const DESTRUCTIVE = /\/api\/fs\/(rename|unlink|truncate|mknod|rmdir) .*[^~]$/;
+const isTargetWrite = (request: string): boolean => /\/api\/fs\/write .*[^~]$/.test(request);
+/** A failed save may leave the backup, which then holds the old content. */
+function expectOnlyGoodBackups(dir: string): void {
+  for (const name of leftovers(dir)) expect(read(path.join(dir, name)), name).toBe('old content\n');
+}
 
-test('E2E: :w of an existing file sends at most 5 requests and cannot remove or empty it', async ({
+test('E2E: :w of an existing file never removes or empties it', async ({
   page,
 }) => {
   await withEditor(page, async (daemon, proxy) => {
@@ -150,8 +165,9 @@ test('E2E: :w of an existing file sends at most 5 requests and cannot remove or 
     console.log(`:w requests (${proxy.log.length}):\n${proxy.log.join('\n')}`);
     expect(read(daemon.targetFile)).toBe('new content\n');
     expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
-    expect(proxy.log.filter((r) => r === 'PUT /api/fs/write')).toHaveLength(1);
-    expect(proxy.log.length).toBeLessThanOrEqual(5);
+    expect(proxy.log.filter(isTargetWrite)).toHaveLength(1);
+    // Neovim's backup protection costs the requests for `name~`.
+    expect(proxy.log.length).toBeLessThanOrEqual(14);
     expect(leftovers(daemon.workdir)).toEqual([]);
   });
 });
@@ -175,7 +191,7 @@ for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
         expect(read(real), fault).toBe('old content\n');
         expect(fs.statSync(real).ino, fault).toBe(ino);
         expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
-        expect(leftovers(daemon.workdir)).toEqual([]);
+        expectOnlyGoodBackups(daemon.workdir);
       }
 
       proxy.failWrites('500', 0);
@@ -196,7 +212,8 @@ test('E2E: a write that fails once is reported and not sent again', async ({ pag
     proxy.failWrites('500', 1);
     proxy.log.length = 0;
     await expectLua(page, WRITE('write'), 'E512|true');
-    expect(proxy.log.filter((r) => r === 'PUT /api/fs/write')).toHaveLength(1);
+    // The write, then Neovim's restore from the backup. The failed write is not sent again.
+    expect(proxy.log.filter(isTargetWrite)).toHaveLength(2);
     expect(read(daemon.targetFile)).toBe('old content\n');
   });
 });
@@ -283,16 +300,165 @@ for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
   });
 }
 
-test('E2E: writebackup set in init.lua takes effect', async ({ page }) => {
+// The safety of the target must not depend on the autocmd that makes `:w!` work.
+for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
+  test(`E2E: :noautocmd w!, wall! and x! leave a read-only ${kind} file in place`, async ({
+    page,
+  }) => {
+    await withEditor(page, async (daemon, proxy) => {
+      const real = daemon.targetFile;
+      const other = path.join(daemon.workdir, 'other.txt');
+      if (kind === 'symlink') fs.symlinkSync('note.txt', other);
+      if (kind === 'hardlink') fs.linkSync(real, other);
+      fs.chmodSync(real, 0o444);
+      const ino = fs.statSync(real).ino;
+      await editWith(page, kind === 'plain' ? 'note.txt' : 'other.txt', 'new content');
+      proxy.failWrites('500');
+      proxy.log.length = 0;
+
+      // `:wall!` does not set `v:cmdbang`, so no autocmd makes its file writable.
+      for (const cmd of ['noautocmd write!', 'noautocmd wall!', 'noautocmd xit!']) {
+        await expectLua(page, WRITE(cmd), 'E212|true');
+        expect(read(real), cmd).toBe('old content\n');
+        expect(mode(real), cmd).toBe(0o444);
+        expect(fs.statSync(real).ino, cmd).toBe(ino);
+      }
+      expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+      if (kind === 'symlink') expect(fs.readlinkSync(other)).toBe('note.txt');
+      if (kind === 'hardlink') expect(fs.statSync(other).ino).toBe(ino);
+    });
+  });
+}
+
+test('E2E: a user delete of a read-only file, also after a failed save, still works', async ({
+  page,
+}) => {
+  await withEditor(page, async (daemon, proxy) => {
+    fs.chmodSync(daemon.targetFile, 0o444);
+    await editWith(page, 'note.txt', 'new content');
+    proxy.failWrites('500');
+    await expectLua(page, WRITE('write!'), 'E512|true');
+    proxy.failWrites('500', 0);
+
+    await expectLua(page, `return tostring(vim.fn.delete('note.txt'))`, '0');
+    expect(fs.existsSync(daemon.targetFile)).toBe(false);
+  });
+});
+
+// The restore copies the backup over the file with `uv_fs_copyfile`, which unlinks its
+// destination when a step fails.
+for (const failure of ['read', 'chmod'] as const) {
+  test(`E2E: a restore whose ${failure} fails does not delete the file`, async ({ page }) => {
+    await withEditor(page, async (daemon, proxy) => {
+      await editWith(page, 'note.txt', 'new content');
+      proxy.failWrites('500');
+      proxy.beforeBackup = async () => {
+        if (failure === 'read') proxy.failReads = true;
+        else proxy.failChmod = true;
+      };
+      proxy.log.length = 0;
+      await runNvimLua(page, `vim.g._r = (function() ${WRITE('write')} end)()`);
+      await runNvimCommand(page, ':mode');
+      expect(read(daemon.targetFile)).toBe('old content\n');
+      expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+    });
+  });
+}
+
+const BIG_LINES = 200_000;
+const bigText = (word: string): string =>
+  Array.from({ length: BIG_LINES }, (_, i) => `${word} ${i + 1}\n`).join('');
+
+// Ctrl-C while Neovim serializes the buffer makes it stop, then `fsync` and `close`. The proxy
+// holds the backup while the key is sent, so Neovim reads it during the write that follows.
+for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
+  test(`E2E: Ctrl-C during :w of a ${kind} file does not leave it truncated`, async ({ page }) => {
+    await withEditor(
+      page,
+      async (daemon, proxy) => {
+        const other = path.join(daemon.workdir, 'other.txt');
+        if (kind === 'symlink') fs.symlinkSync('note.txt', other);
+        if (kind === 'hardlink') fs.linkSync(daemon.targetFile, other);
+        await runNvimCommand(page, `:edit ${kind === 'plain' ? 'note.txt' : 'other.txt'}`);
+        await runNvimLua(
+          page,
+          `local t = {} for i = 1, ${BIG_LINES} do t[i] = 'new ' .. i end vim.api.nvim_buf_set_lines(0, 0, -1, false, t)`,
+        );
+        // Without a swap file, the first check for Ctrl-C after the backup is in the write.
+        await runNvimLua(page, `vim.bo.swapfile = false`);
+        let interrupted = false;
+        proxy.beforeBackup = async () => {
+          proxy.beforeBackup = undefined;
+          await page.keyboard.press('Control+c');
+          await page.waitForTimeout(300);
+          interrupted = true;
+        };
+        proxy.log.length = 0;
+        await page.keyboard.type(':w', { delay: 20 });
+        await page.keyboard.press('Enter');
+        await expect.poll(() => interrupted).toBe(true);
+        // Wait for the end of `:w`, then dismiss its messages.
+        await page.waitForTimeout(3000);
+        await page.keyboard.press('Enter');
+        await expectLua(page, `return tostring(vim.bo.modified)`, 'true');
+        expect(read(daemon.targetFile) === bigText('old')).toBe(true);
+        expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+        if (kind === 'symlink') expect(fs.readlinkSync(other)).toBe('note.txt');
+        if (kind === 'hardlink') {
+          expect(fs.statSync(other).ino).toBe(fs.statSync(daemon.targetFile).ino);
+        }
+        // The interrupt happened in the write itself: the target got the partial file, then the
+        // restored one.
+        expect(proxy.log.filter(isTargetWrite)).toHaveLength(2);
+      },
+      (workdir) => fs.writeFileSync(path.join(workdir, 'note.txt'), bigText('old')),
+    );
+  });
+}
+
+// Two faults at once. The file is truncated, so the original must still be on the host.
+test('E2E: Ctrl-C during :w and then a failed restore keeps the original in name~', async ({
+  page,
+}) => {
+  await withEditor(
+    page,
+    async (daemon, proxy) => {
+      await runNvimCommand(page, ':edit note.txt');
+      await runNvimLua(
+        page,
+        `local t = {} for i = 1, ${BIG_LINES} do t[i] = 'new ' .. i end vim.api.nvim_buf_set_lines(0, 0, -1, false, t)`,
+      );
+      await runNvimLua(page, `vim.bo.swapfile = false`);
+      proxy.beforeBackup = async () => {
+        proxy.beforeBackup = undefined;
+        // The partial write passes. The restore fails.
+        proxy.failWrites('500', Number.POSITIVE_INFINITY, 1);
+        await page.keyboard.press('Control+c');
+        await page.waitForTimeout(300);
+      };
+      proxy.log.length = 0;
+      await page.keyboard.type(':w', { delay: 20 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => proxy.log.filter(isTargetWrite).length).toBe(2);
+      await page.waitForTimeout(1000);
+      expect(read(`${daemon.targetFile}~`) === bigText('old')).toBe(true);
+      expect(fs.statSync(daemon.targetFile).size).toBeGreaterThan(0);
+      expect(proxy.log.filter((r) => DESTRUCTIVE.test(r))).toEqual([]);
+    },
+    (workdir) => fs.writeFileSync(path.join(workdir, 'note.txt'), bigText('old')),
+  );
+});
+
+test('E2E: backupcopy set in init.lua takes effect', async ({ page }) => {
   await withEditor(
     page,
     async () => {
-      await expectLua(page, `return tostring(vim.o.writebackup)`, 'true');
+      await expectLua(page, `return vim.o.backupcopy`, 'no');
     },
     (workdir) => {
       const dir = path.join(workdir, '.config', 'nvim');
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'init.lua'), 'vim.o.writebackup = true\n');
+      fs.writeFileSync(path.join(dir, 'init.lua'), "vim.o.backupcopy = 'no'\n");
     },
   );
 });

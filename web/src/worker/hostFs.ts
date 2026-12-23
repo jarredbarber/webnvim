@@ -45,6 +45,8 @@ interface HostStream extends FsStream {
   _hostDirty: boolean;
   /** Set when a flush failed. Later `fsync` and `close` report it and do not send again. */
   _hostFlushError: unknown;
+  /** Writes into an existing file without truncating it, as `uv_fs_copyfile` does. */
+  _hostCopyTarget: boolean;
   _hostReadWindow: ReadWindow | null;
 }
 
@@ -66,6 +68,9 @@ export function createHostFs(m: EmscriptenModule) {
   let inFsOpen = false;
   let pendingOpenTruncNode: HostNode | null = null;
   let pendingCreatedNode: HostNode | null = null;
+  // `uv_fs_copyfile` unlinks its destination when a step fails. Neovim copies its backup over the
+  // target to restore it, so that unlink would delete the target.
+  let keepNode: HostNode | null = null;
 
   const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
   const cache = new HostFsCache(revalidate);
@@ -329,6 +334,15 @@ export function createHostFs(m: EmscriptenModule) {
     }
   }
 
+  function guardCopyTarget(stream: HostStream, action: () => void): void {
+    try {
+      action();
+    } catch (err) {
+      if (stream._hostCopyTarget) keepNode = stream.node;
+      throw err;
+    }
+  }
+
   // Emscripten and the daemon both refuse to truncate a 0444 file. The stream that created it may.
   function wrapTruncateForHostFs(): void {
     const origDoTruncate = m.FS.doTruncate.bind(m.FS);
@@ -545,6 +559,11 @@ export function createHostFs(m: EmscriptenModule) {
       },
       unlink(parent: HostNode, name: string): void {
         const path = childPath(parent, name);
+        // The copy can have opened the file through a symlink, so compare the final nodes.
+        if (keepNode && m.FS.lookupPath(path, { follow: true }).node === keepNode) {
+          keepNode = null;
+          throw new m.FS.ErrnoError(HOSTFS_ERRNO.EBUSY);
+        }
         client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(path)}`);
         cache.drop(path);
         if (parent._hostChildren) {
@@ -620,6 +639,11 @@ export function createHostFs(m: EmscriptenModule) {
         stream._hostWriteLen = 0;
         stream._hostDirty = !stream._hostAppend && truncated;
         stream._hostFlushError = undefined;
+        stream._hostCopyTarget = Boolean(
+          stream.isWrite && !stream._hostAppend && !truncated && !stream._hostCreated,
+        );
+        // The unlink of a failed copy follows its close at once. A later one is a real delete.
+        keepNode = null;
         stream._hostReadWindow = null;
       },
       read(
@@ -728,21 +752,23 @@ export function createHostFs(m: EmscriptenModule) {
         return attr;
       },
       setattr(stream: HostStream, attr: FsAttr): void {
-        if (attr.size !== undefined) {
-          if (stream._hostAppend) {
-            HOSTFS.node_ops.setattr(stream.node, { size: attr.size });
-          } else {
-            resizeHostStreamBuf(stream, attr.size);
+        guardCopyTarget(stream, () => {
+          if (attr.size !== undefined) {
+            if (stream._hostAppend) {
+              HOSTFS.node_ops.setattr(stream.node, { size: attr.size });
+            } else {
+              resizeHostStreamBuf(stream, attr.size);
+            }
           }
-        }
-        if (attr.mode != null || attr.atime != null || attr.mtime != null) {
-          HOSTFS.node_ops.setattr(stream.node, {
-            mode: attr.mode,
-            atime: attr.atime,
-            mtime: attr.mtime,
-            dontFollow: attr.dontFollow,
-          });
-        }
+          if (attr.mode != null || attr.atime != null || attr.mtime != null) {
+            HOSTFS.node_ops.setattr(stream.node, {
+              mode: attr.mode,
+              atime: attr.atime,
+              mtime: attr.mtime,
+              dontFollow: attr.dontFollow,
+            });
+          }
+        });
       },
       llseek(stream: HostStream, offset: number, whence: number): number {
         if (stream._hostAppend) {
@@ -777,7 +803,7 @@ export function createHostFs(m: EmscriptenModule) {
       },
       close(stream: HostStream): void {
         stream._hostReadWindow = null;
-        syncHostStream(stream);
+        guardCopyTarget(stream, () => syncHostStream(stream));
       },
     },
     async prefetch(paths: string[]): Promise<void> {

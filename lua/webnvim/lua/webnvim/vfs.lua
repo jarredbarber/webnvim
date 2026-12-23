@@ -35,8 +35,9 @@ local function restore_modes()
   saved_modes = {}
 end
 
--- This Neovim build has no `:w!` step that makes a read-only file writable. Without it the open
--- fails, and Neovim then removes the file and creates an empty one in its place.
+-- This Neovim build has no `:w!` step that makes a read-only file writable, and 'cpoptions' has
+-- `W`, so that Neovim does not remove the file instead. Safety does not depend on this autocmd:
+-- without it, `:w!` fails with E212 and the file is unchanged.
 local function make_writable(path)
   local stat = vim.uv.fs_stat(path)
   if not stat or stat.type ~= "file" or math.floor(stat.mode / 128) % 2 == 1 then
