@@ -174,10 +174,9 @@ export function createHostFs(m: EmscriptenModule) {
       throw new m.FS.ErrnoError(cached.errno);
     }
     try {
-      const stat = client.json<HostStat>(
-        'GET',
-        `/api/fs/stat?path=${encodeURIComponent(path)}&follow=${follow ? 1 : 0}`,
-      );
+      const stat = client.stat(path, follow, (siblings) => {
+        cache.seedListing(parentDirOf(path), siblings);
+      });
       cache.putStat(path, follow, stat);
       return stat;
     } catch (err) {

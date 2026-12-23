@@ -17,6 +17,7 @@ use crate::path_guard::{
 };
 
 const MAX_READDIR_ENTRIES: usize = 50_000;
+const MAX_PARENT_LISTING_ENTRIES: usize = 500;
 pub const PREFETCH_MAX_FILE_BYTES: u64 = 256 * 1024;
 pub const PREFETCH_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 pub const PREFETCH_MAX_ENTRIES: usize = 20_000;
@@ -539,6 +540,22 @@ impl HostFsService {
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
+    }
+
+    /// The complete listing of the parent of `path`, unless it has too many entries to send
+    /// along with a failed `stat`.
+    pub fn parent_listing(&self, path: &Path) -> Option<Vec<HostFsDirEntry>> {
+        let parent = path.parent()?;
+        let canon_dir = resolve_within_canon_roots(&self.canon_roots, parent).ok()?;
+        // Count first, so that a large directory costs no `stat` for each entry.
+        let count = std::fs::read_dir(canon_dir)
+            .ok()?
+            .take(MAX_PARENT_LISTING_ENTRIES + 1)
+            .count();
+        if count > MAX_PARENT_LISTING_ENTRIES {
+            return None;
+        }
+        self.readdir(parent).ok()
     }
 
     pub fn read(

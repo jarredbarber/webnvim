@@ -1256,6 +1256,9 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'prefetch test\n' });
+  // Before the editor starts, because a failed probe caches the listing of the workspace.
+  const workNote = path.join(daemon.workdir, 'work_note.txt');
+  fs.writeFileSync(workNote, 'work-v1\n', 'utf8');
   const proxy = await startFsProxy(daemon.url);
   try {
     // 1. Build symlinked .config/nvim -> ../dotfiles/nvim/.config/nvim and plugin tree in .local/share/nvim
@@ -1376,8 +1379,6 @@ test('E2E: POST /api/fs/prefetch warms symlinked config/plugin trees with zero s
     await waitForCanvasText(page, 'LOCAL_INV_OK');
 
     // 3. window.focus checks every cached entry against the host
-    const workNote = path.join(daemon.workdir, 'work_note.txt');
-    fs.writeFileSync(workNote, 'work-v1\n', 'utf8');
     await runNvimLua(
       page,
       [
@@ -1557,9 +1558,11 @@ test('E2E: appending to a file keeps bytes that a host process appended after it
   const daemon = await startDaemon();
   try {
     const root = daemon.workdir;
-    await openEditor(page, daemon.url, { openFile: false });
     for (const name of ['writefile.txt', 'ioopen.txt']) {
       fs.writeFileSync(path.join(root, name), 'aaaa\n', 'utf8');
+    }
+    await openEditor(page, daemon.url, { openFile: false });
+    for (const name of ['writefile.txt', 'ioopen.txt']) {
       await runNvimLua(page, `assert(vim.uv.fs_stat('${root}/${name}').size == 5)`);
       fs.appendFileSync(path.join(root, name), 'bbbbbbbbb\n');
     }
@@ -1722,6 +1725,42 @@ test('E2E: :e shows a file that the host created after a cached ENOENT, also in 
     await runNvimCommand(page, ':e p/q/new.txt');
     expect(await evalLua(page, daemon, BUFFER_LINES)).toEqual(['nested']);
   } finally {
+    await daemon.stop();
+  }
+});
+
+test('E2E: failed require() probes cost one stat per directory until focus or :checktime', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const dir = path.join(daemon.workdir, 'probe');
+    fs.mkdirSync(dir);
+    await openEditor(page, proxy.url, { openFile: false });
+    await runNvimLua(page, `package.path = '${dir}/?.lua;${dir}/?/init.lua'; package.cpath = '${dir}/?.so'`);
+
+    proxy.stats.reset();
+    await runNvimLua(page, `for i = 1, 8 do assert(not pcall(require, 'nope_' .. i)) end`);
+    const probes = proxy.stats.requests.filter((r) => r.url.includes(encodeURIComponent(dir)));
+    expect(probes).toHaveLength(1);
+
+    for (const [name, refresh] of [
+      ['after_checktime', () => runNvimCommand(page, ':checktime')],
+      ['after_focus', () => page.evaluate(() => window.dispatchEvent(new Event('focus')))],
+    ] as const) {
+      const file = path.join(dir, name);
+      // The first probe caches the listing again, without the file that the host then creates.
+      await runNvimLua(page, `assert(not vim.uv.fs_stat('${dir}/other_${name}'))`);
+      fs.writeFileSync(file, 'x', 'utf8');
+      await runNvimLua(page, `assert(not vim.uv.fs_stat('${file}'))`);
+      await refresh();
+      await expect
+        .poll(() => evalLua(page, daemon, `vim.uv.fs_stat('${file}') ~= nil`))
+        .toBe(true);
+    }
+  } finally {
+    await proxy.close();
     await daemon.stop();
   }
 });
