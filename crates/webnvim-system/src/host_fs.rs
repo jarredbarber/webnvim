@@ -515,7 +515,9 @@ fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
         // SAFETY: both pointers are NUL-terminated strings that outlive the call.
         #[cfg(target_os = "linux")]
         let status = unsafe {
-            libc::renameat2(
+            // musl has no `renameat2` wrapper.
+            libc::syscall(
+                libc::SYS_renameat2,
                 libc::AT_FDCWD,
                 old_c.as_ptr(),
                 libc::AT_FDCWD,
