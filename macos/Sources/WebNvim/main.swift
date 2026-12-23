@@ -123,12 +123,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.load(URLRequest(url: target))
     }
 
-    private func loadFailed(_ error: Error) {
+    /// False if the error is one to ignore.
+    @discardableResult
+    private func loadFailed(_ error: Error) -> Bool {
         let error = error as NSError
         // A newer navigation replaced this one, or WebKit handed it off.
-        if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return }
+        if error.code == NSURLErrorCancelled || (error.domain == "WebKitErrorDomain" && error.code == 102) { return false }
         let cause = forwarder?.lastError.map { " (\($0.localizedDescription))" } ?? ""
         openSettings("Cannot load \(serverURL?.absoluteString ?? "the server"): \(error.localizedDescription)\(cause)")
+        return true
     }
 
     // MARK: Settings
@@ -284,8 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func webView(_: WKWebView, didFail _: WKNavigation!, withError error: Error) {
-        pageURL = nil
-        loadFailed(error)
+        if loadFailed(error) { pageURL = nil }
     }
 
     func webViewWebContentProcessDidTerminate(_: WKWebView) {
