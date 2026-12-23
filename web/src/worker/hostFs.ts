@@ -973,6 +973,7 @@ export function createHostFs(m: EmscriptenModule) {
         guardCopyTarget(stream, () => syncHostStream(stream));
       },
     },
+    clearAll,
     async prefetch(paths: string[]): Promise<void> {
       if (!Array.isArray(paths) || paths.length === 0) {
         return;

@@ -28,6 +28,7 @@ import {
   shutdownStdin,
   writeStderr,
 } from './stdio';
+import { installProc } from './proc';
 
 // The classic worker loads `nvim.js`, which defines `createNvim`.
 declare function createNvim(options: object): Promise<EmscriptenModule>;
@@ -36,9 +37,11 @@ interface PageMessage {
   type?: unknown;
   sab?: SharedArrayBuffer;
   cap?: unknown;
+  procSab?: SharedArrayBuffer;
   wasmBaseUrl?: unknown;
   workspaceRoot?: unknown;
   homeDir?: unknown;
+  hostPath?: unknown;
   args?: unknown;
   rtpFiles?: unknown;
 }
@@ -212,6 +215,10 @@ self.onmessage = async (ev: MessageEvent) => {
         preRun: [
           (mod: EmscriptenModule) => {
             mod.ENV.TERM = 'xterm-256color';
+            // The host `PATH`, so that `vim.env.PATH` can extend it for host processes.
+            if (typeof msg.hostPath === 'string') {
+              mod.ENV.PATH = msg.hostPath;
+            }
             mod.ENV.HOME = homeDir;
             mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
             mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
@@ -229,6 +236,12 @@ self.onmessage = async (ev: MessageEvent) => {
 
       moduleRef = m;
       attachModule(m);
+      let hostFs: ReturnType<typeof createHostFs> | null = null;
+      installProc(m, {
+        enabled: hasWorkspace,
+        sab: msg.procSab!,
+        onExit: () => hostFs?.clearAll(),
+      });
 
       const stdinStream = m.FS.streams[0] as StdinStream | null;
       const stdoutStream = m.FS.streams[1] as StdoutStream | null;
@@ -239,7 +252,7 @@ self.onmessage = async (ev: MessageEvent) => {
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
       if (hasWorkspace) {
-        const hostFs = createHostFs(m);
+        hostFs = createHostFs(m);
         mountHost(m, hostFs);
         refuseGuestWrites(m);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));

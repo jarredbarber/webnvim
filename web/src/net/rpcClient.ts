@@ -6,6 +6,7 @@ import {
   RPC_REQUEST,
   RPC_RESPONSE,
 } from './protocol';
+import type { SystemWsClient } from './systemWsClient';
 import { WorkerTransport, type RpcTransport } from './workerTransport';
 
 export const DEFAULT_PASTE_CHUNK_CHARS = 64 * 1024;
@@ -59,6 +60,8 @@ export interface RpcClientOptions {
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
   homeDir?: string | null;
+  hostPath?: string | null;
+  systemClient?: SystemWsClient | null;
   /** Overrides `DEFAULT_PASTE_STALL_MS`. */
   pasteStallMs?: number;
   /**
@@ -98,6 +101,8 @@ export class RpcClient {
         wasmBaseUrl: options.wasmBaseUrl,
         workspaceRoot: options.workspaceRoot,
         homeDir: options.homeDir,
+        hostPath: options.hostPath,
+        systemClient: options.systemClient,
       });
   }
 

@@ -70,7 +70,7 @@ rm -rf "$SRC/zig-out"
 for p in "$HERE"/neovim/*.patch; do
   git -C "$SRC" apply "$p"
 done
-cp "$HERE/side_module.js" "$SRC/src/wasm/"
+cp "$HERE/side_module.js" "$HERE/webnvim_proc.js" "$SRC/src/wasm/"
 
 zig_build() {
   (

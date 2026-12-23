@@ -1097,12 +1097,12 @@ test('E2E: webnvim adds no file or search commands and no leader mappings', asyn
         "for _, name in ipairs({ 'Open', 'Files', 'Search' }) do",
         "  if vim.fn.exists(':Webnvim' .. name) == 2 then found[#found + 1] = name end",
         'end',
-        // :Run shows that the companion plugin is loaded.
-        "vim.g.found = 'run=' .. vim.fn.exists(':Run') .. ' found=' .. table.concat(found, ',') .. ';'",
+        // :WebnvimPreview shows that the companion plugin is loaded.
+        "vim.g.found = 'preview=' .. vim.fn.exists(':WebnvimPreview') .. ' found=' .. table.concat(found, ',') .. ';'",
       ].join('\n'),
     );
     await runNvimCommand(page, ':echo g:found');
-    await waitForCanvasText(page, 'run=2 found=;');
+    await waitForCanvasText(page, 'preview=2 found=;');
   } finally {
     await daemon.stop();
   }

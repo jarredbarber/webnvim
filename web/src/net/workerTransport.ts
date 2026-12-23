@@ -1,4 +1,7 @@
 import { getWebnvimLuaFiles } from './luaBundle';
+import type { ProcMessage } from './procFrames';
+import { ProcProxy } from './procProxy';
+import type { SystemWsClient } from './systemWsClient';
 
 export const DEFAULT_RING_CAPACITY = 1 << 18;
 export const DEFAULT_MAX_QUEUED_BYTES = 16 * 1024 * 1024;
@@ -27,10 +30,13 @@ export interface RpcTransport {
 }
 
 export interface WorkerTransportOptions {
+  /** Runs the processes of `nvim-wasm`. Without it, every program fails to start. */
+  systemClient?: SystemWsClient | null;
   workerUrl?: string;
   wasmBaseUrl?: string;
   workspaceRoot?: string | null;
   homeDir?: string | null;
+  hostPath?: string | null;
   args?: string[];
   rtpFiles?: Record<string, string>;
   ringCapacity?: number;
@@ -118,6 +124,7 @@ export class WorkerTransport implements RpcTransport {
   private ringData: Uint8Array | null = null;
   private sharedState: Int32Array | null = null;
   private stdinFd = 9;
+  private proc: ProcProxy | null = null;
   private worker: WorkerLike | null = null;
   private open = false;
   private intentionalClose = false;
@@ -191,14 +198,18 @@ export class WorkerTransport implements RpcTransport {
       this.emitError(message);
     };
 
+    const proc = new ProcProxy(this.options.systemClient ?? null, () => this.wakeEventLoop());
+    this.proc = proc;
     const rtpFiles = this.options.rtpFiles ?? getWebnvimLuaFiles();
     worker.postMessage({
       type: 'init',
       sab,
       cap: this.cap,
+      procSab: proc.sab,
       wasmBaseUrl,
       workspaceRoot: this.options.workspaceRoot ?? null,
       homeDir: this.options.homeDir ?? null,
+      hostPath: this.options.hostPath ?? null,
       args: this.options.args,
       rtpFiles,
     });
@@ -272,10 +283,15 @@ export class WorkerTransport implements RpcTransport {
       const currentTail = Atomics.load(this.state, 1);
       const unread = (nextHead - currentTail + this.cap) % this.cap;
       Atomics.store(this.sharedState, 1 + this.stdinFd, unread);
-      Atomics.add(this.sharedState, 0, 1);
-      Atomics.notify(this.sharedState, 0, 1);
+      this.wakeEventLoop();
     }
     this.worker.postMessage({ type: 'readable-hint' });
+  }
+
+  private wakeEventLoop(): void {
+    if (!this.sharedState) return;
+    Atomics.add(this.sharedState, 0, 1);
+    Atomics.notify(this.sharedState, 0, 1);
   }
 
   private flushQueueToRing(): number {
@@ -438,6 +454,8 @@ export class WorkerTransport implements RpcTransport {
 
   private teardownTransport(failureError?: Error, sendShutdown = true): void {
     this.open = false;
+    this.proc?.dispose();
+    this.proc = null;
     const dropped = this.resetOutboundQueue();
     if (sendShutdown && this.state) {
       Atomics.store(this.state, 2, 1);
@@ -499,6 +517,11 @@ export class WorkerTransport implements RpcTransport {
       for (const handler of this.bytesHandlers) {
         handler(chunk);
       }
+      return;
+    }
+
+    if (msg.type === 'proc') {
+      this.proc?.handle(msg as unknown as ProcMessage);
       return;
     }
 

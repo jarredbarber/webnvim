@@ -8,9 +8,6 @@ M.methods = {
   preview = "webnvim_preview",
   settings = "webnvim_settings",
   unsaved_state = "webnvim_unsaved_state",
-  sys_spawn_start = "webnvim_sys_spawn_start",
-  sys_spawn_stdin = "webnvim_sys_spawn_stdin",
-  sys_spawn_kill = "webnvim_sys_spawn_kill",
 }
 
 --- Returns the RPC channel ID of the active attached UI, or nil if none is attached.

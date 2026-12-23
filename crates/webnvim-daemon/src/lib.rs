@@ -194,6 +194,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "workspace_root": state.canon_workspace_root.to_string_lossy(),
         "home_dir": state.canon_home_dir.as_ref().map(|p| p.to_string_lossy()),
+        // Neovim in the browser searches and extends this, not a `PATH` of its own.
+        "path": std::env::var("PATH").ok(),
     }))
 }
 

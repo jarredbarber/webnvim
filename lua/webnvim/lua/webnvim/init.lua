@@ -2,13 +2,12 @@ local luajit_compat = require("webnvim.luajit_compat")
 luajit_compat.setup()
 
 local clipboard = require("webnvim.clipboard")
-local exec = require("webnvim.exec")
 local image = require("webnvim.image")
 local modified = require("webnvim.modified")
+local popen = require("webnvim.popen")
 local preview = require("webnvim.preview")
 local rpc = require("webnvim.rpc")
 local settings = require("webnvim.settings")
-local shell = require("webnvim.shell")
 local vfs = require("webnvim.vfs")
 
 local M = {}
@@ -16,7 +15,6 @@ local M = {}
 M.luajit_compat = luajit_compat
 M.rpc = rpc
 M.clipboard = clipboard
-M.exec = exec
 M.image = image
 M.modified = modified
 M.settings = settings
@@ -46,6 +44,13 @@ local function setup_fallback_ux()
   })
 end
 
+--- Host processes cannot see the temporary directory of Neovim, which is in browser memory. So
+--- filters use pipes, and `:make` and `:grep` use an error file in the `/tmp` of the host.
+local function setup_host_processes()
+  vim.o.shelltemp = false
+  vim.o.makeef = "/tmp/webnvim-##.err"
+end
+
 --- Configures webnvim renderer and editor settings and applies them immediately.
 function M.configure(opts)
   return settings.configure(opts)
@@ -63,8 +68,8 @@ function M.setup()
   luajit_compat.setup()
   clipboard.setup()
   vfs.setup()
-  exec.setup()
-  shell.setup()
+  popen.setup()
+  setup_host_processes()
   modified.setup()
   image.setup()
   preview.setup()

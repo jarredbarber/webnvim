@@ -1,0 +1,98 @@
+diff --git a/build.zig b/build.zig
+index c5ed724..4cd1bbd 100644
+--- a/build.zig
++++ b/build.zig
+@@ -658,6 +658,8 @@ pub fn build(b: *std.Build) !void {
+         emcc.step.dependOn(&install_static_runtime.step);
+         emcc.step.dependOn(&install_gen_runtime.step);
+ 
++        emcc.addArg("--js-library");
++        emcc.addFileArg(b.path("src/wasm/webnvim_proc.js"));
+         emcc.addArg("--pre-js");
+         emcc.addFileArg(b.path("src/wasm/side_module.js"));
+         // Zig does not see all inputs of the link: the patched Emscripten libraries and the content
+diff --git a/src/nvim/event/proc.c b/src/nvim/event/proc.c
+index 8da6cfd..73e7861 100644
+--- a/src/nvim/event/proc.c
++++ b/src/nvim/event/proc.c
+@@ -356,8 +356,9 @@ static void flush_stream(Proc *proc, RStream *stream)
+   }
+ 
+   size_t max_bytes = SIZE_MAX;
+-#ifdef MSWIN
+-  if (true) {
++#if defined(MSWIN) || defined(__EMSCRIPTEN__)
++  // Emscripten: the output of an exited host process is all in memory, and no more can arrive.
++  if (proc->type == kProcTypePty) {
+ #else
+   // Don't limit remaining data size of PTY master unless when tearing down, as it may
+   // have more remaining data than system buffer size (at least on Linux). #3030
+diff --git a/src/nvim/os/fs.c b/src/nvim/os/fs.c
+index 63c559c..06b56c9 100644
+--- a/src/nvim/os/fs.c
++++ b/src/nvim/os/fs.c
+@@ -241,6 +241,22 @@ int os_exepath(char *buffer, size_t *size)
+ bool os_can_exe(const char *name, char **abspath, bool use_path)
+   FUNC_ATTR_NONNULL_ARG(1)
+ {
++#ifdef __EMSCRIPTEN__
++  // Only the host can search its `PATH`. A name with a directory is checked through HOSTFS below,
++  // because a request for each file makes command line completion slow.
++  if (use_path && gettail_dir(name) == name) {
++    extern char **environ;
++    extern int webnvim_which(const char *name, char **env, char *path, int size);
++    char path[MAXPATHL];
++    if (!webnvim_which(name, environ, path, sizeof(path))) {
++      return false;
++    }
++    if (abspath != NULL) {
++      *abspath = xstrdup(path);
++    }
++    return true;
++  }
++#endif
+   if (!use_path || gettail_dir(name) != name) {
+ #ifdef MSWIN
+     return is_executable_ext(name, abspath);
+diff --git a/src/wasm/wasm_stubs.c b/src/wasm/wasm_stubs.c
+index a83bf6d..2a866ea 100644
+--- a/src/wasm/wasm_stubs.c
++++ b/src/wasm/wasm_stubs.c
+@@ -14,6 +14,8 @@
+ #include <uv.h>
+ 
+ void uv__io_cb(uv_loop_t *loop, uv__io_t *w, unsigned events);
++int uv__webnvim_reap(uv_loop_t *loop);
++extern void webnvim_poll(void);
+ 
+ // System info stubs
+ 
+@@ -193,6 +195,7 @@ void uv__io_poll(uv_loop_t *loop, int timeout)
+   unsigned idx;
+   int revents;
+   int have_signal;
++  int reaped;
+   uv__io_t *w;
+ 
+   deadline = (timeout < 0) ? -1.0 : (emscripten_get_now() + (double)timeout);
+@@ -206,11 +209,20 @@ void uv__io_poll(uv_loop_t *loop, int timeout)
+ 
+     g0 = atomic_load(&g_shared_state.generation);
+ 
++    // Host processes: take the output and the exit status that the page sent.
++    webnvim_poll();
++    reaped = uv__webnvim_reap(loop);
++
++    // Scan also after an exit: a caller can take a poll without new output as the end of it.
+     if (uv_browser_scan_ready(loop, &idx, &revents)) {
+       have_signal = 1;
+       break;
+     }
+ 
++    if (reaped > 0 || loop->stop_flag) {
++      break;
++    }
++
+     if (deadline >= 0.0) {
+       remaining = deadline - emscripten_get_now();
+       if (remaining <= 0.0) {

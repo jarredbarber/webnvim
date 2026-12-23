@@ -11,50 +11,275 @@ import {
   runNvimCommand,
   runNvimLua,
   runNvimRemoteLuaFile,
+  startDaemon,
   waitForAnimationsSettled,
   waitForCanvasText,
+  waitForSystemConnected,
+  type DaemonHandle,
 } from './helpers';
-import {
-  SystemBridge,
-  SystemWsClient,
-  WS_CLOSED,
-  WS_CONNECTING,
-  WS_OPEN,
-  type WebSocketLike,
-} from '../src/net';
 
-class MockWebSocket implements WebSocketLike {
-  readyState = WS_CONNECTING;
-  onopen: ((ev: Event) => void) | null = null;
-  onclose: ((ev: CloseEvent) => void) | null = null;
-  onerror: ((ev: Event) => void) | null = null;
-  onmessage: ((ev: MessageEvent) => void) | null = null;
-  readonly sent: string[] = [];
-  readonly url: string;
+/** Lua helpers for the chunks that `runChunk` executes. */
+const PRELUDE = `
+local T = {}
+function T.text() return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), ',') end
+function T.reset(lines)
+  vim.cmd('silent! only | enew!')
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+  vim.bo.modified = false
+  vim.cmd('let &undolevels = &undolevels') -- starts a new undo step
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+end
+`;
 
-  constructor(url: string) {
-    this.url = url;
-  }
+let chunkId = 0;
 
-  send(data: string): void {
-    this.sent.push(data);
-  }
+/** Runs a Lua chunk from a file in the workspace, and returns the table that the chunk returns. */
+async function runChunk<R = Record<string, unknown>>(
+  page: Page,
+  daemon: DaemonHandle,
+  body: string,
+): Promise<R> {
+  chunkId += 1;
+  const chunk = path.join(daemon.workdir, `.chunk-${chunkId}.lua`);
+  const out = path.join(daemon.workdir, `.chunk-${chunkId}.json`);
+  fs.writeFileSync(chunk, `${PRELUDE}\n${body}`, 'utf8');
+  // The host wrote the chunk, so the workspace listing in the HOSTFS cache may not have it.
+  await runNvimLua(
+    page,
+    `require('webnvim.vfs').clear_path(${JSON.stringify(chunk)}); local ok, res = xpcall(function() return dofile(${JSON.stringify(chunk)}) end, debug.traceback); vim.fn.writefile({ vim.json.encode(ok and res or { chunk_error = res }) }, ${JSON.stringify(out)}); vim.cmd('redraw!')`,
+  );
+  let parsed: unknown;
+  await expect
+    .poll(
+      () => {
+        try {
+          parsed = JSON.parse(fs.readFileSync(out, 'utf8'));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { timeout: 15_000 },
+    )
+    .toBe(true);
+  expect((parsed as { chunk_error?: string }).chunk_error).toBeUndefined();
+  return parsed as R;
+}
 
-  close(): void {
-    this.readyState = WS_CLOSED;
-  }
-
-  emitOpen(): void {
-    this.readyState = WS_OPEN;
-    this.onopen?.(new Event('open'));
-  }
-
-  emitMessage(payload: unknown): void {
-    this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent);
+/** Starts a daemon and an editor in which messages never wait for a key. */
+async function withEditor(
+  page: Page,
+  options: { initLua?: string; extraArgs?: string[] },
+  fn: (daemon: DaemonHandle) => Promise<void>,
+): Promise<void> {
+  const daemon = await startDaemon({ extraArgs: options.extraArgs });
+  try {
+    // HOME is the temporary workspace, so this is not the config of the user.
+    const config = path.join(daemon.workdir, '.config', 'nvim');
+    fs.mkdirSync(config, { recursive: true });
+    fs.writeFileSync(
+      path.join(config, 'init.lua'),
+      `vim.o.messagesopt = 'wait:0,history:500'\n${options.initLua ?? ''}\n`,
+      'utf8',
+    );
+    await openEditor(page, daemon.url, { width: 1024, height: 700 });
+    await fn(daemon);
+  } finally {
+    await daemon.stop();
   }
 }
 
-interface ExecDaemonHandle {
+test('Ex shell commands run Neovim\'s own code on the host', async ({ page }) => {
+  await withEditor(page, {}, async (daemon) => {
+    fs.writeFileSync(path.join(daemon.workdir, 'src.txt'), 'one\ntwo needle\n');
+    // `echo` prints what the command line does not contain.
+    await runNvimCommand(page, ':set messagesopt=hit-enter,history:500');
+    await runNvimCommand(page, ":!printf 'bang-\\%s' exec-ok");
+    await waitForCanvasText(page, 'bang-exec-ok');
+    await page.keyboard.press('Enter');
+    await runNvimCommand(page, ':set messagesopt=wait:0,history:500');
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = {}
+T.reset({ 'c', 'b', 'a' })
+vim.cmd('%!sort')
+res.filter = T.text()
+T.reset({ '1' })
+vim.cmd('r !echo hi')
+res.read = T.text()
+vim.cmd('silent w !cat > written.txt')
+require('webnvim.vfs').clear_all()
+res.write = table.concat(vim.fn.readfile('written.txt'), ',')
+-- A file that a command makes is visible at once.
+res.before = vim.uv.fs_stat('made.txt') == nil
+vim.cmd('silent !echo made > made.txt')
+res.made = table.concat(vim.fn.readfile('made.txt'), ',')
+vim.o.errorformat = '%f:%l:%m'
+vim.o.makeprg = 'echo src.txt:2:broken'
+vim.cmd('silent make!')
+res.make = vim.tbl_map(function(i) return i.lnum .. ':' .. i.text end, vim.fn.getqflist())
+vim.o.grepprg = 'grep -n $* /dev/null'
+vim.o.grepformat = '%f:%l:%m'
+vim.cmd('silent grep! needle src.txt')
+res.grep = vim.tbl_map(function(i) return i.lnum .. ':' .. i.text end, vim.fn.getqflist())
+return res
+`,
+    );
+    expect(res).toEqual({
+      filter: 'a,b,c',
+      read: '1,hi',
+      write: '1,hi',
+      before: true,
+      made: 'made',
+      make: ['2:broken'],
+      grep: ['2:two needle'],
+    });
+  });
+});
+
+test('programs are found on the host, and a missing one fails at once', async ({ page }) => {
+  await withEditor(page, {}, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = {
+  executable = { vim.fn.executable('sh'), vim.fn.executable('nosuchcmd'), vim.fn.executable('export'), vim.fn.executable('/bin/sh') },
+  exepath = vim.fn.exepath('sh'):match('/sh$') ~= nil,
+  system = { pcall(vim.system, { 'nosuchcmd' }) },
+  spawn = { vim.uv.spawn('nosuchcmd', {}, function() end) },
+  jobstart = { pcall(vim.fn.jobstart, { 'nosuchcmd' }) },
+}
+res.system = { res.system[1], tostring(res.system[2]):find('ENOENT') ~= nil }
+res.spawn = { res.spawn[1] == nil, tostring(res.spawn[2]):find('ENOENT') ~= nil }
+res.jobstart = res.jobstart[1]
+vim.env.WEBNVIM_E2E = 'from-vim-env'
+res.env = vim.system({ 'sh', '-c', 'printf "%s|%s|%s" "$WEBNVIM_E2E" "$VIMRUNTIME" "$PATH"' }):wait().stdout
+res.cwd = vim.fn.system('pwd')
+-- Appending to PATH keeps the programs of the host.
+vim.env.PATH = vim.env.PATH .. ':/nowhere'
+res.appended = vim.system({ 'sh', '-c', 'printf %s "$PATH"' }):wait().stdout
+-- Output that is still unread when the process exits is not lost.
+local big = 'head -c 3000000 /dev/zero | tr "[:cntrl:]" a'
+-- Another process that exits meanwhile must not cut it off.
+for i = 1, 5 do vim.fn.jobstart({ 'sleep', '0.' .. i }) end
+res.big = #vim.fn.system(big)
+vim.cmd('enew!')
+vim.cmd('r !' .. big)
+res.big_read = #vim.api.nvim_buf_get_lines(0, 1, 2, false)[1]
+-- Input that is larger than one WebSocket frame.
+res.big_in = vim.trim(vim.system({ 'wc', '-c' }, { stdin = string.rep('a', 30000000) }):wait().stdout)
+return res
+`,
+    );
+    const { env, appended, ...rest } = res as { env: string; appended: string };
+    expect(appended).toBe(`${process.env.PATH}:/nowhere`);
+    expect(rest).toEqual({
+      executable: [1, 0, 0, 1],
+      exepath: true,
+      system: [false, true],
+      spawn: [true, true],
+      jobstart: false,
+      cwd: `${daemon.workdir}\n`,
+      big: 3000000,
+      big_read: 3000000,
+      big_in: '30000000',
+    });
+    // The host keeps its own `PATH`, and does not get the `VIMRUNTIME` of the browser.
+    expect(env).toBe(`from-vim-env|${process.env.VIMRUNTIME ?? ''}|${process.env.PATH}`);
+  });
+});
+
+// The expected values are those of LuaJIT in stock Neovim on Linux and macOS.
+test('io.popen and os.execute run on the host with Lua 5.1 return values', async ({ page }) => {
+  const initLua = `
+local f = io.popen('echo startup')
+vim.g.startup = { f and f:read('*a'), os.execute('exit 2') }`;
+  await withEditor(page, { initLua }, async (daemon) => {
+    const res = await runChunk(
+      page,
+      daemon,
+      `
+local res = { startup = vim.g.startup, no_command = os.execute() }
+res.status = {
+  os.execute('true'),
+  os.execute('exit 3'),
+  os.execute('kill -9 $$'),
+  os.execute('nosuchcmd'),
+}
+os.execute('echo made > made.txt')
+res.made = io.open('made.txt'):read('*a')
+
+local f = io.popen([[printf 'a\\n12 3.5\\nx\\ny\\n'; echo err >&2; exit 3]])
+res.kind = io.type(f)
+res.read = { f:read(), f:read('*n', '*n') }
+f:read()
+for line in f:lines() do res.read[#res.read + 1] = line end
+res.at_end = f:read() == nil
+res.close = { f:close() }
+res.closed = { io.type(f), pcall(f.read, f) }
+res.io_close = io.close(io.popen('true'))
+res.bad_args = { io.popen('true', 'z') == nil, { pcall(io.popen) }, { pcall(os.execute, {}) } }
+
+local w = io.popen('cat > written.txt; exit 2', 'w')
+res.write = w:write('one ', 2, '\\n')
+w:write('three\\n')
+res.before_close = vim.uv.fs_stat('written.txt') == nil
+res.w_close = { w:close() }
+require('webnvim.vfs').clear_all()
+res.written = io.open('written.txt'):read('*a')
+res.w_closed = { pcall(w.write, w, 'x') }
+w = io.popen('cat > io_close.txt', 'w')
+w:write('via io.close')
+res.w_io_close = io.close(w)
+require('webnvim.vfs').clear_all()
+res.io_closed = io.open('io_close.txt'):read('*a')
+
+local timer, done = vim.uv.new_timer(), nil
+timer:start(0, 0, function()
+  local ok, err = pcall(function()
+    local handle, message = io.popen('true')
+    return { vim.in_fast_event(), os.execute('true'), handle == nil, message }
+  end)
+  done = { ok, err }
+  timer:close()
+end)
+vim.wait(5000, function() return done ~= nil end)
+res.fast = done
+return res
+`,
+    );
+    expect(res).toEqual({
+      startup: ['startup\n', 512],
+      no_command: 1,
+      status: [0, 768, 9, 32512],
+      made: 'made\n',
+      kind: 'file',
+      read: ['a', 12, 3.5, 'x', 'y'],
+      at_end: true,
+      close: [true],
+      closed: ['closed file', false, 'attempt to use a closed file'],
+      io_close: true,
+      bad_args: [
+        true,
+        [false, "bad argument #1 to 'popen' (string expected, got nil)"],
+        [false, "bad argument #1 to 'execute' (string expected, got table)"],
+      ],
+      write: true,
+      before_close: true,
+      w_close: [true],
+      written: 'one 2\nthree\n',
+      w_closed: [false, 'attempt to use a closed file'],
+      w_io_close: true,
+      io_closed: 'via io.close',
+      fast: [true, [true, -1, true, 'true: cannot run a command in a fast event context']],
+    });
+  });
+});
+
+interface ProcessDaemonHandle {
   url: string;
   workdir: string;
   subDir: string;
@@ -62,7 +287,7 @@ interface ExecDaemonHandle {
   stop: () => Promise<void>;
 }
 
-async function startExecDaemon(): Promise<ExecDaemonHandle> {
+async function startProcessDaemon(): Promise<ProcessDaemonHandle> {
   if (!fs.existsSync(DAEMON_BIN)) {
     throw new Error(`Daemon binary not found at ${DAEMON_BIN}; run cargo build -p webnvim-daemon`);
   }
@@ -136,247 +361,10 @@ async function startExecDaemon(): Promise<ExecDaemonHandle> {
   };
 }
 
-async function waitForSystemConnected(page: Page, timeout = 15_000): Promise<void> {
-  await page.waitForFunction(
-    () =>
-      window.__webnvim?.isConnected() === true &&
-      window.__webnvim?.isSystemConnected() === true &&
-      typeof window.__webnvim?.workspaceRoot() === 'string',
-    undefined,
-    { timeout },
-  );
-}
-
-test('SystemWsClient.spawn and SystemBridge handle multi-write stdin, EOF, binary bytes, and kill', async () => {
-  const sockets: MockWebSocket[] = [];
-  const client = new SystemWsClient({
-    url: 'ws://127.0.0.1:3000/ws',
-    autoReconnect: false,
-    createWebSocket: (url) => {
-      const ws = new MockWebSocket(url);
-      sockets.push(ws);
-      return ws;
-    },
-  });
-  client.connect();
-  sockets[0].emitOpen();
-
-  // 1. Direct SystemWsClient.spawn test with binary bytes
-  const stdoutChunks: Uint8Array[] = [];
-  const stderrChunks: Uint8Array[] = [];
-  const handle = client.spawn(
-    {
-      command: 'python3',
-      args: ['-u', '-c', 'pass'],
-      env: { FOO: 'bar' },
-      timeoutMs: 2500,
-    },
-    {
-      onStdout: (b) => stdoutChunks.push(b),
-      onStderr: (b) => stderrChunks.push(b),
-    },
-  );
-
-  const startReq = JSON.parse(sockets[0].sent[0]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number; env: Record<string, string>; timeout_ms: number | null };
-  };
-  expect(startReq.method).toBe('spawn_start');
-  expect(startReq.params.stream_id).toBe(handle.streamId);
-  expect(startReq.params.env).toEqual({ FOO: 'bar' });
-  expect(startReq.params.timeout_ms).toBe(2500);
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: startReq.id,
-    kind: 'spawn_started',
-    result: { stream_id: handle.streamId },
-  });
-  await handle.started;
-
-  // Write non-UTF-8 bytes
-  const rawBin = new Uint8Array([0x00, 0x80, 0xff, 0xfe]);
-  const writePromise = handle.write(rawBin, false);
-  const stdinReq = JSON.parse(sockets[0].sent[1]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number; data_b64: string; eof: boolean };
-  };
-  expect(stdinReq.method).toBe('spawn_stdin');
-  expect(stdinReq.params.data_b64).toBe(Buffer.from(rawBin).toString('base64'));
-  expect(stdinReq.params.eof).toBe(false);
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: stdinReq.id,
-    kind: 'spawn_stdin_ack',
-    result: { stream_id: handle.streamId },
-  });
-  await writePromise;
-
-  // Close stdin (EOF)
-  const eofPromise = handle.closeStdin();
-  const eofReq = JSON.parse(sockets[0].sent[2]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number; data_b64: string; eof: boolean };
-  };
-  expect(eofReq.method).toBe('spawn_stdin');
-  expect(eofReq.params.eof).toBe(true);
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: eofReq.id,
-    kind: 'spawn_stdin_ack',
-    result: { stream_id: handle.streamId },
-  });
-  await eofPromise;
-
-  // Receive binary stdout/stderr & exit
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: null,
-    kind: 'spawn_output',
-    result: { stream_id: handle.streamId, is_stderr: false, data_b64: Buffer.from(rawBin).toString('base64') },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: null,
-    kind: 'spawn_output',
-    result: { stream_id: handle.streamId, is_stderr: true, data_b64: Buffer.from([0xde, 0xad]).toString('base64') },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: null,
-    kind: 'spawn_exit',
-    result: { stream_id: handle.streamId, exit_code: 0, signal: null, timed_out: false },
-  });
-
-  const exitRes = await handle.exit;
-  expect(exitRes).toEqual({ stream_id: handle.streamId, exit_code: 0, signal: null, timed_out: false });
-  expect(stdoutChunks).toEqual([rawBin]);
-  expect(stderrChunks).toEqual([new Uint8Array([0xde, 0xad])]);
-
-  // 2. SystemBridge forwards webnvim_sys_spawn_* notifications and binary Uint8Array chunks
-  const luaCalls: Array<{ code: string; args: unknown[] }> = [];
-  const bridge = new SystemBridge({
-    client,
-    ensureConnected: () => client.waitUntilOpen(),
-    execLua: async (code, args) => {
-      luaCalls.push({ code, args });
-      return null;
-    },
-  });
-
-  expect(
-    await bridge.handleNotification('webnvim_sys_spawn_start', [
-      { job_id: 99, command: 'cat', args: [], close_stdin: false },
-    ]),
-  ).toBe(true);
-  expect(
-    await bridge.handleNotification('webnvim_sys_spawn_stdin', [
-      { job_id: 99, data_b64: Buffer.from([0x80, 0xff]).toString('base64'), eof: true },
-    ]),
-  ).toBe(true);
-  expect(
-    await bridge.handleNotification('webnvim_sys_spawn_kill', [{ job_id: 99, signal: 'SIGTERM' }]),
-  ).toBe(true);
-
-  await expect.poll(() => sockets[0].sent.length).toBe(4);
-  const bridgeStart = JSON.parse(sockets[0].sent[3]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number };
-  };
-  expect(bridgeStart.method).toBe('spawn_start');
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: bridgeStart.id,
-    kind: 'spawn_started',
-    result: { stream_id: bridgeStart.params.stream_id },
-  });
-
-  await expect.poll(() => sockets[0].sent.length).toBe(6);
-  const sentMethods = sockets[0].sent.slice(4).map((s) => (JSON.parse(s) as { method: string }).method);
-  expect(sentMethods.sort()).toEqual(['spawn_kill', 'spawn_stdin']);
-
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: null,
-    kind: 'spawn_output',
-    result: {
-      stream_id: bridgeStart.params.stream_id,
-      is_stderr: false,
-      data_b64: Buffer.from([0x00, 0xff]).toString('base64'),
-    },
-  });
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: null,
-    kind: 'spawn_exit',
-    result: {
-      stream_id: bridgeStart.params.stream_id,
-      exit_code: null,
-      signal: 15,
-      timed_out: false,
-    },
-  });
-
-  await expect.poll(() => luaCalls.length).toBe(2);
-  expect(luaCalls[0]).toEqual({
-    code: 'require("webnvim.exec")._on_event(...)',
-    args: [{ job_id: 99, kind: 'output', stdout_bytes: new Uint8Array([0x00, 0xff]) }],
-  });
-  expect(luaCalls[1]).toEqual({
-    code: 'require("webnvim.exec")._on_event(...)',
-    args: [{ job_id: 99, kind: 'exit', exit_code: null, signal: 15, timed_out: false }],
-  });
-
-  // 3. SystemBridge.shutdownAll() sends SIGTERM and escalates to SIGKILL if process stays alive
-  expect(
-    await bridge.handleNotification('webnvim_sys_spawn_start', [
-      { job_id: 100, command: 'sleep', args: ['30'], close_stdin: false },
-    ]),
-  ).toBe(true);
-  await expect.poll(() => sockets[0].sent.length).toBe(7);
-  const start100 = JSON.parse(sockets[0].sent[6]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number };
-  };
-  sockets[0].emitMessage({
-    jsonrpc: '2.0',
-    id: start100.id,
-    kind: 'spawn_started',
-    result: { stream_id: start100.params.stream_id },
-  });
-
-  bridge.shutdownAll(50);
-  await expect.poll(() => sockets[0].sent.length, { timeout: 2_000 }).toBe(9);
-  const termKill = JSON.parse(sockets[0].sent[7]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number; signal: number | string | null };
-  };
-  expect(termKill.method).toBe('spawn_kill');
-  expect(termKill.params.stream_id).toBe(start100.params.stream_id);
-  expect(termKill.params.signal).toBe(15);
-
-  const sigkill = JSON.parse(sockets[0].sent[8]) as {
-    id: number;
-    method: string;
-    params: { stream_id: number; signal: number | string | null };
-  };
-  expect(sigkill.method).toBe('spawn_kill');
-  expect(sigkill.params.stream_id).toBe(start100.params.stream_id);
-  expect(sigkill.params.signal).toBe(9);
-
-  client.dispose();
-});
-
-test('E2E: vim.fn.system, vim.system():wait(), jobstart/jobstop, and :Run against webnvim-daemon', async ({
+test('E2E: vim.fn.system, vim.system():wait(), jobstart/jobstop against webnvim-daemon', async ({
   page,
 }) => {
-  const daemon = await startExecDaemon();
+  const daemon = await startProcessDaemon();
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
@@ -460,18 +448,6 @@ test('E2E: vim.fn.system, vim.system():wait(), jobstart/jobstop, and :Run agains
       })
       .toBe(false);
 
-    // 4. :Run echo hi works and stays in Normal mode
-    await runNvimCommand(page, `:Run echo hi-from-run`);
-    await waitForCanvasText(page, ['hi-from-run', '[exit 0]']);
-
-    // 5. Bare :!<cmd> rewrites to :Run <cmd> over daemon Exec RPC without clobbering :lua !=
-    await runNvimCommand(page, `:!echo bang-exec-ok`);
-    await waitForCanvasText(page, ['bang-exec-ok', '[exit 0]']);
-
-    await runNvimLua(page, `vim.g._lua_neq = (1 ~= 2) and 'neq-ok' or 'neq-bad'`);
-    await runNvimCommand(page, `:echo g:_lua_neq`);
-    await waitForCanvasText(page, 'neq-ok');
-
     // 6. vim.system with stdin string, env, timeout, and kill signal
     await runNvimLua(
       page,
@@ -511,7 +487,7 @@ test('E2E: vim.fn.system, vim.system():wait(), jobstart/jobstop, and :Run agains
 test('E2E: long-running interactive process echoes multiple stdin writes and tab close reaps children', async ({
   browser,
 }) => {
-  const daemon = await startExecDaemon();
+  const daemon = await startProcessDaemon();
 
   try {
     const context = await browser.newContext();
@@ -591,7 +567,7 @@ test('E2E: uv.hrtime does not wrap, waits end on time, and sync commands have no
   page,
 }) => {
   test.setTimeout(60_000);
-  const daemon = await startExecDaemon();
+  const daemon = await startProcessDaemon();
   const resultFile = path.join(daemon.workdir, 'wait-result.json');
   const scriptFile = path.join(daemon.workdir, 'wait-test.lua');
   // uv.gettimeofday() is the reference clock, so the test does not trust the clock it checks.
