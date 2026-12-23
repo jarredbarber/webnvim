@@ -1,6 +1,8 @@
 /** `serverstart`, `sockconnect` and `vim.uv` sockets use the host through the daemon. */
 import { test, expect, type Page } from '@playwright/test';
 import { execFile } from 'node:child_process';
+import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -209,4 +211,161 @@ return res
   });
   tcp.close();
   unix.close();
+});
+
+test('UDP sockets keep datagrams in both directions', async ({ page }) => {
+  // A host socket that answers each datagram with the same bytes, and then with one more.
+  const host = dgram.createSocket('udp4');
+  host.on('message', (msg, from) => {
+    host.send(msg, from.port, from.address);
+    host.send(`${msg.toString()}!`, from.port, from.address);
+  });
+  await new Promise<void>((resolve) => host.bind(0, '127.0.0.1', resolve));
+  const { port } = host.address();
+  await withEditor(page, async (daemon) => {
+    const res = await runChunk<Record<string, unknown>>(
+      page,
+      daemon,
+      `
+local uv = vim.uv
+local res = {}
+local function collect(udp, count)
+  local got = {}
+  udp:recv_start(function(err, data, addr)
+    if data then got[#got + 1] = { data, addr and addr.port } end
+  end)
+  return got, function() return #got >= count end
+end
+
+local bound = uv.new_udp()
+assert(bound:bind('127.0.0.1', 0))
+res.bound_port = bound:getsockname().port > 0
+local got, done = collect(bound, 4)
+assert(bound:send('one', '127.0.0.1', ${port}))
+assert(bound:send('two', '127.0.0.1', ${port}))
+vim.wait(10000, done, 20)
+table.sort(got, function(a, b) return a[1] < b[1] end)
+res.bound = vim.tbl_map(function(d) return d[1] end, got)
+res.from_host = got[1] and got[1][2] == ${port}
+bound:close()
+
+-- A socket that connects without a bind, and sends without an address.
+local linked = uv.new_udp()
+assert(linked:connect('127.0.0.1', ${port}))
+res.peer = linked:getpeername().port == ${port}
+local got2, done2 = collect(linked, 2)
+assert(linked:send('three', nil, nil))
+vim.wait(10000, done2, 20)
+res.connected = vim.tbl_map(function(d) return d[1] end, got2)
+linked:close()
+return res
+`,
+    );
+    expect(res).toEqual({
+      bound_port: true,
+      bound: ['one', 'one!', 'two', 'two!'],
+      from_host: true,
+      peer: true,
+      connected: ['three', 'three!'],
+    });
+  });
+  host.close();
+});
+
+test('getaddrinfo resolves service names and returns every address', async ({ page }) => {
+  const known = (await dns.lookup('localhost', { all: true })).map((a) => a.address).sort();
+  await withEditor(page, async (daemon) => {
+    const res = await runChunk<{ addresses: string[]; http: number[]; none: boolean }>(
+      page,
+      daemon,
+      `
+local seen, addresses = {}, {}
+for _, entry in ipairs(vim.uv.getaddrinfo('localhost', nil, { socktype = 'stream' })) do
+  if not seen[entry.addr] then seen[entry.addr] = true; addresses[#addresses + 1] = entry.addr end
+end
+table.sort(addresses)
+local http = {}
+for _, entry in ipairs(vim.uv.getaddrinfo('localhost', 'http', { socktype = 'stream' })) do
+  http[#http + 1] = entry.port
+end
+return {
+  addresses = addresses,
+  http = http,
+  none = vim.uv.getaddrinfo('localhost', 'no-such-service') == nil,
+}
+`,
+    );
+    expect(res.addresses).toEqual(known);
+    expect(res.http.length).toBe(known.length);
+    expect(new Set(res.http)).toEqual(new Set([80]));
+    expect(res.none).toBe(true);
+  });
+});
+
+test('a TCP socket that was bound connects from its port, and keepalive is accepted', async ({
+  page,
+}) => {
+  const ports: number[] = [];
+  const server = net.createServer((socket) => {
+    ports.push(socket.remotePort ?? 0);
+    socket.on('error', () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as net.AddressInfo;
+  await withEditor(page, async (daemon) => {
+    const res = await runChunk<Record<string, unknown>>(
+      page,
+      daemon,
+      `
+local uv = vim.uv
+local client = uv.new_tcp()
+assert(client:bind('127.0.0.1', 0))
+local before = client:getsockname().port
+assert(client:keepalive(true, 1))
+local status = 'pending'
+client:connect('127.0.0.1', ${port}, function(err) status = err or 'ok' end)
+vim.wait(10000, function() return status ~= 'pending' end, 20)
+local res = { status = status, before = before, after = client:getsockname().port }
+res.keepalive = client:keepalive(true, 1) == 0
+client:close()
+
+return res
+`,
+    );
+    expect(res.status).toBe('ok');
+    expect(res.before).toBeGreaterThan(0);
+    expect(res.after).toBe(res.before);
+    expect(res.keepalive).toBe(true);
+    await expect.poll(() => ports).toEqual([res.before]);
+  });
+  server.close();
+});
+
+test('a write after the host closed the connection fails', async ({ page }) => {
+  const server = net.createServer((socket) => socket.destroy());
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as net.AddressInfo;
+  await withEditor(page, async (daemon) => {
+    const errors = await runChunk<string[]>(
+      page,
+      daemon,
+      `
+local client = vim.uv.new_tcp()
+local connected = false
+client:connect('127.0.0.1', ${port}, function(err) connected = not err end)
+vim.wait(10000, function() return connected end, 20)
+local errors = {}
+for _ = 1, 100 do
+  client:write('x', function(err) if err then errors[#errors + 1] = err end end)
+  vim.wait(50, function() return #errors > 0 end, 10)
+  if #errors > 0 then break end
+end
+client:close()
+return errors
+`,
+    );
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors[0]).toMatch(/^(EPIPE|ECONNRESET)/);
+  });
+  server.close();
 });
