@@ -68,6 +68,31 @@ export const PINS = {
     sha: 'c3c86b1f7bd0b5da81f04d6a36b137ae50f2f44e',
     tools: ['git'],
   },
+  'plenary.nvim': {
+    repo: 'https://github.com/nvim-lua/plenary.nvim',
+    sha: '74b06c6c75e4eeb3108ec01852001636d85a932b',
+    tools: ['git'],
+  },
+  'nui.nvim': {
+    repo: 'https://github.com/MunifTanjim/nui.nvim',
+    sha: '10fc361835c856ba4233ef5ea135b919bf3dce97',
+    tools: ['git'],
+  },
+  'telescope.nvim': {
+    repo: 'https://github.com/nvim-telescope/telescope.nvim',
+    sha: '1e1bab730218eaf97fce743be3f56e51075928ac',
+    tools: ['git', 'rg'],
+  },
+  'fzf-lua': {
+    repo: 'https://github.com/ibhagwan/fzf-lua',
+    sha: 'eabc3960f3b6748f4d799ab7d5774538b5150f4c',
+    tools: ['git', 'fzf', 'rg'],
+  },
+  'neo-tree.nvim': {
+    repo: 'https://github.com/nvim-neo-tree/neo-tree.nvim',
+    sha: '0375b1b63cf86310840abe85cd55aa2a4317bba3',
+    tools: ['git'],
+  },
 } as const satisfies Record<string, Pin>;
 
 export type PinName = keyof typeof PINS;
