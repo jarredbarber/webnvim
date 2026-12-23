@@ -231,8 +231,9 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
         const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
         if (s && !s.closed) {
           if (body.length > 0) enqueue(s, body);
-          else {
-            // The end of this output, while another output of the process is still open.
+          else if (proc.out !== proc.err) {
+            // The end of this output, while another output of the process is still open. If both
+            // outputs are one stream, only `PROC_EXIT` ends it.
             s.eof = true;
             setReadable(s);
           }

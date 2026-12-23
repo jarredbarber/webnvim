@@ -32,8 +32,10 @@ const DISCONNECT_REAP_GRACE: Duration = Duration::from_millis(250);
 const PTY_DRAIN_IDLE: Duration = Duration::from_millis(100);
 
 /// After a process with pipes exits, its own output is still in them. Another process that holds
-/// them can write without end. `ProcessExit` waits for this much silence, or this much output.
+/// them can write without end. `ProcessExit` waits for this much silence, this much output, or
+/// this much time apart from the time to send.
 const EXIT_DRAIN_IDLE: Duration = Duration::from_millis(50);
+const EXIT_DRAIN_MAX: Duration = Duration::from_millis(500);
 const EXIT_DRAIN_BYTES: usize = 256 * 1024;
 
 /// Unsolicited streaming events emitted by [`SpawnManager`].
@@ -757,10 +759,9 @@ impl ProcessLoop {
         let mut status: Option<ExitStatus> = None;
         let mut exited = false;
         let mut drain_budget = i64::from(PTY_WINDOW_BYTES);
-        let mut report_deadline: Option<tokio::time::Instant> = None;
+        let mut drain: Option<Drain> = None;
         // `ProcessExit` is sent. An empty output then marks the end of a pipe.
         let mut reported = false;
-        let mut report_bytes = EXIT_DRAIN_BYTES;
 
         // A process with pipes ends when they close and it exits. A PTY ends when its leader exits.
         while !canceled && (!exited || self.stdout.is_open() || self.stderr.is_open()) {
@@ -790,11 +791,11 @@ impl ProcessLoop {
                     exited = true;
                     status = res.ok();
                     if !is_pty {
-                        report_deadline = Some(tokio::time::Instant::now() + EXIT_DRAIN_IDLE);
+                        drain = Some(Drain::new());
                     }
                 }
-                () = sleep_until_opt(report_deadline), if report_deadline.is_some() => {
-                    report_deadline = None;
+                () = sleep_until_opt(drain.as_ref().map(Drain::deadline)), if drain.is_some() => {
+                    drain = None;
                     reported = true;
                     let exit = self.exit(status);
                     canceled |= self.events_tx.send(SpawnEvent::ProcessExit(exit)).await.is_err();
@@ -822,15 +823,21 @@ impl ProcessLoop {
                                 self.stdout.close();
                             }
                         }
+                        let start = tokio::time::Instant::now();
                         canceled |= !self.send(false, &bytes).await;
-                        delay_report(&mut report_deadline, &mut report_bytes, bytes.len());
+                        if let Some(drain) = &mut drain {
+                            drain.sent(bytes.len(), start);
+                        }
                     }
                 }
                 chunk = self.stderr.next_chunk(), if self.stderr.is_open() => {
                     let bytes = chunk.unwrap_or_default();
                     if reported || !bytes.is_empty() {
+                        let start = tokio::time::Instant::now();
                         canceled |= !self.send(true, &bytes).await;
-                        delay_report(&mut report_deadline, &mut report_bytes, bytes.len());
+                        if let Some(drain) = &mut drain {
+                            drain.sent(bytes.len(), start);
+                        }
                     }
                 }
             }
@@ -918,18 +925,37 @@ impl ProcessLoop {
     }
 }
 
-/// Restarts the wait for silence after output of a process that has exited.
-fn delay_report(deadline: &mut Option<tokio::time::Instant>, bytes_left: &mut usize, len: usize) {
-    if deadline.is_none() {
-        return;
+/// The read of the last output of a process with pipes, before `ProcessExit`.
+struct Drain {
+    idle_end: tokio::time::Instant,
+    end: tokio::time::Instant,
+    bytes_left: usize,
+}
+
+impl Drain {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            idle_end: now + EXIT_DRAIN_IDLE,
+            end: now + EXIT_DRAIN_MAX,
+            bytes_left: EXIT_DRAIN_BYTES,
+        }
     }
-    *bytes_left = bytes_left.saturating_sub(len);
-    let wait = if *bytes_left == 0 {
-        Duration::ZERO
-    } else {
-        EXIT_DRAIN_IDLE
-    };
-    *deadline = Some(tokio::time::Instant::now() + wait);
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.idle_end.min(self.end)
+    }
+
+    /// Counts output whose send began at `start`. A slow client does not shorten the read.
+    fn sent(&mut self, len: usize, start: tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        self.idle_end = now + EXIT_DRAIN_IDLE;
+        self.end += now - start;
+        self.bytes_left = self.bytes_left.saturating_sub(len);
+        if self.bytes_left == 0 {
+            self.end = now;
+        }
+    }
 }
 
 async fn terminate_and_reap(child: &mut Child, pid: Option<u32>) {
@@ -1199,7 +1225,7 @@ mod tests {
             command: "sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "(exec 2>&-; while echo x; do sleep 0.1; done) & exit 3".to_owned(),
+                "(exec 2>&-; while echo x; do sleep 0.02; done) & exit 3".to_owned(),
             ],
             cwd: None,
             env: BTreeMap::new(),
@@ -1212,7 +1238,10 @@ mod tests {
         .await
         .unwrap_or_else(|e| panic!("start: {e}"));
 
+        // Output never stops, so a bound on each event alone would not end the test.
+        let end = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut next = async || {
+            assert!(tokio::time::Instant::now() < end, "too slow");
             tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .unwrap_or_else(|e| panic!("no event: {e}"))
