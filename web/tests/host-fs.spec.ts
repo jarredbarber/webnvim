@@ -2071,3 +2071,151 @@ for (const write of [':wshada', ':qa!']) {
     }
   });
 }
+
+test('E2E: an open append stream preserves host appends before and after intermediate flushes', async ({
+  page,
+}) => {
+  const daemon = await startDaemon();
+  const proxy = await startFsProxy(daemon.url);
+  try {
+    const root = daemon.workdir;
+    const ioLog = path.join(root, 'io_append.log');
+    const uvLog = path.join(root, 'uv_append.log');
+    const rwLog = path.join(root, 'rw_append.log');
+    fs.writeFileSync(ioLog, 'init-io\n', 'utf8');
+    fs.writeFileSync(uvLog, 'init-uv\n', 'utf8');
+    fs.writeFileSync(rwLog, 'init-rw\n', 'utf8');
+
+    await openEditor(page, proxy.url, { openFile: false });
+    proxy.stats.reset();
+
+    // 1. Open io.open(..., 'a') and vim.uv.fs_open(..., 'a', ...) and write initial chunks while keeping both open.
+    await runNvimLua(
+      page,
+      [
+        `APP_IO = assert(io.open('${ioLog}', 'a'))`,
+        `APP_IO:write('local-io-1\\n')`,
+        `APP_IO:flush()`,
+        `APP_UV = assert(vim.uv.fs_open('${uvLog}', 'a', 420))`,
+        `assert(vim.uv.fs_write(APP_UV, 'local-uv-1\\n'))`,
+        `vim.g._app_open = 'OPENED'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_app_open');
+    await waitForCanvasText(page, 'OPENED');
+
+    // 2. Host process appends while both streams remain open.
+    fs.appendFileSync(ioLog, 'host-io-mid\n', 'utf8');
+    fs.appendFileSync(uvLog, 'host-uv-mid\n', 'utf8');
+
+    // 3. Write second chunk, fsync/flush, host appends again, write third chunk, then close.
+    await runNvimLua(
+      page,
+      [
+        `APP_IO:write('local-io-2\\n')`,
+        `APP_IO:flush()`,
+        `assert(vim.uv.fs_write(APP_UV, 'local-uv-2\\n'))`,
+        `assert(vim.uv.fs_fsync(APP_UV))`,
+        `vim.g._app_flushed = 'FLUSHED'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_app_flushed');
+    await waitForCanvasText(page, 'FLUSHED');
+
+    fs.appendFileSync(ioLog, 'host-io-late\n', 'utf8');
+    fs.appendFileSync(uvLog, 'host-uv-late\n', 'utf8');
+
+    await runNvimLua(
+      page,
+      [
+        `APP_IO:write('local-io-3\\n')`,
+        `APP_IO:close()`,
+        `assert(vim.uv.fs_write(APP_UV, 'local-uv-3\\n'))`,
+        `assert(vim.uv.fs_close(APP_UV))`,
+        `vim.g._app_closed = 'CLOSED'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_app_closed');
+    await waitForCanvasText(page, 'CLOSED');
+
+    expect(fs.readFileSync(ioLog, 'utf8')).toBe(
+      'init-io\nlocal-io-1\nhost-io-mid\nlocal-io-2\nhost-io-late\nlocal-io-3\n',
+    );
+    expect(fs.readFileSync(uvLog, 'utf8')).toBe(
+      'init-uv\nlocal-uv-1\nhost-uv-mid\nlocal-uv-2\nhost-uv-late\nlocal-uv-3\n',
+    );
+
+    // Verify append writes sent only the newly appended bytes with append=1 (never reading/resending existing file content).
+    const ioWrites = proxy.stats.requests.filter(
+      (r) => r.method === 'PUT' && r.url.startsWith('/api/fs/write') && decodeURIComponent(r.url).includes('io_append.log'),
+    );
+    expect(ioWrites.every((r) => r.url.includes('append=1'))).toBe(true);
+    expect(ioWrites.map((r) => r.body)).toEqual(['local-io-1\n', 'local-io-2\n', 'local-io-3\n']);
+
+    // 4. O_RDWR | O_APPEND (a+) writes, host appends, llseek(0, 2), fstat, and reads preserve all bytes.
+    await runNvimLua(
+      page,
+      [
+        `APP_RW = assert(io.open('${rwLog}', 'a+'))`,
+        `APP_RW:write('local-rw-1\\n')`,
+        `APP_RW:flush()`,
+        `vim.g._rw_step1 = 'RW1'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_rw_step1');
+    await waitForCanvasText(page, 'RW1');
+
+    fs.appendFileSync(rwLog, 'host-rw-mid\n', 'utf8');
+
+    const rwInspect = await evalLua<{ endPos: number; content: string }>(
+      page,
+      daemon,
+      `(function()
+        local endPos = APP_RW:seek('end')
+        APP_RW:seek('set', 0)
+        local content = APP_RW:read('*a')
+        APP_RW:write('local-rw-2\\n')
+        APP_RW:close()
+        return { endPos = endPos, content = content }
+      end)()`,
+    );
+    // 'init-rw\n' (8) + 'local-rw-1\n' (11) + 'host-rw-mid\n' (12) = 31
+    expect(rwInspect.endPos).toBe(31);
+    expect(rwInspect.content).toBe('init-rw\nlocal-rw-1\nhost-rw-mid\n');
+    expect(fs.readFileSync(rwLog, 'utf8')).toBe(
+      'init-rw\nlocal-rw-1\nhost-rw-mid\nlocal-rw-2\n',
+    );
+
+    // 5. O_TRUNC | O_APPEND (512 + 1024 + 2) truncates existing content on open, then appends without overwriting later host appends.
+    const truncAppLog = path.join(root, 'trunc_append.log');
+    fs.writeFileSync(truncAppLog, 'stale-old\n', 'utf8');
+    await runNvimLua(
+      page,
+      [
+        `TRUNC_FD = assert(vim.uv.fs_open('${truncAppLog}', 512 + 1024 + 2, 420))`,
+        `assert(vim.uv.fs_write(TRUNC_FD, 'fresh-1\\n'))`,
+        `vim.g._trunc_step = 'TRUNC1'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_trunc_step');
+    await waitForCanvasText(page, 'TRUNC1');
+    fs.appendFileSync(truncAppLog, 'host-after-trunc\n', 'utf8');
+    await runNvimLua(
+      page,
+      [
+        `assert(vim.uv.fs_write(TRUNC_FD, 'fresh-2\\n'))`,
+        `assert(vim.uv.fs_fstat(TRUNC_FD).size == #'fresh-1\\nhost-after-trunc\\nfresh-2\\n')`,
+        `assert(vim.uv.fs_close(TRUNC_FD))`,
+        `vim.g._trunc_done = 'TRUNC_DONE'`,
+      ].join('; '),
+    );
+    await runNvimCommand(page, ':echo g:_trunc_done');
+    await waitForCanvasText(page, 'TRUNC_DONE');
+    expect(fs.readFileSync(truncAppLog, 'utf8')).toBe(
+      'fresh-1\nhost-after-trunc\nfresh-2\n',
+    );
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});

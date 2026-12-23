@@ -1070,3 +1070,172 @@ async fn api_fs_prefetch_walks_symlink_trees_skips_ignored_dirs_caps_sizes_and_g
         .unwrap_or_else(|e| panic!("cross-site prefetch: {e}"));
     assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn api_fs_write_append_preserves_interleaved_host_appends_and_enforces_limits() {
+    use std::io::Write as _;
+
+    let srv = spawn_daemon(|cfg| {
+        cfg.max_file_bytes = 64;
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let target = srv.canon_root.join("app.log");
+    std::fs::write(&target, b"host-0\n").unwrap_or_else(|e| panic!("seed log: {e}"));
+
+    // 1. Append first chunk via PUT /api/fs/write?append=1
+    let r1 = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[
+            ("path", target.to_string_lossy().as_ref()),
+            ("append", "1"),
+        ])
+        .body("client-1\n")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append 1: {e}"));
+    assert_eq!(r1.status(), reqwest::StatusCode::OK);
+    let r1_json: Value = r1.json().await.unwrap_or_else(|e| panic!("r1 json: {e}"));
+    assert_eq!(r1_json.get("written").and_then(Value::as_u64), Some(9));
+    assert_eq!(r1_json.get("size").and_then(Value::as_u64), Some(16));
+    assert!(r1_json.get("mtime_ms").and_then(Value::as_i64).is_some());
+
+    // 2. Host appends directly while client may hold an open append stream
+    let mut host_f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap_or_else(|e| panic!("open host append: {e}"));
+    host_f
+        .write_all(b"host-1\n")
+        .unwrap_or_else(|e| panic!("host append: {e}"));
+    drop(host_f);
+
+    // 3. Client appends second chunk; host-0 and host-1 must survive
+    let r2 = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[
+            ("path", target.to_string_lossy().as_ref()),
+            ("append", "1"),
+        ])
+        .body("client-2\n")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append 2: {e}"));
+    assert_eq!(r2.status(), reqwest::StatusCode::OK);
+    let r2_json: Value = r2.json().await.unwrap_or_else(|e| panic!("r2 json: {e}"));
+    assert_eq!(r2_json.get("written").and_then(Value::as_u64), Some(9));
+    assert_eq!(r2_json.get("size").and_then(Value::as_u64), Some(32));
+
+    assert_eq!(
+        std::fs::read(&target).unwrap_or_else(|e| panic!("read log: {e}")),
+        b"host-0\nclient-1\nhost-1\nclient-2\n"
+    );
+
+    // 4. Appending to a missing file creates it
+    let created_log = srv.canon_root.join("created.log");
+    let rc = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[
+            ("path", created_log.to_string_lossy().as_ref()),
+            ("append", "1"),
+        ])
+        .body("first\n")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append create: {e}"));
+    assert_eq!(rc.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        std::fs::read(&created_log).unwrap_or_else(|e| panic!("read created: {e}")),
+        b"first\n"
+    );
+
+    // 5. EFBIG when existing_len + payload_len > max_file_bytes preserves file intact
+    let big_resp = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[
+            ("path", target.to_string_lossy().as_ref()),
+            ("append", "1"),
+        ])
+        .body(vec![b'z'; 40])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append efbig: {e}"));
+    assert_eq!(big_resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    let big_json: Value = big_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("big json: {e}"));
+    assert_eq!(big_json.get("errno").and_then(Value::as_str), Some("EFBIG"));
+    assert_eq!(
+        std::fs::read(&target).unwrap_or_else(|e| panic!("read after efbig: {e}")),
+        b"host-0\nclient-1\nhost-1\nclient-2\n"
+    );
+
+    // 6. Directory target -> EISDIR, non-zero offset with append=1 -> EINVAL
+    let sub = srv.canon_root.join("adir");
+    std::fs::create_dir(&sub).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let dir_resp = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[("path", sub.to_string_lossy().as_ref()), ("append", "1")])
+        .body("x")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append dir: {e}"));
+    assert_eq!(dir_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let dir_json: Value = dir_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("dir json: {e}"));
+    assert_eq!(dir_json.get("errno").and_then(Value::as_str), Some("EISDIR"));
+
+    let bad_offset = client
+        .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+        .query(&[
+            ("path", target.to_string_lossy().as_ref()),
+            ("append", "1"),
+            ("offset", "5"),
+        ])
+        .body("x")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append bad offset: {e}"));
+    assert_eq!(bad_offset.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_offset_json: Value = bad_offset
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("bad offset json: {e}"));
+    assert_eq!(
+        bad_offset_json.get("errno").and_then(Value::as_str),
+        Some("EINVAL")
+    );
+
+    // 7. Read-only file (0444) -> EACCES, intact
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444))
+            .unwrap_or_else(|e| panic!("chmod 444: {e}"));
+        let ro_resp = client
+            .put(format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr)))
+            .query(&[
+                ("path", target.to_string_lossy().as_ref()),
+                ("append", "1"),
+            ])
+            .body("ro-append\n")
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("ro append: {e}"));
+        assert_eq!(ro_resp.status(), reqwest::StatusCode::FORBIDDEN);
+        let ro_json: Value = ro_resp
+            .json()
+            .await
+            .unwrap_or_else(|e| panic!("ro json: {e}"));
+        assert_eq!(ro_json.get("errno").and_then(Value::as_str), Some("EACCES"));
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|e| panic!("restore 644: {e}"));
+        assert_eq!(
+            std::fs::read(&target).unwrap_or_else(|e| panic!("read after ro: {e}")),
+            b"host-0\nclient-1\nhost-1\nclient-2\n"
+        );
+    }
+}
