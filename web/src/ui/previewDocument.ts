@@ -201,11 +201,12 @@ addEventListener('keydown', (e) => {
   if (e.key === 'Escape') host.postMessage('${ESCAPE_MESSAGE}', '*');
 }, true);
 addEventListener('click', (e) => {
-  const link = e.composedPath().find((n) => (n.localName === 'a' || n.localName === 'area') &&
-    (n.hasAttribute('href') || n.hasAttribute('xlink:href')));
+  // An SVG link counts without an attribute: \`<set attributeName="href">\` can give it a target.
+  const link = e.composedPath().find((n) => n instanceof SVGAElement ||
+    ((n.localName === 'a' || n.localName === 'area') && n.hasAttribute('href')));
   if (!link) return;
   e.preventDefault();
-  const href = link.getAttribute('href') ?? link.getAttribute('xlink:href');
+  const href = link instanceof SVGAElement ? link.href.animVal : link.getAttribute('href');
   if (!href.startsWith('#')) return;
   let id = href.slice(1);
   try { id = decodeURIComponent(id); } catch {}

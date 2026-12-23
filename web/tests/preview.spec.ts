@@ -580,6 +580,8 @@ test('security: markdown scripts never run, also after a live update', async ({ 
       `<img src="${u}/remote.png"> ![badge](${u}/badge.svg)`,
       `<form action="${u}/form"><button id="submit">submit</button></form>`,
       `[out](${u}/click)`,
+      // A link that has no `href` attribute, only an animated one.
+      `<svg height="30"><a id="setlink"><set attributeName="href" to="${u}/set"/><text y="20">setlink</text></a></svg>`,
       `<img name="documentElement"><img name="querySelector"><img name="querySelectorAll"><img name="body"><img name="getElementById">`,
       `<form name="clobber"><input name="removeAttribute"><input name="hasAttribute"><input name="remove"></form>`,
     ].join('\n\n');
@@ -596,6 +598,7 @@ test('security: markdown scripts never run, also after a live update', async ({ 
       await inFrame(page, '#js').click();
       await inFrame(page, '#submit').click();
       await inFrame(page, `a[href="${u}/click"]`).click();
+      await inFrame(page, '#setlink').click();
       await page.waitForTimeout(800);
       const frame = await previewFrame(page);
       // The fixture replaces `document` properties by elements: the markers are on `window`, and
