@@ -88,7 +88,7 @@ webnvim runs Neovim 0.14.0-dev.
 
 ### Differences from a terminal
 
-- **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes.
+- **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes or a terminal job runs.
 - **No crash recovery:** Swap files stay in the browser and are gone after a reload.
 - **Changes on disk:** webnvim checks for them when the tab gets focus. `autoread` is off at startup; set it in `init.lua` to reload changed files.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.

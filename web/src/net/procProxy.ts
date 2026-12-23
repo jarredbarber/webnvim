@@ -87,6 +87,11 @@ export class ProcProxy {
     void this.writeStdin(proc);
   }
 
+  /** A `:terminal` or `pty` job that has not exited. */
+  hasTerminal(): boolean {
+    return [...this.procs.values()].some((proc) => proc.pty);
+  }
+
   /** Stops the processes that still run. */
   dispose(): void {
     this.disposed = true;

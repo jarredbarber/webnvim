@@ -281,7 +281,7 @@ export async function mountEditorView(
     delete window.__webnvim;
   };
   unbindUnloadGuard = bindUnloadGuard({
-    shouldWarn: () => Boolean(activeSession?.hasUnsavedWork()),
+    shouldWarn: () => Boolean(activeSession?.shouldWarnOnClose()),
     onPageHide: dispose,
   });
 

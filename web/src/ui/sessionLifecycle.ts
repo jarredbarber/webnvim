@@ -149,6 +149,12 @@ export class SessionLifecycle {
     return this.isConnected() && this.status === 'connected' && this.unsavedWork;
   }
 
+  /** Closing the page loses unsaved buffers and stops terminals. */
+  shouldWarnOnClose(): boolean {
+    if (!this.isConnected() || this.status !== 'connected') return false;
+    return this.unsavedWork || Boolean(this.rpc?.getTransport().hasRunningTerminal?.());
+  }
+
   isSystemConnected(): boolean {
     return !this.disposed && Boolean(this.systemWs?.isOpen());
   }
