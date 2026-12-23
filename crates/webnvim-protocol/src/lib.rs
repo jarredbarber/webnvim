@@ -6,7 +6,7 @@ pub mod uri;
 
 pub use messages::{
     ErrorCode, JSONRPC_VERSION, ProtocolError, RequestId, SpawnCloseOutput, SpawnExit, SpawnKill, SpawnOutput, SpawnSignal, SpawnStart, SpawnState, SpawnStdin, SystemRequest, SystemRequestEnvelope, SystemResponse, SystemResponseEnvelope, PTY_WINDOW_BYTES, PtySize, SpawnConsumed, SpawnResize,
-    FIRST_ACCEPTED_SOCK_ID, SockAddr, SockData, SockOpen,
+    FIRST_ACCEPTED_SOCK_ID, SockAddr, SockData, SockDatagram, SockKind, SockOpen, SockOption, SockSend,
 };
 pub use uri::{Uri, UriError, UriScheme};
 

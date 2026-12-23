@@ -2203,6 +2203,7 @@ dependencies = [
  "pty-process",
  "rustix",
  "serde",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",

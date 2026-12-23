@@ -462,9 +462,12 @@ async fn serve_ws(socket: WebSocket, state: AppState, mut shutdown: watch::Recei
                                     .await;
                             });
                         }
-                        sock_req @ (SystemRequest::SockListen(_)
+                        sock_req @ (SystemRequest::SockBind(_)
+                        | SystemRequest::SockListen(_)
                         | SystemRequest::SockConnect(_)
                         | SystemRequest::SockWrite(_)
+                        | SystemRequest::SockSend(_)
+                        | SystemRequest::SockSetOpt { .. }
                         | SystemRequest::SockClose { .. }
                         | SystemRequest::SockResolve { .. }) => {
                             // `request` applies in the order of the requests. Only the reply waits.
