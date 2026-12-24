@@ -25,3 +25,4 @@ export {
   type MouseControllerOptions,
   type GridHitCoords,
 } from './mouse';
+export { TouchController, type TouchControllerOptions } from './touch';

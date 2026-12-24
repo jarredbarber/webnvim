@@ -17,6 +17,7 @@ import {
   type MouseButton,
   type PreviewPayload,
   type RpcTransport,
+  type WhenBlocked,
 } from '../net';
 import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
 import { parseStartupArgs } from './startupArgs';
@@ -500,6 +501,21 @@ export class SessionLifecycle {
     this.rpc.sendRequest('nvim_exec_lua', [code, args]).catch((err) => {
       console.warn('[webnvim] lua call failed:', err);
     });
+  }
+
+  /** Like `execLua`, but in order with typed input, mouse input and pastes. */
+  async callLuaInOrder(
+    code: string,
+    args: unknown[],
+    whenBlocked: WhenBlocked,
+  ): Promise<unknown> {
+    if (this.disposed || !this.rpc?.isOpen()) return null;
+    try {
+      return await this.rpc.callLuaInOrder(code, args, whenBlocked);
+    } catch (err) {
+      console.warn('[webnvim] lua call failed:', err);
+      return null;
+    }
   }
 
   sendMouseInput(

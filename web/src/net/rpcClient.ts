@@ -10,7 +10,7 @@ import type { SystemWsClient } from './systemWsClient';
 import { WorkerTransport, type RpcTransport } from './workerTransport';
 
 export const DEFAULT_PASTE_CHUNK_CHARS = 64 * 1024;
-/** Time without an answer to one `nvim_paste` request after which held input is released. */
+/** Time without an answer to one `nvim_paste` or ordered Lua request after which held input is released. */
 export const DEFAULT_PASTE_STALL_MS = 1000;
 
 /**
@@ -46,6 +46,12 @@ export function splitPasteChunks(text: string, maxChunkChars = DEFAULT_PASTE_CHU
 
 export type MouseButton = 'left' | 'right' | 'middle' | 'wheel' | 'move' | 'x1' | 'x2';
 export type MouseAction = 'press' | 'drag' | 'release' | 'up' | 'down' | 'left' | 'right';
+
+/**
+ * What an ordered Lua call does while Neovim waits for a key, as at the hit-enter prompt. Neovim
+ * does not run Lua until the wait ends. `interrupt` ends it with `<C-c>`.
+ */
+export type WhenBlocked = 'wait' | 'interrupt' | 'skip';
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -92,7 +98,7 @@ export class RpcClient {
   private unbindFns: Array<() => void> = [];
   private listenersBound = false;
   private pasteQueue: Promise<void> = Promise.resolve();
-  private pendingPastes = 0;
+  private pendingOrdered = 0;
   private pasteStalled = false;
   private heldInput: Array<{ method: string; params: unknown[] }> = [];
 
@@ -173,7 +179,7 @@ export class RpcClient {
    * hit-enter prompt) before it answers `nvim_paste`, so a hold without a limit is a deadlock.
    */
   private sendInputAfterPastes(method: string, params: unknown[]): void {
-    if (this.pasteStalled || (this.pendingPastes === 0 && this.heldInput.length === 0)) {
+    if (this.pasteStalled || (this.pendingOrdered === 0 && this.heldInput.length === 0)) {
       this.sendNotification(method, params);
       return;
     }
@@ -196,15 +202,44 @@ export class RpcClient {
       return Promise.reject(new Error('Worker transport is not open'));
     }
     const expectedGeneration = this.sessionGeneration;
-    this.pendingPastes += 1;
+    return this.runInInputOrder(() => this.executePaste(text, expectedGeneration));
+  }
+
+  /**
+   * Runs Lua after the input and pastes before it, and holds later input until it answers.
+   * Resolves with null if `whenBlocked` is `skip` and Neovim waits for a key.
+   */
+  callLuaInOrder(code: string, args: unknown[], whenBlocked: WhenBlocked): Promise<unknown> {
+    const expectedGeneration = this.sessionGeneration;
+    return this.runInInputOrder(async () => {
+      if (expectedGeneration !== this.sessionGeneration) {
+        throw new Error('Worker transport is not open');
+      }
+      if (whenBlocked !== 'wait') {
+        // Neovim answers this one also at a prompt.
+        const state = await this.sendHoldingRequest('nvim_get_mode', []);
+        if ((state as { blocking?: boolean } | null)?.blocking) {
+          if (whenBlocked === 'skip') return null;
+          this.sendNotification('nvim_input', ['<C-c>']);
+        }
+      }
+      return this.sendHoldingRequest('nvim_exec_lua', [code, args]);
+    });
+  }
+
+  private runInInputOrder<T>(task: () => Promise<T>): Promise<T> {
+    this.pendingOrdered += 1;
     const run = this.pasteQueue.then(async () => {
       try {
-        await this.executePaste(text, expectedGeneration);
+        return await task();
       } finally {
-        this.pendingPastes -= 1;
+        this.pendingOrdered -= 1;
       }
     });
-    this.pasteQueue = run.catch(() => {});
+    this.pasteQueue = run.then(
+      () => {},
+      () => {},
+    );
     return run;
   }
 
@@ -229,15 +264,19 @@ export class RpcClient {
     }
   }
 
-  private async sendPasteChunk(chunk: string, phase: number): Promise<unknown> {
+  private sendPasteChunk(chunk: string, phase: number): Promise<unknown> {
+    return this.sendHoldingRequest(NVIM_PASTE, [chunk, true, phase]);
+  }
+
+  private async sendHoldingRequest(method: string, params: unknown[]): Promise<unknown> {
     const stallTimer = setTimeout(() => {
       this.pasteStalled = true;
-      for (const { method, params } of this.heldInput.splice(0)) {
-        this.sendNotification(method, params);
+      for (const held of this.heldInput.splice(0)) {
+        this.sendNotification(held.method, held.params);
       }
     }, this.options.pasteStallMs ?? DEFAULT_PASTE_STALL_MS);
     try {
-      return await this.sendRequest(NVIM_PASTE, [chunk, true, phase]);
+      return await this.sendRequest(method, params);
     } finally {
       clearTimeout(stallTimer);
       this.pasteStalled = false;
