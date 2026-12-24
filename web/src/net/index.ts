@@ -6,6 +6,7 @@ export {
   type RpcReplyFn,
   type MouseButton,
   type MouseAction,
+  type WhenBlocked,
 } from './rpcClient';
 export {
   DEFAULT_MAX_QUEUED_BYTES,

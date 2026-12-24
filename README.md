@@ -72,6 +72,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Clipboard:** The `+` and `*` registers use the clipboard of your computer. Browser paste also works.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
 - **Mouse:** Click, drag and scroll.
+- **Phone mode (experimental):** A window up to 639 px wide, or a touch screen up to 499 px high, gets a top bar with Insert, Normal and Command buttons. File buffers start in insert mode, and `'mouse'` is `a`. Tap to move the cursor, swipe to scroll, and long-press to select. A menu then offers Copy and Cut. Normal mode stays on after you tap Normal, until you tap Insert.
 - **Opening URLs:** `gx` and `vim.ui.open()` open `http` and `https` URLs in a new browser tab, and in your default browser from the macOS app. In Safari, or when a URL opens without a recent key press or click, a notice shows the link instead. Paths and other schemes behave as over ssh.
 
 ### Not supported
@@ -85,7 +86,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Compiled modules:** No C modules, no native `.so` parsers and no `ffi`. Lua is 5.1, not LuaJIT, so plugins that need LuaJIT do not work.
 - **GUI options:** `guifont` sets only the size (`:h14`), not the font family. `title` needs `:set title` and sets the title of the browser tab. The bell is a short flash, without sound.
 - **Command line:** Add `?arg=` values to the page URL, for example `?arg=-R&arg=notes.txt`. A file name is relative to the workspace. The only options are `-R`, `-d`, `-o`, `-O` and `-p`, so that a link cannot run commands.
-- **Touch:** Touch input is ignored.
+- **Touch:** Touch works only in phone mode. On a tablet or a desktop touch screen, touch input is ignored.
 
 ### Differences from a terminal
 

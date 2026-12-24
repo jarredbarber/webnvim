@@ -496,7 +496,7 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
       rows: window.__webnvim!.rows(),
     }));
 
-    await page.setViewportSize({ width: 600, height: 400 });
+    await page.setViewportSize({ width: 700, height: 400 });
     await page.waitForFunction(
       ({ prevCols, prevRows }) => {
         const w = window.__webnvim;

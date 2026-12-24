@@ -4,6 +4,7 @@ import {
   KeyboardController,
   MouseController,
   createEditorInputElement,
+  type MouseControllerOptions,
 } from '../input';
 import {
   SystemWsClient,
@@ -17,6 +18,7 @@ import {
 } from './settingsStore';
 import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import { LoadingOverlay } from './loadingOverlay';
+import { PhoneMode } from './phoneMode';
 import { PreviewPane } from './previewPane';
 import { SessionLifecycle } from './sessionLifecycle';
 import { UrlOpener } from './urlOpener';
@@ -297,6 +299,7 @@ export async function mountEditorView(
     let rafId: number | null = null;
     let keyboard: KeyboardController | null = null;
     let preview: PreviewPane | null = null;
+    let phone: PhoneMode | null = null;
     const urls = new UrlOpener(shell, () => keyboard?.focus());
 
     loadingOverlay.show();
@@ -342,7 +345,13 @@ export async function mountEditorView(
       wasmBaseUrl: options?.wasmBaseUrl,
       systemWsUrl: options?.systemWsUrl,
       systemWsClient: options?.systemWsClient,
-      onModeChange: options?.onModeChange,
+      onModeChange: (mode) => {
+        phone?.setNvimMode(mode);
+        options?.onModeChange?.(mode);
+      },
+      onConnected: () => {
+        phone?.connected();
+      },
       onTitle: (title) => {
         document.title = title || defaultTitle;
       },
@@ -578,6 +587,12 @@ export async function mountEditorView(
       },
     });
 
+    const sendMouse: MouseControllerOptions['onMouseInput'] = (...input) => {
+      if (!sessionEnded) {
+        session.sendMouseInput(...input);
+      }
+    };
+
     const mouse = new MouseController({
       canvas,
       metricsCache: canvasMetrics,
@@ -587,11 +602,20 @@ export async function mountEditorView(
       onFocusEditor: () => {
         keyboard?.focus();
       },
-      onMouseInput: (button, action, modifier, grid, row, col) => {
-        if (!sessionEnded) {
-          session.sendMouseInput(button, action, modifier, grid, row, col);
-        }
-      },
+      onMouseInput: sendMouse,
+    });
+
+    phone = new PhoneMode({
+      shell,
+      canvas,
+      metricsCache: canvasMetrics,
+      hitTest: hitTestCoords,
+      hitTestGrid: hitTestGridCoords,
+      lineHeightPx: () => core.cell_height() / normalizeDpr(window.devicePixelRatio),
+      isPaused: () => instanceDisposed || sessionEnded,
+      keyboard,
+      sendMouse,
+      callLua: (code, args, whenBlocked) => session.callLuaInOrder(code, args, whenBlocked),
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -632,6 +656,8 @@ export async function mountEditorView(
       unsubscribeDevice();
       resizeObserver.disconnect();
       mouse.dispose();
+      phone?.dispose();
+      phone = null;
       canvasMetrics.dispose();
       keyboard?.dispose();
       keyboard = null;
@@ -752,7 +778,10 @@ export async function mountEditorView(
       latencyStats: () => latencyTracker.stats(),
     };
 
-    keyboard.focus();
+    // On a phone, a focused input keeps a tap from opening the keyboard.
+    if (!phone.isActive()) {
+      keyboard.focus();
+    }
     await session.start({
       core,
       prepareAttach: () => {
