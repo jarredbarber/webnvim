@@ -123,12 +123,49 @@ function M.visual()
   return true
 end
 
-function M.copy()
-  feed('"+y')
+local function selected_text()
+  local kind = mode()
+  local lines = vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = kind })
+  return table.concat(lines, "\n") .. (kind == "V" and "\n" or "")
 end
 
+--- Copies the selection and returns its text. The client writes the text to the clipboard too,
+--- because Safari refuses the write of the `+` register, which comes after the tap.
+function M.copy()
+  local text = selected_text()
+  feed('"+y')
+  return text
+end
+
+--- Like `copy`, but also deletes the selection.
 function M.cut()
+  local text = selected_text()
   feed('"+d')
+  return text
+end
+
+--- Goes from Visual to Insert mode for a paste, because `nvim_paste` in Visual mode does not
+--- return to Insert mode. The paste replaces the selection.
+function M.prepare_paste()
+  local current = mode()
+  if not current:find("^[vV\22]") then
+    return
+  end
+  if current == "v" and vim.deep_equal(vim.fn.getpos("v"), vim.fn.getpos(".")) then
+    -- A long-press without a drag selects one character. The user wants to paste there, not to
+    -- replace it. After the end of a line, Visual mode selects the last character.
+    local length = #vim.api.nvim_get_current_line()
+    local after_end = length > 0 and vim.fn.getmousepos().column > length
+    feed("<C-\\><C-n>" .. (after_end and "a" or "i"))
+  else
+    feed('"_c')
+  end
+end
+
+function M.finish_paste()
+  if sticky_normal then
+    M.normal()
+  end
 end
 
 --- Whether the last mouse position is inside the selection.

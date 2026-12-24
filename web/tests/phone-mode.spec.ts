@@ -213,6 +213,113 @@ test.describe('phone', () => {
     expect((await saved(page))[3]).toBe('line 4 lpha beta');
   });
 
+  test('Copy and Cut work when the browser refuses a write after the tap', async ({ page }) => {
+    // Safari does this to the write of the `+` register.
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('refused'));
+    });
+    const clipboard = (): Promise<string> => page.evaluate(() => navigator.clipboard.readText());
+    await longPress(page, [2, 7], [2, 9], [3, 5]);
+    await tapButton(page, 'Copy');
+    await expect.poll(clipboard).toBe('alpha beta\nline 4');
+    await longPress(page, [5, 7], [5, 9], [5, 11]);
+    await tapButton(page, 'Cut');
+    await expect.poll(clipboard).toBe('alpha');
+    expect((await saved(page))[5]).toBe('line 6  beta');
+  });
+
+  test('Paste replaces a selection, and inserts at a long-press without a drag', async ({
+    page,
+  }) => {
+    const copy = (text: string): Promise<void> =>
+      page.evaluate((value) => navigator.clipboard.writeText(value), text);
+    await copy('NEW');
+    await longPress(page, [2, 7], [2, 9], [2, 11]);
+    await tapButton(page, 'Paste');
+    await expect(page.locator(MENU)).toBeHidden();
+    await waitForCanvasText(page, 'line 3 NEW beta');
+    await expectModeStays(page, 'insert');
+
+    await longPress(page, [3, 7]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'line 4 NEWalpha beta');
+    await expectModeStays(page, 'insert');
+    await page.keyboard.type('+');
+
+    await copy('one\ntwo ');
+    await longPress(page, [4, 7]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'two alpha beta');
+    expect((await saved(page)).slice(2, 7)).toEqual([
+      'line 3 NEW beta',
+      'line 4 NEW+alpha beta',
+      'line 5 one',
+      'two alpha beta',
+      'line 6 alpha beta',
+    ]);
+
+    // After the end of a line.
+    await copy('END');
+    await longPress(page, [8, 30]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'line 8 alpha betaEND');
+
+    await copy('one\ntwo ');
+    await runEx(page, 'enew');
+    await expectMode(page, 'insert');
+    await longPress(page, [0, 0]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'one', { row: 0 });
+    await waitForCanvasText(page, 'two', { row: 1 });
+    await expectModeStays(page, 'insert');
+  });
+
+  test('the input keeps text, so that iOS repeats a held delete key', async ({ page }) => {
+    await tapCell(page, 0, 18);
+    const input = page.locator('#editor-input');
+    await expect(input).toHaveValue(' ');
+    await page.keyboard.type('xy');
+    // Text that arrives without a `beforeinput` event, as from some keyboards.
+    await page.waitForTimeout(100);
+    await input.evaluate((el: HTMLTextAreaElement) => {
+      el.value += 'zz';
+      el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    });
+    await waitForCanvasText(page, 'line 1 alpha betaxyzz', { row: 0 });
+    await expect(input).toHaveValue(' ');
+
+    // 4 single characters, then one slow repeat that stands for a word.
+    const press = (repeat: boolean): Promise<void> =>
+      input.evaluate((el, value) => {
+        const init = { key: 'Backspace', repeat: value, bubbles: true, cancelable: true };
+        el.dispatchEvent(new KeyboardEvent('keydown', init));
+      }, repeat);
+    await press(false);
+    await page.waitForTimeout(400);
+    await press(true);
+    await press(true);
+    await press(true);
+    await waitForCanvasText(page, 'line 1 alpha beta', { row: 0 });
+    await page.waitForTimeout(350);
+    await press(true);
+    await expect(input).toHaveValue(' ');
+    expect((await saved(page))[0]).toBe('line 1 alph');
+  });
+
+  test('Paste returns to the sticky Normal mode', async ({ page }) => {
+    await page.evaluate(() => navigator.clipboard.writeText('NEW'));
+    await tapButton(page, 'Normal');
+    await expectMode(page, 'normal');
+    await longPress(page, [2, 7], [2, 9], [2, 11]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'line 3 NEW beta');
+    await expectModeStays(page, 'normal');
+    await longPress(page, [3, 7]);
+    await tapButton(page, 'Paste');
+    await waitForCanvasText(page, 'line 4 NEWalpha beta');
+    await expectModeStays(page, 'normal');
+  });
+
   test('a long-press inside the selection opens the menu again', async ({ page }) => {
     await longPress(page, [2, 7], [2, 9], [4, 11]);
     await expect(page.locator(MENU)).toBeVisible();
@@ -383,6 +490,7 @@ test('the grid fits above the on-screen keyboard', async ({ browser }) => {
 test('a desktop viewport has no top bar and starts in normal mode', async ({ page }) => {
   await openEditor(page, daemon.url, { width: 1024, height: 700, expectedText: 'line 1 alpha' });
   await expect(page.locator(BAR)).toHaveCount(0);
+  await expect(page.locator('#editor-input')).toHaveValue('');
   await expectModeStays(page, 'normal');
 
   // `lazy.nvim` removes the webnvim directory from 'runtimepath'.

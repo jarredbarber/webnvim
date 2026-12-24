@@ -15,8 +15,15 @@ const KEYBOARD_MIN_HEIGHT_PX = 100;
 const MENU_GAP_PX = 16;
 
 type BarAction = 'insert' | 'normal' | 'command';
-type MenuAction = 'copy' | 'cut';
-type LuaFunction = BarAction | MenuAction | 'visual' | 'mouse_in_selection' | 'set_enabled';
+type MenuAction = 'copy' | 'cut' | 'paste';
+type LuaFunction =
+  | BarAction
+  | Exclude<MenuAction, 'paste'>
+  | 'prepare_paste'
+  | 'finish_paste'
+  | 'visual'
+  | 'mouse_in_selection'
+  | 'set_enabled';
 
 export interface PhoneModeOptions
   extends Pick<
@@ -26,6 +33,7 @@ export interface PhoneModeOptions
   shell: HTMLElement;
   keyboard: KeyboardController;
   sendMouse: TouchControllerOptions['onMouseInput'];
+  paste: (text: string) => void;
   /** Must keep the order with typed input and `sendMouse`. */
   callLua: (code: string, args: unknown[], whenBlocked: WhenBlocked) => Promise<unknown>;
 }
@@ -87,9 +95,11 @@ export class PhoneMode {
     this.menu.setAttribute('role', 'toolbar');
     this.menu.setAttribute('aria-label', 'Selection');
     this.menu.hidden = true;
-    createButtons<MenuAction>(this.menu, { copy: 'Copy', cut: 'Cut' }, (action) => {
+    const menuLabels = { copy: 'Copy', cut: 'Cut', paste: 'Paste' };
+    createButtons<MenuAction>(this.menu, menuLabels, (action) => {
       this.closeMenu();
-      void this.call(action, 'skip');
+      if (action === 'paste') void this.paste();
+      else this.copy(action);
     });
     this.query.addEventListener('change', this.sync);
     this.sync();
@@ -129,6 +139,32 @@ export class PhoneMode {
       [name, ...args],
       whenBlocked,
     );
+  }
+
+  /** Starts the clipboard write in the tap itself. Safari refuses one that starts later. */
+  private copy(action: 'copy' | 'cut'): void {
+    const text = this.call(action, 'skip').then((value) => {
+      if (typeof value !== 'string') throw new Error('Neovim returned no text');
+      return new Blob([value], { type: 'text/plain' });
+    });
+    navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })]).catch((err) => {
+      console.warn('[webnvim] clipboard write failed:', err);
+    });
+  }
+
+  /** Reads the clipboard in the tap itself. Safari refuses a read that Neovim asks for later. */
+  private async paste(): Promise<void> {
+    let text: string;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch (err) {
+      console.warn('[webnvim] clipboard read failed:', err);
+      return;
+    }
+    if (text.length === 0 || this.options.isPaused()) return;
+    void this.call('prepare_paste', 'skip');
+    this.options.paste(text);
+    void this.call('finish_paste', 'skip');
   }
 
   private sync = (): void => {
