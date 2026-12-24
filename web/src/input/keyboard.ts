@@ -183,6 +183,8 @@ export interface KeyboardControllerOptions {
   onPaste?: (text: string) => void;
   keyboardLock?: boolean;
   isPaused?: () => boolean;
+  /** Whether an on-screen keyboard types into `inputElement`. */
+  isTouchKeyboard?: () => boolean;
 }
 
 const BEFORE_INPUT_SPECIAL_KEYS: ReadonlyMap<string, 'Enter' | 'Backspace' | 'Delete'> = new Map([
@@ -241,6 +243,15 @@ function isBrowserPasteShortcut(event: KeyboardEvent): boolean {
 
 const SUPPRESSION_WINDOW_MS = 50;
 
+/** iOS repeats a held delete key only while the input has text to delete. */
+const TOUCH_INPUT_FILLER = ' ';
+/**
+ * After about 20 characters, iOS repeats a held delete key every 350 ms instead of every 100 ms,
+ * because each repeat then stands for a word.
+ */
+const WORD_REPEAT_MIN_GAP_MS = 250;
+const WORD_REPEAT_CHARS = 6;
+
 function readNowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
@@ -251,6 +262,8 @@ export class KeyboardController {
   private readonly onInput: (keys: string) => void;
   private readonly onPaste?: (text: string) => void;
   private readonly isPaused?: () => boolean;
+  private readonly isTouchKeyboard?: () => boolean;
+  private lastRepeatAt: number | null = null;
   private readonly keyboardLock: KeyboardLockController | null;
   private disposed = false;
 
@@ -270,6 +283,7 @@ export class KeyboardController {
     this.onInput = options.onInput;
     this.onPaste = options.onPaste;
     this.isPaused = options.isPaused;
+    this.isTouchKeyboard = options.isTouchKeyboard;
     this.keyboardLock = options.keyboardLock === false ? null : new KeyboardLockController();
 
     this.target.addEventListener('keydown', this.handleKeyDown as EventListener);
@@ -302,6 +316,7 @@ export class KeyboardController {
       return;
     }
     if (this.inputElement) {
+      if (!this.isComposing) this.clearInputValue();
       this.inputElement.focus({ preventScroll: true });
       return;
     }
@@ -338,8 +353,9 @@ export class KeyboardController {
   }
 
   private clearInputValue(): void {
-    if (this.inputElement && this.inputElement.value !== '') {
-      this.inputElement.value = '';
+    const empty = this.isTouchKeyboard?.() ? TOUCH_INPUT_FILLER : '';
+    if (this.inputElement && this.inputElement.value !== empty) {
+      this.inputElement.value = empty;
     }
   }
 
@@ -498,8 +514,22 @@ export class KeyboardController {
     this.setKeydownSuppression(event.key);
     this.markHandledInCurrentTurn();
     this.clearInputValue();
-    this.onInput(encoded);
+    this.onInput(encoded.repeat(this.countRepeat(event)));
   };
+
+  /** How many times a key event counts, for a delete key that is held on a touch keyboard. */
+  private countRepeat(event: KeyboardEvent): number {
+    if (event.key !== 'Backspace' || !event.repeat || !this.isTouchKeyboard?.()) {
+      this.lastRepeatAt = null;
+      return 1;
+    }
+    const now = readNowMs();
+    // The time before the first repeat is also long, so compare only two repeats.
+    const isWord =
+      this.lastRepeatAt !== null && now - this.lastRepeatAt >= WORD_REPEAT_MIN_GAP_MS;
+    this.lastRepeatAt = now;
+    return isWord ? WORD_REPEAT_CHARS : 1;
+  }
 
   private handleKeyUp = (): void => {
     if (this.disposed) {
@@ -659,7 +689,10 @@ export class KeyboardController {
     if (this.isComposing || !this.inputElement) {
       return;
     }
-    const leftover = this.inputElement.value;
+    let leftover = this.inputElement.value;
+    if (this.isTouchKeyboard?.() && leftover.startsWith(TOUCH_INPUT_FILLER)) {
+      leftover = leftover.slice(TOUCH_INPUT_FILLER.length);
+    }
     this.clearInputValue();
     if (this.isHandledInCurrentTurn()) {
       this.clearHandledInCurrentTurn();

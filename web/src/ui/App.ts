@@ -574,6 +574,7 @@ export async function mountEditorView(
     keyboard = new KeyboardController({
       target: window,
       inputElement: editorInput,
+      isTouchKeyboard: () => phone?.isActive() ?? false,
       isPaused: () => instanceDisposed || sessionEnded,
       onInput: (keys) => {
         if (!sessionEnded) {
@@ -615,6 +616,7 @@ export async function mountEditorView(
       isPaused: () => instanceDisposed || sessionEnded,
       keyboard,
       sendMouse,
+      paste: (text) => session.paste(text),
       callLua: (code, args, whenBlocked) => session.callLuaInOrder(code, args, whenBlocked),
     });
 
