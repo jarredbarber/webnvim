@@ -49,9 +49,29 @@ export type MouseAction = 'press' | 'drag' | 'release' | 'up' | 'down' | 'left' 
 
 /**
  * What an ordered Lua call does while Neovim waits for a key, as at the hit-enter prompt. Neovim
- * does not run Lua until the wait ends. `interrupt` ends it with `<C-c>`.
+ * may not run Lua until the wait ends. `interrupt` ends it.
  */
 export type WhenBlocked = 'wait' | 'interrupt' | 'skip';
+
+type NvimMode = { mode?: string; blocking?: boolean } | null;
+
+const MAX_PROMPTS = 4;
+
+/** The key that ends a wait for a key, or null if Neovim does not wait. */
+function promptCloseKey(state: NvimMode): string | null {
+  // `blocking` is false at a prompt that a timer opened, so look at the mode first.
+  switch (state?.mode) {
+    case 'r':
+      // Not `<C-c>`, which also ends Insert mode.
+      return '<CR>';
+    case 'rm':
+      return 'q';
+    case 'r?':
+      return '<Esc>';
+    default:
+      return state?.blocking ? '<C-c>' : null;
+  }
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -216,11 +236,19 @@ export class RpcClient {
         throw new Error('Worker transport is not open');
       }
       if (whenBlocked !== 'wait') {
-        // Neovim answers this one also at a prompt.
-        const state = await this.sendHoldingRequest('nvim_get_mode', []);
-        if ((state as { blocking?: boolean } | null)?.blocking) {
+        // Neovim answers `nvim_get_mode` also at a prompt.
+        let state = (await this.sendHoldingRequest('nvim_get_mode', [])) as NvimMode;
+        // A closed prompt can show another one.
+        for (let i = 0; i < MAX_PROMPTS; i += 1) {
+          const key = promptCloseKey(state);
+          if (key === null) break;
           if (whenBlocked === 'skip') return null;
-          this.sendNotification('nvim_input', ['<C-c>']);
+          this.sendNotification('nvim_input', [key]);
+          // Unlike `nvim_get_mode`, Lua runs after Neovim used the key.
+          state = (await this.sendHoldingRequest('nvim_exec_lua', [
+            'return vim.api.nvim_get_mode()',
+            [],
+          ])) as NvimMode;
         }
       }
       return this.sendHoldingRequest('nvim_exec_lua', [code, args]);

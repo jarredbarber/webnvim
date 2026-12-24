@@ -317,6 +317,21 @@ test.describe('phone', () => {
     await expectModeStays(page, 'insert');
   });
 
+  // Neovim does not report `blocking` for a prompt that a timer or a plugin opens.
+  for (const [button, mode] of [
+    ['Insert', 'insert'],
+    ['Normal', 'normal'],
+    ['Command', 'cmdline_normal'],
+  ]) {
+    test(`${button} closes the prompt of a message from a timer`, async ({ page }) => {
+      await runEx(page, 'lua vim.defer_fn(function() vim.notify("a\\nb\\nc") end, 500)');
+      await expectMode(page, 'insert');
+      await waitForCanvasText(page, 'Press ENTER');
+      await tapButton(page, button);
+      await expectModeStays(page, mode);
+    });
+  }
+
   test('buttons and long-press ignore key maps', async ({ page }) => {
     await runEx(
       page,
