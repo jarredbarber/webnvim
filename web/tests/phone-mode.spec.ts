@@ -5,6 +5,7 @@ import {
   installMockVisualViewport,
   openEditor,
   readFileDuringSave,
+  runNvimCommand,
   setMockVisualViewport,
   startDaemon,
   waitForAnimationFrames,
@@ -368,6 +369,9 @@ test('a desktop viewport has no top bar and starts in normal mode', async ({ pag
   await openEditor(page, daemon.url, { width: 1024, height: 700, expectedText: 'line 1 alpha' });
   await expect(page.locator(BAR)).toHaveCount(0);
   await expectModeStays(page, 'normal');
+
+  // `lazy.nvim` removes the webnvim directory from 'runtimepath'.
+  await runNvimCommand(page, ':set runtimepath=$VIMRUNTIME');
 
   // The mode follows the size of the window.
   await page.setViewportSize(PHONE);

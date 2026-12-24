@@ -5,6 +5,8 @@ local clipboard = require("webnvim.clipboard")
 local image = require("webnvim.image")
 local modified = require("webnvim.modified")
 local open_url = require("webnvim.open_url")
+-- Loaded here because a plugin manager can remove this directory from 'runtimepath' later.
+local phone = require("webnvim.phone")
 local preview = require("webnvim.preview")
 local rpc = require("webnvim.rpc")
 local settings = require("webnvim.settings")
@@ -17,6 +19,7 @@ M.rpc = rpc
 M.clipboard = clipboard
 M.image = image
 M.modified = modified
+M.phone = phone
 M.settings = settings
 M.vfs = vfs
 M._setup_done = false
