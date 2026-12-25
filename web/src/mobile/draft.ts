@@ -63,27 +63,32 @@ export function moveDraft(oldPath: string, newPath: string): boolean {
   return true;
 }
 
-export function moveDraftsUnderPrefix(oldPath: string, newPath: string): number {
-  if (oldPath === newPath) return 0;
-  const prefix = oldPath === '/' ? '/' : `${oldPath}/`;
-  let moved = 0;
+/** Paths with a draft, at or below `path`. */
+function draftPathsUnder(path: string): string[] {
+  const prefix = path === '/' ? '/' : `${path}/`;
+  const paths: string[] = [];
   try {
-    const keys: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const k = window.localStorage.key(i);
-      if (k && k.startsWith(DRAFT_KEY_PREFIX)) keys.push(k);
-    }
-    for (const k of keys) {
+      if (!k?.startsWith(DRAFT_KEY_PREFIX)) continue;
       const filePath = k.slice(DRAFT_KEY_PREFIX.length);
-      if (filePath === oldPath) {
-        if (moveDraft(oldPath, newPath)) moved += 1;
-      } else if (filePath.startsWith(prefix)) {
-        const nextPath = `${newPath}${filePath.slice(oldPath.length)}`;
-        if (moveDraft(filePath, nextPath)) moved += 1;
-      }
+      if (filePath === path || filePath.startsWith(prefix)) paths.push(filePath);
     }
   } catch {
     // Ignore storage errors
   }
-  return moved;
+  return paths;
+}
+
+export function clearDraftsUnderPrefix(path: string): void {
+  draftPathsUnder(path).forEach(clearDraft);
+}
+
+export function moveDraftsUnderPrefix(oldPath: string, newPath: string): void {
+  if (oldPath === newPath) return;
+  // The destination did not exist, so a draft there is from a file that is gone.
+  clearDraftsUnderPrefix(newPath);
+  for (const filePath of draftPathsUnder(oldPath)) {
+    moveDraft(filePath, `${newPath}${filePath.slice(oldPath.length)}`);
+  }
 }

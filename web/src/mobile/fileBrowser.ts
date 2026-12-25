@@ -32,7 +32,7 @@ import {
   type SortMode,
   validateEntryName,
 } from './browserStore';
-import { moveDraftsUnderPrefix } from './draft';
+import { clearDraftsUnderPrefix, moveDraftsUnderPrefix } from './draft';
 import {
   HostFsError,
   type FileSearchHandle,
@@ -152,6 +152,7 @@ export class MobileFileBrowser {
   private startupNotice: string | null = null;
   private searchTruncated = false;
   private searching = false;
+  private searchInterrupted = false;
 
   private renderRaf: number | null = null;
   private scrollSaveRaf: number | null = null;
@@ -212,10 +213,17 @@ export class MobileFileBrowser {
 
   hide(): void {
     this.visible = false;
+    this.searchInterrupted = this.searching;
     this.cancelSearch();
     this.closeMenu();
     this.closeDialog();
     this.root.hidden = true;
+  }
+
+  /** Starts again a search that `hide` stopped. */
+  resumeSearch(): void {
+    if (this.searchInterrupted && this.searchQuery.trim()) this.startSearch(this.searchQuery);
+    this.searchInterrupted = false;
   }
 
   notifyFileOpened(filePath: string): void {
@@ -293,8 +301,15 @@ export class MobileFileBrowser {
       this.setShowHidden(!this.showHidden);
     });
 
-    this.newFileBtn.addEventListener('click', () => this.openDialog({ kind: 'new-file' }));
-    this.newFolderBtn.addEventListener('click', () => this.openDialog({ kind: 'new-folder' }));
+    for (const [btn, kind] of [
+      [this.newFileBtn, 'new-file'],
+      [this.newFolderBtn, 'new-folder'],
+    ] as const) {
+      btn.addEventListener('click', () => {
+        this.lastFocusedBeforeOverlay = btn;
+        this.openDialog({ kind });
+      });
+    }
     this.settingsBtn.addEventListener('click', () => this.callbacks.onOpenSettings());
 
     this.scroller.addEventListener(
@@ -917,12 +932,15 @@ export class MobileFileBrowser {
           await this.hostFs.unlink(mode.path);
         }
         this.recentFiles = removeRecentFilesUnder(mode.path);
+        clearDraftsUnderPrefix(mode.path);
         this.callbacks.onEntryDeleted(mode.path);
       }
 
-      this.closeDialog();
+      // The dialog can be cancelled, and another one opened, during a slow request.
+      if (this.activeDialog === mode) this.closeDialog();
       await this.refresh();
     } catch (err) {
+      if (this.activeDialog !== mode) return;
       this.showDialogError(
         formatFsError(err, {
           action: mode.kind,

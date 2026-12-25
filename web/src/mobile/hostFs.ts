@@ -7,6 +7,8 @@ import { API_HEALTH_ROUTE, type DaemonHealthInfo } from '../net/systemProtocol';
 import { SystemProtocolError, SystemWsClient, type SpawnHandle } from '../net/systemWsClient';
 
 const MAX_READ_BYTES = 16 * 1024 * 1024;
+/** `DEFAULT_MAX_FILE_BYTES` of the daemon, which refuses a larger write. */
+const MAX_COPY_BYTES = 128 * 1024 * 1024;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 export interface HostFsStat {
@@ -314,6 +316,9 @@ export function createHostFs(fetchImpl: typeof fetch = fetch): HostFs {
       }
 
       const sourceStat = await fs.stat(sourcePath, true);
+      if (sourceStat.size > MAX_COPY_BYTES) {
+        throw new HostFsError(413, 'EFBIG', 'File is too large to duplicate');
+      }
       const data = await readAllBytes(sourcePath, sourceStat.size);
       await withTempFile(parentDir(destPath), data, async (tmpPath) => {
         await fs.rename(tmpPath, destPath, { noReplace: true });
@@ -367,7 +372,7 @@ export function createHostFs(fetchImpl: typeof fetch = fetch): HostFs {
       }
 
       const args = ['--files', '--null'];
-      if (options.hidden) args.push('--hidden');
+      if (options.hidden) args.push('--hidden', '--glob', '!.git');
 
       void (async () => {
         try {
