@@ -21,6 +21,7 @@ import {
 
 import { clearDraft, loadDraft, saveDraft } from './draft';
 import { createHostFs, HostFsError } from './hostFs';
+import { MobilePreviewController } from './preview';
 import {
   bytesEqual,
   copyCandidatePath,
@@ -59,11 +60,14 @@ class MobileEditorApp {
   private readonly keyRow = requireEl<HTMLDivElement>('mobile-key-row');
   private readonly undoBtn = requireEl<HTMLButtonElement>('mobile-undo-btn');
   private readonly redoBtn = requireEl<HTMLButtonElement>('mobile-redo-btn');
+  private readonly previewSlot = requireEl<HTMLDivElement>('mobile-key-row-slot');
 
   private readonly languageCompartment = new Compartment();
   private readonly lineSeparatorCompartment = new Compartment();
 
+  private preview: MobilePreviewController | null = null;
   private view: EditorView | null = null;
+  private savedScrollTop = 0;
   private filePath = '';
   private readOnly = false;
   private hasBom = false;
@@ -73,6 +77,7 @@ class MobileEditorApp {
   private latestSeq = 0;
   private savedSeq = 0;
   private saveTimer: number | null = null;
+  private savePromise: Promise<void> | null = null;
   private inFlight = false;
   private pendingSave = false;
   private conflicted = false;
@@ -81,6 +86,27 @@ class MobileEditorApp {
   start(): void {
     this.bindViewport();
     this.bindEvents();
+    this.preview = new MobilePreviewController({
+      hostFs: this.hostFs,
+      anchor: this.editorHost,
+      buttonSlot: this.previewSlot,
+      focusEditor: () => this.view?.focus(),
+      blurEditor: () => {
+        this.savedScrollTop = this.view?.scrollDOM.scrollTop ?? 0;
+        this.view?.contentDOM.blur();
+      },
+      getEditorFilePath: () => this.filePath,
+      getEditorText: () => (this.view ? this.docText(this.view.state) : ''),
+      getEditorLine: () => this.getEditorLine(),
+      scrollEditorToLine: (line) => this.scrollEditorToLine(line),
+      openInEditor: (targetPath) => this.switchFile(targetPath),
+      onVisibilityChange: (open) => {
+        this.editorHost.hidden = open;
+        if (!open && this.view) {
+          this.view.scrollDOM.scrollTop = this.savedScrollTop;
+        }
+      },
+    });
 
     const file = new URLSearchParams(window.location.search).get('file')?.trim() ?? '';
     if (!file) {
@@ -199,56 +225,142 @@ class MobileEditorApp {
     this.redoBtn.disabled = redoDepth(this.view.state) === 0;
   }
 
-  private async openFile(): Promise<void> {
+  private setFileHeader(file: string): void {
+    this.filePath = file;
+    this.pathEl.textContent = file;
+    this.pathEl.title = file;
+    document.title = `${file.split('/').pop() ?? file} - webnvim mobile`;
+  }
+
+  private getEditorLine(): number {
+    if (!this.view) return 1;
+    const { scrollDOM } = this.view;
+    const topBlock = this.view.lineBlockAtHeight(scrollDOM.scrollTop);
+    const bottomBlock = this.view.lineBlockAtHeight(scrollDOM.scrollTop + scrollDOM.clientHeight);
+    const head = this.view.state.selection.main.head;
+    if (head >= topBlock.from && head <= bottomBlock.to) {
+      return this.view.state.doc.lineAt(head).number;
+    }
+    return this.view.state.doc.lineAt(topBlock.from).number;
+  }
+
+  private scrollEditorToLine(zeroBasedLine: number): void {
+    if (!this.view) return;
+    const lineNumber = Math.max(1, Math.min(this.view.state.doc.lines, zeroBasedLine + 1));
+    const line = this.view.state.doc.line(lineNumber);
+    this.view.dispatch({
+      selection: { anchor: line.from },
+      effects: EditorView.scrollIntoView(line.from, { y: 'start' }),
+    });
+    this.savedScrollTop = this.view.scrollDOM.scrollTop;
+  }
+
+  private async loadFileData(filePath: string): Promise<
+    | { ok: true; stat: { mode: number; mtime_ms: number }; bytes: Uint8Array; decoded: { text: string; hasBom: boolean; eol: '\n' | '\r\n' } }
+    | { ok: false; error: string }
+  > {
     try {
       // Stat before read so an edit between the two requests surfaces as a conflict.
-      const stat = await this.hostFs.stat(this.filePath);
+      const stat = await this.hostFs.stat(filePath);
       if (isDirectoryMode(stat.mode)) {
-        this.showMessage('Directories cannot be opened in the editor.', true);
-        return;
+        return { ok: false, error: 'Directories cannot be opened in the editor.' };
       }
       if (stat.size > MAX_MOBILE_FILE_BYTES) {
-        this.showMessage('Files larger than 1 MiB cannot be opened on mobile.', true);
-        return;
+        return { ok: false, error: 'Files larger than 1 MiB cannot be opened on mobile.' };
       }
-      const bytes = await this.hostFs.read(this.filePath, 0, MAX_MOBILE_FILE_BYTES + 1);
+      const bytes = await this.hostFs.read(filePath, 0, MAX_MOBILE_FILE_BYTES + 1);
       const decoded = decodeHostFile(bytes);
       if (!decoded.ok) {
-        this.showMessage(decoded.error, true);
-        return;
+        return { ok: false, error: decoded.error };
       }
-
-      this.readOnly = isReadOnlyMode(stat.mode);
-      this.readOnlyEl.hidden = !this.readOnly;
-
-      const draft = this.readOnly ? null : loadDraft(this.filePath);
-      const draftBytes = draft ? encodeHostFile(draft.text, draft.hasBom) : null;
-      const restoreDraft = draft !== null && draftBytes !== null && !bytesEqual(draftBytes, bytes);
-
-      if (draft && !restoreDraft) {
-        clearDraft(this.filePath);
-      }
-
-      if (restoreDraft && draft) {
-        this.hasBom = draft.hasBom;
-        this.eol = draft.eol;
-        this.baseMtimeMs = draft.mtimeMs;
-        this.latestSeq = 1;
-        this.savedSeq = 0;
-        this.mountEditor(draft.text);
-        this.setStatus('saving');
-        void this.flushSave();
-      } else {
-        this.hasBom = decoded.file.hasBom;
-        this.eol = decoded.file.eol;
-        this.baseMtimeMs = stat.mtime_ms;
-        this.latestSeq = 0;
-        this.savedSeq = 0;
-        this.mountEditor(decoded.file.text);
-        this.setStatus('saved');
-      }
+      return { ok: true, stat, bytes, decoded: decoded.file };
     } catch (err) {
-      this.showMessage(formatError(err), true);
+      return { ok: false, error: formatError(err) };
+    }
+  }
+
+  private applyLoadedFile(
+    filePath: string,
+    loaded: { stat: { mode: number; mtime_ms: number }; bytes: Uint8Array; decoded: { text: string; hasBom: boolean; eol: '\n' | '\r\n' } },
+  ): void {
+    this.setFileHeader(filePath);
+    this.hideConflict();
+    this.clearSaveTimer();
+    this.readOnly = isReadOnlyMode(loaded.stat.mode);
+    this.readOnlyEl.hidden = !this.readOnly;
+
+    const draft = this.readOnly ? null : loadDraft(filePath);
+    const draftBytes = draft ? encodeHostFile(draft.text, draft.hasBom) : null;
+    const restoreDraft = draft !== null && draftBytes !== null && !bytesEqual(draftBytes, loaded.bytes);
+
+    if (draft && !restoreDraft) {
+      clearDraft(filePath);
+    }
+
+    if (restoreDraft && draft) {
+      this.hasBom = draft.hasBom;
+      this.eol = draft.eol;
+      this.baseMtimeMs = draft.mtimeMs;
+      this.latestSeq = 1;
+      this.savedSeq = 0;
+      this.mountEditor(draft.text);
+      this.setStatus('saving');
+      void this.flushSave();
+    } else {
+      this.hasBom = loaded.decoded.hasBom;
+      this.eol = loaded.decoded.eol;
+      this.baseMtimeMs = loaded.stat.mtime_ms;
+      this.latestSeq = 0;
+      this.savedSeq = 0;
+      this.mountEditor(loaded.decoded.text);
+      this.setStatus('saved');
+    }
+  }
+
+  private async openFile(): Promise<void> {
+    const loaded = await this.loadFileData(this.filePath);
+    if (!loaded.ok) {
+      this.showMessage(loaded.error, true);
+      return;
+    }
+    this.applyLoadedFile(this.filePath, loaded);
+  }
+
+  private async switchFile(targetPath: string): Promise<boolean> {
+    if (this.view && !this.readOnly && this.isDirty()) {
+      // Persist latest local edits synchronously before flushing so offline/conflicted drafts stay safe.
+      saveDraft(this.filePath, {
+        text: this.docText(this.view.state),
+        hasBom: this.hasBom,
+        eol: this.eol,
+        mtimeMs: this.baseMtimeMs,
+        updatedAt: Date.now(),
+      });
+      this.clearSaveTimer();
+      if (!this.conflicted) {
+        await this.flushAllPendingSaves();
+      }
+    }
+    const loaded = await this.loadFileData(targetPath);
+    if (!loaded.ok) return false;
+    this.applyLoadedFile(targetPath, loaded);
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('file', targetPath);
+    window.history.replaceState(null, '', nextUrl);
+    return true;
+  }
+
+  private async flushAllPendingSaves(): Promise<void> {
+    if (!this.inFlight && !this.conflicted && this.isDirty()) {
+      await this.flushSave();
+    }
+    while (this.inFlight || (this.pendingSave && !this.conflicted)) {
+      if (this.inFlight && this.savePromise) {
+        await this.savePromise;
+      } else {
+        this.pendingSave = false;
+        await this.flushSave();
+      }
     }
   }
 
@@ -285,12 +397,17 @@ class MobileEditorApp {
       extensions.push(lineNumbers());
     }
 
+    this.savedScrollTop = 0;
+    this.view?.destroy();
     const state = EditorState.create({ doc: initialText, extensions });
     this.view = new EditorView({ state, parent: this.editorHost });
 
     this.messageEl.hidden = true;
     this.editorHost.hidden = false;
-    this.keyRow.hidden = this.readOnly;
+    this.undoBtn.hidden = this.readOnly;
+    this.redoBtn.hidden = this.readOnly;
+    this.keyRow.hidden = this.readOnly && !md;
+    this.preview?.setVisible(md);
     this.updateHistoryButtons();
 
     if (!md) {
@@ -331,6 +448,7 @@ class MobileEditorApp {
   private async flushSave(): Promise<void> {
     if (this.inFlight) {
       this.pendingSave = true;
+      await this.savePromise;
       return;
     }
     if (!this.view || this.readOnly || this.conflicted || !this.isDirty()) return;
@@ -343,24 +461,28 @@ class MobileEditorApp {
     this.inFlight = true;
     this.setStatus('saving');
 
-    try {
-      const result = await this.hostFs.write(this.filePath, savingBytes, { expectMtimeMs });
-      this.acceptConfirmedSave(savingSeq, result.mtime_ms);
-    } catch (err) {
-      if (err instanceof HostFsError && err.errno === 'ESTALE') {
-        await this.handleStaleWrite(savingSeq, savingBytes);
-      } else if (err instanceof HostFsError && (err.errno === 'EACCES' || err.errno === 'EROFS')) {
-        this.showConflict(`Cannot save: ${err.message}`, true);
-      } else {
-        this.setStatus('offline');
+    const run = (async () => {
+      try {
+        const result = await this.hostFs.write(this.filePath, savingBytes, { expectMtimeMs });
+        this.acceptConfirmedSave(savingSeq, result.mtime_ms);
+      } catch (err) {
+        if (err instanceof HostFsError && err.errno === 'ESTALE') {
+          await this.handleStaleWrite(savingSeq, savingBytes);
+        } else if (err instanceof HostFsError && (err.errno === 'EACCES' || err.errno === 'EROFS')) {
+          this.showConflict(`Cannot save: ${err.message}`, true);
+        } else {
+          this.setStatus('offline');
+        }
+      } finally {
+        this.inFlight = false;
+        if (this.pendingSave && !this.conflicted) {
+          this.pendingSave = false;
+          void this.flushSave();
+        }
       }
-    } finally {
-      this.inFlight = false;
-      if (this.pendingSave && !this.conflicted) {
-        this.pendingSave = false;
-        void this.flushSave();
-      }
-    }
+    })();
+    this.savePromise = run;
+    await run;
   }
 
   private acceptConfirmedSave(savingSeq: number, newMtimeMs: number): void {

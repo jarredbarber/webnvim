@@ -284,28 +284,107 @@ function M.toggle(file)
   end
 end
 
+local function is_valid_utf8(s)
+  local i, len = 1, #s
+  while i <= len do
+    local b1 = s:byte(i)
+    if b1 <= 0x7f then
+      i = i + 1
+    elseif b1 >= 0xc2 and b1 <= 0xdf then
+      local b2 = s:byte(i + 1)
+      if not b2 or b2 < 0x80 or b2 > 0xbf then
+        return false
+      end
+      i = i + 2
+    elseif b1 >= 0xe0 and b1 <= 0xef then
+      local b2, b3 = s:byte(i + 1), s:byte(i + 2)
+      if not b2 or not b3 or b2 < 0x80 or b2 > 0xbf or b3 < 0x80 or b3 > 0xbf then
+        return false
+      end
+      if (b1 == 0xe0 and b2 < 0xa0) or (b1 == 0xed and b2 > 0x9f) then
+        return false
+      end
+      i = i + 3
+    elseif b1 >= 0xf0 and b1 <= 0xf4 then
+      local b2, b3, b4 = s:byte(i + 1), s:byte(i + 2), s:byte(i + 3)
+      if
+        not b2
+        or not b3
+        or not b4
+        or b2 < 0x80
+        or b2 > 0xbf
+        or b3 < 0x80
+        or b3 > 0xbf
+        or b4 < 0x80
+        or b4 > 0xbf
+      then
+        return false
+      end
+      if (b1 == 0xf0 and b2 < 0x90) or (b1 == 0xf4 and b2 > 0x8f) then
+        return false
+      end
+      i = i + 4
+    else
+      return false
+    end
+  end
+  return true
+end
+
+local function has_invalid_percent_escape(s)
+  return s:gsub("%%%x%x", ""):find("%%") ~= nil
+end
+
+local function is_scheme_or_protocol_rel(s)
+  return s:match("^%a[%w+.-]*:") ~= nil or s:match("^//") ~= nil
+end
+
+--- Resolves an untrusted preview link against `from`. Kept in sync with `resolvePreviewLink` in
+--- `web/src/ui/previewLink.ts`; both are tested against `web/tests/fixtures/preview-links.json`.
+function M.resolve_link(from, href)
+  if type(from) ~= "string" or type(href) ~= "string" then
+    return nil
+  end
+  local trimmed = href:gsub("^[\t\n\f\r ]+", ""):gsub("[\t\n\f\r ]+$", "")
+  local path = trimmed:gsub("[?#].*", "")
+  if path == "" or path:match("[%c\\]") or is_scheme_or_protocol_rel(path) then
+    return nil
+  end
+  if has_invalid_percent_escape(path) then
+    return nil
+  end
+  path = vim.uri_decode(path)
+  if
+    path == ""
+    or not is_valid_utf8(path)
+    or path:match("[%c\\]")
+    or is_scheme_or_protocol_rel(path)
+    or path:sub(-1) == "/"
+  then
+    return nil
+  end
+  if path:sub(1, 1) ~= "/" then
+    if from:sub(1, 1) ~= "/" then
+      return nil
+    end
+    local dir = vim.fs.dirname(from)
+    path = (dir == "/" and "" or dir) .. "/" .. path
+  end
+  path = normalize(path)
+  local lower = path:lower()
+  if lower:match("%.md$") or lower:match("%.markdown$") then
+    return path
+  end
+  return nil
+end
+
 --- Follows a link of the preview. `from` is the path of the shown file. The href is untrusted.
 function M.follow(from, href)
   if not is_open then
     return
   end
-  local path = href:gsub("[?#].*", "")
-  if path:match("^%a[%w+.-]*:") or path:match("^//") then
-    return
-  end
-  path = vim.uri_decode(path)
-  if path == "" or path:match("[%c\\]") then
-    return
-  end
-  if path:sub(1, 1) ~= "/" then
-    if from:sub(1, 1) ~= "/" then
-      return
-    end
-    path = vim.fs.dirname(from) .. "/" .. path
-  end
-  path = normalize(path)
-  local lower = path:lower()
-  if lower:match("%.md$") or lower:match("%.markdown$") then
+  local path = M.resolve_link(from, href)
+  if path then
     show(path)
   end
 end

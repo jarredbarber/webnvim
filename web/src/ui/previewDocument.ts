@@ -8,7 +8,13 @@
 import markdownItKatex from '@vscode/markdown-it-katex';
 import katexCss from 'katex/dist/katex.min.css?raw';
 import MarkdownIt from 'markdown-it';
-import { FS_ROUTE_PREFIX, encodeBase64, type PreviewColors } from '../net';
+import { encodeBase64 } from '../net/base64';
+import { FS_ROUTE_PREFIX, type PreviewColors } from '../net/protocol';
+
+export interface PreviewAssetReader {
+  stat(path: string, follow: boolean): Promise<{ mode: number; size: number } | null>;
+  read(path: string, limit: number): Promise<Uint8Array | null>;
+}
 
 export const ESCAPE_MESSAGE = 'webnvim-preview:escape';
 
@@ -45,6 +51,48 @@ markdown.block.ruler.before('table', 'webnvim_frontmatter', (state, start, end, 
   token.attrSet('class', 'frontmatter');
   state.line = close + 1;
   return true;
+});
+function slugifyHeading(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+// Heading `id` slugs, so `#heading` links scroll inside the frame.
+markdown.core.ruler.push('webnvim_heading_ids', (state) => {
+  const used = new Set<string>();
+  for (const token of state.tokens) {
+    if (token.type === 'heading_open') {
+      const existing = token.attrGet('id');
+      if (existing) used.add(existing);
+    }
+  }
+  for (let i = 0; i < state.tokens.length; i += 1) {
+    const token = state.tokens[i];
+    if (token.type !== 'heading_open' || token.attrGet('id')) continue;
+    const inline = state.tokens[i + 1];
+    if (!inline || inline.type !== 'inline' || !inline.children) continue;
+    let text = '';
+    for (const child of inline.children) {
+      if (child.type === 'text' || child.type === 'code_inline') {
+        text += child.content;
+      }
+    }
+    const base = slugifyHeading(text);
+    if (!base) continue;
+    let slug = base;
+    let suffix = 1;
+    while (used.has(slug)) {
+      slug = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    used.add(slug);
+    token.attrSet('id', slug);
+  }
 });
 // Source line numbers, so the preview can follow the cursor.
 markdown.core.ruler.push('webnvim_source_lines', (state) => {
@@ -121,12 +169,30 @@ function fsUrl(route: 'stat' | 'read', params: Record<string, string>): string {
   return `${FS_ROUTE_PREFIX}/${route}?${new URLSearchParams(params)}`;
 }
 
+const defaultAssetReader: PreviewAssetReader = {
+  async stat(path: string, follow: boolean): Promise<{ mode: number; size: number } | null> {
+    const response = await fetch(fsUrl('stat', { path, follow: follow ? '1' : '0' }), {
+      cache: 'no-store',
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as { mode: number; size: number };
+  },
+  async read(path: string, limit: number): Promise<Uint8Array | null> {
+    const response = await fetch(fsUrl('read', { path, length: String(limit) }), {
+      cache: 'no-store',
+    });
+    if (!response.ok) return null;
+    return new Uint8Array(await response.arrayBuffer());
+  },
+};
+
 /** Reads one asset as a `data:` URL, or returns null if a rule or a limit forbids it. */
 async function readAsset(
   directory: string,
   ref: string,
   types: ReadonlyMap<string, string>,
   budget: { left: number },
+  assetReader: PreviewAssetReader,
 ): Promise<string | null> {
   const segments = assetSegments(ref);
   if (!segments) return null;
@@ -139,9 +205,8 @@ async function readAsset(
   let size = 0;
   for (let i = 0; i < segments.length; i += 1) {
     path += `/${segments[i]}`;
-    const response = await fetch(fsUrl('stat', { path, follow: '0' }), { cache: 'no-store' });
-    if (!response.ok) return null;
-    const stat = (await response.json()) as { mode: number; size: number };
+    const stat = await assetReader.stat(path, false);
+    if (!stat) return null;
     // A directory, then a regular file at the end. A symlink is neither.
     const expected = i < segments.length - 1 ? 0o040000 : 0o100000;
     if ((stat.mode & 0o170000) !== expected) return null;
@@ -150,12 +215,8 @@ async function readAsset(
   const limit = Math.min(MAX_ASSET_BYTES, budget.left);
   if (size > limit) return null;
 
-  const response = await fetch(fsUrl('read', { path, length: String(limit + 1) }), {
-    cache: 'no-store',
-  });
-  if (!response.ok) return null;
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  if (bytes.length > Math.min(MAX_ASSET_BYTES, budget.left)) return null;
+  const bytes = await assetReader.read(path, limit + 1);
+  if (!bytes || bytes.length > Math.min(MAX_ASSET_BYTES, budget.left)) return null;
   budget.left -= bytes.length;
   return `data:${type};base64,${encodeBase64(bytes)}`;
 }
@@ -168,6 +229,7 @@ export async function buildPreviewContent(
   text: string,
   directory: string | null,
   isStale: () => boolean,
+  assetReader: PreviewAssetReader = defaultAssetReader,
 ): Promise<string> {
   const wrap = (html: string): string => `<!doctype html><body>${html}`;
   const serialize = (root: Element): string => root.querySelector(':scope > body')!.innerHTML;
@@ -186,6 +248,7 @@ export async function buildPreviewContent(
         el.getAttribute(attribute)!,
         isImage ? IMAGE_TYPES : STYLE_TYPES,
         budget,
+        assetReader,
       ).catch(() => null);
       if (url) el.setAttribute(attribute, url);
     }
@@ -209,39 +272,90 @@ const BOOTSTRAP = `(() => {
 const host = window.parent;
 const find = Document.prototype.querySelector.bind(document);
 const findAll = Document.prototype.querySelectorAll.bind(document);
-const scrollToElement = (el, above) => scrollTo(scrollX, el.getBoundingClientRect().top + scrollY - above);
+const getAttr = Element.prototype.getAttribute;
+const getRect = Element.prototype.getBoundingClientRect;
+let programmaticY = null;
+let programmaticTimer = null;
+let scrollTimer = null;
+const setProgrammatic = (y) => {
+  const root = find(':root');
+  const maxScroll = root ? Math.max(0, root.scrollHeight - innerHeight) : 0;
+  programmaticY = Math.max(0, Math.min(maxScroll, Math.round(y)));
+  if (programmaticTimer !== null) clearTimeout(programmaticTimer);
+  programmaticTimer = setTimeout(() => { programmaticTimer = null; programmaticY = null; }, 120);
+};
+const visibleLine = () => {
+  let first = null;
+  for (const el of findAll('[data-line]')) {
+    const raw = getAttr.call(el, 'data-line');
+    if (raw === null) continue;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0) continue;
+    const rect = getRect.call(el);
+    if (rect.bottom > 0) {
+      first = n;
+      if (rect.top >= -4) break;
+    }
+  }
+  return first;
+};
+const postVisibleLine = () => {
+  scrollTimer = null;
+  const line = visibleLine();
+  if (line !== null) host.postMessage({ line }, '*');
+};
+const scrollToElement = (el, above, report) => {
+  const target = getRect.call(el).top + scrollY - above;
+  if (!report) setProgrammatic(target);
+  scrollTo(scrollX, target);
+  if (report) {
+    if (scrollTimer !== null) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(postVisibleLine, 0);
+  }
+};
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape') host.postMessage('${ESCAPE_MESSAGE}', '*');
 }, true);
 addEventListener('click', (e) => {
   // An SVG link counts without an attribute: \`<set attributeName="href">\` can give it a target.
   const link = e.composedPath().find((n) => n instanceof SVGAElement ||
-    ((n.localName === 'a' || n.localName === 'area') && n.hasAttribute('href')));
+    ((n.localName === 'a' || n.localName === 'area') && Element.prototype.hasAttribute.call(n, 'href')));
   if (!link) return;
   e.preventDefault();
-  const href = link instanceof SVGAElement ? link.href.animVal : link.getAttribute('href');
+  const href = link instanceof SVGAElement ? link.href.animVal : getAttr.call(link, 'href');
   if (!href.startsWith('#')) return host.postMessage({ link: href }, '*');
   let id = href.slice(1);
   try { id = decodeURIComponent(id); } catch {}
   const target = find('[id="' + CSS.escape(id) + '"], a[name="' + CSS.escape(id) + '"]');
-  if (target) scrollToElement(target, 0);
+  if (target) scrollToElement(target, 0, true);
 }, true);
+addEventListener('scroll', () => {
+  if (programmaticY !== null && Math.abs(Math.round(scrollY) - programmaticY) <= 2) {
+    programmaticY = null;
+    if (programmaticTimer !== null) { clearTimeout(programmaticTimer); programmaticTimer = null; }
+    return;
+  }
+  programmaticY = null;
+  if (scrollTimer === null) scrollTimer = setTimeout(postVisibleLine, 50);
+}, { passive: true });
 const follow = (line) => {
   let block = null;
   for (const el of findAll('[data-line]')) {
-    if (Number(el.getAttribute('data-line')) < line) block = el;
+    if (Number(getAttr.call(el, 'data-line')) < line) block = el;
   }
   if (!block) return;
-  const top = block.getBoundingClientRect().top;
-  if (top < 0 || top > innerHeight - 40) scrollToElement(block, innerHeight / 3);
+  const top = getRect.call(block).top;
+  if (top < 0 || top > innerHeight - 40) scrollToElement(block, innerHeight / 3, false);
 };
 addEventListener('message', async (e) => {
-  if (e.source !== host) return;
+  if (e.source !== host || !e.data || typeof e.data !== 'object') return;
   const { html, line } = e.data;
   if (typeof html === 'string') {
     const x = scrollX, y = scrollY;
+    setProgrammatic(y);
     find('body').innerHTML = html;
     await Promise.allSettled(Array.from(findAll('img'), (img) => img.decode()));
+    setProgrammatic(y);
     scrollTo(x, y);
   }
   if (typeof line === 'number') follow(line);
