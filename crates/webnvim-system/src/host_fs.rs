@@ -790,13 +790,16 @@ impl HostFsService {
     }
 
     /// With `backup`, an existing file is copied there before it changes. If the copy fails, the
-    /// file is not written.
+    /// file is not written. With `expect_mtime_ms`, the file must exist and have that millisecond
+    /// modification time after the write lock is acquired; otherwise `ESTALE` is returned without
+    /// modifying the file or creating a backup.
     pub fn write(
         &self,
         path: &Path,
         bytes: &[u8],
         allow_readonly_created: bool,
         backup: Option<&Path>,
+        expect_mtime_ms: Option<i64>,
     ) -> Result<HostFsWriteResult, HostFsError> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.max_file_bytes {
             return Err(HostFsError::new("EFBIG", "write exceeds max_file_bytes"));
@@ -811,13 +814,25 @@ impl HostFsService {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let original = match std::fs::metadata(&target) {
-            Ok(meta) => {
-                Self::validate_writable_metadata(&meta, allow_readonly_created)?;
-                Some(meta)
-            }
+            Ok(meta) => Some(meta),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(HostFsError::from_io(&err)),
         };
+        if let Some(expected) = expect_mtime_ms {
+            let Some(meta) = original.as_ref() else {
+                return Err(HostFsError::new("ESTALE", "file no longer exists"));
+            };
+            let actual = system_time_to_ms(meta.modified()?);
+            if actual != expected {
+                return Err(HostFsError::new(
+                    "ESTALE",
+                    format!("file modified (expected mtime_ms {expected}, found {actual})"),
+                ));
+            }
+        }
+        if let Some(meta) = original.as_ref() {
+            Self::validate_writable_metadata(meta, allow_readonly_created)?;
+        }
         let hard_linked = original
             .as_ref()
             .is_some_and(|meta| metadata_to_stat(meta).nlink > 1);
@@ -1567,11 +1582,11 @@ mod tests {
         let all = svc.read(&file, 0, None).unwrap_or_else(|e| panic!("read: {e}"));
         assert_eq!(all, b"12345678");
 
-        let too_long = svc.write(&file, b"12345", false, None).map(|_| ());
+        let too_long = svc.write(&file, b"12345", false, None, None).map(|_| ());
         assert_eq!(too_long.err().map(|e| e.errno), Some("EFBIG"));
         assert_eq!(std::fs::read(&file).ok().as_deref(), Some(&b"12345678"[..]));
 
-        svc.write(&file, b"x", false, None)
+        svc.write(&file, b"x", false, None, None)
             .unwrap_or_else(|e| panic!("replace: {e}"));
         std::fs::write(&file, b"12345678").unwrap_or_else(|e| panic!("seed: {e}"));
         svc.truncate(&file, 0)
@@ -1859,13 +1874,13 @@ mod tests {
         let single_ino = ino(&single);
 
         for bytes in [b"short".as_slice(), b"short+more".as_slice()] {
-            svc.write(&a, bytes, false, None)
+            svc.write(&a, bytes, false, None, None)
                 .unwrap_or_else(|e| panic!("write: {e}"));
         }
         assert_eq!(ino(&a), ino(&b));
         assert_eq!(std::fs::read(&b).ok().as_deref(), Some(b"short+more".as_slice()));
 
-        svc.write(&single, b"new", false, None)
+        svc.write(&single, b"new", false, None, None)
             .unwrap_or_else(|e| panic!("write single: {e}"));
         assert_ne!(ino(&single), single_ino, "single-link files use the atomic rename");
     }
@@ -1886,8 +1901,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("chmod: {e}"));
         };
         chmod(0o555);
-        let saved = svc.write(&file, b"new", false, None);
-        let created = svc.write(&dir.join("other.txt"), b"x", false, None);
+        let saved = svc.write(&file, b"new", false, None, None);
+        let created = svc.write(&dir.join("other.txt"), b"x", false, None, None);
         chmod(0o755);
 
         saved.unwrap_or_else(|e| panic!("save: {e}"));
@@ -1919,7 +1934,7 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o2750))
             .unwrap_or_else(|e| panic!("chmod: {e}"));
 
-        svc.write(&file, b"new", false, None)
+        svc.write(&file, b"new", false, None, None)
             .unwrap_or_else(|e| panic!("save: {e}"));
         let meta = std::fs::metadata(&file).unwrap_or_else(|e| panic!("stat: {e}"));
         assert_eq!((meta.gid(), meta.mode() & 0o7777), (gid, 0o2750));
@@ -1991,12 +2006,12 @@ mod tests {
         let link = root.path().join("link~");
         std::os::unix::fs::symlink(&victim, &link).unwrap_or_else(|e| panic!("link: {e}"));
         let via_link = svc
-            .write(&file, b"original", false, Some(&link))
+            .write(&file, b"original", false, Some(&link), None)
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(via_link.backup_name.as_deref(), Some("link~~"));
         assert_eq!(read(&victim).as_deref(), Some(b"keep".as_slice()));
 
-        svc.write(&file, b"new", false, Some(&backup))
+        svc.write(&file, b"new", false, Some(&backup), None)
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(read(&file).as_deref(), Some(b"new".as_slice()));
         assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
@@ -2006,7 +2021,7 @@ mod tests {
 
         // A second write leaves the first backup, and takes another name.
         let second = svc
-            .write(&file, b"newer", false, Some(&backup))
+            .write(&file, b"newer", false, Some(&backup), None)
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(second.backup_name.as_deref(), Some("f.sh.bak~~"));
         assert_eq!(read(&backup).as_deref(), Some(b"original".as_slice()));
@@ -2015,7 +2030,7 @@ mod tests {
         // A backup that cannot be written leaves the file as it was.
         let missing = root.path().join("no-dir").join("f~");
         for bad in [missing, outside.path().join("o~"), file.clone()] {
-            let res = svc.write(&file, b"lost", false, Some(&bad));
+            let res = svc.write(&file, b"lost", false, Some(&bad), None);
             assert!(res.is_err(), "{bad:?}");
             assert_eq!(read(&file).as_deref(), Some(b"newer".as_slice()), "{bad:?}");
         }
@@ -2037,7 +2052,7 @@ mod tests {
 
         for (bytes, name) in [(b"two", "f.txt.bak~"), (b"six", "f.txt.bak~~")] {
             let res = svc
-                .write(&file, bytes, false, Some(&backup))
+                .write(&file, bytes, false, Some(&backup), None)
                 .unwrap_or_else(|e| panic!("write: {e}"));
             assert_eq!(res.backup_name.as_deref(), Some(name));
         }
@@ -2051,6 +2066,56 @@ mod tests {
                 .count()
         });
         assert_eq!(left, 3);
+    }
+
+    #[test]
+    fn write_expect_mtime_ms_guards_overwrite_backup_and_deleted_file() {
+        let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let svc = make_service(root.path());
+        let file = root.path().join("note.md");
+        let backup = root.path().join("note.md~");
+
+        // Writing a missing file with expect_mtime_ms returns ESTALE and does not create it.
+        let missing_err = svc
+            .write(&file, b"should not exist", false, Some(&backup), Some(1234))
+            .err();
+        assert_eq!(missing_err.map(|e| e.errno), Some("ESTALE"));
+        assert!(!file.exists());
+        assert!(!backup.exists());
+
+        // Writing without expect_mtime_ms still creates the file.
+        let created = svc
+            .write(&file, b"v1", false, None, None)
+            .unwrap_or_else(|e| panic!("create: {e}"));
+
+        // Mismatched mtime returns ESTALE without changing the file or creating a backup.
+        let stale_err = svc
+            .write(
+                &file,
+                b"stale",
+                false,
+                Some(&backup),
+                Some(created.mtime_ms - 1),
+            )
+            .err();
+        assert_eq!(stale_err.map(|e| e.errno), Some("ESTALE"));
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"v1".as_slice()));
+        assert!(!backup.exists());
+
+        // Matching mtime succeeds and creates the backup.
+        let updated = svc
+            .write(&file, b"v2", false, Some(&backup), Some(created.mtime_ms))
+            .unwrap_or_else(|e| panic!("update: {e}"));
+        assert_eq!(std::fs::read(&file).ok().as_deref(), Some(b"v2".as_slice()));
+        assert_eq!(std::fs::read(&backup).ok().as_deref(), Some(b"v1".as_slice()));
+
+        // Deleting the file after stat causes ESTALE instead of recreating it.
+        std::fs::remove_file(&file).unwrap_or_else(|e| panic!("remove: {e}"));
+        let deleted_err = svc
+            .write(&file, b"zombie", false, None, Some(updated.mtime_ms))
+            .err();
+        assert_eq!(deleted_err.map(|e| e.errno), Some("ESTALE"));
+        assert!(!file.exists());
     }
 
     #[test]

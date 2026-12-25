@@ -1298,3 +1298,174 @@ async fn api_fs_stat_enoent_returns_capped_parent_listing() {
         assert!(body.get("parent_dir").is_none(), "{path:?}: {body}");
     }
 }
+
+#[tokio::test]
+async fn api_fs_write_expect_mtime_ms_conflict_and_append() {
+    let srv = spawn_daemon(|_| {}).await;
+    let client = reqwest::Client::new();
+    let file = srv.canon_root.join("mobile.md");
+    let backup = srv.canon_root.join("mobile.md~");
+    let write_url = format!("{}{FS_WRITE_ROUTE}", base_url(srv.addr));
+
+    // Write without expect_mtime_ms creates the file normally.
+    let created: Value = client
+        .put(&write_url)
+        .query(&[("path", file.to_string_lossy().as_ref())])
+        .body("hello")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("create: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("create json: {e}"));
+    let initial_mtime = created
+        .get("mtime_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| panic!("missing mtime_ms: {created}"));
+
+    // Matching expect_mtime_ms succeeds and returns mtime_ms.
+    let ok_resp = client
+        .put(&write_url)
+        .query(&[
+            ("path", file.to_string_lossy().into_owned()),
+            ("expect_mtime_ms", initial_mtime.to_string()),
+        ])
+        .body("updated")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("update: {e}"));
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let updated: Value = ok_resp.json().await.unwrap_or_else(|e| panic!("json: {e}"));
+    let updated_mtime = updated
+        .get("mtime_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| panic!("missing mtime_ms: {updated}"));
+    assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("updated"));
+
+    // Mismatched expect_mtime_ms returns 409 ESTALE without modifying file or backup.
+    let stale_resp = client
+        .put(&write_url)
+        .query(&[
+            ("path", file.to_string_lossy().into_owned()),
+            ("backup", backup.to_string_lossy().into_owned()),
+            ("expect_mtime_ms", (updated_mtime - 1).to_string()),
+        ])
+        .body("stale")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("stale write: {e}"));
+    assert_eq!(stale_resp.status(), reqwest::StatusCode::CONFLICT);
+    let stale_json: Value = stale_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("stale json: {e}"));
+    assert_eq!(stale_json.get("errno").and_then(Value::as_str), Some("ESTALE"));
+    assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("updated"));
+    assert!(!backup.exists());
+
+    // append=1 with expect_mtime_ms returns 400 EINVAL.
+    let append_resp = client
+        .put(&write_url)
+        .query(&[
+            ("path", file.to_string_lossy().into_owned()),
+            ("append", "1".to_owned()),
+            ("expect_mtime_ms", updated_mtime.to_string()),
+        ])
+        .body("more")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("append write: {e}"));
+    assert_eq!(append_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let append_json: Value = append_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("append json: {e}"));
+    assert_eq!(append_json.get("errno").and_then(Value::as_str), Some("EINVAL"));
+    assert_eq!(std::fs::read_to_string(&file).ok().as_deref(), Some("updated"));
+
+    // Deleted file with expect_mtime_ms returns 409 ESTALE and does not recreate it.
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("remove: {e}"));
+    let deleted_resp = client
+        .put(&write_url)
+        .query(&[
+            ("path", file.to_string_lossy().into_owned()),
+            ("expect_mtime_ms", updated_mtime.to_string()),
+        ])
+        .body("zombie")
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("deleted write: {e}"));
+    assert_eq!(deleted_resp.status(), reqwest::StatusCode::CONFLICT);
+    let deleted_json: Value = deleted_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("deleted json: {e}"));
+    assert_eq!(
+        deleted_json.get("errno").and_then(Value::as_str),
+        Some("ESTALE")
+    );
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn mobile_routes_emit_no_cache_and_coop_coep() {
+    let static_dir = TempDir::new().unwrap_or_else(|e| panic!("static tempdir: {e}"));
+    let mobile_dir = static_dir.path().join("mobile");
+    std::fs::create_dir_all(&mobile_dir).unwrap_or_else(|e| panic!("mkdir mobile: {e}"));
+    std::fs::write(static_dir.path().join("index.html"), "<html>desktop</html>")
+        .unwrap_or_else(|e| panic!("write index: {e}"));
+    std::fs::write(mobile_dir.join("index.html"), "<html>mobile</html>")
+        .unwrap_or_else(|e| panic!("write mobile index: {e}"));
+
+    let static_path = static_dir.path().to_path_buf();
+    let srv = spawn_daemon(|cfg| {
+        cfg.static_dir = Some(static_path);
+    })
+    .await;
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|e| panic!("client: {e}"));
+
+    for route in ["/mobile", "/mobile/", "/mobile/index.html"] {
+        let resp = client
+            .get(format!("{}{route}", base_url(srv.addr)))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("GET {route}: {e}"));
+        let headers = resp.headers();
+        assert_eq!(
+            headers
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache"),
+            "{route} Cache-Control"
+        );
+        assert_eq!(
+            headers
+                .get("cross-origin-opener-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin"),
+            "{route} COOP"
+        );
+        assert_eq!(
+            headers
+                .get("cross-origin-embedder-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("require-corp"),
+            "{route} COEP"
+        );
+        if route == "/mobile" {
+            assert!(
+                resp.status().is_success() || resp.status().is_redirection(),
+                "{route} status: {}",
+                resp.status()
+            );
+        } else {
+            assert_eq!(resp.status(), reqwest::StatusCode::OK, "{route} status");
+            let body = resp.text().await.unwrap_or_else(|e| panic!("body: {e}"));
+            assert!(body.contains("mobile"), "{route} body: {body}");
+        }
+    }
+}

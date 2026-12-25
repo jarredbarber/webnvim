@@ -52,6 +52,8 @@ struct WriteQuery {
     append: Option<u8>,
     #[serde(default)]
     backup: Option<String>,
+    #[serde(default)]
+    expect_mtime_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,7 +111,7 @@ fn errno_status(errno: &str) -> StatusCode {
     match errno {
         "ENOENT" => StatusCode::NOT_FOUND,
         "EACCES" | "EPERM" | "EROFS" => StatusCode::FORBIDDEN,
-        "EEXIST" | "ENOTEMPTY" | "EBUSY" => StatusCode::CONFLICT,
+        "EEXIST" | "ENOTEMPTY" | "EBUSY" | "ESTALE" => StatusCode::CONFLICT,
         "EFBIG" => StatusCode::PAYLOAD_TOO_LARGE,
         "ENOSPC" => StatusCode::INSUFFICIENT_STORAGE,
         "EINVAL" | "EISDIR" | "ENOTDIR" | "EXDEV" | "ELOOP" | "ENAMETOOLONG" => {
@@ -299,12 +301,19 @@ async fn write_handler(
     let path = PathBuf::from(q.path);
     let append = q.append.unwrap_or(0) != 0;
     let allow_readonly_created = q.created.unwrap_or(0) != 0;
+    let expect_mtime_ms = q.expect_mtime_ms;
+    if append && expect_mtime_ms.is_some() {
+        return fs_err_response(HostFsError::new(
+            "EINVAL",
+            "expect_mtime_ms is not supported with append",
+        ));
+    }
     let res = run_fs_blocking(move || {
         if append {
             fs.append(&path, &bytes, allow_readonly_created)
         } else {
             let backup = q.backup.as_deref().map(Path::new);
-            fs.write(&path, &bytes, allow_readonly_created, backup)
+            fs.write(&path, &bytes, allow_readonly_created, backup, expect_mtime_ms)
         }
     })
     .await;

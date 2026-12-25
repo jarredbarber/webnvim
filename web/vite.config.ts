@@ -151,6 +151,12 @@ export default defineConfig({
     target: 'esnext',
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        main: path.resolve('index.html'),
+        mobile: path.resolve('mobile/index.html'),
+      },
+    },
   },
   server: {
     port: 5173,
