@@ -77,19 +77,20 @@ end
 --- Takes the size of `'guifont'` (`Name:h14`) as `font_size`. The family stays the page font.
 function M.apply_guifont()
   local size = tonumber(vim.o.guifont:match(":h([%d.]+)"))
-  if size then
-    merge_layer(M._configured, { font_size = size })
-  end
+  -- Its own layer, so that a cleared 'guifont' leaves no size behind.
+  M._guifont_size = size
 end
 
 --- Resolves settings in priority order:
 --- 1. Defaults
 --- 2. `vim.g.webnvim` table
 --- 3. Explicit `require("webnvim").configure(...)` overrides
+--- 4. The size in `'guifont'`, until `configure` sets `font_size` after it
 function M.resolve()
   local resolved = copy_defaults()
   merge_layer(resolved, vim.g.webnvim)
   merge_layer(resolved, M._configured)
+  merge_layer(resolved, { font_size = M._guifont_size })
   return resolved
 end
 
@@ -106,6 +107,9 @@ end
 function M.configure(opts)
   if type(opts) == "table" then
     merge_layer(M._configured, opts)
+    if is_finite_number(opts.font_size) then
+      M._guifont_size = nil
+    end
   end
   if M._setup_done then
     return M.apply()

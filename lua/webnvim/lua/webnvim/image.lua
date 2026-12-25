@@ -99,7 +99,11 @@ function M.place(path, opts)
   end
   local max_cols, max_rows = max_size(buf)
 
-  local id = table.remove(free_ids)
+  -- A plugin can take a freed ID in the meantime.
+  local id
+  repeat
+    id = table.remove(free_ids)
+  until not id or not kitty[id]
   if not id then
     repeat
       last_id = last_id + 1
@@ -193,7 +197,9 @@ local function on_terminal_output(data)
     end
     local id = tonumber(keys.i)
     if id and keys.t == "f" then
-      kitty[id] = { path = vim.base64.decode(payload) }
+      -- Bad base64 must not make the plugin's `nvim_ui_send` fail.
+      local ok, path = pcall(vim.base64.decode, payload)
+      kitty[id] = ok and { path = path } or nil
     end
     local image = id and kitty[id]
     local cols, rows = tonumber(keys.c), tonumber(keys.r)
@@ -210,11 +216,16 @@ local function markdown_links(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   local dir = name ~= "" and vim.fs.dirname(name) or vim.fn.getcwd()
   local links = {}
-  local fenced = false
+  -- The opening fence. Only a run of the same character, at least as long, closes it.
+  local fence
   for line, text in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
-    if text:match("^%s*```") or text:match("^%s*~~~") then
-      fenced = not fenced
-    elseif not fenced then
+    if fence then
+      if text:match("^%s*" .. fence .. fence:sub(1, 1) .. "*%s*$") then
+        fence = nil
+      end
+    elseif text:match("^%s*```+[^`]*$") or text:match("^%s*~~~") then
+      fence = text:match("^%s*(```+)") or text:match("^%s*(~~~+)")
+    else
       -- A link in an inline code span is only text. `%b()` keeps parentheses in file names.
       for parens in text:gsub("`[^`]*`", ""):gmatch("!%[[^%]]*%](%b())") do
         local target = parens:sub(2, -2)

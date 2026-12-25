@@ -44,7 +44,10 @@ local function make_writable(path)
     return
   end
   local mode = stat.mode % 4096
-  assert(vim.uv.fs_chmod(path, mode + 128))
+  -- The host refuses this for a file of another user. The write then fails with its own message.
+  if not vim.uv.fs_chmod(path, mode + 128) then
+    return
+  end
   saved_modes[path] = mode
   -- BufWritePost does not run when the write fails.
   vim.schedule(restore_modes)
@@ -102,9 +105,9 @@ function M.setup()
   vim.api.nvim_create_autocmd("CmdlineLeave", {
     group = cache_group,
     callback = function()
-      if not (vim.v.event and vim.v.event.abort) then
-        local cmd = vim.fn.getcmdline()
-        if type(cmd) == "string" and cmd:find("checktime", 1, true) then
+      if not vim.v.event.abort and vim.v.event.cmdtype == ":" then
+        -- `:checkt` is the shortest form of `:checktime`.
+        if vim.fn.getcmdline():find("%f[%a]checkt") then
           M.clear_all()
         end
       end
