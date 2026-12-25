@@ -145,6 +145,7 @@ export class MobileFileBrowser {
   private searchGen = 0;
   private loadGen = 0;
   private readError: string | null = null;
+  private searchError: string | null = null;
   private searchTruncated = false;
   private searching = false;
 
@@ -209,6 +210,7 @@ export class MobileFileBrowser {
     if (options.clearSearch !== false && (dirChanged || this.searchQuery)) {
       this.searchQuery = '';
       this.searchInput.value = '';
+      this.searchError = null;
       this.cancelSearch();
     }
 
@@ -383,6 +385,7 @@ export class MobileFileBrowser {
       this.cancelSearch();
       this.searchResults = [];
       this.searchTruncated = false;
+      this.searchError = null;
       this.rebuildRows();
       this.updateNotice();
       this.renderWindow();
@@ -406,6 +409,7 @@ export class MobileFileBrowser {
     const needle = query.trim().toLowerCase();
     this.searchResults = [];
     this.searchTruncated = false;
+    this.searchError = null;
 
     if (!this.rgAvailable) {
       this.rebuildRows();
@@ -468,7 +472,7 @@ export class MobileFileBrowser {
           if (gen !== this.searchGen) return;
           this.searchHandle = null;
           this.searching = false;
-          this.readError = `Search failed: ${err.message}`;
+          this.searchError = `Search failed: ${err.message}`;
           this.updateNotice();
           this.renderWindow();
         },
@@ -518,6 +522,10 @@ export class MobileFileBrowser {
       messages.push(this.readError);
       isError = true;
     }
+    if (this.searchError) {
+      messages.push(this.searchError);
+      isError = true;
+    }
     if (this.searchQuery.trim() && !this.rgAvailable) {
       messages.push('ripgrep (rg) is not available on the host. Filtering this folder only.');
     }
@@ -550,7 +558,7 @@ export class MobileFileBrowser {
     if (total === 0) {
       this.listSpacer.replaceChildren();
       this.listEmptyEl.hidden = false;
-      if (this.readError) {
+      if (this.readError || this.searchError) {
         this.listEmptyEl.textContent = '';
         this.listEmptyEl.hidden = true;
       } else if (this.searching) {
@@ -725,6 +733,7 @@ export class MobileFileBrowser {
     if (this.menuBackdrop.hidden) return;
     this.menuBackdrop.hidden = true;
     this.menuTarget = null;
+    this.suppressNextClick = false;
     if (restoreFocus) {
       this.lastFocusedBeforeOverlay?.focus();
       this.lastFocusedBeforeOverlay = null;

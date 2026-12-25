@@ -521,8 +521,22 @@ test('5,000-entry folder uses windowed rendering and scrolls smoothly on phone v
   expect(initialRowCount).toBeGreaterThan(5);
   expect(initialRowCount).toBeLessThan(120);
 
-  // Scroll to bottom and confirm last entry renders
+  // Scroll to row 50 (50 * 52 = 2600px) and verify f-0050.txt sits at the top of the viewport.
   const scroller = page.locator('#mb-scroll');
+  await scroller.evaluate((el) => {
+    el.scrollTop = 2600;
+  });
+  await expect(page.locator('.mb-row-name', { hasText: 'f-0050.txt' })).toBeVisible();
+  const topOffset = await page.evaluate(() => {
+    const scrollerRect = document.getElementById('mb-scroll')!.getBoundingClientRect();
+    const row = [...document.querySelectorAll('.mb-row')].find((r) =>
+      r.textContent?.includes('f-0050.txt'),
+    );
+    return row ? Math.abs(row.getBoundingClientRect().top - scrollerRect.top) : 9999;
+  });
+  expect(topOffset).toBeLessThan(8);
+
+  // Scroll to bottom and confirm last entry renders
   await scroller.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
@@ -609,4 +623,39 @@ test('every interactive touch target is at least 44px and long press opens actio
     return bad;
   });
   expect(smallMenuTargets).toEqual([]);
+
+  // Dismissing the long-press menu resets suppressNextClick so the very next tap opens the file.
+  await page.getByRole('button', { name: 'Close menu' }).tap();
+  await expect(page.getByRole('menu')).toBeHidden();
+  await rowMain.tap();
+  await page.locator('.cm-content').waitFor({ state: 'visible' });
+});
+
+test('search error clears when query is cleared', async ({ page }) => {
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    ws.onMessage((msg) => {
+      const parsed = JSON.parse(String(msg)) as { id?: number; method?: string };
+      if (parsed.method === 'spawn_start' && typeof parsed.id === 'number') {
+        ws.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: parsed.id,
+            kind: 'error',
+            result: { code: 'io_error', message: 'search boom', retryable: false },
+          }),
+        );
+      }
+    });
+  });
+
+  await openBrowser(page, daemon.workdir);
+  await waitForEntry(page, 'note.txt');
+
+  const search = page.getByRole('searchbox', { name: /search files/i });
+  await search.fill('boom');
+  await expect(page.locator('#mb-notice')).toContainText('search boom');
+
+  await search.fill('');
+  await expect(page.locator('#mb-notice')).toBeHidden();
+  await waitForEntry(page, 'note.txt');
 });
