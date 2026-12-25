@@ -57,6 +57,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private lazy var daemon = LocalDaemon(port: selfCheck ? 0 : LocalDaemon.defaultPort)
     /// The origin the web view loads. It is a loopback origin when the `Forwarder` is in use.
     private var loadOrigin: String?
+    /// The origin whose `WKUserScript` is registered on `webView`. Cleared whenever `makeWebView()` replaces it.
+    private var userScriptOrigin: String?
     private var forwarder: Forwarder?
     private var tunnel: SSHTunnel?
     private var settings: NSWindow!
@@ -96,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
         webView = EditorWebView(frame: window.contentLayoutRect, configuration: configuration)
+        userScriptOrigin = nil
         // Avoid an opaque white flash before the page paints.
         webView.setValue(false, forKey: "drawsBackground")
         webView.underPageBackgroundColor = window.backgroundColor
@@ -105,9 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.makeFirstResponder(webView)
     }
 
-    private func load() {
+    private func load(reuseWebView: Bool = false) {
         pageURL = nil
-        makeWebView()
+        if !reuseWebView || webView == nil { makeWebView() }
         forwarder?.forward(to: nil)
         if serverURL.map(isSSH) != true {
             tunnel?.stop()
@@ -151,20 +154,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         let origin = originString(target.scheme!, target.host!, target.port ?? 0)
         loadOrigin = origin
-        // A dropped file or link must not replace the editor. WebKit also refuses clipboard calls without
-        // a user gesture, and yank and paste come from the worker.
-        let script = """
-            if (location.origin === '\(origin.replacingOccurrences(of: "'", with: "\\'"))') {
-              for (const type of ['dragover', 'drop']) window.addEventListener(type, (event) => event.preventDefault());
-              if (navigator.clipboard) {
-                const post = (message) => window.webkit.messageHandlers.clipboard.postMessage(message);
-                navigator.clipboard.writeText = (text) => post({ text: String(text) });
-                navigator.clipboard.readText = () => post({});
-              }
-            }
-            """
-        webView.configuration.userContentController.addUserScript(
-            WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // Reuse the warm WebContent process on same-origin reloads without duplicating the user script.
+        // If the origin changed while reusing a web view, replace it for full isolation.
+        if userScriptOrigin != origin {
+            if userScriptOrigin != nil { makeWebView() }
+            // A dropped file or link must not replace the editor. WebKit also refuses clipboard calls without
+            // a user gesture, and yank and paste come from the worker.
+            let script = """
+                if (location.origin === '\(origin.replacingOccurrences(of: "'", with: "\\'"))') {
+                  for (const type of ['dragover', 'drop']) window.addEventListener(type, (event) => event.preventDefault());
+                  if (navigator.clipboard) {
+                    const post = (message) => window.webkit.messageHandlers.clipboard.postMessage(message);
+                    navigator.clipboard.writeText = (text) => post({ text: String(text) });
+                    navigator.clipboard.readText = () => post({});
+                  }
+                }
+                """
+            webView.configuration.userContentController.addUserScript(
+                WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            userScriptOrigin = origin
+        }
         let view = webView!
         setToken(token) { if view === self.webView { view.load(URLRequest(url: target)) } }
     }
@@ -391,7 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     @objc func reloadPage(_: Any?) {
         guard !confirming, window.attachedSheet == nil else { return }
-        confirmDiscard("Reloading") { if $0 { self.load() } }
+        confirmDiscard("Reloading") { if $0 { self.load(reuseWebView: true) } }
     }
 
     @objc func showSettings(_: Any?) {
