@@ -118,7 +118,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(fs_routes::fs_router(state.clone()));
 
     if let Some(dir) = resolve_static_dir(state.config.static_dir.as_ref()) {
-        let manifest_path = dir.join("manifest.webmanifest");
         let icons_dir = dir.join("icons");
         let index_file = dir.join("index.html");
         let assets = ServeDir::new(dir.join("assets"))
@@ -128,10 +127,6 @@ pub fn build_router(state: AppState) -> Router {
             .precompressed_gzip()
             .fallback(ServeFile::new(index_file).precompressed_gzip());
         let static_router = Router::new()
-            .route(
-                "/manifest.webmanifest",
-                get(move || serve_manifest_file(manifest_path.clone())),
-            )
             .nest_service("/icons", ServeDir::new(icons_dir))
             // No SPA fallback: a missing asset must be a 404, not an immutable `index.html`.
             .nest_service("/assets", assets)
@@ -251,18 +246,6 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "shell": std::env::var("SHELL").ok(),
         "runtime_dir": state.runtime_dir.as_ref().map(|d| d.path().to_string_lossy()),
     }))
-}
-
-async fn serve_manifest_file(path: PathBuf) -> Response {
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/manifest+json")],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "manifest.webmanifest not found").into_response(),
-    }
 }
 
 async fn missing_static_handler() -> impl IntoResponse {
