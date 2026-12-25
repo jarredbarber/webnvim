@@ -473,7 +473,6 @@ export class WebGL2Renderer {
   private imageDprLoc: WebGLUniformLocation | null = null;
   private imageVao: WebGLVertexArrayObject | null = null;
   private imageInstanceVbo: WebGLBuffer | null = null;
-  private imageVboCapacityBytes = 0;
   private readonly images: ImageStore;
 
   private blurProgram: WebGLProgram | null = null;
@@ -656,7 +655,6 @@ export class WebGL2Renderer {
     // Image VAO (image instances: 8 floats = 2 vec4)
     this.imageInstanceVbo = gl.createBuffer()!;
     this.imageVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.imageInstanceVbo, 2);
-    this.imageVboCapacityBytes = 0;
 
     gl.bindVertexArray(null);
 
@@ -721,7 +719,6 @@ export class WebGL2Renderer {
     this.imageDprLoc = null;
     this.imageVao = null;
     this.imageInstanceVbo = null;
-    this.imageVboCapacityBytes = 0;
     this.images.contextLost();
 
     this.blurProgram = null;
@@ -769,6 +766,7 @@ export class WebGL2Renderer {
   private readonly handleDprMediaChange = (): void => {
     if (this.disposed) return;
     const rawDpr = readRawDpr();
+    if (rawDpr === this.observedRawDpr) return;
     this.observedRawDpr = rawDpr;
     this.rearmDprMediaQuery(rawDpr);
     this.onDprChangeCallback?.(normalizeDpr(rawDpr));
@@ -1049,36 +1047,6 @@ export class WebGL2Renderer {
     gl.scissor(sx, sy, sw, sh);
   }
 
-  private drawInstancedPass(
-    program: WebGLProgram,
-    resolutionLoc: WebGLUniformLocation | null,
-    vao: WebGLVertexArrayObject,
-    instanceVbo: WebGLBuffer,
-    currentCapBytes: number,
-    data: Float32Array,
-    w: number,
-    h: number,
-    count: number,
-    configure?: (gl: WebGL2RenderingContext) => void,
-  ): number {
-    if (count <= 0) return currentCapBytes;
-    const gl = this.gl;
-    gl.useProgram(program);
-    gl.uniform2f(resolutionLoc, w, h);
-    configure?.(gl);
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
-    let nextCap = currentCapBytes;
-    const neededBytes = data.byteLength;
-    if (neededBytes > nextCap) {
-      nextCap = Math.max(neededBytes, nextCap * 2, 1024);
-      gl.bufferData(gl.ARRAY_BUFFER, nextCap, gl.DYNAMIC_DRAW);
-    }
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
-    return nextCap;
-  }
-
   private uploadStreamVbo(vbo: WebGLBuffer | null, data: Float32Array): void {
     if (!vbo || data.byteLength === 0) return;
     const gl = this.gl;
@@ -1123,6 +1091,7 @@ export class WebGL2Renderer {
     scrollEnd: number,
     scrollOffsetY: number,
     draw: (rangeStart: number, rangeCount: number, offsetY: number) => void,
+    clipScrolled: (scrolled: boolean) => void,
   ): void {
     if (count <= 0) return;
     const end = start + count;
@@ -1136,7 +1105,9 @@ export class WebGL2Renderer {
       draw(start, clampedStart - start, 0);
     }
     if (clampedEnd > clampedStart) {
+      clipScrolled(true);
       draw(clampedStart, clampedEnd - clampedStart, scrollOffsetY);
+      clipScrolled(false);
     }
     if (end > clampedEnd) {
       draw(clampedEnd, end - clampedEnd, 0);
@@ -1256,23 +1227,25 @@ export class WebGL2Renderer {
   /** Draws `[x, y, w, h, column, row, id, 0]` instances, one call per run of one image. */
   private drawImages(data: Float32Array, w: number, h: number, scrollOffsetY = 0): void {
     if (!this.imageProgram || !this.imageVao || !this.imageInstanceVbo) return;
+    this.uploadStreamVbo(this.imageInstanceVbo, data);
     for (let start = 0, end = 0; start < data.length; start = end) {
       const id = data[start + 6];
       while (end < data.length && data[end + 6] === id) end += 8;
       const image = this.images.get(id);
       if (!image) continue;
-      this.imageVboCapacityBytes = this.drawInstancedPass(
+      this.drawStreamRange(
         this.imageProgram,
         this.imageResolutionLoc,
+        this.imageScrollOffsetLoc,
         this.imageVao,
         this.imageInstanceVbo,
-        this.imageVboCapacityBytes,
-        data.subarray(start, end),
+        2,
+        start / 8,
+        (end - start) / 8,
         w,
         h,
-        (end - start) / 8,
+        scrollOffsetY,
         (gl) => {
-          gl.uniform1f(this.imageScrollOffsetLoc, scrollOffsetY);
           gl.uniform2f(this.imageCellsLoc, image.cols, image.rows);
           gl.uniform2f(this.imageSizeLoc, image.width, image.height);
           gl.uniform1f(this.imageDprLoc, this.currentDpr);
@@ -1378,6 +1351,17 @@ export class WebGL2Renderer {
 
     const scrollOffsetY =
       typeof core.layer_scroll_offset_y === 'function' ? core.layer_scroll_offset_y(idx) : 0;
+    // Scrolled rows stay out of the margins (winbar, float border), which do not scroll.
+    const clipScrolled = (scrolled: boolean): void => {
+      if (typeof core.layer_scroll_clip_y !== 'function') return;
+      if (!scrolled) {
+        this.setScissorTopLeft(cx, cy, cw, ch, w, h);
+        return;
+      }
+      const top = Math.max(cy, core.layer_scroll_clip_y(idx));
+      const bottom = Math.min(cy + ch, core.layer_scroll_clip_y(idx) + core.layer_scroll_clip_h(idx));
+      this.setScissorTopLeft(cx, top, cw, bottom - top, w, h);
+    };
 
     const bgStart = core.layer_bg_start(idx);
     const bgCount = core.layer_bg_count(idx);
@@ -1392,6 +1376,7 @@ export class WebGL2Renderer {
           : bgStart + bgCount;
       this.drawSplitRanges(bgStart, bgCount, bgScrollStart, bgScrollEnd, scrollOffsetY, (s, c, off) =>
         this.drawBgRange(s, c, w, h, off),
+        clipScrolled,
       );
     }
 
@@ -1413,6 +1398,7 @@ export class WebGL2Renderer {
         imgScrollEnd,
         scrollOffsetY,
         (s, c, off) => this.drawImages(imageAll.subarray(s * 8, (s + c) * 8), w, h, off),
+        clipScrolled,
       );
     }
 
@@ -1434,6 +1420,7 @@ export class WebGL2Renderer {
         glyphScrollEnd,
         scrollOffsetY,
         (s, c, off) => this.drawGlyphRange(s, c, w, h, off),
+        clipScrolled,
       );
     }
 
@@ -1455,6 +1442,7 @@ export class WebGL2Renderer {
         primScrollEnd,
         scrollOffsetY,
         (s, c, off) => this.drawPrimitiveRange(s, c, w, h, off),
+        clipScrolled,
       );
     }
 

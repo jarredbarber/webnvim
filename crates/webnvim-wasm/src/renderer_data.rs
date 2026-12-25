@@ -56,6 +56,9 @@ pub struct RenderLayer {
     pub margin_right: u16,
     pub has_margins: bool,
     pub scroll_offset_y: f32,
+    /// Canvas rows of the scroll region. Scrolled quads must not draw outside it.
+    pub scroll_clip_y: f32,
+    pub scroll_clip_h: f32,
     pub bg_start: u32,
     pub bg_count: u32,
     pub primitive_start: u32,
@@ -115,7 +118,7 @@ struct RowGeomKey {
     y_bits: u32,
     is_float: bool,
     paint_default_bg: bool,
-    cursor_overlay: Option<(usize, CursorShape, u16)>,
+    cursor_overlay: Option<(usize, CursorShape, u16, u64)>,
 }
 
 #[derive(Default)]
@@ -421,6 +424,16 @@ impl InstanceBuffers {
         &self.shaped_glyphs
     }
 
+    /// Fill color of the cursor: the background of the mode highlight, or the
+    /// default foreground when the mode has none (`attr_id == 0`).
+    fn cursor_color(state: &EditorState, mode_attr_id: u64) -> u32 {
+        if mode_attr_id > 0 {
+            state.resolve_colors(mode_attr_id).1
+        } else {
+            state.default_colors.fg
+        }
+    }
+
     fn resolve_cell_style(
         state: &EditorState,
         hl_id: u64,
@@ -431,13 +444,11 @@ impl InstanceBuffers {
         if is_block_cursor {
             let explicit_sp = state.hl_attrs.get(&hl_id).and_then(|a| a.sp);
             if mode_attr_id > 0 {
-                let (cfg, cbg) = state.resolve_colors(mode_attr_id);
-                style.fg = cbg;
-                style.bg = cfg;
+                style.fg = state.resolve_colors(mode_attr_id).0;
             } else {
                 style.fg = state.default_colors.bg;
-                style.bg = state.default_colors.fg;
             }
+            style.bg = Self::cursor_color(state, mode_attr_id);
             if explicit_sp.is_none() {
                 style.sp = style.fg;
             }
@@ -538,7 +549,6 @@ impl InstanceBuffers {
         let ch = atlas.cell_height;
         let baseline = atlas.baseline;
         let default_bg = state.default_colors.bg;
-        let default_fg = state.default_colors.fg;
 
         let raw_cursor_col = if ctx.effective_cursor.0 == ctx.layer_grid_id
             && row == ctx.effective_cursor.1
@@ -569,7 +579,14 @@ impl InstanceBuffers {
         };
         let cursor_overlay = raw_cursor_col
             .filter(|_| !ctx.is_block_cursor && !ctx.cursor_animating)
-            .map(|c| (c, ctx.mode.cursor_shape, ctx.mode.cell_percentage));
+            .map(|c| {
+                (
+                    c,
+                    ctx.mode.cursor_shape,
+                    ctx.mode.cell_percentage,
+                    ctx.mode.attr_id,
+                )
+            });
         let geom_key = RowGeomKey {
             shape: shape_key,
             origin_x_bits: ctx.origin_x.to_bits(),
@@ -629,7 +646,7 @@ impl InstanceBuffers {
                 } else {
                     0
                 };
-                if blend > 0 {
+                if blend > 0 && blend < 100 {
                     row_has_blend = true;
                 }
                 match bg_span {
@@ -717,7 +734,7 @@ impl InstanceBuffers {
 
             if is_cursor && !ctx.is_block_cursor && !ctx.cursor_animating {
                 let pct = (ctx.mode.cell_percentage.clamp(10, 100) as f32) / 100.0;
-                let cc = rgb_to_rgba_f32(default_fg);
+                let cc = rgb_to_rgba_f32(Self::cursor_color(state, ctx.mode.attr_id));
                 match ctx.mode.cursor_shape {
                     CursorShape::Vertical => {
                         let w = (cw * pct).max(2.0);
@@ -873,7 +890,6 @@ impl InstanceBuffers {
             font_size_px: atlas.font_size_px,
         };
         let default_bg = state.default_colors.bg;
-        let default_fg = state.default_colors.fg;
         let default_bg_rgba = rgb_to_rgba_f32(default_bg);
         let mode = state.current_mode();
         let is_block_cursor =
@@ -1001,12 +1017,7 @@ impl InstanceBuffers {
 
             if cursor_animating && effective_cursor.0 == layer.grid_id {
                 let [cx, cy, cw_cur, ch_cur] = anim.cursor_anim_xywh();
-                let cc = if mode.attr_id > 0 {
-                    let (_cfg, cbg) = state.resolve_colors(mode.attr_id);
-                    rgb_to_rgba_f32(cbg)
-                } else {
-                    rgb_to_rgba_f32(default_fg)
-                };
+                let cc = rgb_to_rgba_f32(Self::cursor_color(state, mode.attr_id));
                 let alpha = if is_block_cursor { 0.78 } else { 1.0 };
                 self.anim_cursor_overlay_index = Some(self.overlay_instances.len());
                 self.overlay_instances.extend_from_slice(&[
@@ -1024,6 +1035,8 @@ impl InstanceBuffers {
             let margins = state.viewport_margins.get(&layer.grid_id);
 
             self.layers.push(RenderLayer {
+                scroll_clip_y: origin_y + scroll_top as f32 * ch,
+                scroll_clip_h: (scroll_bot - scroll_top) as f32 * ch,
                 grid_id: layer.grid_id,
                 win_id: layer.win_id,
                 kind: layer.kind,
@@ -1680,5 +1693,39 @@ mod tests {
         assert_eq!(buffers.primitive_instances, prim_before);
         assert_eq!(buffers.glyph_instances, glyph_before);
         assert_eq!(buffers.image_instances, img_before);
+    }
+
+    #[test]
+    fn cursor_uses_mode_highlight_background_and_follows_reverse() {
+        let mut state = EditorState::default();
+        state.cursor_style_enabled = true;
+        state.resize_grid(1, 4, 1);
+        let fg = rgb_to_rgba_f32(state.default_colors.fg);
+        // `TermCursor`: reverse video without colors of its own.
+        state.hl_attrs.insert(
+            7,
+            crate::grid::HlAttr {
+                reverse: true,
+                ..Default::default()
+            },
+        );
+        for shape in [CursorShape::Block, CursorShape::Vertical] {
+            state.modes = vec![crate::grid::ModeInfo {
+                name: "terminal".to_string(),
+                short_name: "t".to_string(),
+                cursor_shape: shape,
+                cell_percentage: 25,
+                attr_id: 7,
+            }];
+            let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+            let mut buffers = InstanceBuffers::default();
+            buffers.rebuild(&state, &mut atlas, &AnimationState::default());
+            let quads = if shape == CursorShape::Block {
+                &buffers.bg_instances
+            } else {
+                &buffers.overlay_instances
+            };
+            assert_eq!(quads.get(4..8), Some(&fg[..]), "{shape:?}");
+        }
     }
 }
