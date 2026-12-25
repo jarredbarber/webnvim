@@ -129,9 +129,9 @@ local function send()
   local changedtick = buf and vim.api.nvim_buf_get_changedtick(buf) or nil
   local current_colors = colors()
 
+  -- A pinned file without a buffer has no changedtick. `show` reads it again and drops the snapshot.
   if
-    buf
-    and last_snapshot
+    last_snapshot
     and last_snapshot.buf == buf
     and last_snapshot.changedtick == changedtick
     and last_snapshot.path == path
@@ -252,6 +252,7 @@ local function show(path)
     end
   end
   pin = { path = path, origin = vim.api.nvim_get_current_buf(), text = text }
+  last_snapshot = nil
   open()
 end
 

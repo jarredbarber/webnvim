@@ -51,7 +51,8 @@ local function enable()
   if not enabled then
     return
   end
-  saved_mouse = vim.o.mouse
+  -- This can run twice before `VimEnter`. The first value is the one of the user.
+  saved_mouse = saved_mouse or vim.o.mouse
   vim.o.mouse = "a"
   vim.api.nvim_create_autocmd("BufEnter", {
     group = vim.api.nvim_create_augroup("WebnvimPhone", { clear = true }),
