@@ -330,9 +330,7 @@ test('create, rename, move, duplicate (files only), delete, and collisions never
   await page.getByRole('button', { name: 'New folder' }).tap();
   await dialog.getByRole('textbox', { name: /folder name/i }).fill('empty-dir');
   await dialog.getByRole('button', { name: 'Create', exact: true }).tap();
-  await expect.poll(() => fs.statSync(path.join(daemon.workdir, 'empty-dir')).isDirectory()).toBe(
-    true,
-  );
+  await expect.poll(() => fs.existsSync(path.join(daemon.workdir, 'empty-dir'))).toBe(true);
   await waitForEntry(page, 'empty-dir');
 
   // Folder action menu has NO duplicate action

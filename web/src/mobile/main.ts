@@ -57,7 +57,8 @@ function requireEl<T extends HTMLElement>(id: string): T {
 
 type HistoryState =
   | { view: 'browser'; dir: string; scrollTop: number }
-  | { view: 'editor'; file: string };
+  | { view: 'editor'; file: string }
+  | { view: 'settings' };
 
 function mobileUrl(params: { dir?: string; file?: string }): string {
   const qs = new URLSearchParams();
@@ -119,6 +120,8 @@ class MobileEditorApp {
   private savePromise: Promise<void> | null = null;
   private inFlight = false;
   private pendingSave = false;
+  /** Writes not yet answered, by path. They can outlive the session that started them. */
+  private readonly writing = new Map<string, Promise<void>>();
   private conflicted = false;
   private suppressingDocChange = false;
 
@@ -149,7 +152,7 @@ class MobileEditorApp {
       getCurrentDir: () => this.browser.getCurrentDir(),
       onUpdateSettings: (patch) => this.updateSettings(patch),
       onSetShowHidden: (show) => this.browser.setShowHidden(show),
-      onClose: () => this.closeSettings(),
+      onClose: () => window.history.back(),
     });
   }
 
@@ -207,6 +210,12 @@ class MobileEditorApp {
 
   private openSettings(): void {
     this.saveCurrentBrowserScroll();
+    window.history.pushState({ view: 'settings' } satisfies HistoryState, '');
+    this.showSettings();
+  }
+
+  private showSettings(): void {
+    this.leaveEditor();
     this.mode = 'settings';
     this.browser.hide();
     this.headerEl.hidden = true;
@@ -222,6 +231,7 @@ class MobileEditorApp {
     this.settingsView.hide();
     this.mode = 'browser';
     this.browser.show();
+    this.browser.resumeSearch();
     document.title = 'Files - webnvim mobile';
   }
 
@@ -394,7 +404,6 @@ class MobileEditorApp {
     this.headerEl.hidden = false;
     this.filePath = file;
     this.setEditorHeader(file);
-    this.browser.notifyFileOpened(file);
     this.messageEl.hidden = false;
     this.messageEl.dataset.error = 'false';
     this.messageEl.textContent = 'Loading…';
@@ -487,6 +496,10 @@ class MobileEditorApp {
 
     window.addEventListener('popstate', (e) => {
       const state = e.state as HistoryState | null;
+      if (state?.view === 'settings') {
+        this.showSettings();
+        return;
+      }
       const params = new URLSearchParams(window.location.search);
       const file = state?.view === 'editor' ? state.file : params.get('file')?.trim() ?? '';
       if (file && file.startsWith('/')) {
@@ -500,6 +513,11 @@ class MobileEditorApp {
           ? state.scrollTop
           : this.scrollByDir.get(dir) ?? 0;
       this.hasBrowserInHistory = true;
+      // Back from Settings keeps the list and its search as they were.
+      if (this.mode === 'settings' && dir === this.browser.getCurrentDir()) {
+        this.closeSettings();
+        return;
+      }
       this.enterBrowser(dir, scrollTop);
     });
 
@@ -617,6 +635,8 @@ class MobileEditorApp {
     | { ok: false; error: string }
   > {
     try {
+      // A write of this path from an earlier session must land first.
+      await this.writing.get(filePath);
       // Stat before read so an edit between the two requests surfaces as a conflict.
       const stat = await this.hostFs.stat(filePath);
       if (isDirectoryMode(stat.mode)) {
@@ -644,6 +664,7 @@ class MobileEditorApp {
     const gen = this.sessionGen;
     this.filePath = filePath;
     this.setEditorHeader(filePath);
+    this.browser.notifyFileOpened(filePath);
     this.hideConflict();
     this.hideNotice();
     this.clearSaveTimer();
@@ -711,6 +732,7 @@ class MobileEditorApp {
       }
     }
     const outgoingConflicted = this.conflicted;
+    const outgoingUnsaved = !this.readOnly && this.view !== null && this.isDirty();
     const loaded = await this.loadFileData(targetPath);
     if (aborted()) return false;
     if (!loaded.ok) return false;
@@ -719,8 +741,9 @@ class MobileEditorApp {
       this.showNotice(
         `Conflict on ${outgoingPath}. Your unsaved draft was preserved locally.`,
       );
+    } else if (outgoingUnsaved) {
+      this.showNotice(`Could not save ${outgoingPath}. Your unsaved draft was preserved locally.`);
     }
-    this.browser.notifyFileOpened(targetPath);
     window.history.replaceState(
       { view: 'editor', file: targetPath } satisfies HistoryState,
       '',
@@ -794,8 +817,10 @@ class MobileEditorApp {
   private async loadCodeLanguage(): Promise<void> {
     const desc = LanguageDescription.matchFilename(languages, this.filePath);
     if (!desc || !this.view) return;
+    const gen = this.sessionGen;
     try {
       const support = await desc.load();
+      if (gen !== this.sessionGen) return;
       this.view?.dispatch({
         effects: this.languageCompartment.reconfigure(support),
       });
@@ -841,8 +866,7 @@ class MobileEditorApp {
       try {
         const result = await this.hostFs.write(filePath, savingBytes, { expectMtimeMs });
         if (gen !== this.sessionGen) {
-          const currentDraft = loadDraft(filePath);
-          if (currentDraft && currentDraft.text === savingText) clearDraft(filePath);
+          await this.flushDetachedDraft(filePath, savingBytes, expectMtimeMs, result.mtime_ms);
           return;
         }
         this.acceptConfirmedSave(savingSeq, result.mtime_ms);
@@ -866,7 +890,29 @@ class MobileEditorApp {
       }
     })();
     this.savePromise = run;
+    this.writing.set(filePath, run);
     await run;
+    if (this.writing.get(filePath) === run) this.writing.delete(filePath);
+  }
+
+  /** The editor left `filePath` while a write was in flight: sends what was typed after it. */
+  private async flushDetachedDraft(
+    filePath: string,
+    sent: Uint8Array,
+    baseMtimeMs: number,
+    newMtimeMs: number,
+  ): Promise<void> {
+    const draft = loadDraft(filePath);
+    if (!draft) return;
+    const bytes = encodeHostFile(draft.text, draft.hasBom);
+    if (!bytesEqual(bytes, sent)) {
+      if (draft.mtimeMs !== baseMtimeMs) return;
+      // Rebase first, so that a failed write does not show as a conflict later.
+      saveDraft(filePath, { ...draft, mtimeMs: newMtimeMs });
+      await this.hostFs.write(filePath, bytes, { expectMtimeMs: newMtimeMs });
+      if (loadDraft(filePath)?.text !== draft.text) return;
+    }
+    clearDraft(filePath);
   }
 
   private acceptConfirmedSave(savingSeq: number, newMtimeMs: number): void {
@@ -924,9 +970,11 @@ class MobileEditorApp {
 
   private async reloadHostVersion(): Promise<void> {
     if (!this.view) return;
+    const { view, filePath, sessionGen: gen } = this;
     this.reloadBtn.disabled = true;
     try {
-      const stat = await this.hostFs.stat(this.filePath);
+      const stat = await this.hostFs.stat(filePath);
+      if (gen !== this.sessionGen) return;
       if (isDirectoryMode(stat.mode)) {
         this.showMessage('Path is now a directory.', true);
         return;
@@ -935,7 +983,8 @@ class MobileEditorApp {
         this.showMessage('Host file is now larger than 1 MiB.', true);
         return;
       }
-      const bytes = await this.hostFs.read(this.filePath, 0, MAX_MOBILE_FILE_BYTES + 1);
+      const bytes = await this.hostFs.read(filePath, 0, MAX_MOBILE_FILE_BYTES + 1);
+      if (gen !== this.sessionGen) return;
       const decoded = decodeHostFile(bytes);
       if (!decoded.ok) {
         this.showMessage(decoded.error, true);
@@ -947,17 +996,18 @@ class MobileEditorApp {
       this.baseMtimeMs = stat.mtime_ms;
       this.suppressingDocChange = true;
       try {
-        this.view.dispatch({
-          changes: { from: 0, to: this.view.state.doc.length, insert: decoded.file.text },
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: decoded.file.text },
         });
       } finally {
         this.suppressingDocChange = false;
       }
       this.savedSeq = this.latestSeq;
-      clearDraft(this.filePath);
+      clearDraft(filePath);
       this.hideConflict();
       this.setStatus('saved');
     } catch (err) {
+      if (gen !== this.sessionGen) return;
       this.conflictTextEl.textContent = `Could not reload host version: ${formatError(err)}`;
       this.reloadBtn.disabled = false;
     }
@@ -965,14 +1015,17 @@ class MobileEditorApp {
 
   private async keepAsCopy(): Promise<void> {
     if (!this.view) return;
+    const { filePath, sessionGen: gen } = this;
     this.copyBtn.disabled = true;
     try {
       const bytes = encodeHostFile(this.docText(this.view.state), this.hasBom);
-      const copyPath = await this.hostFs.saveUniqueCopy(this.filePath, bytes, (attempt) =>
-        copyCandidatePath(this.filePath, attempt),
+      const copyPath = await this.hostFs.saveUniqueCopy(filePath, bytes, (attempt) =>
+        copyCandidatePath(filePath, attempt),
       );
+      if (gen !== this.sessionGen) return;
       this.conflictTextEl.textContent = `Saved your version to ${copyPath}. Original host edit was kept.`;
     } catch (err) {
+      if (gen !== this.sessionGen) return;
       this.conflictTextEl.textContent = `Could not save copy: ${formatError(err)}`;
     } finally {
       this.copyBtn.disabled = false;
