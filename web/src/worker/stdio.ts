@@ -41,14 +41,6 @@ export function markReadable(): void {
   }
 }
 
-export function shutdownStdin(): void {
-  if (!state) return;
-  Atomics.store(state, 2, 1);
-  Atomics.notify(state, 1);
-  Atomics.notify(state, 0);
-  markReadable();
-}
-
 function postTransfer(message: unknown, transfer: Transferable[]): void {
   (postMessage as unknown as (msg: unknown, t: Transferable[]) => void)(message, transfer);
 }

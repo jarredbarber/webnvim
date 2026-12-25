@@ -327,7 +327,7 @@ export function createSock(module: EmscriptenModule, io: SockIo) {
     } else if (type === PROC_SOCK_FAILED) {
       const name = json().errno as keyof typeof ERRNO;
       const errno = ERRNO[name] ?? ERRNO.EIO;
-      if (sock.udp) {
+      if (sock.udp && sock.state !== 'opening' && sock.state !== 'connecting') {
         // A datagram that did not leave. `SO_ERROR` has it, and the socket works on.
         sock.error = errno;
         return;

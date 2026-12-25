@@ -206,6 +206,12 @@ export class SystemWsClient {
     if (this.connecting) {
       return;
     }
+    // A socket that is closing has not fired `onclose`, and after this it cannot.
+    if (this.ws) {
+      this.dropSocket(this.ws, 1006, '');
+      // A close handler can have closed or connected the client.
+      if (this.disposed || this.ws || this.connecting) return;
+    }
     this.manualClose = false;
     this.clearReconnectTimer();
     const generation = ++this.connectGeneration;
@@ -592,19 +598,24 @@ export class SystemWsClient {
       if (this.ws !== socket || generation !== this.connectGeneration) {
         return;
       }
-      this.detachSocketHandlers(socket);
-      this.ws = null;
-      this.connecting = false;
       const code = typeof ev?.code === 'number' ? ev.code : 1006;
       const reason = typeof ev?.reason === 'string' ? ev.reason : '';
-      this.rejectAllPending(new Error(`System WebSocket closed (${code})`));
-      for (const handler of this.closeHandlers) {
-        handler({ code, reason });
-      }
+      this.dropSocket(socket, code, reason);
       if (!this.disposed && !this.manualClose) {
         this.scheduleReconnect(generation);
       }
     };
+  }
+
+  /** Forgets a lost connection and fails what was waiting on it. */
+  private dropSocket(socket: WebSocketLike, code: number, reason: string): void {
+    this.detachSocketHandlers(socket);
+    this.ws = null;
+    this.connecting = false;
+    this.rejectAllPending(new Error(`System WebSocket closed (${code})`));
+    for (const handler of this.closeHandlers) {
+      handler({ code, reason });
+    }
   }
 
   private detachSocketHandlers(socket: WebSocketLike): void {

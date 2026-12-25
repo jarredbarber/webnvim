@@ -515,13 +515,6 @@ export class WorkerTransport implements RpcTransport {
     this.state = null;
     this.ringData = null;
     if (prev) {
-      if (sendShutdown) {
-        try {
-          prev.postMessage({ type: 'shutdown' });
-        } catch {
-          // Ignore postMessage failure during teardown
-        }
-      }
       prev.terminate();
     }
     if (failureError) {

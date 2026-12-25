@@ -24,7 +24,6 @@ import {
   installStdinRead,
   installStdoutWrite,
   markReadable,
-  shutdownStdin,
   writeStderr,
 } from './stdio';
 import { installProc } from './proc';
@@ -421,10 +420,6 @@ self.onmessage = async (ev: MessageEvent) => {
         if (parsedCode !== null) {
           exitCode = parsedCode;
         } else {
-          postMessage({
-            type: 'error',
-            message: (e as ExitLike | null)?.message || String(e),
-          });
           throw e;
         }
       }
@@ -443,9 +438,5 @@ self.onmessage = async (ev: MessageEvent) => {
   if (msg.type === 'readable-hint') {
     markReadable();
     return;
-  }
-
-  if (msg.type === 'shutdown') {
-    shutdownStdin();
   }
 };

@@ -372,8 +372,9 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       const proc: Proc = { out, started: false, internal: true };
       const args = ['-c', WHICH, 'sh', name];
       const pid = start({ command: 'sh', args, cwd: FS.cwd(), ...env }, true, proc);
-      if (waitForStart(pid, proc) !== pid || !block(() => proc.exit !== undefined)) return null;
+      const done = waitForStart(pid, proc) === pid && block(() => proc.exit !== undefined);
       procs.delete(pid);
+      if (!done) return null;
       if (proc.exit!.code !== 0) return null;
       const path = out.queue.map((chunk) => new TextDecoder().decode(chunk)).join('');
       return path.startsWith('/') ? path : `${FS.cwd().replace(/\/$/, '')}/${path}`;

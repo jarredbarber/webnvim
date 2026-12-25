@@ -2493,3 +2493,21 @@ test('E2E: a write into a directory that stays in the browser fails, also throug
     await daemon.stop();
   }
 });
+
+test('E2E: a delete that fails drops the cached stat of the file', async ({ page }) => {
+  const daemon = await startDaemon();
+  try {
+    const file = path.join(daemon.workdir, 'gone.txt');
+    fs.writeFileSync(file, 'x\n');
+    await openEditor(page, daemon.url, { openFile: false });
+    await runNvimLua(page, "vim.g.a = vim.fn.filereadable('gone.txt')");
+    await runNvimCommand(page, ':echo "before" g:a');
+    await waitForCanvasText(page, 'before 1');
+    fs.rmSync(file);
+    await runNvimCommand(page, ":lua vim.g.r = vim.fn.delete('gone.txt'); vim.g.a = vim.fn.filereadable('gone.txt')");
+    await runNvimCommand(page, ':echo "after" g:r g:a');
+    await waitForCanvasText(page, 'after -1 0');
+  } finally {
+    await daemon.stop();
+  }
+});
