@@ -67,11 +67,22 @@ export interface WebNvimAnimationState {
 
 export interface WebNvimLatencyStats {
   sampleCount: number;
+  renderSampleCount: number;
   lastInputToRedrawMs: number;
+  lastInputToRenderMs: number;
   lastWasmMs: number;
+  lastRebuildMs: number;
   lastRenderMs: number;
   p50InputToRedrawMs: number;
   p95InputToRedrawMs: number;
+  p50InputToRenderMs: number;
+  p95InputToRenderMs: number;
+  p50WasmMs: number;
+  p95WasmMs: number;
+  p50RebuildMs: number;
+  p95RebuildMs: number;
+  p50RenderMs: number;
+  p95RenderMs: number;
 }
 
 export interface WebNvimDebugApi {
@@ -144,11 +155,25 @@ function computeLatencyPercentile(sortedSamples: number[], quantile: number): nu
   return sortedSamples[idx];
 }
 
+function pushBoundedSample(samples: number[], value: number, maxSamples: number): void {
+  samples.push(value);
+  if (samples.length > maxSamples) {
+    samples.shift();
+  }
+}
+
 export class InputLatencyTracker {
   private readonly pendingSentAtMs: number[] = [];
+  private pendingRenderStartMs: number | null = null;
   private readonly samples: number[] = [];
+  private readonly renderLatencySamples: number[] = [];
+  private readonly wasmSamples: number[] = [];
+  private readonly rebuildSamples: number[] = [];
+  private readonly renderSamples: number[] = [];
   private lastInputToRedrawMs = 0;
+  private lastInputToRenderMs = 0;
   private lastWasmMs = 0;
+  private lastRebuildMs = 0;
   private lastRenderMs = 0;
   private readonly maxPending: number;
   private readonly maxSamples: number;
@@ -159,14 +184,13 @@ export class InputLatencyTracker {
   }
 
   recordInput(sentAtMs: number): void {
-    if (this.pendingSentAtMs.length >= this.maxPending) {
-      this.pendingSentAtMs.shift();
-    }
-    this.pendingSentAtMs.push(sentAtMs);
+    pushBoundedSample(this.pendingSentAtMs, sentAtMs, this.maxPending);
   }
 
   recordRedrawFlush(wasmStartMs: number, wasmEndMs: number): void {
-    this.lastWasmMs = Math.max(0, wasmEndMs - wasmStartMs);
+    const wasmMs = Math.max(0, wasmEndMs - wasmStartMs);
+    this.lastWasmMs = wasmMs;
+    pushBoundedSample(this.wasmSamples, wasmMs, this.maxSamples);
     if (this.pendingSentAtMs.length === 0) {
       return;
     }
@@ -174,18 +198,34 @@ export class InputLatencyTracker {
     this.pendingSentAtMs.length = 0;
     const elapsed = Math.max(0, wasmEndMs - oldestSentAtMs);
     this.lastInputToRedrawMs = elapsed;
-    this.samples.push(elapsed);
-    if (this.samples.length > this.maxSamples) {
-      this.samples.shift();
-    }
+    pushBoundedSample(this.samples, elapsed, this.maxSamples);
+    this.pendingRenderStartMs =
+      this.pendingRenderStartMs === null
+        ? oldestSentAtMs
+        : Math.min(this.pendingRenderStartMs, oldestSentAtMs);
   }
 
-  recordRender(renderMs: number): void {
-    this.lastRenderMs = Math.max(0, renderMs);
+  recordRebuild(rebuildMs: number): void {
+    const clamped = Math.max(0, rebuildMs);
+    this.lastRebuildMs = clamped;
+    pushBoundedSample(this.rebuildSamples, clamped, this.maxSamples);
+  }
+
+  recordRender(renderMs: number, renderEndMs?: number): void {
+    const clamped = Math.max(0, renderMs);
+    this.lastRenderMs = clamped;
+    pushBoundedSample(this.renderSamples, clamped, this.maxSamples);
+    if (renderEndMs !== undefined && this.pendingRenderStartMs !== null) {
+      const elapsed = Math.max(0, renderEndMs - this.pendingRenderStartMs);
+      this.pendingRenderStartMs = null;
+      this.lastInputToRenderMs = elapsed;
+      pushBoundedSample(this.renderLatencySamples, elapsed, this.maxSamples);
+    }
   }
 
   clearPending(): void {
     this.pendingSentAtMs.length = 0;
+    this.pendingRenderStartMs = null;
   }
 
   pendingCount(): number {
@@ -193,14 +233,29 @@ export class InputLatencyTracker {
   }
 
   stats(): WebNvimLatencyStats {
-    const sorted = [...this.samples].sort((a, b) => a - b);
+    const sortedRedraw = [...this.samples].sort((a, b) => a - b);
+    const sortedRenderLatency = [...this.renderLatencySamples].sort((a, b) => a - b);
+    const sortedWasm = [...this.wasmSamples].sort((a, b) => a - b);
+    const sortedRebuild = [...this.rebuildSamples].sort((a, b) => a - b);
+    const sortedRender = [...this.renderSamples].sort((a, b) => a - b);
     return {
       sampleCount: this.samples.length,
+      renderSampleCount: this.renderLatencySamples.length,
       lastInputToRedrawMs: this.lastInputToRedrawMs,
+      lastInputToRenderMs: this.lastInputToRenderMs,
       lastWasmMs: this.lastWasmMs,
+      lastRebuildMs: this.lastRebuildMs,
       lastRenderMs: this.lastRenderMs,
-      p50InputToRedrawMs: computeLatencyPercentile(sorted, 0.5),
-      p95InputToRedrawMs: computeLatencyPercentile(sorted, 0.95),
+      p50InputToRedrawMs: computeLatencyPercentile(sortedRedraw, 0.5),
+      p95InputToRedrawMs: computeLatencyPercentile(sortedRedraw, 0.95),
+      p50InputToRenderMs: computeLatencyPercentile(sortedRenderLatency, 0.5),
+      p95InputToRenderMs: computeLatencyPercentile(sortedRenderLatency, 0.95),
+      p50WasmMs: computeLatencyPercentile(sortedWasm, 0.5),
+      p95WasmMs: computeLatencyPercentile(sortedWasm, 0.95),
+      p50RebuildMs: computeLatencyPercentile(sortedRebuild, 0.5),
+      p95RebuildMs: computeLatencyPercentile(sortedRebuild, 0.95),
+      p50RenderMs: computeLatencyPercentile(sortedRender, 0.5),
+      p95RenderMs: computeLatencyPercentile(sortedRender, 0.95),
     };
   }
 }
@@ -464,7 +519,10 @@ export async function mountEditorView(
       let shouldDraw = needsRender;
       needsRender = false;
 
-      if (core.rebuild_if_dirty()) {
+      const rebuildStartMs = performance.now();
+      const rebuilt = core.rebuild_if_dirty();
+      const rebuildMs = performance.now() - rebuildStartMs;
+      if (rebuilt) {
         shouldDraw = true;
       }
 
@@ -483,7 +541,9 @@ export async function mountEditorView(
       if (shouldDraw) {
         const renderStartMs = performance.now();
         renderer.render(core);
-        latencyTracker.recordRender(performance.now() - renderStartMs);
+        const renderEndMs = performance.now();
+        latencyTracker.recordRebuild(rebuildMs);
+        latencyTracker.recordRender(renderEndMs - renderStartMs, renderEndMs);
         renderCount += 1;
       }
 
@@ -576,14 +636,14 @@ export async function mountEditorView(
       inputElement: editorInput,
       isTouchKeyboard: () => phone?.isActive() ?? false,
       isPaused: () => instanceDisposed || sessionEnded,
-      onInput: (keys) => {
+      onInput: (keys, eventTimeMs) => {
         if (!sessionEnded) {
-          session.sendInput(keys);
+          session.sendInput(keys, eventTimeMs);
         }
       },
-      onPaste: (text) => {
+      onPaste: (text, eventTimeMs) => {
         if (!sessionEnded) {
-          session.paste(text);
+          session.paste(text, eventTimeMs);
         }
       },
     });
