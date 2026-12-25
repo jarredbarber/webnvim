@@ -28,7 +28,7 @@ export interface MobilePreviewCallbacks {
   getEditorLine: () => number;
   getTheme: () => ResolvedMobileTheme;
   scrollEditorToLine: (zeroBasedLine: number) => void;
-  openInEditor: (filePath: string) => Promise<boolean>;
+  openInEditor: (filePath: string, isStale?: () => boolean) => Promise<boolean>;
   onVisibilityChange: (open: boolean) => void;
 }
 
@@ -39,6 +39,7 @@ export class MobilePreviewController {
 
   private stack: PreviewEntry[] = [];
   private loadGeneration = 0;
+  private pendingEditGen: number | null = null;
   private paneEl: HTMLElement | null = null;
   private noticeEl: HTMLDivElement | null = null;
   private disposed = false;
@@ -193,20 +194,31 @@ export class MobilePreviewController {
   }
 
   private async editCurrent(): Promise<void> {
-    const generation = ++this.loadGeneration;
+    if (!this.isOpen() || this.disposed) return;
+    if (this.pendingEditGen !== null && this.pendingEditGen === this.loadGeneration) return;
     const current = this.currentEntry();
     if (!current) return;
     if (current.path === this.callbacks.getEditorFilePath()) {
       this.closeToEditor(current.scrollLine);
       return;
     }
-    const ok = await this.callbacks.openInEditor(current.path);
-    if (generation !== this.loadGeneration || this.disposed) return;
-    if (!ok) {
-      this.setNotice(`Cannot open ${current.path} in editor.`);
-      return;
+    const generation = ++this.loadGeneration;
+    this.pendingEditGen = generation;
+    const isStale = (): boolean =>
+      generation !== this.loadGeneration || !this.isOpen() || this.disposed;
+    try {
+      const ok = await this.callbacks.openInEditor(current.path, isStale);
+      if (isStale()) return;
+      if (!ok) {
+        this.setNotice(`Cannot open ${current.path} in editor.`);
+        return;
+      }
+      this.closeToEditor(current.scrollLine);
+    } finally {
+      if (this.pendingEditGen === generation) {
+        this.pendingEditGen = null;
+      }
     }
-    this.closeToEditor(current.scrollLine);
   }
 
   private async followLink(fromPath: string, rawLink: string): Promise<void> {
@@ -304,6 +316,7 @@ export class MobilePreviewController {
     wrapper.append(header, notice);
 
     queueMicrotask(() => {
+      if (!wrapper.isConnected || this.disposed || this.noticeEl !== notice) return;
       this.paneEl = wrapper.closest('.mobile-preview-pane');
       this.syncThemeAttr();
     });
