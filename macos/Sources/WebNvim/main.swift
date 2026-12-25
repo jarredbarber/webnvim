@@ -68,10 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 750),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "WebNvim"
+        window.backgroundColor = NSColor(srgbRed: 0x1e / 255.0, green: 0x1e / 255.0, blue: 0x2e / 255.0, alpha: 1)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
-        makeWebView()
         buildSettings()
         if !selfCheck {
             window.setFrameAutosaveName("main")
@@ -96,6 +96,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "clipboard")
         webView = EditorWebView(frame: window.contentLayoutRect, configuration: configuration)
+        // Avoid an opaque white flash before the page paints.
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.underPageBackgroundColor = window.backgroundColor
         webView.navigationDelegate = self
         webView.uiDelegate = self
         window.contentView = webView

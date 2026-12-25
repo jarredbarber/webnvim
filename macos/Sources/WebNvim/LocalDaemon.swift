@@ -130,7 +130,7 @@ private func loginEnvironment() -> [String: String] {
     let shell = Process()
     shell.executableURL = URL(fileURLWithPath: own["SHELL"] ?? "/bin/zsh")
     // The leading NUL separates the variables from the output of startup files.
-    shell.arguments = ["-ilc", "printf '\\0'; /usr/bin/env -0"]
+    shell.arguments = ["-lc", "printf '\\0'; /usr/bin/env -0"]
     shell.standardInput = FileHandle.nullDevice
     shell.standardOutput = try? FileHandle(forWritingTo: file)
     shell.standardError = FileHandle.nullDevice
