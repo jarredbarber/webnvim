@@ -522,6 +522,10 @@ impl WebNvimCore {
         self.atlas.page_dirty_y_max(page as usize)
     }
 
+    pub fn atlas_page_populated_height(&self, page: u32) -> u32 {
+        self.atlas.page_populated_height(page as usize)
+    }
+
     pub fn atlas_page_ptr(&self, page: u32) -> *const u8 {
         self.atlas.page_ptr(page as usize)
     }

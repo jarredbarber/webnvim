@@ -160,6 +160,15 @@ impl AtlasPage {
             self.dirty_y_max = self.dirty_y_max.max(row_end);
         }
     }
+
+    #[inline]
+    fn populated_height(&self, height: u32) -> u32 {
+        if self.pen_x == GLYPH_PADDING && self.pen_y == GLYPH_PADDING && self.row_height == 0 {
+            0
+        } else {
+            self.pen_y.saturating_add(self.row_height).min(height)
+        }
+    }
 }
 
 pub struct GlyphAtlas {
@@ -308,6 +317,13 @@ impl GlyphAtlas {
         } else {
             0
         }
+    }
+
+    #[inline]
+    pub fn page_populated_height(&self, page: usize) -> u32 {
+        self.pages
+            .get(page)
+            .map_or(0, |p| p.populated_height(self.height))
     }
 
     #[inline]
@@ -1150,5 +1166,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn page_populated_height_tracks_placed_rows_and_empty_pages() {
+        let mut page = AtlasPage::new(128, 1);
+        assert_eq!(page.populated_height(128), 0);
+
+        let (_ax, ay) = page.try_alloc(128, 128, 20, 16).expect("first glyph");
+        assert_eq!(page.populated_height(128), ay + 16);
+
+        // Same row, shorter glyph keeps max row height.
+        page.try_alloc(128, 128, 20, 10).expect("second glyph");
+        assert_eq!(page.populated_height(128), ay + 16);
+
+        // Wrap to next row advances populated height.
+        let (_bx, by) = page.try_alloc(128, 128, 110, 12).expect("wrapped glyph");
+        assert!(by > ay);
+        assert_eq!(page.populated_height(128), by + 12);
+
+        // Reset clears populated height back to 0.
+        page.reset(128, 2);
+        assert_eq!(page.populated_height(128), 0);
+
+        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let populated = atlas.page_populated_height(0);
+        assert!(populated > 0 && populated < atlas.height);
+        assert_eq!(atlas.page_populated_height(99), 0);
+
+        let empty_atlas = GlyphAtlas::from_font_bytes(b"not-a-font", b"", 14.0, 1.25, 1.0);
+        assert_eq!(empty_atlas.page_populated_height(0), 0);
     }
 }

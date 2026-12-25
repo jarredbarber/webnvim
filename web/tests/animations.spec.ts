@@ -4,7 +4,7 @@ import {
   computeInitialAnimationStepDt,
   STALLED_FRAME_SETTLE_DT_SECS,
 } from '../src/ui/App';
-import { openEditor, runNvimLua, startDaemon } from './helpers';
+import { enableReadPixels, openEditor, runNvimLua, startDaemon } from './helpers';
 
 async function enableCursorAnimation(page: Page): Promise<void> {
   await runNvimLua(page, 'require("webnvim").configure({ cursor_animation = true })');
@@ -220,6 +220,7 @@ test('cursor spring trail animates smoothly across Normal, Insert, Command modes
   );
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 960,
       height: 640,

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {
+  enableReadPixels,
   MockRpcTransport,
   MockWorker,
   openEditor,
@@ -402,6 +403,7 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
 }) => {
   const daemon = await startDaemon();
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -800,6 +802,7 @@ test('renders ligatures, Nerd Font icons, box-drawing, block elements, and under
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -884,6 +887,7 @@ test('renders procedural shader primitives PRIM_ARC, PRIM_DIAGONAL, PRIM_SHADE, 
       'utf8',
     );
 
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -1637,6 +1641,7 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
     ARRAY_BUFFER: 0x8892,
     STATIC_DRAW: 0x88e4,
     DYNAMIC_DRAW: 0x88e8,
+    STREAM_DRAW: 0x88e0,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
     TEXTURE_2D_ARRAY: 0x8c1a,
@@ -1736,8 +1741,8 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
 
   const renderer = new WebGL2Renderer(mockCanvas, new WebAssembly.Memory({ initial: 1 }));
   expect(createdPrograms).toHaveLength(6);
-  expect(createdVaos).toHaveLength(5);
-  expect(createdBuffers).toHaveLength(5);
+  expect(createdVaos).toHaveLength(7);
+  expect(createdBuffers).toHaveLength(7);
   expect(createdTextures).toHaveLength(1);
 
   renderer.dispose();
@@ -1753,8 +1758,8 @@ test('WebGL2Renderer.dispose() deletes programs, VAOs, buffers, and texture idem
   // Calling dispose() again must be a safe no-op
   renderer.dispose();
   expect(deletedPrograms).toHaveLength(6);
-  expect(deletedVaos).toHaveLength(5);
-  expect(deletedBuffers).toHaveLength(5);
+  expect(deletedVaos).toHaveLength(7);
+  expect(deletedBuffers).toHaveLength(7);
   expect(deletedTextures).toHaveLength(1);
 
   // Calling render() after dispose() must not access deleted GL objects
@@ -1975,6 +1980,7 @@ test('ext_multigrid splits, floating windows, z-order, and mouse click/drag/whee
     const lines = Array.from({ length: 60 }, (_, i) => `line_${String(i + 1).padStart(2, '0')} alpha_beta_gamma`);
     fs.writeFileSync(daemon.targetFile, `${lines.join('\n')}\n`, 'utf8');
 
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -2150,6 +2156,7 @@ test('focusable = false floating window renders pixels while hit-testing and cli
   const daemon = await startDaemon({ initialContent: `${lines.join('\n')}\n` });
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,

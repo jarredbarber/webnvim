@@ -367,6 +367,8 @@ export interface GridDimensions {
 
 export interface WebGL2RendererOptions {
   backdropBlur?: boolean;
+  /** Test-only option to keep the drawing buffer intact for external `gl.readPixels` calls. Defaults to `false`. */
+  preserveDrawingBuffer?: boolean;
   onContextLost?: () => void;
   onContextRestored?: () => void;
   onDprChange?: (dpr: number) => void;
@@ -399,22 +401,23 @@ export class WebGL2Renderer {
 
   private quadProgram: WebGLProgram | null = null;
   private quadResolutionLoc: WebGLUniformLocation | null = null;
-  private quadVao: WebGLVertexArrayObject | null = null;
-  private quadInstanceVbo: WebGLBuffer | null = null;
-  private quadVboCapacityBytes = 0;
+  private bgVao: WebGLVertexArrayObject | null = null;
+  private bgInstanceVbo: WebGLBuffer | null = null;
+  private overlayVao: WebGLVertexArrayObject | null = null;
+  private overlayInstanceVbo: WebGLBuffer | null = null;
+  private chromeVao: WebGLVertexArrayObject | null = null;
+  private chromeInstanceVbo: WebGLBuffer | null = null;
 
   private glyphProgram: WebGLProgram | null = null;
   private glyphResolutionLoc: WebGLUniformLocation | null = null;
   private glyphAtlasLoc: WebGLUniformLocation | null = null;
   private glyphVao: WebGLVertexArrayObject | null = null;
   private glyphInstanceVbo: WebGLBuffer | null = null;
-  private glyphVboCapacityBytes = 0;
 
   private primitiveProgram: WebGLProgram | null = null;
   private primitiveResolutionLoc: WebGLUniformLocation | null = null;
   private primitiveVao: WebGLVertexArrayObject | null = null;
   private primitiveInstanceVbo: WebGLBuffer | null = null;
-  private primitiveVboCapacityBytes = 0;
 
   private imageProgram: WebGLProgram | null = null;
   private imageResolutionLoc: WebGLUniformLocation | null = null;
@@ -491,7 +494,9 @@ export class WebGL2Renderer {
     const gl = canvas.getContext('webgl2', {
       alpha: false,
       antialias: false,
-      preserveDrawingBuffer: true,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: Boolean(options.preserveDrawingBuffer),
     });
     if (!gl) {
       throw new Error('WebGL2 context unavailable');
@@ -563,20 +568,23 @@ export class WebGL2Renderer {
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
-    // Quad VAO (bg + overlay instances: 8 floats = 2 vec4)
-    this.quadInstanceVbo = gl.createBuffer()!;
-    this.quadVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.quadInstanceVbo, 2);
-    this.quadVboCapacityBytes = 0;
+    // Quad VAOs (bg, overlay, and split/message chrome instances: 8 floats = 2 vec4)
+    this.bgInstanceVbo = gl.createBuffer()!;
+    this.bgVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.bgInstanceVbo, 2);
+
+    this.overlayInstanceVbo = gl.createBuffer()!;
+    this.overlayVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.overlayInstanceVbo, 2);
+
+    this.chromeInstanceVbo = gl.createBuffer()!;
+    this.chromeVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.chromeInstanceVbo, 2);
 
     // Glyph VAO (glyph instances: 12 floats = 3 vec4)
     this.glyphInstanceVbo = gl.createBuffer()!;
     this.glyphVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.glyphInstanceVbo, 3);
-    this.glyphVboCapacityBytes = 0;
 
     // Primitive VAO (box-drawing, block elements, text decorations: 12 floats = 3 vec4)
     this.primitiveInstanceVbo = gl.createBuffer()!;
     this.primitiveVao = createInstancedQuadVao(gl, this.unitQuadVbo, this.primitiveInstanceVbo, 3);
-    this.primitiveVboCapacityBytes = 0;
 
     // Image VAO (image instances: 8 floats = 2 vec4)
     this.imageInstanceVbo = gl.createBuffer()!;
@@ -617,22 +625,23 @@ export class WebGL2Renderer {
   private resetGpuStateAfterContextLoss(): void {
     this.quadProgram = null;
     this.quadResolutionLoc = null;
-    this.quadVao = null;
-    this.quadInstanceVbo = null;
-    this.quadVboCapacityBytes = 0;
+    this.bgVao = null;
+    this.bgInstanceVbo = null;
+    this.overlayVao = null;
+    this.overlayInstanceVbo = null;
+    this.chromeVao = null;
+    this.chromeInstanceVbo = null;
 
     this.glyphProgram = null;
     this.glyphResolutionLoc = null;
     this.glyphAtlasLoc = null;
     this.glyphVao = null;
     this.glyphInstanceVbo = null;
-    this.glyphVboCapacityBytes = 0;
 
     this.primitiveProgram = null;
     this.primitiveResolutionLoc = null;
     this.primitiveVao = null;
     this.primitiveInstanceVbo = null;
-    this.primitiveVboCapacityBytes = 0;
 
     this.imageProgram = null;
     this.imageResolutionLoc = null;
@@ -906,20 +915,24 @@ export class WebGL2Renderer {
       const ptr = core.atlas_page_ptr(p);
       const len = core.atlas_page_len(p);
       if (fullPage) {
-        const pageBytes = new Uint8Array(this.memory.buffer, ptr, len);
-        gl.texSubImage3D(
-          gl.TEXTURE_2D_ARRAY,
-          0,
-          0,
-          0,
-          p,
-          w,
-          h,
-          1,
-          gl.RGBA,
-          gl.UNSIGNED_BYTE,
-          pageBytes,
-        );
+        const populatedHeight = Math.min(h, core.atlas_page_populated_height(p));
+        if (populatedHeight > 0) {
+          const uploadBytes = Math.min(len, populatedHeight * rowStrideBytes);
+          const pageBytes = new Uint8Array(this.memory.buffer, ptr, uploadBytes);
+          gl.texSubImage3D(
+            gl.TEXTURE_2D_ARRAY,
+            0,
+            0,
+            0,
+            p,
+            w,
+            populatedHeight,
+            1,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            pageBytes,
+          );
+        }
       } else {
         const yMin = core.atlas_page_dirty_y_min(p);
         const yMax = Math.min(h, core.atlas_page_dirty_y_max(p));
@@ -996,34 +1009,99 @@ export class WebGL2Renderer {
     return nextCap;
   }
 
-  private drawQuads(data: Float32Array, w: number, h: number, count: number): void {
-    if (!this.quadProgram || !this.quadVao || !this.quadInstanceVbo) return;
-    this.quadVboCapacityBytes = this.drawInstancedPass(
+  private uploadStreamVbo(vbo: WebGLBuffer | null, data: Float32Array): void {
+    if (!vbo || data.byteLength === 0) return;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+  }
+
+  private drawStreamRange(
+    program: WebGLProgram,
+    resolutionLoc: WebGLUniformLocation | null,
+    vao: WebGLVertexArrayObject,
+    instanceVbo: WebGLBuffer,
+    vec4AttrCount: number,
+    startInstance: number,
+    count: number,
+    w: number,
+    h: number,
+    configure?: (gl: WebGL2RenderingContext) => void,
+  ): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    const strideBytes = vec4AttrCount * 16;
+    const baseByteOffset = startInstance * strideBytes;
+    gl.useProgram(program);
+    gl.uniform2f(resolutionLoc, w, h);
+    configure?.(gl);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
+    for (let i = 0; i < vec4AttrCount; i += 1) {
+      gl.vertexAttribPointer(i + 1, 4, gl.FLOAT, false, strideBytes, baseByteOffset + i * 16);
+    }
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
+  }
+
+  private drawBgRange(startInstance: number, count: number, w: number, h: number): void {
+    if (!this.quadProgram || !this.bgVao || !this.bgInstanceVbo) return;
+    this.drawStreamRange(
       this.quadProgram,
       this.quadResolutionLoc,
-      this.quadVao,
-      this.quadInstanceVbo,
-      this.quadVboCapacityBytes,
-      data,
+      this.bgVao,
+      this.bgInstanceVbo,
+      2,
+      startInstance,
+      count,
       w,
       h,
-      count,
     );
   }
 
-  private drawGlyphs(data: Float32Array, w: number, h: number, count: number): void {
+  private drawOverlayRange(startInstance: number, count: number, w: number, h: number): void {
+    if (!this.quadProgram || !this.overlayVao || !this.overlayInstanceVbo) return;
+    this.drawStreamRange(
+      this.quadProgram,
+      this.quadResolutionLoc,
+      this.overlayVao,
+      this.overlayInstanceVbo,
+      2,
+      startInstance,
+      count,
+      w,
+      h,
+    );
+  }
+
+  private drawChromeQuads(data: Float32Array, w: number, h: number, count: number): void {
+    if (!this.quadProgram || !this.chromeVao || !this.chromeInstanceVbo || count <= 0) return;
+    this.uploadStreamVbo(this.chromeInstanceVbo, data);
+    this.drawStreamRange(
+      this.quadProgram,
+      this.quadResolutionLoc,
+      this.chromeVao,
+      this.chromeInstanceVbo,
+      2,
+      0,
+      count,
+      w,
+      h,
+    );
+  }
+
+  private drawGlyphRange(startInstance: number, count: number, w: number, h: number): void {
     if (!this.glyphProgram || !this.glyphVao || !this.glyphInstanceVbo || !this.atlasTexture) return;
     const atlasTexture = this.atlasTexture;
-    this.glyphVboCapacityBytes = this.drawInstancedPass(
+    this.drawStreamRange(
       this.glyphProgram,
       this.glyphResolutionLoc,
       this.glyphVao,
       this.glyphInstanceVbo,
-      this.glyphVboCapacityBytes,
-      data,
+      3,
+      startInstance,
+      count,
       w,
       h,
-      count,
       (gl) => {
         gl.uniform1i(this.glyphAtlasLoc, 0);
         gl.activeTexture(gl.TEXTURE0);
@@ -1032,18 +1110,18 @@ export class WebGL2Renderer {
     );
   }
 
-  private drawPrimitives(data: Float32Array, w: number, h: number, count: number): void {
+  private drawPrimitiveRange(startInstance: number, count: number, w: number, h: number): void {
     if (!this.primitiveProgram || !this.primitiveVao || !this.primitiveInstanceVbo) return;
-    this.primitiveVboCapacityBytes = this.drawInstancedPass(
+    this.drawStreamRange(
       this.primitiveProgram,
       this.primitiveResolutionLoc,
       this.primitiveVao,
       this.primitiveInstanceVbo,
-      this.primitiveVboCapacityBytes,
-      data,
+      3,
+      startInstance,
+      count,
       w,
       h,
-      count,
     );
   }
 
@@ -1133,29 +1211,23 @@ export class WebGL2Renderer {
       }
       if (quadCount > 0) {
         this.gl.disable(this.gl.SCISSOR_TEST);
-        this.drawQuads(q.subarray(0, quadCount * 8), w, h, quadCount);
+        this.drawChromeQuads(q.subarray(0, quadCount * 8), w, h, quadCount);
       }
     } else if (kind === LAYER_KIND_MESSAGE && core.layer_msg_scrolled(idx) && cy > 0.5) {
       this.writeScratchQuad(q, 0, cx, cy - t, cw, t, 0.58, 0.6, 0.7, 0.45);
       this.gl.disable(this.gl.SCISSOR_TEST);
-      this.drawQuads(q.subarray(0, 8), w, h, 1);
+      this.drawChromeQuads(q.subarray(0, 8), w, h, 1);
     }
   }
 
   private drawDeferredOverlay(
     deferred: { start: number; count: number } | null,
-    overlayAll: Float32Array,
     w: number,
     h: number,
   ): null {
     if (deferred && deferred.count > 0) {
       this.gl.disable(this.gl.SCISSOR_TEST);
-      this.drawQuads(
-        overlayAll.subarray(deferred.start * 8, (deferred.start + deferred.count) * 8),
-        w,
-        h,
-        deferred.count,
-      );
+      this.drawOverlayRange(deferred.start, deferred.count, w, h);
     }
     return null;
   }
@@ -1163,10 +1235,6 @@ export class WebGL2Renderer {
   private drawLayerContents(
     core: WebNvimCore,
     idx: number,
-    bgAll: Float32Array,
-    glyphAll: Float32Array,
-    primitiveAll: Float32Array,
-    overlayAll: Float32Array,
     imageAll: Float32Array,
     w: number,
     h: number,
@@ -1182,7 +1250,7 @@ export class WebGL2Renderer {
     const bgStart = core.layer_bg_start(idx);
     const bgCount = core.layer_bg_count(idx);
     if (bgCount > 0) {
-      this.drawQuads(bgAll.subarray(bgStart * 8, (bgStart + bgCount) * 8), w, h, bgCount);
+      this.drawBgRange(bgStart, bgCount, w, h);
     }
 
     const imageStart = core.layer_image_start(idx);
@@ -1194,18 +1262,13 @@ export class WebGL2Renderer {
     const glyphStart = core.layer_glyph_start(idx);
     const glyphCount = core.layer_glyph_count(idx);
     if (glyphCount > 0) {
-      this.drawGlyphs(glyphAll.subarray(glyphStart * 12, (glyphStart + glyphCount) * 12), w, h, glyphCount);
+      this.drawGlyphRange(glyphStart, glyphCount, w, h);
     }
 
     const primStart = core.layer_primitive_start(idx);
     const primCount = core.layer_primitive_count(idx);
     if (primCount > 0) {
-      this.drawPrimitives(
-        primitiveAll.subarray(primStart * 12, (primStart + primCount) * 12),
-        w,
-        h,
-        primCount,
-      );
+      this.drawPrimitiveRange(primStart, primCount, w, h);
     }
 
     const overlayStart = core.layer_overlay_start(idx);
@@ -1214,12 +1277,7 @@ export class WebGL2Renderer {
       if (deferCursorOverlay) {
         return { start: overlayStart, count: overlayCount };
       }
-      this.drawQuads(
-        overlayAll.subarray(overlayStart * 8, (overlayStart + overlayCount) * 8),
-        w,
-        h,
-        overlayCount,
-      );
+      this.drawOverlayRange(overlayStart, overlayCount, w, h);
     }
     return null;
   }
@@ -1355,6 +1413,12 @@ export class WebGL2Renderer {
     const overlayAll = this.wasmFloatSlice(core.overlay_ptr(), core.overlay_len());
     const imageAll = this.wasmFloatSlice(core.image_ptr(), core.image_len());
 
+    // Upload each flat instance buffer once per frame with STREAM_DRAW orphaning.
+    this.uploadStreamVbo(this.bgInstanceVbo, bgAll);
+    this.uploadStreamVbo(this.glyphInstanceVbo, glyphAll);
+    this.uploadStreamVbo(this.primitiveInstanceVbo, primitiveAll);
+    this.uploadStreamVbo(this.overlayInstanceVbo, overlayAll);
+
     const isTranslucentFloat = (i: number): boolean =>
       core.layer_kind(i) === LAYER_KIND_FLOAT && core.layer_has_blend(i);
 
@@ -1390,7 +1454,7 @@ export class WebGL2Renderer {
       const deferOverlay = cursorAnimating && core.layer_grid_id(i) === cursorGrid;
 
       if (isOverlay) {
-        deferredOverlay = this.drawDeferredOverlay(deferredOverlay, overlayAll, w, h);
+        deferredOverlay = this.drawDeferredOverlay(deferredOverlay, w, h);
       }
 
       const floatClip = isFloat
@@ -1413,24 +1477,13 @@ export class WebGL2Renderer {
         this.drawLayerChromeBefore(core, i, w, h);
       }
 
-      const deferred = this.drawLayerContents(
-        core,
-        i,
-        bgAll,
-        glyphAll,
-        primitiveAll,
-        overlayAll,
-        imageAll,
-        w,
-        h,
-        deferOverlay,
-      );
+      const deferred = this.drawLayerContents(core, i, imageAll, w, h, deferOverlay);
       if (deferred) {
         deferredOverlay = deferred;
       }
     }
 
-    this.drawDeferredOverlay(deferredOverlay, overlayAll, w, h);
+    this.drawDeferredOverlay(deferredOverlay, w, h);
     if (useBlur && this.sceneFbo) {
       this.blitSceneToScreen(w, h);
     }
@@ -1478,7 +1531,9 @@ export class WebGL2Renderer {
       this.disposeBlurTargets();
 
       for (const vao of [
-        this.quadVao,
+        this.bgVao,
+        this.overlayVao,
+        this.chromeVao,
         this.glyphVao,
         this.primitiveVao,
         this.imageVao,
@@ -1488,7 +1543,9 @@ export class WebGL2Renderer {
       }
       for (const buffer of [
         this.unitQuadVbo,
-        this.quadInstanceVbo,
+        this.bgInstanceVbo,
+        this.overlayInstanceVbo,
+        this.chromeInstanceVbo,
         this.glyphInstanceVbo,
         this.imageInstanceVbo,
         this.primitiveInstanceVbo,

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WebGL2Renderer } from '../src/renderer/webgl2';
 import {
+  enableReadPixels,
   openEditor,
   runNvimCommand,
   runNvimLua,
@@ -36,6 +37,8 @@ function createMockWebGL2Harness(width = 800, height = 600) {
   let activeTexId = 0;
   let activeBufferId = 0;
   const bufferBytes = new Map<number, Uint8Array>();
+  const attr1OffsetByBuffer = new Map<number, number>();
+  let contextAttrs: WebGLContextAttributes | undefined;
   const texDims = new Map<number, { w: number; h: number }>();
   const fboAttachments = new Map<number, number>();
   let scissorEnabled = false;
@@ -56,6 +59,7 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     ARRAY_BUFFER: 0x8892,
     STATIC_DRAW: 0x88e4,
     DYNAMIC_DRAW: 0x88e8,
+    STREAM_DRAW: 0x88e0,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
     TEXTURE_2D_ARRAY: 0x8c1a,
@@ -104,7 +108,18 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     createVertexArray: () => ({ id: nextId++ }),
     bindVertexArray: () => {},
     enableVertexAttribArray: () => {},
-    vertexAttribPointer: () => {},
+    vertexAttribPointer: (
+      index: number,
+      _size: number,
+      _type: number,
+      _normalized: boolean,
+      _stride: number,
+      offset: number,
+    ) => {
+      if (index === 1 && activeBufferId > 0) {
+        attr1OffsetByBuffer.set(activeBufferId, offset);
+      }
+    },
     vertexAttribDivisor: () => {},
     deleteVertexArray: () => {},
     createBuffer: () => ({ id: nextId++ }),
@@ -258,9 +273,10 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     },
     drawArraysInstanced: (_mode: number, _first: number, _count: number, instanceCount: number) => {
       const buf = activeBufferId > 0 ? bufferBytes.get(activeBufferId) : undefined;
+      const offset = attr1OffsetByBuffer.get(activeBufferId) ?? 0;
       const firstRectX =
-        buf && buf.byteLength >= 4
-          ? new Float32Array(buf.buffer, buf.byteOffset, 1)[0]
+        buf && buf.byteLength >= offset + 4
+          ? new Float32Array(buf.buffer, buf.byteOffset + offset, 1)[0]
           : undefined;
       draws.push({
         kind: 'quads',
@@ -274,10 +290,14 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     width,
     height,
     getBoundingClientRect: () => ({ width: width / 1, height: height / 1 }),
-    getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+    getContext: (kind: string, attrs?: WebGLContextAttributes) => {
+      if (kind !== 'webgl2') return null;
+      contextAttrs = attrs;
+      return gl;
+    },
   } as unknown as HTMLCanvasElement;
 
-  return { canvas, draws, uploads };
+  return { canvas, draws, uploads, getContextAttrs: () => contextAttrs };
 }
 
 test('WebGL2Renderer blurSceneToOut uses isotropic DPR-scaled offsets and disposeBlurTargets resets dimensions', () => {
@@ -557,6 +577,7 @@ test('NormalFloat renders opaque by default under backdropBlur and honors winble
     );
 
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
@@ -684,6 +705,7 @@ test('ZenMode fullscreen backdrop + centered editor float render opaque with zer
     );
 
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
@@ -830,6 +852,7 @@ test('msg_set_pos (zindex=200) renders and hit-tests above a zindex=50 float and
     );
 
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(false));
     await runNvimRemoteLuaFile(page, luaPath);
@@ -947,6 +970,7 @@ test('backdrop blur spreads isotropically horizontally and vertically in Chromiu
     );
 
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await openEditor(page, daemon.url);
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);
@@ -1070,8 +1094,8 @@ test('sub-1x devicePixelRatio keeps GlyphAtlas cell metrics aligned with canvas 
   }
 });
 
-test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData, and subscribes once to matchMedia', () => {
-  const { canvas, uploads } = createMockWebGL2Harness(800, 600);
+test('WebGL2Renderer defaults preserveDrawingBuffer/depth/stencil false, uploads flat VBOs once per frame, and uploads populated atlas rows', () => {
+  const { canvas, uploads, getContextAttrs } = createMockWebGL2Harness(800, 600);
   const memory = new WebAssembly.Memory({ initial: 4 });
   const floats = new Float32Array(memory.buffer);
   // 2 bg quads starting at byte 0
@@ -1082,9 +1106,11 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
 
   let dirty = true;
   let needsFull = true;
+  let populatedHeight = 20;
   let yMin = 0;
   let yMax = atlasH;
   let bgCount = 1;
+  let layerCount = 1;
 
   const fakeCore = {
     default_bg_r: () => 0,
@@ -1098,6 +1124,7 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     atlas_page_needs_full_upload: () => needsFull,
     atlas_page_dirty_y_min: () => yMin,
     atlas_page_dirty_y_max: () => yMax,
+    atlas_page_populated_height: () => populatedHeight,
     atlas_page_ptr: () => atlasOffsetBytes,
     atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
@@ -1106,7 +1133,7 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
       yMin = 0;
       yMax = 0;
     },
-    layer_count: () => 1,
+    layer_count: () => layerCount,
     bg_ptr: () => 0,
     bg_len: () => bgCount * 8,
     glyph_ptr: () => 0,
@@ -1127,8 +1154,8 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     layer_clip_w: () => 800,
     layer_clip_h: () => 600,
     layer_msg_scrolled: () => false,
-    layer_bg_start: () => 0,
-    layer_bg_count: () => bgCount,
+    layer_bg_start: (i: number) => i,
+    layer_bg_count: () => (layerCount > 1 ? 1 : bgCount),
     layer_glyph_start: () => 0,
     layer_glyph_count: () => 0,
     layer_primitive_start: () => 0,
@@ -1166,10 +1193,17 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     };
 
     const renderer = new WebGL2Renderer(canvas, memory);
+    expect(getContextAttrs()).toEqual({
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+    });
     expect(matchMediaCalls).toBe(2);
     expect(renderer.isBackdropBlurEnabled()).toBe(true);
 
-    // Frame 1: initial full atlas upload + initial quad VBO allocation
+    // Frame 1: initial allocation uploads only populated rows (0..20) and orphans bg VBO once
     uploads.texImageCalls.length = 0;
     uploads.texSubImageCalls.length = 0;
     uploads.bufferDataSizes.length = 0;
@@ -1177,25 +1211,33 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     renderer.render(fakeCore);
     expect(uploads.texImageCalls).toEqual([{ w: 64, h: 64 }]);
     expect(uploads.texSubImageCalls).toEqual([
-      { x: 0, y: 0, w: 64, h: 64, byteLen: 64 * 64 * 4 },
+      { x: 0, y: 0, w: 64, h: 20, byteLen: 64 * 20 * 4 },
     ]);
-    expect(uploads.bufferDataSizes).toEqual([1024]);
-    expect(uploads.bufferSubDataBytes).toEqual([32]);
+    expect(uploads.bufferDataSizes).toEqual([32]);
+    expect(uploads.bufferSubDataBytes).toEqual([]);
 
-    // Frame 2: partial dirty-row atlas update [12..28) -> texSubImage3D only, VBO reused via bufferSubData
+    // Frame 2: partial dirty-row atlas update [12..28) -> texSubImage3D only, 2 layers share 1 STREAM_DRAW upload
     dirty = true;
     needsFull = false;
     yMin = 12;
     yMax = 28;
     bgCount = 2;
+    layerCount = 2;
     renderer.render(fakeCore);
     expect(uploads.texImageCalls).toHaveLength(1);
     expect(uploads.texSubImageCalls).toEqual([
-      { x: 0, y: 0, w: 64, h: 64, byteLen: 64 * 64 * 4 },
+      { x: 0, y: 0, w: 64, h: 20, byteLen: 64 * 20 * 4 },
       { x: 0, y: 12, w: 64, h: 16, byteLen: 64 * 16 * 4 },
     ]);
-    expect(uploads.bufferDataSizes).toEqual([1024]);
-    expect(uploads.bufferSubDataBytes).toEqual([32, 64]);
+    expect(uploads.bufferDataSizes).toEqual([32, 64]);
+    expect(uploads.bufferSubDataBytes).toEqual([]);
+
+    // Frame 3: full-page upload with populatedHeight === 0 skips texSubImage3D
+    dirty = true;
+    needsFull = true;
+    populatedHeight = 0;
+    renderer.render(fakeCore);
+    expect(uploads.texSubImageCalls).toHaveLength(2);
 
     // matchMedia is never polled inside render() and reacts to change events
     expect(matchMediaCalls).toBe(2);
@@ -1208,6 +1250,20 @@ test('WebGL2Renderer uses dirty-row texSubImage2D, reuses VBOs via bufferSubData
     renderer.dispose();
     expect(listeners.get('(prefers-reduced-motion: reduce)')?.size ?? 0).toBe(0);
     expect(listeners.get('(prefers-reduced-transparency: reduce)')?.size ?? 0).toBe(0);
+
+    // Explicit opt-in preserveDrawingBuffer works for tests
+    const optIn = createMockWebGL2Harness(800, 600);
+    const optInRenderer = new WebGL2Renderer(optIn.canvas, memory, {
+      preserveDrawingBuffer: true,
+    });
+    expect(optIn.getContextAttrs()).toEqual({
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+    });
+    optInRenderer.dispose();
   } finally {
     (globalThis as { window?: unknown }).window = originalWindow;
   }
