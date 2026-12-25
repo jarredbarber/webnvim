@@ -456,6 +456,42 @@ impl WebNvimCore {
         self.layer(idx).map_or(0, |l| l.overlay_count)
     }
 
+    pub fn layer_scroll_offset_y(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.scroll_offset_y)
+    }
+
+    pub fn layer_bg_scroll_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.bg_scroll_start)
+    }
+
+    pub fn layer_bg_scroll_end(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.bg_scroll_end)
+    }
+
+    pub fn layer_primitive_scroll_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.primitive_scroll_start)
+    }
+
+    pub fn layer_primitive_scroll_end(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.primitive_scroll_end)
+    }
+
+    pub fn layer_glyph_scroll_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.glyph_scroll_start)
+    }
+
+    pub fn layer_glyph_scroll_end(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.glyph_scroll_end)
+    }
+
+    pub fn layer_image_scroll_start(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.image_scroll_start)
+    }
+
+    pub fn layer_image_scroll_end(&self, idx: u32) -> u32 {
+        self.layer(idx).map_or(0, |l| l.image_scroll_end)
+    }
+
     pub fn hit_test(&mut self, x_px: f32, y_px: f32) {
         self.last_hit_test = hit_test_state(
             &self.state,
@@ -2015,23 +2051,34 @@ mod tests {
             .collect();
         assert_eq!(mid_right_ys, baseline_right_ys);
 
-        // Left split winbar (row 0, non-scrolling top margin) glyph Y remains unshifted;
-        // scrolled glyphs shift by +mid_off
+        // Left split winbar (row 0, non-scrolling top margin) is outside [glyph_scroll_start..glyph_scroll_end),
+        // and scrollable glyphs keep base Y while layer_scroll_offset_y carries mid_off for the vertex shader.
         let left_start_mid = core.layer_glyph_start(left_idx) as usize;
         let left_count_mid = core.layer_glyph_count(left_idx) as usize;
-        let left_ys: Vec<(f32, f32)> = (0..left_count_mid)
+        let left_scroll_start = core.layer_glyph_scroll_start(left_idx) as usize;
+        let left_scroll_end = core.layer_glyph_scroll_end(left_idx) as usize;
+        assert!((core.layer_scroll_offset_y(left_idx) - mid_off).abs() < 0.01);
+        assert_eq!(core.layer_scroll_offset_y(right_idx), 0.0);
+        let left_ys: Vec<(usize, f32, f32)> = (0..left_count_mid)
             .map(|k| {
-                let base = (left_start_mid + k) * GLYPH_STRIDE_FLOATS;
+                let inst_idx = left_start_mid + k;
+                let base = inst_idx * GLYPH_STRIDE_FLOATS;
                 (
+                    inst_idx,
                     core.buffers.glyph_instances[base],
                     core.buffers.glyph_instances[base + 1],
                 )
             })
             .collect();
-        assert!(left_ys.iter().any(|&(_, y)| (y - winbar_y_before).abs() < 0.01));
         assert!(left_ys
             .iter()
-            .any(|&(x, y)| x < 40.0 * cw && y > 2.0 * ch + mid_off * 0.5));
+            .any(|&(idx, _, y)| idx >= left_scroll_end && (y - winbar_y_before).abs() < 0.01));
+        assert!(left_ys.iter().any(|&(idx, x, y)| {
+            idx >= left_scroll_start
+                && idx < left_scroll_end
+                && x < 40.0 * cw
+                && y + mid_off > 2.0 * ch + mid_off * 0.5
+        }));
 
         // Step to convergence: monotonic decay without overshoot, settles to exact 0.0 with zero jitter
         let mut prev = mid_off;
@@ -2511,18 +2558,19 @@ mod tests {
         let bg_count = core.layer_bg_count(float_idx) as usize;
         assert_eq!(
             bg_count,
-            6 * 4,
-            "float must emit exactly one bg quad per covered cell (no extra full-layer backdrop quad)"
+            5,
+            "float must emit coalesced single-pass bg quads (2 spans on row 1 + 1 per rows 0, 2, 3, no backdrop)"
         );
 
         let quads = &core.buffers.bg_instances[bg_start * 8..(bg_start + bg_count) * 8];
-        // Verify no full-layer backdrop quad (6*cw by 4*ch) exists in the float's bg instances
+        // Verify single-row height and no full-layer backdrop quad (6*cw by 4*ch)
         let (quad_chunks, quad_rem) = quads.as_chunks::<QUAD_STRIDE_FLOATS>();
         assert!(quad_rem.is_empty());
         for q in quad_chunks {
             assert!(
-                (q[2] - cw).abs() < 0.01 && (q[3] - ch).abs() < 0.01,
-                "float quad must be single-cell sized, got {}x{}",
+                (q[3] - ch).abs() < 0.01 && (q[2] - 3.0 * cw).abs() < 0.01
+                    || (q[3] - ch).abs() < 0.01 && (q[2] - 6.0 * cw).abs() < 0.01,
+                "float coalesced quad must be single-row sized (3x1 or 6x1 cells), got {}x{}",
                 q[2],
                 q[3]
             );
@@ -2531,7 +2579,8 @@ mod tests {
         let first = &quads[0..8];
         assert!(first[4] < 0.01 && (first[5] - 0x20 as f32 / 255.0).abs() < 0.01);
 
-        // Also trigger an active scroll on the float (so has_margins == true) and confirm still 24 quads
+        // Also trigger an active scroll on the float (so has_margins == true).
+        // Row 1 (mixed hl_ids) scrolls out, leaving 4 uniform rows (1 coalesced quad each, no backdrop).
         let scroll = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_scroll"),
@@ -2551,7 +2600,7 @@ mod tests {
         let float_idx = (0..core.layer_count())
             .find(|&i| core.layer_grid_id(i) == 5)
             .expect("float layer present during scroll");
-        assert_eq!(core.layer_bg_count(float_idx) as usize, 6 * 4);
+        assert_eq!(core.layer_bg_count(float_idx) as usize, 4);
     }
 
     #[test]
@@ -2930,7 +2979,7 @@ mod tests {
         assert!(process_and_rebuild(&mut core, &move_cursor));
         assert_eq!(core.buffers.last_shaped_row_count, 2);
 
-        // Scroll animation stepping shifts y without re-shaping rows
+        // Full-width 1-line scroll preserves shifted row_gens and reshapes only the revealed row.
         let scroll_frame = encode_redraw(vec![
             Value::Array(vec![
                 Value::from("grid_scroll"),
@@ -2947,16 +2996,16 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
         assert!(process_and_rebuild(&mut core, &scroll_frame));
-        assert_eq!(core.buffers.last_shaped_row_count, 10);
-        // Settle scroll to 0.0 without margins -> fast path skips full rebuild completely
+        assert_eq!(core.buffers.last_shaped_row_count, 1);
+        // Settle scroll to 0.0 without margins -> fast path updates scroll uniform with zero CPU vertex mutation
         let row0_y_before = core.buffers.glyph_instances[1];
         let applied_before = core.buffers.layers[0].applied_scroll_y;
         assert!(applied_before > 0.0);
         assert!(core.step_animations(1.0));
-        assert_eq!(core.buffers.last_shaped_row_count, 10);
+        assert_eq!(core.buffers.last_shaped_row_count, 1);
         assert_eq!(core.buffers.layers[0].applied_scroll_y, 0.0);
         assert_eq!(core.buffers.layers[0].scroll_offset_y, 0.0);
-        assert!((core.buffers.glyph_instances[1] - (row0_y_before - applied_before)).abs() < 1e-4);
+        assert_eq!(core.buffers.glyph_instances[1], row0_y_before);
 
         // Highlight change invalidates all rows
         let hl_change = encode_redraw(vec![
