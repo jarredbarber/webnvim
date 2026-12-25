@@ -631,3 +631,255 @@ test('security: invalid messages posted to parent are ignored', async ({ page })
   await expect(page.locator('#mobile-preview-path')).toHaveText(md);
   await expect(inFrame(page, 'p').first()).toHaveText('line 0');
 });
+
+test('double-tapping Edit on a slow linked file switches only once', async ({ page }) => {
+  const first = write('docs/first.md', '# First\n\n[next](./second.md)\n');
+  const second = write('docs/second.md', '# Second\n');
+  await openMobile(page, first);
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Second');
+
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let secondReadCount = 0;
+
+  await page.route('**/api/fs/read*', async (route) => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.searchParams.get('path') === second) {
+      secondReadCount += 1;
+      await readGate;
+    }
+    await route.continue();
+  });
+
+  const editBtn = page.getByRole('button', { name: 'Edit', exact: true });
+  await editBtn.tap();
+  await editBtn.tap();
+
+  // Wait briefly so a second overlapping request would have fired if unguarded.
+  await page.waitForTimeout(100);
+  expect(secondReadCount).toBe(1);
+
+  releaseRead();
+  await expect(page.locator(PANE)).toHaveCount(0);
+  await expect(page.locator('#mobile-path')).toHaveText(second);
+  await expect(page.locator('.cm-content')).toContainText('# Second');
+});
+
+test('tapping Back during a slow Edit leaves editor file, URL, and preview intact', async ({
+  page,
+}) => {
+  const first = write('docs/first.md', '# First\n\n[next](./second.md)\n');
+  const second = write('docs/second.md', '# Second\n');
+  await openMobile(page, first);
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Second');
+
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  await page.route('**/api/fs/read*', async (route) => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.searchParams.get('path') === second) {
+      await readGate;
+    }
+    await route.continue();
+  });
+
+  await page.getByRole('button', { name: 'Edit', exact: true }).tap();
+  // Let switchFile reach the slow read for second.md, then tap Back in preview.
+  await page.waitForTimeout(80);
+  await page.getByRole('button', { name: 'Back', exact: true }).tap();
+  await expect(inFrame(page, 'h1')).toHaveText('First');
+  await expect(page.locator('#mobile-preview-path')).toHaveText(first);
+
+  releaseRead();
+  await page.waitForTimeout(150);
+
+  await expect(page.locator(PANE)).toBeVisible();
+  await expect(page.locator('#mobile-preview-path')).toHaveText(first);
+  await expect(inFrame(page, 'h1')).toHaveText('First');
+  await expect(page.locator('#mobile-path')).toHaveText(first);
+  expect(new URL(page.url()).searchParams.get('file')).toBe(first);
+});
+
+test('closing preview during a slow Edit leaves original editor file and URL intact', async ({
+  page,
+}) => {
+  const first = write('docs/first.md', '# First\n\n[next](./second.md)\n');
+  const second = write('docs/second.md', '# Second\n');
+  await openMobile(page, first);
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Second');
+
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  await page.route('**/api/fs/read*', async (route) => {
+    const reqUrl = new URL(route.request().url());
+    if (reqUrl.searchParams.get('path') === second) {
+      await readGate;
+    }
+    await route.continue();
+  });
+
+  await page.getByRole('button', { name: 'Edit', exact: true }).tap();
+  await page.waitForTimeout(80);
+  await page.getByRole('button', { name: 'Back', exact: true }).tap();
+  await expect(inFrame(page, 'h1')).toHaveText('First');
+  await page.getByRole('button', { name: 'Back', exact: true }).tap();
+  await expect(page.locator(PANE)).toHaveCount(0);
+
+  releaseRead();
+  await page.waitForTimeout(150);
+
+  await expect(page.locator(PANE)).toHaveCount(0);
+  await expect(page.locator('#mobile-path')).toHaveText(first);
+  expect(new URL(page.url()).searchParams.get('file')).toBe(first);
+});
+
+test('closing preview before buildHeader microtask runs does not touch detached pane', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const orig = window.queueMicrotask.bind(window);
+    const w = window as unknown as {
+      __deferMicrotasks?: boolean;
+      __deferredMicrotasks?: Array<() => void>;
+      __flushDeferredMicrotasks?: () => void;
+    };
+    w.__deferMicrotasks = false;
+    w.__deferredMicrotasks = [];
+    w.__flushDeferredMicrotasks = () => {
+      const items = w.__deferredMicrotasks?.splice(0) ?? [];
+      for (const fn of items) fn();
+    };
+    window.queueMicrotask = (fn: () => void) => {
+      if (w.__deferMicrotasks) {
+        w.__deferredMicrotasks?.push(fn);
+      } else {
+        orig(fn);
+      }
+    };
+  });
+
+  const md = write('microtask.md', '# Hello\n');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await openMobile(page, md);
+
+  await page.evaluate(() => {
+    (window as unknown as { __deferMicrotasks: boolean }).__deferMicrotasks = true;
+  });
+  await openPreview(page);
+
+  await page.evaluate(() => {
+    const pane = document.querySelector('.mobile-preview-pane');
+    (window as unknown as { __detachedPane: Element | null }).__detachedPane = pane;
+  });
+
+  await page.getByRole('button', { name: 'Back', exact: true }).tap();
+  await expect(page.locator(PANE)).toHaveCount(0);
+
+  await page.evaluate(() => {
+    const w = window as unknown as {
+      __deferMicrotasks: boolean;
+      __flushDeferredMicrotasks: () => void;
+    };
+    w.__deferMicrotasks = false;
+    w.__flushDeferredMicrotasks();
+  });
+
+  await page.emulateMedia({ colorScheme: 'light' });
+  const detachedTheme = await page.evaluate(() => {
+    const pane = (window as unknown as { __detachedPane: Element | null }).__detachedPane;
+    return pane?.getAttribute('data-theme') ?? null;
+  });
+  expect(detachedTheme).toBeNull();
+});
+
+test('switching from a pre-existing conflicted file shows dismissible outgoing-conflict notice', async ({
+  page,
+}) => {
+  const b = write('target.md', '# Target\n');
+  const conflicted = write('conflicted-pre.md', '# Base\n\n[go](target.md)');
+  await openMobile(page, conflicted);
+  await page.waitForTimeout(20);
+  fs.writeFileSync(conflicted, '# Host Changed\n\n[go](target.md)', 'utf8');
+  await page.locator('.cm-line').first().click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' LOCAL_PRE');
+  await expect(page.locator('#mobile-status')).toHaveText('conflict');
+
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Target');
+  await page.getByRole('button', { name: 'Edit', exact: true }).tap();
+
+  await expect(page.locator('#mobile-path')).toHaveText(b);
+  await expect(page.locator('#mobile-conflict')).toBeHidden();
+  await expect(page.locator('#mobile-notice')).toBeVisible();
+  await expect(page.locator('#mobile-notice-text')).toContainText(conflicted);
+  await expect(page.locator('#mobile-notice-text')).toContainText('draft');
+
+  const savedDraft = await page.evaluate((filePath) => {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (key.includes(filePath)) return localStorage.getItem(key);
+    }
+    return null;
+  }, conflicted);
+  expect(savedDraft).toContain('LOCAL_PRE');
+
+  await page.getByRole('button', { name: 'Dismiss notice' }).tap();
+  await expect(page.locator('#mobile-notice')).toBeHidden();
+});
+
+test('ESTALE during switchFile flush shows dismissible outgoing-conflict notice and clears on leave', async ({
+  page,
+}) => {
+  const b = write('target-estale.md', '# Target\n');
+  const source = write('estale-on-switch.md', '# Base\n\n[go](target-estale.md)');
+  await openMobile(page, source);
+
+  // Edit offline first so autosave has not conflicted yet, then modify host right before Edit switch.
+  await page.route('**/api/fs/write*', (route) => route.abort('internetdisconnected'));
+  await page.locator('.cm-line').first().click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' LOCAL_FLUSH');
+  await expect(page.locator('#mobile-status')).toHaveText('offline');
+
+  await page.unrouteAll();
+  await page.waitForTimeout(20);
+  fs.writeFileSync(source, '# Host Wins\n\n[go](target-estale.md)', 'utf8');
+
+  await openPreview(page);
+  await inFrame(page, 'a').click();
+  await expect(inFrame(page, 'h1')).toHaveText('Target');
+  await page.getByRole('button', { name: 'Edit', exact: true }).tap();
+
+  await expect(page.locator('#mobile-path')).toHaveText(b);
+  await expect(page.locator('#mobile-conflict')).toBeHidden();
+  await expect(page.locator('#mobile-notice')).toBeVisible();
+  await expect(page.locator('#mobile-notice-text')).toContainText(source);
+  expect(fs.readFileSync(source, 'utf8')).toContain('# Host Wins');
+
+  const savedDraft = await page.evaluate((filePath) => {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i)!;
+      if (key.includes(filePath)) return localStorage.getItem(key);
+    }
+    return null;
+  }, source);
+  expect(savedDraft).toContain('LOCAL_FLUSH');
+
+  // Navigating back to Files clears the outgoing-conflict notice.
+  await page.getByRole('button', { name: 'Back to files' }).tap();
+  await expect(page.locator('#mobile-notice')).toBeHidden();
+});

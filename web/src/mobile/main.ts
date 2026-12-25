@@ -79,6 +79,9 @@ class MobileEditorApp {
   private readonly conflictTextEl = requireEl<HTMLParagraphElement>('mobile-conflict-text');
   private readonly reloadBtn = requireEl<HTMLButtonElement>('mobile-reload-btn');
   private readonly copyBtn = requireEl<HTMLButtonElement>('mobile-copy-btn');
+  private readonly noticeEl = requireEl<HTMLDivElement>('mobile-notice');
+  private readonly noticeTextEl = requireEl<HTMLSpanElement>('mobile-notice-text');
+  private readonly noticeDismissBtn = requireEl<HTMLButtonElement>('mobile-notice-dismiss');
   private readonly messageEl = requireEl<HTMLDivElement>('mobile-message');
   private readonly editorHost = requireEl<HTMLDivElement>('mobile-editor');
   private readonly keyRow = requireEl<HTMLDivElement>('mobile-key-row');
@@ -240,7 +243,7 @@ class MobileEditorApp {
       getEditorLine: () => this.getEditorLine(),
       getTheme: () => this.resolveCurrentTheme(),
       scrollEditorToLine: (line) => this.scrollEditorToLine(line),
-      openInEditor: (targetPath) => this.switchFile(targetPath),
+      openInEditor: (targetPath, isStale) => this.switchFile(targetPath, isStale),
       onVisibilityChange: (open) => {
         this.editorHost.hidden = open;
         if (!open && this.view) {
@@ -441,6 +444,7 @@ class MobileEditorApp {
     this.readOnlyEl.hidden = true;
     this.statusEl.hidden = true;
     this.conflictEl.hidden = true;
+    this.hideNotice();
     this.editorHost.hidden = true;
     this.keyRow.hidden = true;
   }
@@ -501,6 +505,7 @@ class MobileEditorApp {
 
     this.reloadBtn.addEventListener('click', () => void this.reloadHostVersion());
     this.copyBtn.addEventListener('click', () => void this.keepAsCopy());
+    this.noticeDismissBtn.addEventListener('click', () => this.hideNotice());
 
     const flushIfActive = (): void => {
       if (!this.view || this.readOnly || this.conflicted || !this.isDirty()) return;
@@ -547,6 +552,16 @@ class MobileEditorApp {
     this.conflicted = false;
     this.conflictEl.hidden = true;
     this.reloadBtn.disabled = false;
+  }
+
+  private showNotice(text: string): void {
+    this.noticeTextEl.textContent = text;
+    this.noticeEl.hidden = false;
+  }
+
+  private hideNotice(): void {
+    this.noticeTextEl.textContent = '';
+    this.noticeEl.hidden = true;
   }
 
   private clearSaveTimer(): void {
@@ -630,6 +645,7 @@ class MobileEditorApp {
     this.filePath = filePath;
     this.setEditorHeader(filePath);
     this.hideConflict();
+    this.hideNotice();
     this.clearSaveTimer();
     this.inFlight = false;
     this.pendingSave = false;
@@ -675,8 +691,10 @@ class MobileEditorApp {
     this.applyLoadedFile(this.filePath, loaded);
   }
 
-  private async switchFile(targetPath: string): Promise<boolean> {
+  private async switchFile(targetPath: string, isStale?: () => boolean): Promise<boolean> {
+    const outgoingPath = this.filePath;
     const gen = this.sessionGen;
+    const aborted = (): boolean => gen !== this.sessionGen || (isStale?.() ?? false);
     if (this.view && !this.readOnly && this.isDirty()) {
       // Persist latest local edits synchronously before flushing so offline/conflicted drafts stay safe.
       saveDraft(this.filePath, {
@@ -689,13 +707,19 @@ class MobileEditorApp {
       this.clearSaveTimer();
       if (!this.conflicted) {
         await this.flushAllPendingSaves();
-        if (gen !== this.sessionGen) return false;
+        if (aborted()) return false;
       }
     }
+    const outgoingConflicted = this.conflicted;
     const loaded = await this.loadFileData(targetPath);
-    if (gen !== this.sessionGen) return false;
+    if (aborted()) return false;
     if (!loaded.ok) return false;
     this.applyLoadedFile(targetPath, loaded);
+    if (outgoingConflicted) {
+      this.showNotice(
+        `Conflict on ${outgoingPath}. Your unsaved draft was preserved locally.`,
+      );
+    }
     this.browser.notifyFileOpened(targetPath);
     window.history.replaceState(
       { view: 'editor', file: targetPath } satisfies HistoryState,

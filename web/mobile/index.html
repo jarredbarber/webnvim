@@ -198,6 +198,33 @@
         background: var(--accent);
         color: var(--accent-fg);
       }
+      .mobile-notice {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .mobile-notice[hidden] {
+        display: none;
+      }
+      .mobile-notice-text {
+        flex: 1 1 0;
+        min-width: 0;
+      }
+      .mobile-notice-dismiss {
+        flex: 0 0 auto;
+        min-width: 44px;
+        min-height: 36px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--surface);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.82rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
       .mobile-main {
         position: relative;
         flex: 1 1 0;
@@ -948,6 +975,10 @@
           <button id="mobile-reload-btn" type="button" class="primary">Reload host version</button>
           <button id="mobile-copy-btn" type="button">Keep as copy</button>
         </div>
+      </div>
+      <div id="mobile-notice" class="mb-notice mobile-notice" role="status" aria-live="polite" hidden>
+        <span id="mobile-notice-text" class="mobile-notice-text"></span>
+        <button id="mobile-notice-dismiss" class="mobile-notice-dismiss" type="button" aria-label="Dismiss notice">Dismiss</button>
       </div>
       <main class="mobile-main">
         <section id="mobile-browser" class="mobile-browser" aria-label="File browser" hidden>
