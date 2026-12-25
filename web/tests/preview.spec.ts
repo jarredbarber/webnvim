@@ -431,6 +431,42 @@ test('a markdown update keeps the scroll position and a cursor move follows', as
   await expect(inFrame(page, 'p').first()).toBeInViewport();
 });
 
+test('a second update during an image decode keeps the scroll position', async ({ page }) => {
+  write('doc.md', 'first\n');
+  await open(page, 'doc.md');
+  await openPreview(page);
+  await expect(inFrame(page, 'p')).toHaveText('first');
+  const frame = await previewFrame(page);
+  // Hold each decode, so that the second update arrives during the first.
+  await frame.evaluate(() => {
+    const held: Array<() => void> = [];
+    Object.assign(window, { held });
+    HTMLImageElement.prototype.decode = () => new Promise<void>((resolve) => held.push(resolve));
+  });
+  const post = (height: number): Promise<void> =>
+    page.evaluate(
+      ([selector, px]) => {
+        const target = document.querySelector<HTMLIFrameElement>(selector)!.contentWindow!;
+        target.postMessage({ html: `<img><div id="h${px}" style="height:${px}px"></div>` }, '*');
+      },
+      [PANE, height] as const,
+    );
+  const release = (): Promise<void> =>
+    frame.evaluate(() => (window as unknown as { held: Array<() => void> }).held.splice(0).forEach((f) => f()));
+  await post(4000);
+  await expect(inFrame(page, '#h4000')).toBeAttached();
+  await release();
+  await frame.evaluate(() => window.scrollTo(0, 1000));
+  // The first of these is too short for the position, as a document is before its images load.
+  await post(10);
+  await post(5000);
+  await expect(inFrame(page, '#h5000')).toBeAttached();
+  await release();
+  await expect.poll(() => frame.evaluate(() => window.scrollY)).toBe(1000);
+  await page.waitForTimeout(200);
+  expect(await frame.evaluate(() => window.scrollY)).toBe(1000);
+});
+
 test('relative images and stylesheets are inlined', async ({ page }) => {
   write('docs/img/pic.png', PNG);
   write('docs/my pic.PNG', PNG);

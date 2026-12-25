@@ -113,3 +113,19 @@ test('onMessage ignores line, link, and escape messages from a mismatched source
   expect(h.focusCount()).toBe(2);
   expect(h.followedLinks).toEqual([{ fromPath: '/docs/a.md', link: 'other.md' }]);
 });
+
+test('a failed render does not block later posts', async () => {
+  const pane = new PreviewPane({
+    anchor: {} as Element,
+    focusEditor: () => undefined,
+    onClose: () => undefined,
+    onFollowLink: () => undefined,
+  });
+  const internal = pane as unknown as {
+    rendering: boolean;
+    render: (payload: object) => Promise<void>;
+  };
+  // The renderer module needs Vite, so its import fails in Node.
+  await expect(internal.render({ path: '/a.md', text: 'x', colors: {} })).rejects.toThrow();
+  expect(internal.rendering).toBe(false);
+});

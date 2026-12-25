@@ -143,7 +143,12 @@ function fetchNerdFontBytes(): Promise<Uint8Array | null> {
     cachedNerdFontBytesPromise = fetch(NERD_FONT_URL)
       .then((resp) => (resp.ok ? resp.arrayBuffer() : null))
       .then((buf) => (buf ? new Uint8Array(buf) : null))
-      .catch(() => null);
+      .catch(() => null)
+      .then((bytes) => {
+        // A failed fetch is not cached, so the next session tries again.
+        if (!bytes) cachedNerdFontBytesPromise = null;
+        return bytes;
+      });
   }
   return cachedNerdFontBytesPromise;
 }

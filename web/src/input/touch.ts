@@ -1,3 +1,4 @@
+import { resolveEventTimestamp } from './keyboard';
 import type { GridHitCoords, MouseControllerOptions } from './mouse';
 import {
   WheelAccumulator,
@@ -176,8 +177,9 @@ export class TouchController {
     if (ended === 'pending') {
       this.options.onTap();
       const { gridId, row, col } = this.hit;
-      this.options.onMouseInput('left', 'press', '', gridId, row, col);
-      this.options.onMouseInput('left', 'release', '', gridId, row, col);
+      const at = resolveEventTimestamp(e);
+      this.options.onMouseInput('left', 'press', '', gridId, row, col, at);
+      this.options.onMouseInput('left', 'release', '', gridId, row, col, at);
     } else if (ended === 'scroll') {
       this.startInertia();
     } else if (ended === 'long-press') {

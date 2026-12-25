@@ -85,6 +85,9 @@ test('keyEncode unit expectations', () => {
     encodeKeyboardEvent({ key: 'W', ctrlKey: true, altKey: false, shiftKey: false, metaKey: false }),
   ).toBe('<C-w>');
   expect(
+    encodeKeyboardEvent({ key: 'V', ctrlKey: false, altKey: false, shiftKey: false, metaKey: true }),
+  ).toBeNull();
+  expect(
     encodeKeyboardEvent({ key: '?', ctrlKey: true, altKey: false, shiftKey: true, metaKey: false }),
   ).toBe('<C-?>');
   expect(
