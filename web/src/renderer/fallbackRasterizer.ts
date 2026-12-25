@@ -18,6 +18,8 @@ type Canvas2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContex
 type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
 
 const MAX_BATCH_COLS = 16;
+const MAX_BATCH_ROWS = 16;
+const MAX_BATCH_ITEMS = MAX_BATCH_COLS * MAX_BATCH_ROWS;
 
 const EMOJI_SEQUENCE_RE =
   /\p{Extended_Pictographic}|\u{FE0F}|\u{200D}|[\u{1F1E6}-\u{1F1FF}]|[\u{1F3FB}-\u{1F3FF}]/u;
@@ -242,42 +244,46 @@ export class FallbackRasterizer {
     const originX = padX;
     const originY = padTop + Math.round(baseline);
 
-    const img1 = this.drawBatchPass(pass1, slotW, slotH, originX, originY);
-    if (!img1) return results;
-
     const pass2: BatchItem[] = [];
-    for (const item of pass1) {
-      if (!item.bounds) continue;
-      const rawW = item.bounds.maxX - item.bounds.minX + 1;
-      const rawH = item.bounds.maxY - item.bounds.minY + 1;
-      if (rawW > item.availW || rawH > item.availH) {
-        const scale = Math.min(item.availW / rawW, item.availH / rawH);
-        const scaledFontPx = Math.max(4, Math.floor(baseFontPx * scale));
-        if (scaledFontPx < baseFontPx) {
-          item.drawFontPx = scaledFontPx;
-          pass2.push(item);
+    for (let start = 0; start < pass1.length; start += MAX_BATCH_ITEMS) {
+      const chunk = pass1.slice(start, start + MAX_BATCH_ITEMS);
+      const img1 = this.drawBatchPass(chunk, slotW, slotH, originX, originY);
+      if (!img1) return results;
+
+      for (const item of chunk) {
+        if (!item.bounds) continue;
+        const rawW = item.bounds.maxX - item.bounds.minX + 1;
+        const rawH = item.bounds.maxY - item.bounds.minY + 1;
+        if (rawW > item.availW || rawH > item.availH) {
+          const scale = Math.min(item.availW / rawW, item.availH / rawH);
+          const scaledFontPx = Math.max(4, Math.floor(baseFontPx * scale));
+          if (scaledFontPx < baseFontPx) {
+            item.drawFontPx = scaledFontPx;
+            pass2.push(item);
+          } else {
+            const down = this.downsampleItem(item, baseline);
+            if (down) results[item.index] = down;
+          }
         } else {
-          const down = this.downsampleItem(item, baseline);
-          if (down) results[item.index] = down;
+          results[item.index] = this.extractItemGlyph(item, img1.data, img1.width, originX, originY, baseline);
         }
-      } else {
-        results[item.index] = this.extractItemGlyph(item, img1.data, img1.width, originX, originY, baseline);
       }
     }
 
-    if (pass2.length > 0) {
-      const img2 = this.drawBatchPass(pass2, slotW, slotH, originX, originY);
-      if (img2) {
-        for (const item of pass2) {
-          if (!item.bounds) continue;
-          const rawW = item.bounds.maxX - item.bounds.minX + 1;
-          const rawH = item.bounds.maxY - item.bounds.minY + 1;
-          if (rawW > item.availW || rawH > item.availH) {
-            const down = this.downsampleItem(item, baseline);
-            if (down) results[item.index] = down;
-          } else {
-            results[item.index] = this.extractItemGlyph(item, img2.data, img2.width, originX, originY, baseline);
-          }
+    for (let start = 0; start < pass2.length; start += MAX_BATCH_ITEMS) {
+      const chunk = pass2.slice(start, start + MAX_BATCH_ITEMS);
+      const img2 = this.drawBatchPass(chunk, slotW, slotH, originX, originY);
+      if (!img2) return results;
+
+      for (const item of chunk) {
+        if (!item.bounds) continue;
+        const rawW = item.bounds.maxX - item.bounds.minX + 1;
+        const rawH = item.bounds.maxY - item.bounds.minY + 1;
+        if (rawW > item.availW || rawH > item.availH) {
+          const down = this.downsampleItem(item, baseline);
+          if (down) results[item.index] = down;
+        } else {
+          results[item.index] = this.extractItemGlyph(item, img2.data, img2.width, originX, originY, baseline);
         }
       }
     }
