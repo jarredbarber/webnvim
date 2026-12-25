@@ -15,9 +15,15 @@ final class Forwarder {
 
     var lastError: NWError? { queue.sync { failure } }
 
+    private static func tcpParameters() -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        return NWParameters(tls: nil, tcp: tcp)
+    }
+
     /// Returns when the listener is ready. Throws if the port is busy.
     init() throws {
-        let parameters = NWParameters.tcp
+        let parameters = Self.tcpParameters()
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Self.port)!)
         parameters.allowLocalEndpointReuse = true // Connections of the previous launch can be in TIME_WAIT.
         listener = try NWListener(using: parameters)
@@ -53,7 +59,7 @@ final class Forwarder {
 
     private func accept(_ local: NWConnection) {
         guard let target else { return local.cancel() }
-        let remote = NWConnection(to: target, using: .tcp)
+        let remote = NWConnection(to: target, using: Self.tcpParameters())
         let close = { [weak self] in
             local.cancel()
             remote.cancel()
