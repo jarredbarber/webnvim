@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 
+use crate::atlas::clamp_dpr;
 use crate::grid::{CursorShape, EditorState, ResolvedLayer};
 
 /// Angular frequency (rad/s) for per-window smooth vertical scrolling.
-const SCROLL_OMEGA: f32 = 18.0;
+const SCROLL_OMEGA: f32 = 40.0;
 /// Angular frequency (rad/s) for leading cursor edges.
 const CURSOR_OMEGA_LEAD: f32 = 32.0;
 /// Angular frequency (rad/s) for trailing cursor edges.
 const CURSOR_OMEGA_TRAIL: f32 = 20.0;
-/// Sub-pixel convergence threshold below which springs snap cleanly to rest.
+/// Sub-pixel convergence threshold in CSS pixels for scroll springs (scaled by DPR).
+const SETTLE_EPSILON_CSS_PX: f32 = 0.25;
+/// Sub-pixel convergence threshold below which cursor springs snap cleanly to rest.
 const SETTLE_EPSILON_PX: f32 = 0.25;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -154,6 +157,7 @@ impl CursorSpring {
 pub struct AnimationState {
     pub smooth_scroll: bool,
     pub cursor_animation: bool,
+    dpr: f32,
     scrolls: HashMap<u64, ScrollSpringEntry>,
     cursor: CursorSpring,
 }
@@ -163,6 +167,7 @@ impl Default for AnimationState {
         Self {
             smooth_scroll: true,
             cursor_animation: false,
+            dpr: 1.0,
             scrolls: HashMap::new(),
             cursor: CursorSpring::default(),
         }
@@ -170,6 +175,14 @@ impl Default for AnimationState {
 }
 
 impl AnimationState {
+    pub fn set_dpr(&mut self, dpr: f32) {
+        self.dpr = clamp_dpr(dpr);
+    }
+
+    #[inline]
+    pub fn scroll_settle_epsilon_px(&self) -> f32 {
+        SETTLE_EPSILON_CSS_PX * self.dpr
+    }
     pub fn set_preferences(
         &mut self,
         smooth_scroll: bool,
@@ -333,9 +346,10 @@ impl AnimationState {
         let mut changed = false;
 
         if !self.scrolls.is_empty() {
+            let epsilon_px = self.scroll_settle_epsilon_px();
             let mut settled = Vec::new();
             for (&gid, entry) in &mut self.scrolls {
-                if !entry.spring.step(0.0, dt, SCROLL_OMEGA, SETTLE_EPSILON_PX) {
+                if !entry.spring.step(0.0, dt, SCROLL_OMEGA, epsilon_px) {
                     settled.push(gid);
                 }
                 changed = true;
@@ -444,5 +458,94 @@ impl AnimationState {
         } else {
             0.0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::BatchScrollInfo;
+
+    fn make_scroll_state(rows: usize, delta_rows: i64) -> EditorState {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 20, rows);
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: delta_rows,
+                has_grid_scroll: true,
+                grid_scroll_top: 0,
+                grid_scroll_bot: rows,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+        state
+    }
+
+    fn measure_settle_ms(delta_rows: i64, dpr: f32) -> (u32, f32) {
+        let mut state = make_scroll_state(40, delta_rows);
+        let ch = 22.0 * dpr;
+        let cw = 10.0 * dpr;
+        let mut anim = AnimationState::default();
+        anim.set_dpr(dpr);
+        anim.on_redraw_flush(&mut state, cw, ch);
+
+        let initial = anim.grid_scroll_offset_px(1);
+        assert!((initial - delta_rows as f32 * ch).abs() < 1e-3);
+
+        let mut prev = initial;
+        let mut step_ms = 0_u32;
+        let mut halfway_ms = 0_u32;
+        let dt_ms = 4_u32;
+        let dt = dt_ms as f32 / 1000.0;
+
+        while anim.has_active_animations() && step_ms < 2000 {
+            anim.step(&state, cw, ch, dt);
+            step_ms += dt_ms;
+            let cur = anim.grid_scroll_offset_px(1);
+            // Monotonic decay with zero overshoot
+            assert!(cur >= 0.0, "overshoot at {step_ms}ms (dpr={dpr}): {cur}");
+            assert!(cur <= prev + 1e-4, "non-monotonic at {step_ms}ms (dpr={dpr}): {cur} > {prev}");
+            if halfway_ms == 0 && cur <= initial * 0.5 {
+                halfway_ms = step_ms;
+            }
+            prev = cur;
+        }
+        assert!(!anim.has_active_animations(), "failed to settle within 2s (dpr={dpr})");
+        assert_eq!(anim.grid_scroll_offset_px(1), 0.0);
+        (halfway_ms, step_ms as f32)
+    }
+
+    #[test]
+    fn scroll_spring_settles_fast_and_identically_on_1x_and_2x_dpr() {
+        // Single-line keyboard scrolls animate through the fast spring (no discontinuity
+        // between 1-line and multi-line scrolls) and settle identically across 1x and 2x DPR.
+        let (half_1x_1l, settle_1x_1l) = measure_settle_ms(1, 1.0);
+        let (half_2x_1l, settle_2x_1l) = measure_settle_ms(1, 2.0);
+        assert!(half_1x_1l <= 60, "1x 1-line 50% response too slow: {half_1x_1l}ms");
+        assert!(half_2x_1l <= 60, "2x 1-line 50% response too slow: {half_2x_1l}ms");
+        assert!(settle_1x_1l <= 260.0, "1x 1-line settle too slow: {settle_1x_1l}ms");
+        assert!(settle_2x_1l <= 260.0, "2x 1-line settle too slow: {settle_2x_1l}ms");
+        assert_eq!(settle_1x_1l, settle_2x_1l);
+
+        let (_half_1x_15l, settle_1x_15l) = measure_settle_ms(15, 1.0);
+        let (_half_2x_15l, settle_2x_15l) = measure_settle_ms(15, 2.0);
+        assert!(settle_1x_15l <= 340.0, "1x 15-line settle too slow: {settle_1x_15l}ms");
+        assert!(settle_2x_15l <= 340.0, "2x 15-line settle too slow: {settle_2x_15l}ms");
+        assert_eq!(settle_1x_15l, settle_2x_15l);
+    }
+
+    #[test]
+    fn scroll_settle_epsilon_scales_with_clamped_dpr() {
+        let mut anim = AnimationState::default();
+        assert!((anim.scroll_settle_epsilon_px() - SETTLE_EPSILON_CSS_PX).abs() < 1e-6);
+
+        anim.set_dpr(2.0);
+        assert!((anim.scroll_settle_epsilon_px() - SETTLE_EPSILON_CSS_PX * 2.0).abs() < 1e-6);
+
+        anim.set_dpr(0.0);
+        assert!((anim.scroll_settle_epsilon_px() - SETTLE_EPSILON_CSS_PX).abs() < 1e-6);
     }
 }

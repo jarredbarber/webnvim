@@ -52,6 +52,7 @@ pub struct RenderLayer {
     pub margin_bottom: u16,
     pub margin_left: u16,
     pub margin_right: u16,
+    pub has_margins: bool,
     pub scroll_offset_y: f32,
     pub bg_start: u32,
     pub bg_count: u32,
@@ -205,7 +206,7 @@ impl InstanceBuffers {
 
         for layer in &self.layers {
             let target_scroll = anim.grid_scroll_offset_px(layer.grid_id);
-            if target_scroll == 0.0 && layer.applied_scroll_y != 0.0 {
+            if target_scroll == 0.0 && layer.applied_scroll_y != 0.0 && layer.has_margins {
                 return false;
             }
         }
@@ -832,6 +833,7 @@ impl InstanceBuffers {
                 margin_bottom: margins.map_or(0, |m| m.bottom),
                 margin_left: margins.map_or(0, |m| m.left),
                 margin_right: margins.map_or(0, |m| m.right),
+                has_margins,
                 scroll_offset_y: scroll_offset_px,
                 bg_start,
                 bg_count: bg_end - bg_start,
@@ -1139,5 +1141,115 @@ mod tests {
         assert!(delta != 0.0);
         assert!(buffers.apply_animation_deltas(1, &anim));
         assert_eq!(buffers.image_instances[1], before + delta);
+    }
+
+    #[test]
+    fn apply_animation_deltas_skips_rebuild_on_settle_without_margins() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 4, 4);
+        state.grids.get_mut(&1).unwrap().grid.set_cell(0, 0, "A", 0);
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: 1,
+                has_grid_scroll: true,
+                grid_scroll_top: 0,
+                grid_scroll_bot: 4,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut anim = AnimationState::default();
+        anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+
+        assert!(!buffers.layers[0].has_margins);
+        assert!(buffers.layers[0].applied_scroll_y > 0.0);
+
+        // Settle the spring to exact 0.0
+        assert!(anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0));
+        assert_eq!(anim.grid_scroll_offset_px(1), 0.0);
+
+        assert!(buffers.apply_animation_deltas(1, &anim));
+        assert_eq!(buffers.layers[0].applied_scroll_y, 0.0);
+        assert_eq!(buffers.layers[0].scroll_offset_y, 0.0);
+    }
+
+    #[test]
+    fn apply_animation_deltas_requests_rebuild_on_settle_with_viewport_margins() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 4, 4);
+        state.grids.get_mut(&1).unwrap().grid.set_cell(1, 0, "A", 0);
+        state.viewport_margins.insert(
+            1,
+            WinViewportMargins {
+                win: 1,
+                top: 1,
+                bottom: 0,
+                left: 0,
+                right: 0,
+            },
+        );
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: 1,
+                has_grid_scroll: true,
+                grid_scroll_top: 1,
+                grid_scroll_bot: 4,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut anim = AnimationState::default();
+        anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+
+        assert!(buffers.layers[0].has_margins);
+        assert!(anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0));
+        assert_eq!(anim.grid_scroll_offset_px(1), 0.0);
+
+        assert!(!buffers.apply_animation_deltas(1, &anim));
+    }
+
+    #[test]
+    fn apply_animation_deltas_requests_rebuild_on_settle_with_partial_scroll_bounds() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 4, 4);
+        state.grids.get_mut(&1).unwrap().grid.set_cell(1, 0, "A", 0);
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: 1,
+                has_grid_scroll: true,
+                grid_scroll_top: 1,
+                grid_scroll_bot: 3,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut anim = AnimationState::default();
+        anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+
+        assert!(buffers.layers[0].has_margins);
+        // Settling clears grid_scroll_bounds, so apply_animation_deltas must rely on layer.has_margins
+        assert!(anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0));
+        assert_eq!(anim.grid_scroll_offset_px(1), 0.0);
+        assert_eq!(anim.grid_scroll_bounds(1), None);
+
+        assert!(!buffers.apply_animation_deltas(1, &anim));
     }
 }

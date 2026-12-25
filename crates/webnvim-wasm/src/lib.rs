@@ -78,6 +78,7 @@ impl WebNvimCore {
             rpc_slicer: MsgpackStreamSlicer::new(),
             non_redraw_frames: VecDeque::new(),
         };
+        core.anim.set_dpr(core.atlas.dpr);
         core.anim
             .snap_all(&core.state, core.atlas.cell_width, core.atlas.cell_height);
         core.rebuild_buffers_now();
@@ -85,7 +86,9 @@ impl WebNvimCore {
     }
 
     pub fn set_metrics(&mut self, font_size_css: f32, line_height: f32, dpr: f32) {
-        if self.atlas.set_metrics(font_size_css, line_height, dpr) {
+        let changed = self.atlas.set_metrics(font_size_css, line_height, dpr);
+        self.anim.set_dpr(self.atlas.dpr);
+        if changed {
             self.anim
                 .snap_all(&self.state, self.atlas.cell_width, self.atlas.cell_height);
             self.rebuild_buffers_now();
@@ -2762,9 +2765,15 @@ mod tests {
         ]);
         assert!(process_and_rebuild(&mut core, &scroll_frame));
         assert_eq!(core.buffers.last_shaped_row_count, 10);
-        // Settle scroll to 0.0 -> rebuild runs with y shifted back, shape_grid_row still skipped
+        // Settle scroll to 0.0 without margins -> fast path skips full rebuild completely
+        let row0_y_before = core.buffers.glyph_instances[1];
+        let applied_before = core.buffers.layers[0].applied_scroll_y;
+        assert!(applied_before > 0.0);
         assert!(core.step_animations(1.0));
-        assert_eq!(core.buffers.last_shaped_row_count, 0);
+        assert_eq!(core.buffers.last_shaped_row_count, 10);
+        assert_eq!(core.buffers.layers[0].applied_scroll_y, 0.0);
+        assert_eq!(core.buffers.layers[0].scroll_offset_y, 0.0);
+        assert!((core.buffers.glyph_instances[1] - (row0_y_before - applied_before)).abs() < 1e-4);
 
         // Highlight change invalidates all rows
         let hl_change = encode_redraw(vec![
