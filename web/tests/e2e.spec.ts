@@ -1390,7 +1390,7 @@ test('MouseController unit: pointer capture, hitTestGrid lock, dedup, cancel, wh
   expect(mouseEvents).toHaveLength(countBeforeDispose);
 });
 
-test('MouseController unit: coalesces pointermove drags to 1 per rAF, flushes before release, and avoids getBoundingClientRect hot-path reads', () => {
+test('MouseController unit: dispatches pointermove drags immediately on cell change without rAF and avoids getBoundingClientRect hot-path reads', () => {
   const listeners = new Map<string, Set<(ev: unknown) => void>>();
   let rectCalls = 0;
   let rectWidth = 800;
@@ -1447,24 +1447,12 @@ test('MouseController unit: coalesces pointermove drags to 1 per rAF, flushes be
 
   const origRaf = globalThis.requestAnimationFrame;
   const origCancelRaf = globalThis.cancelAnimationFrame;
-  let nextRafId = 1;
-  const rafQueue = new Map<number, FrameRequestCallback>();
-  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    const id = nextRafId++;
-    rafQueue.set(id, cb);
-    return id;
+  let rafCalls = 0;
+  globalThis.requestAnimationFrame = ((_cb: FrameRequestCallback) => {
+    rafCalls += 1;
+    return rafCalls;
   }) as typeof requestAnimationFrame;
-  globalThis.cancelAnimationFrame = ((id: number) => {
-    rafQueue.delete(id);
-  }) as typeof cancelAnimationFrame;
-
-  const flushNextRaf = () => {
-    const entries = [...rafQueue.entries()];
-    rafQueue.clear();
-    for (const [, cb] of entries) {
-      cb(16);
-    }
-  };
+  globalThis.cancelAnimationFrame = ((_id: number) => {}) as typeof cancelAnimationFrame;
 
   try {
     // Uninitialized 0x0 rect falls back safely without locking 0x0 into cache
@@ -1494,39 +1482,34 @@ test('MouseController unit: coalesces pointermove drags to 1 per rAF, flushes be
       },
     });
 
-    // 1. Burst pointermoves within one frame coalesce into 1 drag with latest coords
+    // 1. Pointermoves dispatch immediately when (gridId, row, col) changes without scheduling rAF
     dispatch('pointerdown', { clientX: 15, clientY: 25 });
     dispatch('pointermove', { clientX: 25, clientY: 45 });
-    dispatch('pointermove', { clientX: 35, clientY: 65 });
+    dispatch('pointermove', { clientX: 29, clientY: 49 }); // same cell (2, 2) -> deduped
     dispatch('pointermove', { clientX: 55, clientY: 105 });
-    expect(events).toEqual([{ action: 'press', row: 1, col: 1 }]);
-    expect(rafQueue.size).toBe(1);
-
-    flushNextRaf();
+    expect(rafCalls).toBe(0);
     expect(events).toEqual([
       { action: 'press', row: 1, col: 1 },
+      { action: 'drag', row: 2, col: 2 },
       { action: 'drag', row: 5, col: 5 },
     ]);
 
-    // 2. Moving away and back to lastSent cell before rAF fires emits 0 redundant drag RPCs
-    dispatch('pointermove', { clientX: 75, clientY: 145 });
-    dispatch('pointermove', { clientX: 55, clientY: 105 });
-    flushNextRaf();
-    expect(events).toHaveLength(2);
+    // 2. Moving within lastSent cell emits 0 redundant drag RPCs
+    dispatch('pointermove', { clientX: 58, clientY: 108 });
+    expect(events).toHaveLength(3);
 
-    // 3. pointerup flushes pending drag immediately BEFORE release and cancels rAF
+    // 3. pointermove to a new cell followed by pointerup emits drag then release synchronously
     dispatch('pointermove', { clientX: 85, clientY: 165 });
-    expect(rafQueue.size).toBe(1);
     dispatch('pointerup', { clientX: 95, clientY: 185 });
-    expect(rafQueue.size).toBe(0);
-    expect(events.slice(2)).toEqual([
+    expect(rafCalls).toBe(0);
+    expect(events.slice(3)).toEqual([
       { action: 'drag', row: 8, col: 8 },
       { action: 'release', row: 9, col: 9 },
     ]);
 
     // 4. Wheel event also avoids getBoundingClientRect()
     dispatch('wheel', { clientX: 25, clientY: 45, deltaY: 60, deltaMode: 0 });
-    expect(events[4]).toEqual({ action: 'down', row: 2, col: 2 });
+    expect(events[5]).toEqual({ action: 'down', row: 2, col: 2 });
     expect(rectCalls).toBe(0);
 
     // 5. invalidate() + rectLeft update refreshes on next read
@@ -1535,12 +1518,14 @@ test('MouseController unit: coalesces pointermove drags to 1 per rAF, flushes be
     expect(cache.toCanvasPx(35, 45)).toEqual({ xPx: 25, yPx: 45 });
     expect(rectCalls).toBe(1);
 
-    // 6. dispose() cancels pending drag rAF cleanly
+    // 6. dispose() stops further drag dispatches cleanly without scheduling rAF
     dispatch('pointerdown', { clientX: 15, clientY: 25 });
     dispatch('pointermove', { clientX: 45, clientY: 85 });
-    expect(rafQueue.size).toBe(1);
+    expect(rafCalls).toBe(0);
     controller.dispose();
-    expect(rafQueue.size).toBe(0);
+    const countAfterDispose = events.length;
+    dispatch('pointermove', { clientX: 65, clientY: 125 });
+    expect(events).toHaveLength(countAfterDispose);
     cache.dispose();
   } finally {
     globalThis.requestAnimationFrame = origRaf;

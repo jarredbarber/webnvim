@@ -850,6 +850,53 @@ test('MouseController ignores click, pointerdown, and wheel when isPaused() is t
 
 test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS timers and runs checktime on focus', async () => {
   const timers = trackTimers();
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origNow = performance.now.bind(performance);
+  let fakeNow = 1000;
+  performance.now = () => fakeNow;
+
+  const makeTarget = () => {
+    const listeners = new Map<string, Set<() => void>>();
+    return {
+      addEventListener(type: string, cb: () => void) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        listeners.get(type)?.delete(cb);
+      },
+      dispatchEvent(ev: Event) {
+        for (const cb of [...(listeners.get(ev.type) ?? [])]) {
+          cb();
+        }
+        return true;
+      },
+    };
+  };
+
+  const mockWindow = makeTarget();
+  const mockDoc = Object.assign(makeTarget(), { visibilityState: 'visible' });
+  (globalThis as { window: unknown }).window = mockWindow;
+  (globalThis as { document: unknown }).document = mockDoc;
+
+  const countChecktimeRequests = (transport: SpyRpcTransport, startIdx: number): [number, [number, number, string, unknown[]][]] => {
+    const decoded = transport.sent
+      .slice(startIdx)
+      .map((bytes) => decodeMsgpack(bytes) as [number, number, string, unknown[]]);
+    const matches = decoded.filter(
+      (msg) =>
+        msg[2] === 'nvim_exec_lua' &&
+        typeof msg[3]?.[0] === 'string' &&
+        msg[3][0].includes('checktime'),
+    );
+    return [matches.length, matches];
+  };
+
   try {
     const requestedUrls: string[] = [];
     const fetchOn = (async (input: RequestInfo | URL) => {
@@ -885,32 +932,57 @@ test('SessionLifecycle probes /api/health without /api/nvim-config or IDBFS time
     transport.emitBytes(encodeMsgpack([1, attachReq[1], null, null]));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    if (typeof window !== 'undefined') {
-      const sentBefore = transport.sent.length;
-      window.dispatchEvent(new Event('focus'));
-      expect(transport.sent.length).toBeGreaterThan(sentBefore);
-      const decoded = transport.sent
-        .slice(sentBefore)
-        .map((bytes) => decodeMsgpack(bytes) as [number, number, string, unknown[]]);
-      expect(
-        decoded.some(
-          (msg) =>
-            msg[2] === 'nvim_exec_lua' &&
-            typeof msg[3]?.[0] === 'string' &&
-            msg[3][0].includes('checktime'),
-        ),
-      ).toBe(true);
-    }
+    // 1. Back-to-back visibilitychange (visible) and focus send exactly one checktime synchronously
+    const sentBeforeFirst = transport.sent.length;
+    mockDoc.dispatchEvent(new Event('visibilitychange'));
+    const [countAfterVis, reqsAfterVis] = countChecktimeRequests(transport, sentBeforeFirst);
+    expect(countAfterVis).toBe(1);
+    mockWindow.dispatchEvent(new Event('focus'));
+    expect(countChecktimeRequests(transport, sentBeforeFirst)[0]).toBe(1);
 
+    // 2. Even after cooldown elapses, a second event is suppressed while the first RPC is still in flight
+    fakeNow += 500;
+    mockWindow.dispatchEvent(new Event('focus'));
+    expect(countChecktimeRequests(transport, sentBeforeFirst)[0]).toBe(1);
+
+    // 3. Once the in-flight RPC settles (and cooldown already elapsed), a later focus triggers again
+    transport.emitBytes(encodeMsgpack([1, reqsAfterVis[0][1], null, null]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const sentBeforeSecond = transport.sent.length;
+    mockWindow.dispatchEvent(new Event('focus'));
+    const [countSecond, reqsSecond] = countChecktimeRequests(transport, sentBeforeSecond);
+    expect(countSecond).toBe(1);
+
+    // 4. Reverse order (focus followed immediately by visibilitychange) also deduplicates
+    mockDoc.dispatchEvent(new Event('visibilitychange'));
+    expect(countChecktimeRequests(transport, sentBeforeSecond)[0]).toBe(1);
+
+    // 5. Even if RPC settles immediately, duplicate within cooldown window is suppressed
+    transport.emitBytes(encodeMsgpack([1, reqsSecond[0][1], null, null]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fakeNow += 50;
+    mockWindow.dispatchEvent(new Event('focus'));
+    expect(countChecktimeRequests(transport, sentBeforeSecond)[0]).toBe(1);
+
+    // 6. After cooldown elapses, focus triggers again
+    fakeNow += 500;
+    mockWindow.dispatchEvent(new Event('focus'));
+    expect(countChecktimeRequests(transport, sentBeforeSecond)[0]).toBe(2);
+
+    // 7. dispose() unbinds listeners and leaves no timers
     session.dispose();
     expect(timers.activeIntervals.size).toBe(0);
 
-    if (typeof window !== 'undefined') {
-      const sentBefore = transport.sent.length;
-      window.dispatchEvent(new Event('focus'));
-      expect(transport.sent.length).toBe(sentBefore);
-    }
+    fakeNow += 500;
+    const sentBeforeDisposed = transport.sent.length;
+    mockWindow.dispatchEvent(new Event('focus'));
+    mockDoc.dispatchEvent(new Event('visibilitychange'));
+    expect(transport.sent.length).toBe(sentBeforeDisposed);
   } finally {
+    performance.now = origNow;
+    (globalThis as { window?: unknown }).window = origWindow;
+    (globalThis as { document?: unknown }).document = origDoc;
     timers.restore();
   }
 });
