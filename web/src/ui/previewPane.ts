@@ -1,30 +1,54 @@
-/** The `:WebnvimPreview` pane: a header and a sandboxed frame beside the canvas. */
-import type { PreviewColors, PreviewPayload } from '../net';
+/** The Markdown preview pane: a header and a sandboxed frame shared by desktop and `/mobile/`. */
+import type { PreviewColors, PreviewPayload } from '../net/protocol';
+import type { PreviewAssetReader } from './previewDocument';
 
 type OpenPayload = Extract<PreviewPayload, { open: true; text: string }>;
+
+export interface PreviewHeaderHandle {
+  element: HTMLElement;
+  setPath: (path: string) => void;
+}
 
 export interface PreviewPaneOptions {
   /** The pane goes after this element. */
   anchor: Element;
   focusEditor: () => void;
-  callLua: (code: string, args: unknown[]) => void;
+  onClose: () => void;
+  onFollowLink: (fromPath: string, link: string) => void;
+  /** Called with the 0-based `data-line` of the top visible block when the user scrolls the frame. */
+  onScrollLine?: (line: number) => void;
+  /** Optional asset reader override (used by `/mobile/` to route through `hostFs`). */
+  assetReader?: PreviewAssetReader;
+  /** Optional header renderer override; defaults to the desktop path + close button header. */
+  renderHeader?: (ctx: { path: string; onClose: () => void }) => PreviewHeaderHandle;
+  /** Optional CSS class added to the pane root element. */
+  paneClassName?: string;
 }
 
 /** The parser builds each object with the same key order. */
 const sameColors = (a: PreviewColors, b: PreviewColors): boolean =>
   JSON.stringify(a) === JSON.stringify(b);
 
+function countMaxLine(text: string): number {
+  let maxLine = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) maxLine += 1;
+  }
+  return maxLine;
+}
+
 export class PreviewPane {
   /** Loaded on first use: it has Vite-only imports, and Node tests load this file. */
   private doc!: typeof import('./previewDocument');
   private pane: HTMLDivElement | null = null;
-  private pathLabel: HTMLSpanElement | null = null;
+  private setHeaderPath: ((path: string) => void) | null = null;
   private frame: HTMLIFrameElement | null = null;
   private frameLoaded = false;
   /** The newest buffer state that was received. */
   private latest: OpenPayload | null = null;
   /** What the frame shows, or will show when it loads. */
-  private shown: { path: string; content: string; colors: PreviewColors } | null = null;
+  private shown: { path: string; content: string; colors: PreviewColors; maxLine: number } | null =
+    null;
   private sentContent = '';
   private sentLine: number | null = null;
   /** Makes a finished render stale after a newer one starts or the pane closes. */
@@ -72,7 +96,7 @@ export class PreviewPane {
     this.shown = null;
     this.pane?.remove();
     this.pane = null;
-    this.pathLabel = null;
+    this.setHeaderPath = null;
     this.frame = null;
     window.removeEventListener('message', this.onMessage);
   }
@@ -86,12 +110,13 @@ export class PreviewPane {
       text,
       this.doc.documentDirectory(path),
       isStale,
+      this.options.assetReader,
     );
     if (isStale()) return;
     this.rendering = false;
     // New colors need a new `srcdoc`: the frame has no message for them.
     const reload = this.shown?.path !== path || !sameColors(this.shown.colors, colors);
-    this.shown = { path, content, colors };
+    this.shown = { path, content, colors, maxLine: countMaxLine(text) };
     if (reload) {
       this.load(content, colors);
     } else {
@@ -117,36 +142,51 @@ export class PreviewPane {
     this.frameLoaded = false;
     this.sentContent = content;
     this.sentLine = null;
+    const path = this.shown!.path || '[No Name]';
     if (this.frame) {
       this.frame.replaceWith(frame);
     } else {
-      this.createPane().append(frame);
+      this.createPane(path).append(frame);
       window.addEventListener('message', this.onMessage);
     }
     this.frame = frame;
-    const path = this.shown!.path || '[No Name]';
-    this.pathLabel!.textContent = this.pathLabel!.title = path;
+    this.setHeaderPath?.(path);
   }
 
-  private createPane(): HTMLDivElement {
+  private readonly handleCloseClick = (): void => {
+    this.options.focusEditor();
+    this.options.onClose();
+  };
+
+  private createPane(initialPath: string): HTMLDivElement {
     const pane = (this.pane = document.createElement('div'));
-    pane.className = 'editor-preview-pane';
-    const header = document.createElement('div');
-    header.className = 'editor-preview-header';
-    this.pathLabel = document.createElement('span');
-    this.pathLabel.className = 'editor-preview-path';
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'editor-preview-close';
-    close.setAttribute('aria-label', 'Close preview');
-    close.textContent = '\u00d7';
-    // Neovim closes the pane, so that the Lua state stays correct.
-    close.addEventListener('click', () => {
-      this.options.focusEditor();
-      this.options.callLua('require("webnvim.preview").close()', []);
-    });
-    header.append(this.pathLabel, close);
-    pane.append(header);
+    pane.className = this.options.paneClassName
+      ? `editor-preview-pane ${this.options.paneClassName}`
+      : 'editor-preview-pane';
+    if (this.options.renderHeader) {
+      const handle = this.options.renderHeader({
+        path: initialPath,
+        onClose: this.handleCloseClick,
+      });
+      this.setHeaderPath = handle.setPath;
+      pane.append(handle.element);
+    } else {
+      const header = document.createElement('div');
+      header.className = 'editor-preview-header';
+      const pathLabel = document.createElement('span');
+      pathLabel.className = 'editor-preview-path';
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'editor-preview-close';
+      close.setAttribute('aria-label', 'Close preview');
+      close.textContent = '\u00d7';
+      close.addEventListener('click', this.handleCloseClick);
+      header.append(pathLabel, close);
+      pane.append(header);
+      this.setHeaderPath = (path: string) => {
+        pathLabel.textContent = pathLabel.title = path;
+      };
+    }
     this.options.anchor.after(pane);
     return pane;
   }
@@ -166,17 +206,30 @@ export class PreviewPane {
     this.frame?.contentWindow?.postMessage(message, '*');
   }
 
-  /** The frame is untrusted. It can ask for focus on the editor, or to follow a link. */
+  /** The frame is untrusted. It can ask for focus, to follow a link, or report its visible line. */
   private readonly onMessage = (event: MessageEvent): void => {
     if (event.source !== this.frame?.contentWindow) return;
-    if (event.data === this.doc.ESCAPE_MESSAGE) {
+    const data = event.data;
+    if (data === this.doc.ESCAPE_MESSAGE) {
       this.options.focusEditor();
       return;
     }
-    const link = (event.data as { link?: unknown } | null)?.link;
-    if (typeof link !== 'string') return;
-    // A new document replaces the frame, so focus must not stay in it.
-    this.options.focusEditor();
-    this.options.callLua('require("webnvim.preview").follow(...)', [this.shown?.path ?? '', link]);
+    if (!data || typeof data !== 'object') return;
+    const record = data as { link?: unknown; line?: unknown };
+    if (typeof record.link === 'string') {
+      // A new document replaces the frame, so focus must not stay in it.
+      this.options.focusEditor();
+      this.options.onFollowLink(this.shown?.path ?? '', record.link);
+      return;
+    }
+    const maxLine = this.shown?.maxLine ?? -1;
+    if (
+      typeof record.line === 'number' &&
+      Number.isSafeInteger(record.line) &&
+      record.line >= 0 &&
+      record.line <= maxLine
+    ) {
+      this.options.onScrollLine?.(record.line);
+    }
   };
 }

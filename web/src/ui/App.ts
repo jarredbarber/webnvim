@@ -712,7 +712,9 @@ export async function mountEditorView(
     preview = new PreviewPane({
       anchor: canvas,
       focusEditor: () => keyboard?.focus(),
-      callLua: (code, args) => session.execLua(code, args),
+      onClose: () => session.execLua('require("webnvim.preview").close()', []),
+      onFollowLink: (fromPath, link) =>
+        session.execLua('require("webnvim.preview").follow(...)', [fromPath, link]),
     });
 
     cleanupUi = (): void => {
