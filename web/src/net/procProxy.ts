@@ -284,9 +284,10 @@ export class ProcProxy {
       if (!this.client) throw new Error('no host connection');
       await this.client.waitUntilOpen();
       if (this.disposed) return;
-      const env = msg.env.map((entry) => {
+      // An entry without `=` names no variable.
+      const env = msg.env.flatMap((entry) => {
         const at = entry.indexOf('=', 1);
-        return [entry.slice(0, at), entry.slice(at + 1)] as const;
+        return at < 0 ? [] : [[entry.slice(0, at), entry.slice(at + 1)] as const];
       });
       proc.handle = this.client.spawn(
         {

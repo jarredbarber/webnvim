@@ -184,7 +184,7 @@ test('WorkerTransport.close() while large message is pending cancels drain timer
   expect(drained.length).toBe(15);
   await new Promise((r) => setTimeout(r, 30));
   expect(Atomics.load(ringState, 0)).toBe(15);
-  expect(w.posted.length).toBe(postedCountAtClose + 1); // only the shutdown message
+  expect(w.posted.length).toBe(postedCountAtClose);
   expect(errors).toEqual([]);
 });
 
@@ -344,7 +344,6 @@ test('WorkerTransport partial-frame drain timeout (offset > 0) closes transport,
   expect(rpc.isOpen()).toBe(false);
   expect(Atomics.load(ringState, 2)).toBe(1);
   expect(w.terminated).toBe(true);
-  expect(w.posted).toContainEqual({ type: 'shutdown' });
   expect(headFailures).toHaveLength(1);
   expect(headFailures[0].message).toContain('drain timed out');
   expect(queuedFailures).toHaveLength(1);

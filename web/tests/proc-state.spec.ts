@@ -3,9 +3,11 @@ import {
   PROC_EXIT,
   PROC_FRAME_HEADER_BYTES,
   PROC_RING_HEADER_BYTES,
+  PROC_SOCK_FAILED,
   PROC_STARTED,
   PROC_STATE,
 } from '../src/net/procFrames';
+import { HOSTFS_ERRNO as ERRNO } from '../src/worker/errno';
 import { installProc } from '../src/worker/proc';
 
 /** `proc.ts` without a browser: frames go into the ring as the page would write them. */
@@ -25,7 +27,15 @@ function setup() {
     Atomics.store(head, 0, at + PROC_FRAME_HEADER_BYTES + body.length);
   };
   const module = {
-    FS: { registerDevice() {}, makedev: () => 0, cwd: () => '/work' },
+    FS: {
+      registerDevice() {},
+      makedev: () => 0,
+      cwd: () => '/work',
+      nextfd: () => 3,
+      mkdev() {},
+      open: () => ({ fd: 3 }),
+      unlink() {},
+    },
     HEAPU8: { buffer: new ArrayBuffer(4096) },
     ccall: () => 0,
   };
@@ -39,7 +49,8 @@ function setup() {
       -1,
       -1,
     );
-  return { proc, push, spawn };
+  const sock = (module as unknown as { webnvimSock: any }).webnvimSock;
+  return { proc, sock, push, spawn };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -79,4 +90,13 @@ test('proc: a process without a terminal has no name and no state', () => {
   proc.poll();
   expect(proc.ptyName(pid)).toBe('');
   expect(proc.takeState(pid)).toBe(0);
+});
+
+test('sock: a UDP `bind` that fails returns its errno at once', () => {
+  const { sock, push } = setup();
+  push(PROC_SOCK_FAILED, FIRST_PID, text('{"errno":"EADDRINUSE"}'));
+  const fd = sock.socket(2, true);
+  const started = Date.now();
+  expect(sock.bind(fd, { tcp: { host: '127.0.0.1', port: 1 } })).toBe(-ERRNO.EADDRINUSE);
+  expect(Date.now() - started).toBeLessThan(1000);
 });

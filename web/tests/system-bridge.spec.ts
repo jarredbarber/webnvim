@@ -3,6 +3,7 @@ import {
   SystemProtocolError,
   SystemWsClient,
   WS_CLOSED,
+  WS_CLOSING,
   WS_CONNECTING,
   WS_OPEN,
   computeReconnectDelayMs,
@@ -102,4 +103,32 @@ test('SystemWsClient correlates spawn requests, protocol errors, and reconnects 
   await expect(inflight.started).rejects.toThrow(/closed|disposed/i);
   await expect(inflight.exit).rejects.toThrow(/closed|disposed/i);
   expect(client.isDisposed()).toBe(true);
+});
+
+test('SystemWsClient.connect() over a closing socket fails what waited on it', async () => {
+  const sockets: MockWebSocket[] = [];
+  const client = new SystemWsClient({
+    url: 'ws://127.0.0.1:3000/ws',
+    createWebSocket: (url) => {
+      const ws = new MockWebSocket(url);
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  let closed = 0;
+  client.onClose(() => closed++);
+  client.connect();
+  sockets[0].emitOpen();
+  const job = client.spawn({ command: 'cat', closeStdin: false });
+  const exit = Promise.all([
+    expect(job.started).rejects.toThrow('System WebSocket closed'),
+    expect(job.exit).rejects.toThrow('System WebSocket closed'),
+  ]);
+
+  sockets[0].readyState = WS_CLOSING;
+  client.connect();
+  await exit;
+  expect(sockets.length).toBe(2);
+  expect(closed).toBe(1);
+  client.close();
 });

@@ -751,7 +751,7 @@ export function createHostFs(m: EmscriptenModule) {
       unlink(parent: HostNode, name: string): void {
         const path = childPath(parent, name);
         // The copy can have opened the file through a symlink, so compare the final nodes.
-        if (keepNode && m.FS.lookupPath(path, { follow: true }).node === keepNode) {
+        if (keepNode && isPathOf(path, keepNode)) {
           keepNode = null;
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.EBUSY);
         }
@@ -760,16 +760,23 @@ export function createHostFs(m: EmscriptenModule) {
         // A held backup that the daemon did not confirm only leaves memory.
         const hostPath = held ? held.hostPath : path;
         if (hostPath !== undefined) {
-          client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(hostPath)}`);
-          cache.drop(hostPath);
+          try {
+            client.json('DELETE', `/api/fs/unlink?path=${encodeURIComponent(hostPath)}`);
+          } finally {
+            // A failure also shows that the cache can be wrong.
+            cache.drop(hostPath);
+          }
         }
         if (node) backups.delete(node);
         parent._hostChildren?.delete(name);
       },
       rmdir(parent: HostNode, name: string): void {
         const path = childPath(parent, name);
-        client.json('DELETE', `/api/fs/rmdir?path=${encodeURIComponent(path)}`);
-        cache.drop(path, true);
+        try {
+          client.json('DELETE', `/api/fs/rmdir?path=${encodeURIComponent(path)}`);
+        } finally {
+          cache.drop(path, true);
+        }
         if (parent._hostChildren) {
           parent._hostChildren.delete(name);
         }
@@ -787,11 +794,15 @@ export function createHostFs(m: EmscriptenModule) {
       },
       symlink(parent: HostNode, newName: string, oldPath: string): HostNode {
         const linkPath = childPath(parent, newName);
-        const stat = client.json<HostStat>('POST', '/api/fs/symlink', {
-          target: oldPath,
-          link_path: linkPath,
-        });
-        cache.drop(linkPath);
+        let stat: HostStat;
+        try {
+          stat = client.json<HostStat>('POST', '/api/fs/symlink', {
+            target: oldPath,
+            link_path: linkPath,
+          });
+        } finally {
+          cache.drop(linkPath);
+        }
         cache.putStat(linkPath, false, stat, false);
         cache.putLink(linkPath, oldPath);
         return createHostNode(parent, newName, stat.mode, stat.rdev || 0);

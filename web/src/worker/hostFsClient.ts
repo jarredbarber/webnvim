@@ -142,7 +142,7 @@ export class HostFsClient {
       xhr.responseType = responseType;
     }
     if (body !== null) {
-      if (body instanceof Uint8Array) {
+      if (ArrayBuffer.isView(body)) {
         xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       } else if (typeof body === 'string') {
         xhr.setRequestHeader('Content-Type', 'application/json');

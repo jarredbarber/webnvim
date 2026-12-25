@@ -5,7 +5,6 @@ import {
   attachModule,
   attachRing,
   installStdinRead,
-  shutdownStdin,
 } from '../src/worker/stdio';
 
 class FakeErrnoError extends Error {
@@ -165,8 +164,8 @@ test('stdin read: empty ring throws ErrnoError(EAGAIN) and notifies tail', () =>
 });
 
 test('stdin read: empty ring after shutdown returns EOF (0)', () => {
-  const { read } = setup(16);
-  shutdownStdin();
+  const { state, read } = setup(16);
+  Atomics.store(state, 2, 1); // as `WorkerTransport` does before it ends the worker
   expect(read(new Uint8Array(8), 0, 8)).toBe(0);
 });
 
