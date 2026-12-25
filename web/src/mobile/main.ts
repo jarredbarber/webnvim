@@ -539,6 +539,7 @@ class MobileEditorApp {
   }
 
   private async switchFile(targetPath: string): Promise<boolean> {
+    const gen = this.sessionGen;
     if (this.view && !this.readOnly && this.isDirty()) {
       // Persist latest local edits synchronously before flushing so offline/conflicted drafts stay safe.
       saveDraft(this.filePath, {
@@ -551,9 +552,11 @@ class MobileEditorApp {
       this.clearSaveTimer();
       if (!this.conflicted) {
         await this.flushAllPendingSaves();
+        if (gen !== this.sessionGen) return false;
       }
     }
     const loaded = await this.loadFileData(targetPath);
+    if (gen !== this.sessionGen) return false;
     if (!loaded.ok) return false;
     this.applyLoadedFile(targetPath, loaded);
     this.browser.notifyFileOpened(targetPath);

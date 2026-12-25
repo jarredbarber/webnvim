@@ -222,7 +222,7 @@ export class MobilePreviewController {
   }
 
   private async editCurrent(): Promise<void> {
-    this.loadGeneration += 1;
+    const generation = ++this.loadGeneration;
     const current = this.currentEntry();
     if (!current) return;
     if (current.path === this.callbacks.getEditorFilePath()) {
@@ -230,6 +230,7 @@ export class MobilePreviewController {
       return;
     }
     const ok = await this.callbacks.openInEditor(current.path);
+    if (generation !== this.loadGeneration || this.disposed) return;
     if (!ok) {
       this.setNotice(`Cannot open ${current.path} in editor.`);
       return;
