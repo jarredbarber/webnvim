@@ -87,7 +87,6 @@ class MobileEditorApp {
   private readonly previewSlot = requireEl<HTMLDivElement>('mobile-key-row-slot');
 
   private readonly languageCompartment = new Compartment();
-  private readonly lineSeparatorCompartment = new Compartment();
   private readonly themeCompartment = new Compartment();
   private readonly fontSizeCompartment = new Compartment();
   private readonly lineWrapCompartment = new Compartment();
@@ -733,7 +732,6 @@ class MobileEditorApp {
       highlightActiveLine(),
       history(),
       this.contentAttrsCompartment.of(EditorView.contentAttributes.of(this.editorContentAttrs())),
-      this.lineSeparatorCompartment.of(EditorState.lineSeparator.of(this.eol)),
       this.languageCompartment.of(md ? markdown({ codeLanguages: languages }) : []),
       keymap.of([...(md ? markdownKeymap : []), ...defaultKeymap, ...historyKeymap]),
       EditorState.readOnly.of(this.readOnly),
@@ -927,9 +925,6 @@ class MobileEditorApp {
       try {
         this.view.dispatch({
           changes: { from: 0, to: this.view.state.doc.length, insert: decoded.file.text },
-          effects: this.lineSeparatorCompartment.reconfigure(
-            EditorState.lineSeparator.of(this.eol),
-          ),
         });
       } finally {
         this.suppressingDocChange = false;

@@ -10,6 +10,17 @@ export type DecodeFileResult = { ok: true; file: DecodedTextFile } | { ok: false
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const utf8Encoder = new TextEncoder();
+const LINE_BREAK_RE = /\r\n|\n|\r/g;
+
+function detectDominantEol(text: string): '\n' | '\r\n' {
+  let crlf = 0;
+  let lf = 0;
+  for (const match of text.matchAll(LINE_BREAK_RE)) {
+    if (match[0] === '\r\n') crlf += 1;
+    else if (match[0] === '\n') lf += 1;
+  }
+  return crlf > lf ? '\r\n' : '\n';
+}
 
 export function decodeHostFile(bytes: Uint8Array): DecodeFileResult {
   if (bytes.byteLength > MAX_MOBILE_FILE_BYTES) {
@@ -25,8 +36,9 @@ export function decodeHostFile(bytes: Uint8Array): DecodeFileResult {
     return { ok: false, error: 'This file is not valid UTF-8 and cannot be opened.' };
   }
   const hasBom = raw.startsWith('\uFEFF');
-  const text = hasBom ? raw.slice(1) : raw;
-  const eol: '\n' | '\r\n' = text.includes('\r\n') ? '\r\n' : '\n';
+  const body = hasBom ? raw.slice(1) : raw;
+  const eol = detectDominantEol(body);
+  const text = body.replace(LINE_BREAK_RE, eol);
   return { ok: true, file: { text, hasBom, eol } };
 }
 

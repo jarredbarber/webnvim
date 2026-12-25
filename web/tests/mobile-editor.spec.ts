@@ -290,6 +290,117 @@ test('preserves CRLF line endings, UTF-8 BOM, and missing final newline', async 
     .toBe(0);
 });
 
+async function pasteText(page: Page, text: string): Promise<void> {
+  await page.locator('.cm-content').evaluate((el, value) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', value);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, text);
+}
+
+test('mixed CRLF and LF files render separate lines without autosaving until edited', async ({
+  page,
+}) => {
+  const cases = [
+    { name: 'crlf-maj.txt', raw: 'a\r\nb\r\nc\nd', expectedSaved: 'a\r\nb\r\nc\r\nd!' },
+    { name: 'lf-maj.txt', raw: 'a\r\nb\nc\nd', expectedSaved: 'a\nb\nc\nd!' },
+    { name: 'tie.txt', raw: 'a\r\nb\nc', expectedSaved: 'a\nb\nc!' },
+  ];
+
+  for (const c of cases) {
+    const filePath = path.join(daemon.workdir, c.name);
+    fs.writeFileSync(filePath, c.raw, 'utf8');
+    let writeCount = 0;
+    const onRequest = (req: import('@playwright/test').Request): void => {
+      if (new URL(req.url()).pathname === '/api/fs/write') writeCount += 1;
+    };
+    page.on('request', onRequest);
+
+    try {
+      await openMobile(page, filePath);
+      await waitForEditor(page);
+
+      const lines = await page.locator('.cm-line').allTextContents();
+      expect(lines, c.name).toEqual(c.raw.split(/\r\n|\n|\r/));
+      expect(lines.some((line) => line.includes('\n') || line.includes('\r'))).toBe(false);
+
+      // Opening without editing must not write back or alter host bytes.
+      await page.waitForTimeout(700);
+      expect(writeCount, c.name).toBe(0);
+      expect(fs.readFileSync(filePath, 'utf8'), c.name).toBe(c.raw);
+
+      await page.locator('.cm-line').last().click();
+      await page.keyboard.press('End');
+      await page.keyboard.type('!');
+
+      await expect.poll(() => fs.readFileSync(filePath, 'utf8'), { message: c.name }).toBe(c.expectedSaved);
+    } finally {
+      page.off('request', onRequest);
+    }
+  }
+});
+
+test('pasting opposite line endings splits lines instead of collapsing', async ({ page }) => {
+  const crlfFile = path.join(daemon.workdir, 'paste-crlf.txt');
+  fs.writeFileSync(crlfFile, 'one\r\ntwo', 'utf8');
+  await openMobile(page, crlfFile);
+  await waitForEditor(page);
+
+  await page.locator('.cm-line').last().click();
+  await page.keyboard.press('End');
+  await pasteText(page, '\nthree\nfour');
+
+  await expect(page.locator('.cm-line')).toHaveText(['one', 'two', 'three', 'four']);
+  await expect
+    .poll(() => fs.readFileSync(crlfFile, 'utf8'))
+    .toBe('one\r\ntwo\r\nthree\r\nfour');
+
+  const lfFile = path.join(daemon.workdir, 'paste-lf.txt');
+  fs.writeFileSync(lfFile, 'one\ntwo', 'utf8');
+  await openMobile(page, lfFile);
+  await waitForEditor(page);
+
+  await page.locator('.cm-line').last().click();
+  await page.keyboard.press('End');
+  await pasteText(page, '\r\nthree\r\nfour');
+
+  await expect(page.locator('.cm-line')).toHaveText(['one', 'two', 'three', 'four']);
+  await expect
+    .poll(() => fs.readFileSync(lfFile, 'utf8'))
+    .toBe('one\ntwo\nthree\nfour');
+});
+
+test('reloadHostVersion splits mixed host edits and switches to reloaded dominant EOL', async ({
+  page,
+}) => {
+  const filePath = path.join(daemon.workdir, 'reload-mixed.txt');
+  fs.writeFileSync(filePath, 'base', 'utf8');
+  await openMobile(page, filePath);
+  await waitForEditor(page);
+
+  // External edit introduces mixed CRLF-majority content.
+  await page.waitForTimeout(20);
+  fs.writeFileSync(filePath, 'h1\r\nh2\r\nh3\nh4', 'utf8');
+
+  // Trigger conflict with a local edit.
+  await page.locator('.cm-content').click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' local');
+  await expect(page.locator('#mobile-status')).toHaveText('conflict');
+
+  // Reload host version: should split all 4 lines cleanly and adopt CRLF as dominant EOL.
+  await page.getByRole('button', { name: 'Reload host version' }).click();
+  await expect(page.locator('#mobile-status')).toHaveText('saved');
+  await expect(page.locator('.cm-line')).toHaveText(['h1', 'h2', 'h3', 'h4']);
+
+  await page.locator('.cm-line').last().click();
+  await page.keyboard.press('End');
+  await page.keyboard.type('!');
+  await expect
+    .poll(() => fs.readFileSync(filePath, 'utf8'))
+    .toBe('h1\r\nh2\r\nh3\r\nh4!');
+});
+
 test('refuses binary, invalid UTF-8, and files over 1 MiB without mounting editor', async ({
   page,
 }) => {
