@@ -447,6 +447,10 @@ async fn static_dir_serving_returns_index_fallback_and_coop_coep_headers() {
         .await
         .unwrap_or_else(|e| panic!("GET manifest: {e}"));
     assert_eq!(manifest.status().as_u16(), 200);
+    assert_eq!(
+        header(&manifest, "content-type"),
+        Some("application/manifest+json")
+    );
     assert_coop_coep_headers(manifest.headers());
 }
 

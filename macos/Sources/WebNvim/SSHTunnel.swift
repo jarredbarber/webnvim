@@ -184,7 +184,7 @@ final class SSHTunnel {
         stopped = true
         guard process.isRunning else { return }
         process.terminate()
-        _ = exited.wait(timeout: .now() + 2)
+        if exited.wait(timeout: .now() + 2) == .timedOut { kill(process.processIdentifier, SIGKILL) }
     }
 }
 

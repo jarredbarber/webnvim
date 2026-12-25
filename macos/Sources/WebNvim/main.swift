@@ -17,6 +17,7 @@ func parseServerURL(_ text: String) -> (url: URL?, reason: String) {
     else { return (nil, "Enter a full URL, such as https://webnvim.example.com or ssh://user@host.") }
     guard ["http", "https", "ssh"].contains(scheme)
     else { return (nil, "The URL must start with https://, http:// or ssh://.") }
+    guard (1...65535).contains(url.port ?? 1) else { return (nil, "The port must be from 1 to 65535.") }
     // Nothing else reaches ssh. A password would also be saved as plain text.
     if scheme == "ssh" {
         guard let host = url.host, !host.isEmpty, !host.hasPrefix("-"), url.user?.hasPrefix("-") != true,
@@ -160,8 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             if userScriptOrigin != nil { makeWebView() }
             // A dropped file or link must not replace the editor. WebKit also refuses clipboard calls without
             // a user gesture, and yank and paste come from the worker.
+            let quoted = String(decoding: try! JSONEncoder().encode(origin), as: UTF8.self)
             let script = """
-                if (location.origin === '\(origin.replacingOccurrences(of: "'", with: "\\'"))') {
+                if (location.origin === \(quoted)) {
                   for (const type of ['dragover', 'drop']) window.addEventListener(type, (event) => event.preventDefault());
                   if (navigator.clipboard) {
                     const post = (message) => window.webkit.messageHandlers.clipboard.postMessage(message);
@@ -487,7 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 let text = (try? result.get()) as? String ?? "\(result)"
                 print(text)
                 let expected = [
-                    #""crossOriginIsolated":true"#, #""nvimConnected":true"#, #""systemConnected":true"#,
+                    #""clipboardRoute":true"#, #""crossOriginIsolated":true"#, #""nvimConnected":true"#, #""systemConnected":true"#,
                     #""fsStatus":200"#, #""tokenHidden":true"#,
                 ]
                 exit(expected.allSatisfy(text.contains) ? 0 : 1)

@@ -482,6 +482,14 @@ impl SockManager {
                 kind,
             }) => ready(self.bind(stream_id, &addr, kind)),
             SystemRequest::SockListen(SockOpen {
+                stream_id,
+                kind: SockKind::Datagram,
+                ..
+            }) => ready(SystemResponse::SockFailed {
+                stream_id,
+                errno: "EOPNOTSUPP".to_owned(),
+            }),
+            SystemRequest::SockListen(SockOpen {
                 stream_id, addr, ..
             }) => {
                 let bound = lock(&shared.entries).remove(&stream_id);
@@ -865,6 +873,17 @@ mod tests {
         ));
         let (_conn, peer) = host.accept().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(peer.port(), bound);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_socket_cannot_listen() {
+        let (tx, _events) = mpsc::channel(8);
+        let manager = SockManager::new(tx);
+        let listen = SystemRequest::SockListen(datagram(1, &loopback(0)));
+        let failed = reply(&manager, listen).await;
+        assert!(
+            matches!(failed, SystemResponse::SockFailed { ref errno, .. } if errno == "EOPNOTSUPP")
+        );
     }
 
     #[tokio::test]

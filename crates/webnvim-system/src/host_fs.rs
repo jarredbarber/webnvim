@@ -1207,7 +1207,7 @@ impl HostFsService {
         if !meta.is_file() || meta.len() > PREFETCH_MAX_FILE_BYTES {
             return None;
         }
-        std::fs::read(&canon).ok().map(|bytes| content_hash(&bytes))
+        read_at_most(&canon, PREFETCH_MAX_FILE_BYTES).map(|bytes| content_hash(&bytes))
     }
 
     #[must_use]
@@ -1438,12 +1438,9 @@ impl<'a> PrefetchWalker<'a> {
         if self.result.files.contains_key(&key) {
             return;
         }
-        let Ok(bytes) = std::fs::read(canon_file) else {
+        let Some(bytes) = read_at_most(canon_file, PREFETCH_MAX_FILE_BYTES) else {
             return;
         };
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > PREFETCH_MAX_FILE_BYTES {
-            return;
-        }
         if self.total_file_bytes.saturating_add(bytes.len()) > PREFETCH_MAX_TOTAL_BYTES {
             return;
         }
@@ -1542,10 +1539,29 @@ impl<'a> PrefetchWalker<'a> {
     }
 }
 
+/// `None` if the file has more than `limit` bytes, also when it grew after `stat`.
+fn read_at_most(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (u64::try_from(bytes.len()).ok()? <= limit).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn read_at_most_refuses_a_longer_file() {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("{e}"));
+        let path = tmp.path().join("f");
+        std::fs::write(&path, "abc").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_at_most(&path, 3), Some(b"abc".to_vec()));
+        assert_eq!(read_at_most(&path, 2), None);
+    }
 
     #[cfg(unix)]
     #[test]
