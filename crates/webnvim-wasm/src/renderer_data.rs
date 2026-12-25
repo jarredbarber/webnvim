@@ -4,7 +4,9 @@ use rustybuzz::UnicodeBuffer;
 
 use crate::animation::AnimationState;
 use crate::atlas::{GlyphAtlas, GlyphKey, FONT_FALLBACK};
-use crate::grid::{CursorShape, EditorState, LayerKind, ResolvedStyle, UnderlineStyle};
+use crate::grid::{
+    CursorShape, EditorState, LayerKind, ResolvedLayer, ResolvedStyle, UnderlineStyle,
+};
 use crate::placeholder::{self, IMAGE_STRIDE_FLOATS};
 use crate::primitives::{
     emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
@@ -80,6 +82,17 @@ pub struct HitTestCoords {
     pub row: u32,
     pub col: u32,
     pub is_floating: bool,
+}
+
+impl Default for HitTestCoords {
+    fn default() -> Self {
+        Self {
+            grid_id: 1,
+            row: 0,
+            col: 0,
+            is_floating: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -857,68 +870,92 @@ impl InstanceBuffers {
         true
     }
 
-    fn layer_coords(layer: &RenderLayer, x_px: f32, y_px: f32, cw: f32, ch: f32) -> HitTestCoords {
-        let max_row = layer.grid_height.saturating_sub(1);
-        let max_col = layer.grid_width.saturating_sub(1);
-        let row = if ch > 0.0 {
-            ((y_px - layer.origin_y) / ch).floor().max(0.0) as u32
-        } else {
-            0
-        }
-        .min(max_row);
-        let col = if cw > 0.0 {
-            ((x_px - layer.origin_x) / cw).floor().max(0.0) as u32
-        } else {
-            0
-        }
-        .min(max_col);
-        HitTestCoords {
-            grid_id: layer.grid_id as u32,
-            row,
-            col,
-            is_floating: layer.is_floating,
-        }
-    }
+}
 
-    /// Maps canvas pixel coordinates `(x_px, y_px)` to the topmost visible focusable `(grid, row, col)`.
-    pub fn hit_test(&self, x_px: f32, y_px: f32, cw: f32, ch: f32) -> HitTestCoords {
-        for layer in self.layers.iter().rev() {
-            if !layer.focusable {
-                continue;
-            }
-            if x_px >= layer.clip_x
-                && x_px < layer.clip_x + layer.clip_w
-                && y_px >= layer.clip_y
-                && y_px < layer.clip_y + layer.clip_h
-            {
-                return Self::layer_coords(layer, x_px, y_px, cw, ch);
-            }
-        }
-        if let Some(root) = self.layers.first() {
-            return Self::layer_coords(root, x_px, y_px, cw, ch);
-        }
-        HitTestCoords {
-            grid_id: 1,
-            row: 0,
-            col: 0,
-            is_floating: false,
-        }
+fn resolved_layer_coords(
+    layer: &ResolvedLayer,
+    x_px: f32,
+    y_px: f32,
+    cw: f32,
+    ch: f32,
+) -> HitTestCoords {
+    let origin_x = layer.col * cw;
+    let origin_y = layer.row * ch;
+    let max_row = layer.height.saturating_sub(1) as u32;
+    let max_col = layer.width.saturating_sub(1) as u32;
+    let row = if ch > 0.0 {
+        ((y_px - origin_y) / ch).floor().max(0.0) as u32
+    } else {
+        0
     }
+    .min(max_row);
+    let col = if cw > 0.0 {
+        ((x_px - origin_x) / cw).floor().max(0.0) as u32
+    } else {
+        0
+    }
+    .min(max_col);
+    HitTestCoords {
+        grid_id: layer.grid_id as u32,
+        row,
+        col,
+        is_floating: layer.kind == LayerKind::Float,
+    }
+}
 
-    /// Maps `(x_px, y_px)` into a specific grid's cell coordinates (clamped to that grid's bounds).
-    pub fn hit_test_grid(
-        &self,
-        grid_id: u64,
-        x_px: f32,
-        y_px: f32,
-        cw: f32,
-        ch: f32,
-    ) -> HitTestCoords {
-        if let Some(layer) = self.layers.iter().find(|l| l.grid_id == grid_id) {
-            return Self::layer_coords(layer, x_px, y_px, cw, ch);
+fn hit_test_layers(
+    layers: &[ResolvedLayer],
+    x_px: f32,
+    y_px: f32,
+    cw: f32,
+    ch: f32,
+) -> HitTestCoords {
+    for layer in layers.iter().rev() {
+        if !layer.focusable {
+            continue;
         }
-        self.hit_test(x_px, y_px, cw, ch)
+        let clip_x = layer.col * cw;
+        let clip_y = layer.row * ch;
+        let clip_w = layer.width as f32 * cw;
+        let clip_h = layer.height as f32 * ch;
+        if x_px >= clip_x && x_px < clip_x + clip_w && y_px >= clip_y && y_px < clip_y + clip_h {
+            return resolved_layer_coords(layer, x_px, y_px, cw, ch);
+        }
     }
+    if let Some(root) = layers.first() {
+        return resolved_layer_coords(root, x_px, y_px, cw, ch);
+    }
+    HitTestCoords::default()
+}
+
+/// Maps canvas pixel coordinates `(x_px, y_px)` to the topmost visible focusable `(grid, row, col)`
+/// directly from `EditorState::visible_layers()` without rebuilding GPU instance buffers.
+pub fn hit_test_state(
+    state: &EditorState,
+    x_px: f32,
+    y_px: f32,
+    cw: f32,
+    ch: f32,
+) -> HitTestCoords {
+    let layers = state.visible_layers();
+    hit_test_layers(&layers, x_px, y_px, cw, ch)
+}
+
+/// Maps `(x_px, y_px)` into a specific grid's cell coordinates (clamped to that grid's bounds)
+/// directly from `EditorState::visible_layers()` without rebuilding GPU instance buffers.
+pub fn hit_test_grid_state(
+    state: &EditorState,
+    grid_id: u64,
+    x_px: f32,
+    y_px: f32,
+    cw: f32,
+    ch: f32,
+) -> HitTestCoords {
+    let layers = state.visible_layers();
+    if let Some(layer) = layers.iter().find(|l| l.grid_id == grid_id) {
+        return resolved_layer_coords(layer, x_px, y_px, cw, ch);
+    }
+    hit_test_layers(&layers, x_px, y_px, cw, ch)
 }
 
 #[cfg(test)]

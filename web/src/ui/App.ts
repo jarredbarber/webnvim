@@ -543,32 +543,22 @@ export async function mountEditorView(
     syncAnimationPrefs();
 
     const hitTestCoords = (xPx: number, yPx: number) => {
-      core.rebuild_if_dirty();
-      const res = core.hit_test(xPx, yPx);
-      try {
-        return {
-          gridId: res.grid_id,
-          row: res.row,
-          col: res.col,
-          isFloating: res.is_floating,
-        };
-      } finally {
-        res.free();
-      }
+      core.hit_test(xPx, yPx);
+      return {
+        gridId: core.hit_test_grid_id(),
+        row: core.hit_test_row(),
+        col: core.hit_test_col(),
+        isFloating: core.hit_test_is_floating(),
+      };
     };
 
     const hitTestGridCoords = (gridId: number, xPx: number, yPx: number) => {
-      core.rebuild_if_dirty();
-      const res = core.hit_test_grid(gridId, xPx, yPx);
-      try {
-        return {
-          gridId: res.grid_id,
-          row: res.row,
-          col: res.col,
-        };
-      } finally {
-        res.free();
-      }
+      core.hit_test_grid(gridId, xPx, yPx);
+      return {
+        gridId: core.hit_test_grid_id(),
+        row: core.hit_test_row(),
+        col: core.hit_test_col(),
+      };
     };
 
     keyboard = new KeyboardController({

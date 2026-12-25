@@ -21,30 +21,10 @@ use crate::grid::{CursorShape, EditorState};
 use crate::placeholder::IMAGE_STRIDE_FLOATS;
 use crate::primitives::PRIMITIVE_STRIDE_FLOATS;
 use crate::renderer_data::{
-    rgb_to_rgba_f32, HitTestCoords, InstanceBuffers, RenderLayer, GLYPH_STRIDE_FLOATS,
-    QUAD_STRIDE_FLOATS,
+    hit_test_grid_state, hit_test_state, rgb_to_rgba_f32, HitTestCoords, InstanceBuffers,
+    RenderLayer, GLYPH_STRIDE_FLOATS, QUAD_STRIDE_FLOATS,
 };
 use crate::slicer::MsgpackStreamSlicer;
-
-#[wasm_bindgen]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HitTestResult {
-    pub grid_id: u32,
-    pub row: u32,
-    pub col: u32,
-    pub is_floating: bool,
-}
-
-impl From<HitTestCoords> for HitTestResult {
-    fn from(c: HitTestCoords) -> Self {
-        Self {
-            grid_id: c.grid_id,
-            row: c.row,
-            col: c.col,
-            is_floating: c.is_floating,
-        }
-    }
-}
 
 #[wasm_bindgen]
 pub struct WebNvimCore {
@@ -53,6 +33,7 @@ pub struct WebNvimCore {
     buffers: InstanceBuffers,
     anim: AnimationState,
     buffers_dirty: bool,
+    last_hit_test: HitTestCoords,
     rpc_slicer: MsgpackStreamSlicer,
     non_redraw_frames: VecDeque<Vec<u8>>,
 }
@@ -75,6 +56,7 @@ impl WebNvimCore {
             buffers: InstanceBuffers::default(),
             anim: AnimationState::default(),
             buffers_dirty: false,
+            last_hit_test: HitTestCoords::default(),
             rpc_slicer: MsgpackStreamSlicer::new(),
             non_redraw_frames: VecDeque::new(),
         };
@@ -456,22 +438,41 @@ impl WebNvimCore {
         self.layer(idx).map_or(0, |l| l.overlay_count)
     }
 
-    pub fn hit_test(&self, x_px: f32, y_px: f32) -> HitTestResult {
-        self.buffers
-            .hit_test(x_px, y_px, self.atlas.cell_width, self.atlas.cell_height)
-            .into()
+    pub fn hit_test(&mut self, x_px: f32, y_px: f32) {
+        self.last_hit_test = hit_test_state(
+            &self.state,
+            x_px,
+            y_px,
+            self.atlas.cell_width,
+            self.atlas.cell_height,
+        );
     }
 
-    pub fn hit_test_grid(&self, grid_id: u32, x_px: f32, y_px: f32) -> HitTestResult {
-        self.buffers
-            .hit_test_grid(
-                grid_id as u64,
-                x_px,
-                y_px,
-                self.atlas.cell_width,
-                self.atlas.cell_height,
-            )
-            .into()
+    pub fn hit_test_grid(&mut self, grid_id: u32, x_px: f32, y_px: f32) {
+        self.last_hit_test = hit_test_grid_state(
+            &self.state,
+            grid_id as u64,
+            x_px,
+            y_px,
+            self.atlas.cell_width,
+            self.atlas.cell_height,
+        );
+    }
+
+    pub fn hit_test_grid_id(&self) -> u32 {
+        self.last_hit_test.grid_id
+    }
+
+    pub fn hit_test_row(&self) -> u32 {
+        self.last_hit_test.row
+    }
+
+    pub fn hit_test_col(&self) -> u32 {
+        self.last_hit_test.col
+    }
+
+    pub fn hit_test_is_floating(&self) -> bool {
+        self.last_hit_test.is_floating
     }
 
     pub fn default_bg_r(&self) -> f32 {
@@ -1437,14 +1438,23 @@ mod tests {
         assert!(core.layer_glyph_count(right_idx) >= 5);
 
         // Hit-test inside left split, separator on grid 1, and right split
-        let hit_left = core.hit_test(5.0 * cw + 1.0, 2.0 * ch + 1.0);
-        assert_eq!((hit_left.grid_id, hit_left.row, hit_left.col), (2, 2, 5));
+        core.hit_test(5.0 * cw + 1.0, 2.0 * ch + 1.0);
+        assert_eq!(
+            (core.hit_test_grid_id(), core.hit_test_row(), core.hit_test_col()),
+            (2, 2, 5)
+        );
 
-        let hit_sep = core.hit_test(40.0 * cw + 1.0, 5.0 * ch + 1.0);
-        assert_eq!((hit_sep.grid_id, hit_sep.row, hit_sep.col), (1, 5, 40));
+        core.hit_test(40.0 * cw + 1.0, 5.0 * ch + 1.0);
+        assert_eq!(
+            (core.hit_test_grid_id(), core.hit_test_row(), core.hit_test_col()),
+            (1, 5, 40)
+        );
 
-        let hit_right = core.hit_test(43.0 * cw + 1.0, 1.0 * ch + 1.0);
-        assert_eq!((hit_right.grid_id, hit_right.row, hit_right.col), (4, 1, 2));
+        core.hit_test(43.0 * cw + 1.0, 1.0 * ch + 1.0);
+        assert_eq!(
+            (core.hit_test_grid_id(), core.hit_test_row(), core.hit_test_col()),
+            (4, 1, 2)
+        );
     }
 
     #[test]
@@ -1546,8 +1556,16 @@ mod tests {
 
         // Hit-test at (row=6, col=13): covered by non-focusable float 12 (z=80) AND focusable float 10 (z=60).
         // Must pass through float 12 and hit float 10 at local (1, 3).
-        let hit = core.hit_test(13.0 * cw + 1.0, 6.0 * ch + 1.0);
-        assert_eq!((hit.grid_id, hit.row, hit.col, hit.is_floating), (10, 1, 3, true));
+        core.hit_test(13.0 * cw + 1.0, 6.0 * ch + 1.0);
+        assert_eq!(
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
+            (10, 1, 3, true)
+        );
     }
 
     #[test]
@@ -2567,16 +2585,145 @@ mod tests {
 
         // Hit-test inside Float(10, z=50) AND Message(3, z=200), outside Float(11):
         // (row 22, col 5) must hit Message(3), NOT Float(10)!
-        let hit_msg = core.hit_test(5.0 * cw + 1.0, 22.0 * ch + 1.0);
-        assert_eq!((hit_msg.grid_id, hit_msg.row, hit_msg.col, hit_msg.is_floating), (3, 1, 5, false));
+        core.hit_test(5.0 * cw + 1.0, 22.0 * ch + 1.0);
+        assert_eq!(
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
+            (3, 1, 5, false)
+        );
 
         // Hit-test inside Float(11, z=250) AND Message(3, z=200):
         // (row 22, col 24) must hit Float(11)!
-        let hit_top_float = core.hit_test(24.0 * cw + 1.0, 22.0 * ch + 1.0);
+        core.hit_test(24.0 * cw + 1.0, 22.0 * ch + 1.0);
         assert_eq!(
-            (hit_top_float.grid_id, hit_top_float.row, hit_top_float.col, hit_top_float.is_floating),
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
             (11, 2, 4, true)
         );
+    }
+
+    #[test]
+    fn hit_test_reflects_pending_redraw_without_rebuilding_buffers() {
+        let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        let cw = core.cell_width();
+        let ch = core.cell_height();
+
+        let initial = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(1), Value::from(80), Value::from(24)]),
+                Value::Array(vec![Value::from(2), Value::from(40), Value::from(22)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1002),
+                    Value::from(0),
+                    Value::from(0),
+                    Value::from(40),
+                    Value::from(22),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_stream(&initial));
+        assert!(core.rebuild_if_dirty());
+        assert!(!core.buffers_dirty());
+
+        // Move split 2 to col 30, add focusable float 10 at (row 4, col 10), and non-focusable
+        // float 12 on top at (row 4, col 10) without calling rebuild_if_dirty().
+        let pending = encode_redraw(vec![
+            Value::Array(vec![
+                Value::from("grid_resize"),
+                Value::Array(vec![Value::from(10), Value::from(20), Value::from(8)]),
+                Value::Array(vec![Value::from(12), Value::from(10), Value::from(4)]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_pos"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1002),
+                    Value::from(0),
+                    Value::from(30),
+                    Value::from(40),
+                    Value::from(22),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_float_pos"),
+                Value::Array(vec![
+                    Value::from(10),
+                    Value::from(1010),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(4.0),
+                    Value::from(10.0),
+                    Value::from(true),
+                    Value::from(50),
+                ]),
+                Value::Array(vec![
+                    Value::from(12),
+                    Value::from(1012),
+                    Value::from("NW"),
+                    Value::from(1),
+                    Value::from(4.0),
+                    Value::from(10.0),
+                    Value::from(false),
+                    Value::from(80),
+                ]),
+            ]),
+            Value::Array(vec![Value::from("flush")]),
+        ]);
+        assert!(core.process_rpc_stream(&pending));
+        assert!(core.buffers_dirty());
+
+        // Must pass through non-focusable float 12 and hit focusable float 10 at local (1, 2).
+        core.hit_test(12.0 * cw + 1.0, 5.0 * ch + 1.0);
+        assert_eq!(
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
+            (10, 1, 2, true)
+        );
+        assert!(core.buffers_dirty());
+
+        // hit_test_grid must reflect split 2's new origin at col 30 without rebuilding.
+        core.hit_test_grid(2, 35.0 * cw + 1.0, 3.0 * ch + 1.0);
+        assert_eq!(
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
+            (2, 3, 5, false)
+        );
+        assert!(core.buffers_dirty());
+
+        // Unknown grid falls back to topmost focusable layer at (x, y) without rebuilding.
+        core.hit_test_grid(999, 12.0 * cw + 1.0, 5.0 * ch + 1.0);
+        assert_eq!(
+            (
+                core.hit_test_grid_id(),
+                core.hit_test_row(),
+                core.hit_test_col(),
+                core.hit_test_is_floating()
+            ),
+            (10, 1, 2, true)
+        );
+        assert!(core.buffers_dirty());
     }
 
     #[test]
