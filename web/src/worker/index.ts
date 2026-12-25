@@ -21,7 +21,7 @@ import {
   attachModule,
   attachRing,
   flushStderr,
-  installStdinGetChar,
+  installStdinRead,
   installStdoutWrite,
   markReadable,
   shutdownStdin,
@@ -259,7 +259,7 @@ self.onmessage = async (ev: MessageEvent) => {
 
       const stdinStream = m.FS.streams[0] as StdinStream | null;
       const stdoutStream = m.FS.streams[1] as StdoutStream | null;
-      installStdinGetChar(stdinStream);
+      installStdinRead(stdinStream);
       installStdoutWrite(stdoutStream);
 
       ensureRuntimeDirsAndParserStubs(m, hasWorkspace ? [] : runtimeXdgDirs);

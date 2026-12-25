@@ -1,5 +1,6 @@
 /** Neovim's stdio: stdin from the shared ring buffer, stdout and stderr to the page. */
 import type { EmscriptenModule, StdinStream, StdoutStream } from './emscripten';
+import { HOSTFS_ERRNO } from './errno';
 
 export const STDIN_FD = 9;
 
@@ -48,25 +49,15 @@ export function shutdownStdin(): void {
   markReadable();
 }
 
-// Only `get_char` calls this, after `attachRing`.
-function popByte(ring: Int32Array, data: Uint8Array): number {
-  const head = Atomics.load(ring, 0);
-  const tail = Atomics.load(ring, 1);
-  if (head === tail) return -1;
-  const b = data[tail];
-  const nextTail = (tail + 1) % cap;
-  Atomics.store(ring, 1, nextTail);
-  if ((nextTail & 0x3fff) === 0) {
-    Atomics.notify(ring, 1, 1);
-  }
-  return b;
+function postTransfer(message: unknown, transfer: Transferable[]): void {
+  (postMessage as unknown as (msg: unknown, t: Transferable[]) => void)(message, transfer);
 }
 
 export function flushStderr(): void {
   if (stderrBuffer.length === 0) return;
   const bytes = new Uint8Array(stderrBuffer);
   stderrBuffer = [];
-  postMessage({ type: 'stderr', bytes }, [bytes.buffer]);
+  postTransfer({ type: 'stderr', bytes }, [bytes.buffer]);
 }
 
 export function writeStderr(c: number): void {
@@ -84,27 +75,44 @@ export function installStdoutWrite(stdoutStream: StdoutStream | null): void {
     if (length > 0) {
       const view = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length);
       const chunk = view.slice();
-      postMessage({ type: 'stdout', bytes: chunk }, [chunk.buffer]);
+      postTransfer({ type: 'stdout', bytes: chunk }, [chunk.buffer]);
     }
     return length;
   };
 }
 
-export function installStdinGetChar(stdinStream: StdinStream | null): void {
-  if (!stdinStream?.tty?.ops) {
-    throw new Error('stdin stream has no .tty.ops');
+export function installStdinRead(stdinStream: StdinStream | null): void {
+  if (!stdinStream?.stream_ops || typeof stdinStream.stream_ops.read !== 'function') {
+    throw new Error('stdin stream has no stream_ops.read');
   }
-  stdinStream.tty.ops.get_char = function () {
-    const b = popByte(state!, ringData!);
-    if (b !== -1) {
+  stdinStream.stream_ops.read = function (_stream, buffer, offset, length) {
+    if (length <= 0) {
+      return 0;
+    }
+    const ring = state!;
+    const data = ringData!;
+    const head = Atomics.load(ring, 0);
+    const tail = Atomics.load(ring, 1);
+    const unread = (head - tail + cap) % cap;
+    if (unread === 0) {
       markReadable();
-      return b;
+      Atomics.notify(ring, 1, 1);
+      if (Atomics.load(ring, 2) === 1) {
+        return 0;
+      }
+      throw new moduleRef!.FS.ErrnoError(HOSTFS_ERRNO.EAGAIN);
     }
+    const toRead = Math.min(length, unread);
+    const dst = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, toRead);
+    const first = Math.min(toRead, cap - tail);
+    dst.set(data.subarray(tail, tail + first), 0);
+    if (first < toRead) {
+      dst.set(data.subarray(0, toRead - first), first);
+    }
+    const nextTail = (tail + toRead) % cap;
+    Atomics.store(ring, 1, nextTail);
+    Atomics.notify(ring, 1, 1);
     markReadable();
-    Atomics.notify(state!, 1, 1);
-    if (Atomics.load(state!, 2) === 1) {
-      return null;
-    }
-    return undefined;
+    return toRead;
   };
 }

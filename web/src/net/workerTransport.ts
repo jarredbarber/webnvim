@@ -292,8 +292,9 @@ export class WorkerTransport implements RpcTransport {
       const unread = (nextHead - currentTail + this.cap) % this.cap;
       Atomics.store(this.sharedState, 1 + this.stdinFd, unread);
       this.wakeEventLoop();
+    } else {
+      this.worker.postMessage({ type: 'readable-hint' });
     }
-    this.worker.postMessage({ type: 'readable-hint' });
   }
 
   private wakeEventLoop(): void {

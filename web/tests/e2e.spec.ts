@@ -616,15 +616,20 @@ test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, queues
   expect(initMsg.cap).toBe(16);
   expect(initMsg.wasmBaseUrl).toBe('/nvim-wasm/');
 
-  const sharedMem = new SharedArrayBuffer(4 * (1 + 256 + 256));
-  const sharedView = new Int32Array(sharedMem);
-  w.emitMessage({ type: 'shared-info', memory: sharedMem, statePtr: 0, stdinFd: 9 });
   w.emitMessage({ type: 'ready' });
   expect(readyCount).toBe(1);
   expect(transport.isOpen()).toBe(true);
 
   const ringState = new Int32Array(initMsg.sab, 0, 3);
   const ringData = new Uint8Array(initMsg.sab, 12, 16);
+
+  // Before shared-info attaches sharedState, commitRingHead posts readable-hint fallback
+  expect(transport.send(new Uint8Array([1]))).toBe(true);
+  expect(w.posted.filter((m) => (m as { type?: string }).type === 'readable-hint')).toHaveLength(1);
+
+  const sharedMem = new SharedArrayBuffer(4 * (1 + 256 + 256));
+  const sharedView = new Int32Array(sharedMem);
+  w.emitMessage({ type: 'shared-info', memory: sharedMem, statePtr: 0, stdinFd: 9 });
 
   // Advance tail to index 10 so next 10-byte write wraps around capacity 16
   Atomics.store(ringState, 0, 10);
@@ -636,7 +641,8 @@ test('WorkerTransport SharedArrayBuffer ring buffer writes, wraps around, queues
   expect(Array.from(ringData.slice(0, 4))).toEqual([16, 17, 18, 19]);
   expect(Atomics.load(sharedView, 0)).toBe(1);
   expect(Atomics.load(sharedView, 1 + 9)).toBe(10);
-  expect(w.posted.some((m) => (m as { type?: string }).type === 'readable-hint')).toBe(true);
+  // Once sharedState is active, Atomics.notify wakes uv__io_poll and no new readable-hint is posted
+  expect(w.posted.filter((m) => (m as { type?: string }).type === 'readable-hint')).toHaveLength(1);
 
   // Overflow beyond free (free is 5 bytes, requesting 8 <= maxQueuedBytes=16) queues and drains in FIFO order
   expect(transport.send(new Uint8Array([20, 21, 22, 23, 24, 25, 26, 27]))).toBe(true);
