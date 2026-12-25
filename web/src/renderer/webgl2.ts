@@ -261,43 +261,78 @@ void main() {
 }
 `;
 
-function compileShader(gl: WebGL2RenderingContext, type: number, source: string): WebGLShader {
-  const shader = gl.createShader(type);
-  if (!shader) {
-    throw new Error('Failed to create WebGL shader');
-  }
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    const info = gl.getShaderInfoLog(shader) ?? 'Unknown shader compile error';
-    gl.deleteShader(shader);
-    throw new Error(info);
-  }
-  return shader;
-}
-
-function createProgram(
+function createPrograms(
   gl: WebGL2RenderingContext,
-  vsSource: string,
-  fsSource: string,
-): WebGLProgram {
-  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSource);
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSource);
-  const program = gl.createProgram();
-  if (!program) {
-    throw new Error('Failed to create WebGL program');
+  defs: ReadonlyArray<readonly [string, string]>,
+): WebGLProgram[] {
+  const entries: Array<{ vs: WebGLShader; fs: WebGLShader; program: WebGLProgram }> = [];
+  const cleanupEntries = (): void => {
+    for (const e of entries) {
+      gl.deleteShader(e.vs);
+      gl.deleteShader(e.fs);
+      gl.deleteProgram(e.program);
+    }
+  };
+
+  for (const [vsSource, fsSource] of defs) {
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    if (!vs) {
+      cleanupEntries();
+      throw new Error('Failed to create WebGL shader');
+    }
+    gl.shaderSource(vs, vsSource);
+    gl.compileShader(vs);
+
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    if (!fs) {
+      gl.deleteShader(vs);
+      cleanupEntries();
+      throw new Error('Failed to create WebGL shader');
+    }
+    gl.shaderSource(fs, fsSource);
+    gl.compileShader(fs);
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      cleanupEntries();
+      throw new Error('Failed to create WebGL program');
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    entries.push({ vs, fs, program });
   }
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const info = gl.getProgramInfoLog(program) ?? 'Unknown link error';
-    gl.deleteProgram(program);
-    throw new Error(info);
+
+  let error: Error | null = null;
+  const programs: WebGLProgram[] = [];
+  for (const { vs, fs, program } of entries) {
+    if (!error && !gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const vsOk = gl.getShaderParameter(vs, gl.COMPILE_STATUS);
+      const fsOk = gl.getShaderParameter(fs, gl.COMPILE_STATUS);
+      const info = !vsOk
+        ? (gl.getShaderInfoLog(vs) ?? 'Unknown vertex shader compile error')
+        : !fsOk
+          ? (gl.getShaderInfoLog(fs) ?? 'Unknown fragment shader compile error')
+          : (gl.getProgramInfoLog(program) ?? 'Unknown link error');
+      error = new Error(info);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (error) {
+      gl.deleteProgram(program);
+    } else {
+      programs.push(program);
+    }
   }
-  return program;
+  if (error) {
+    for (const p of programs) {
+      gl.deleteProgram(p);
+    }
+    throw error;
+  }
+  return programs;
 }
 
 function createInstancedQuadVao(
@@ -533,27 +568,43 @@ export class WebGL2Renderer {
   private initGlResources(): void {
     const gl = this.gl;
 
-    this.quadProgram = createProgram(gl, QUAD_VS, QUAD_FS);
+    const [
+      quadProgram,
+      glyphProgram,
+      primitiveProgram,
+      imageProgram,
+      blurProgram,
+      blitProgram,
+    ] = createPrograms(gl, [
+      [QUAD_VS, QUAD_FS],
+      [GLYPH_VS, GLYPH_FS],
+      [PRIMITIVE_VS, PRIMITIVE_FS],
+      [IMAGE_VS, IMAGE_FS],
+      [FULLSCREEN_VS, BLUR_FS],
+      [FULLSCREEN_VS, BLIT_FS],
+    ]);
+
+    this.quadProgram = quadProgram;
     this.quadResolutionLoc = gl.getUniformLocation(this.quadProgram, 'u_resolution');
 
-    this.glyphProgram = createProgram(gl, GLYPH_VS, GLYPH_FS);
+    this.glyphProgram = glyphProgram;
     this.glyphResolutionLoc = gl.getUniformLocation(this.glyphProgram, 'u_resolution');
     this.glyphAtlasLoc = gl.getUniformLocation(this.glyphProgram, 'u_atlas');
 
-    this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
+    this.primitiveProgram = primitiveProgram;
     this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
 
-    this.imageProgram = createProgram(gl, IMAGE_VS, IMAGE_FS);
+    this.imageProgram = imageProgram;
     this.imageResolutionLoc = gl.getUniformLocation(this.imageProgram, 'u_resolution');
     this.imageCellsLoc = gl.getUniformLocation(this.imageProgram, 'u_cells');
     this.imageSizeLoc = gl.getUniformLocation(this.imageProgram, 'u_size');
     this.imageDprLoc = gl.getUniformLocation(this.imageProgram, 'u_dpr');
 
-    this.blurProgram = createProgram(gl, FULLSCREEN_VS, BLUR_FS);
+    this.blurProgram = blurProgram;
     this.blurTexLoc = gl.getUniformLocation(this.blurProgram, 'u_tex');
     this.blurTexelDirLoc = gl.getUniformLocation(this.blurProgram, 'u_texel_dir');
 
-    this.blitProgram = createProgram(gl, FULLSCREEN_VS, BLIT_FS);
+    this.blitProgram = blitProgram;
     this.blitTexLoc = gl.getUniformLocation(this.blitProgram, 'u_tex');
 
     const unitQuad = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]);
@@ -1432,6 +1483,9 @@ export class WebGL2Renderer {
 
     const useBlur =
       hasTranslucentFloats && this.isBackdropBlurEnabled() && this.ensureBlurTargets(w, h);
+    if (!useBlur && this.sceneFbo) {
+      this.disposeBlurTargets();
+    }
 
     const cursorAnimating = core.is_cursor_animating();
     const cursorGrid = core.cursor_grid();
