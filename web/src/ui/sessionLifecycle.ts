@@ -91,6 +91,8 @@ export interface SessionLifecycleOptions {
  * Owns the Neovim session lifecycle: host probes, `SystemWsClient`, `ClipboardBridge`, `RpcClient`/`WorkerTransport` startup, UI attach, exit/close/error
  * tracking, and teardown.
  */
+const FOCUS_CHECKTIME_COOLDOWN_MS = 250;
+
 export class SessionLifecycle {
   private readonly options: SessionLifecycleOptions;
   private readonly clipboardBridge: ClipboardBridge;
@@ -592,15 +594,24 @@ export class SessionLifecycle {
     if (this.disposed || this.unbindFocusListeners.length > 0) {
       return;
     }
+    let inFlight = false;
+    let lastTriggerMs = -Infinity;
     const triggerChecktime = (): void => {
-      if (this.disposed) {
+      if (this.disposed || !this.connected || !this.rpc?.isOpen()) {
         return;
       }
-      if (this.connected && this.rpc?.isOpen()) {
-        void this.rpc
-          .sendRequest('nvim_exec_lua', ['require("webnvim.vfs").focus_checktime()', []])
-          .catch(() => {});
+      const now = performance.now();
+      if (inFlight || now - lastTriggerMs < FOCUS_CHECKTIME_COOLDOWN_MS) {
+        return;
       }
+      inFlight = true;
+      lastTriggerMs = now;
+      void this.rpc
+        .sendRequest('nvim_exec_lua', ['require("webnvim.vfs").focus_checktime()', []])
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
     };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const onFocus = (): void => {
