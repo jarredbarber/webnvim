@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { WebGL2Renderer } from '../src/renderer';
 import {
+  enableReadPixels,
   openEditor,
   sampleCanvasCellRects,
   sampleCanvasUniqueColors,
@@ -47,6 +48,7 @@ function createGpuResetMockHarness(options: MockGpuHarnessOptions = {}) {
     ARRAY_BUFFER: 0x8892,
     STATIC_DRAW: 0x88e4,
     DYNAMIC_DRAW: 0x88e8,
+    STREAM_DRAW: 0x88e0,
     FLOAT: 0x1406,
     TEXTURE_2D: 0x0de1,
     TEXTURE_2D_ARRAY: 0x8c1a,
@@ -269,6 +271,7 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
     atlas_page_needs_full_upload: () => atlasNeedsFull,
     atlas_page_dirty_y_min: () => 0,
     atlas_page_dirty_y_max: () => atlasH,
+    atlas_page_populated_height: () => atlasH,
     atlas_page_ptr: () => atlasOffsetBytes,
     atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
@@ -322,11 +325,11 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
   expect(harness.canvasListeners.get('webglcontextlost')?.size).toBe(1);
   expect(harness.canvasListeners.get('webglcontextrestored')?.size).toBe(1);
 
-  // Initial render uploads atlas and allocates unitQuad (32B) + quad VBO (1024B)
+  // Initial render uploads atlas and allocates unitQuad (32B) + bg VBO (32B)
   renderer.render(fakeCore);
   expect(atlasDirty).toBe(false);
   expect(harness.texImageCalls).toEqual([{ w: 32, h: 32 }]);
-  expect(harness.bufferDataSizes).toEqual([32, 1024]);
+  expect(harness.bufferDataSizes).toEqual([32, 32]);
   expect(harness.counts().clearCalls).toBe(1);
   expect(harness.counts().drawArraysInstancedCalls).toBe(1);
 
@@ -352,8 +355,8 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
   harness.dispatchCanvasEvent('webglcontextrestored');
   expect(restoredCount).toBe(1);
   expect(harness.counts().createdPrograms).toBe(12);
-  expect(harness.counts().createdVaos).toBe(10);
-  expect(harness.counts().createdBuffers).toBe(10);
+  expect(harness.counts().createdVaos).toBe(14);
+  expect(harness.counts().createdBuffers).toBe(14);
   expect(harness.counts().createdTextures).toBe(2);
 
   // Next render() must force full atlas upload even though core.atlas_dirty() is false,
@@ -364,7 +367,7 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
     { w: 32, h: 32 },
     { w: 32, h: 32 },
   ]);
-  expect(harness.bufferDataSizes).toEqual([32, 1024, 32, 1024]);
+  expect(harness.bufferDataSizes).toEqual([32, 32, 32, 32]);
   expect(harness.counts().clearCalls).toBe(2);
   expect(harness.counts().drawArraysInstancedCalls).toBe(2);
 
@@ -373,8 +376,8 @@ test('WebGL2Renderer handles webglcontextlost/restored, forces full atlas re-upl
   expect(harness.canvasListeners.get('webglcontextlost')?.size ?? 0).toBe(0);
   expect(harness.canvasListeners.get('webglcontextrestored')?.size ?? 0).toBe(0);
   expect(harness.counts().deletedPrograms).toBe(6);
-  expect(harness.counts().deletedVaos).toBe(5);
-  expect(harness.counts().deletedBuffers).toBe(5);
+  expect(harness.counts().deletedVaos).toBe(7);
+  expect(harness.counts().deletedBuffers).toBe(7);
   expect(harness.counts().deletedTextures).toBe(1);
 });
 
@@ -400,6 +403,7 @@ test('WebGL2Renderer rebuilds blur FBOs after context loss and skips gl.delete* 
     atlas_page_needs_full_upload: () => true,
     atlas_page_dirty_y_min: () => 0,
     atlas_page_dirty_y_max: () => atlasH,
+    atlas_page_populated_height: () => atlasH,
     atlas_page_ptr: () => atlasOffsetBytes,
     atlas_page_len: () => atlasW * atlasH * 4,
     clear_atlas_dirty: () => {
@@ -551,6 +555,7 @@ test('E2E: WebGL context loss and restore redraws editor and renders subsequent 
     initialContent: 'alpha beta gamma\nsecond line here\n',
   });
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -693,6 +698,7 @@ test('E2E: dynamic display scale change updates canvas resolution, font metrics,
       mobile: false,
     });
 
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       expectedText: '0123456789abcdefghij',
       expectedRow: 0,

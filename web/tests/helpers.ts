@@ -240,6 +240,29 @@ export interface OpenEditorOptions {
   openFile?: string | false;
 }
 
+/**
+ * Preserves the WebGL2 drawing buffer for tests that call `gl.readPixels` outside `render()`.
+ * Keeps production `WebGL2Renderer` on `preserveDrawingBuffer: false`.
+ */
+export async function enableReadPixels(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (
+      this: HTMLCanvasElement,
+      type: string,
+      attrs?: Record<string, unknown>,
+    ) {
+      if (type === 'webgl2') {
+        return origGetContext.call(this, type, {
+          ...attrs,
+          preserveDrawingBuffer: true,
+        });
+      }
+      return origGetContext.call(this, type, attrs);
+    } as typeof HTMLCanvasElement.prototype.getContext;
+  });
+}
+
 export async function openEditor(
   page: Page,
   baseUrl: string,

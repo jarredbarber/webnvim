@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import {
+  enableReadPixels,
   openEditor,
   runNvimCommand,
   sampleCanvasCellRects,
@@ -90,6 +91,7 @@ test('E2E: renders Chinese, Japanese, and Korean text visibly in double-width ce
   });
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -131,6 +133,7 @@ test('E2E: renders color emoji including skin-tone and ZWJ sequences in color', 
   });
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -161,6 +164,7 @@ test('E2E: renders combining characters visibly on base chars and tofu placehold
   });
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -202,6 +206,7 @@ test('E2E: preserves JetBrainsMono ligatures and Nerd Font icons alongside CJK a
   });
 
   try {
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, {
       width: 1024,
       height: 700,
@@ -247,6 +252,7 @@ test.describe('multi-page glyph atlas capacity', () => {
     });
 
     try {
+      await enableReadPixels(page);
       await openEditor(page, daemon.url, {
         width: 1200,
         height: 800,
