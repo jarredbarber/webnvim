@@ -1,0 +1,23 @@
+diff --git a/build.zig b/build.zig
+--- a/build.zig
++++ b/build.zig
+@@ -668,7 +668,7 @@ pub fn build(b: *std.Build) !void {
+         emcc.addArgs(&.{
+             b.fmt("--sysroot={s}", .{s}),
+             "-lidbfs.js",
+-            "--profiling-funcs",
++            "-O3",
+             // A main module, so that `uv_dlopen` loads tree-sitter grammars. A grammar can import
+             // only the functions below: the list in `lib/src/wasm-stdlib/imports.txt` of
+             // tree-sitter, and what a grammar that was built with `-pthread` needs.
+@@ -692,8 +692,8 @@ pub fn build(b: *std.Build) !void {
+             "--no-entry",
+             "-fexceptions",
+             "-flto",
+-            "-sSTACK_OVERFLOW_CHECK=2",
+-            "-sASSERTIONS=1",
++            "-sSTACK_OVERFLOW_CHECK=0",
++            "-sASSERTIONS=0",
+             "-pthread",
+             "-sSHARED_MEMORY=1",
+         });

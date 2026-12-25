@@ -106,7 +106,17 @@ OUT="$BUILD_DIR/out"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$SRC/zig-out/bin/nvim.js" "$SRC/zig-out/bin/nvim.data" "$OUT/"
-"$EMSDK/upstream/bin/wasm-opt" -Oz -o "$OUT/nvim.wasm" "$SRC/zig-out/bin/nvim.wasm"
+"$EMSDK/upstream/bin/wasm-opt" \
+  --enable-bulk-memory \
+  --enable-threads \
+  --enable-mutable-globals \
+  --enable-sign-ext \
+  --enable-nontrapping-float-to-int \
+  --enable-reference-types \
+  --enable-multivalue \
+  --enable-bulk-memory-opt \
+  -O3 \
+  -o "$OUT/nvim.wasm" "$SRC/zig-out/bin/nvim.wasm"
 (cd "$OUT" && python3 -I -m zipfile -c nvim-wasm-emscripten.zip nvim.wasm nvim.js nvim.data)
 
 echo "Built $OUT/nvim-wasm-emscripten.zip"
