@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  enableReadPixels,
   openEditor,
   runNvimLua,
   runNvimRemoteLuaFile,
@@ -58,6 +59,7 @@ test('overlapping floating windows composite cleanly with backdropBlur enabled',
     );
 
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await openEditor(page, daemon.url);
 
     await page.evaluate(() => {
@@ -194,6 +196,7 @@ test('resizing viewport with backdropBlur enabled reallocates FBO targets withou
       'utf8',
     );
 
+    await enableReadPixels(page);
     await openEditor(page, daemon.url, { width: 1024, height: 700 });
     await page.evaluate(() => window.__webnvim!.setBackdropBlur(true));
     await page.waitForFunction(() => window.__webnvim?.isBackdropBlurEnabled() === true);

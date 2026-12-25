@@ -978,6 +978,8 @@ test('E2E: default host_fs caches stat/ENOENT/readlink/readdir, invalidates on m
     await waitForCanvasText(page, 'ext-v3-via-focus');
 
     // 5. Browser visibilitychange (visible) also clears caches & reloads via :checktime
+    // Wait past the 250ms focus_checktime coalescing cooldown from step 4.
+    await page.waitForTimeout(300);
     fs.writeFileSync(extFile, 'ext-v4-via-visibility\n', 'utf8');
     const t4 = new Date(Date.now() + 30_000);
     fs.utimesSync(extFile, t4, t4);

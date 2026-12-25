@@ -328,6 +328,7 @@ impl GlyphAtlas {
             }
             self.pending_fallbacks
                 .retain(|p| !resolves_to_nerd(&p.text));
+            self.generation = self.generation.wrapping_add(1);
         }
         needs_rerender
     }

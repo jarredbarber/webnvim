@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   DAEMON_BIN,
   STATIC_DIR,
+  enableReadPixels,
   readCanvasPixel,
   runNvimCommand,
   runNvimLua,
@@ -202,6 +203,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
 
   try {
     await page.setViewportSize({ width: 1024, height: 700 });
+    await enableReadPixels(page);
     await page.goto(daemon.url, { waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
     await waitForAnimationsSettled(page);

@@ -300,7 +300,13 @@ test('math renders with KaTeX fonts from data URLs, also after a live edit', asy
   const fontRequests: string[] = [];
   page.on('request', (request) => {
     const url = request.url();
-    if (!url.startsWith('data:') && /KaTeX|\.(woff2?|ttf)\b/i.test(url)) fontRequests.push(url);
+    if (
+      !url.startsWith('data:') &&
+      !url.includes('SymbolsNerdFontMono') &&
+      /KaTeX|\.(woff2?|ttf)\b/i.test(url)
+    ) {
+      fontRequests.push(url);
+    }
   });
   write('doc.md', 'plain\n');
   await open(page, 'doc.md');

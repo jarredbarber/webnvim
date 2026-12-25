@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import {
+  enableReadPixels,
   openEditor,
   runNvimLua,
   sampleCanvasUniqueColors,
@@ -107,6 +108,7 @@ for (const mode of ['preview', 'dev'] as const) {
 
     try {
       await page.setViewportSize({ width: 1024, height: 700 });
+      await enableReadPixels(page);
       await page.goto(server.url, { waitUntil: 'domcontentloaded' });
 
       const isolated = await page.evaluate(() => window.crossOriginIsolated);
@@ -204,7 +206,7 @@ test('webnvim-daemon serves COOP/COEP headers, achieves crossOriginIsolated, and
     expect(isolated).toBe(true);
 
     await waitForSystemConnected(page);
-    expect(workerUrls.some((u) => /\/nvim-worker\.js\?v=\d+/.test(u))).toBe(true);
+    expect(workerUrls.some((u) => /\/nvim-worker\.js\?v=[0-9a-f]{12}/.test(u))).toBe(true);
     await waitForAnimationsSettled(page);
 
     await page.locator('#editor-canvas').click();

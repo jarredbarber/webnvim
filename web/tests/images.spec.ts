@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import {
+  enableReadPixels,
   openEditor,
   readCanvasPixel,
   runNvimCommand,
@@ -51,6 +52,7 @@ test.afterEach(async () => {
 });
 
 async function open(page: Page, file: string): Promise<void> {
+  await enableReadPixels(page);
   await openEditor(page, daemon.url, { openFile: file, width: 900, height: 700 });
 }
 
