@@ -68,7 +68,14 @@ interface EmscriptenFs {
 }
 
 export interface StdinStream {
-  tty?: { ops?: { get_char?: () => number | null | undefined } };
+  stream_ops?: {
+    read?: (
+      stream: unknown,
+      buffer: Uint8Array | Int8Array,
+      offset: number,
+      length: number,
+    ) => number;
+  };
 }
 
 export interface StdoutStream {
