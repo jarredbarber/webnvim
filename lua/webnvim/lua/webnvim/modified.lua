@@ -64,9 +64,6 @@ function M.setup()
 
   local change_events = supported_events({
     "BufModifiedSet",
-    "TextChanged",
-    "TextChangedI",
-    "TextChangedP",
     "InsertLeave",
     "BufWritePost",
     "BufReadPost",

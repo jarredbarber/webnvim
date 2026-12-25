@@ -9,9 +9,28 @@ local GROUP = "WebnvimPreview"
 local is_open = false
 local generation = 0
 local last_payload
+--- Last sent preview snapshot: { buf, changedtick, path, colors, cursor_line }.
+local last_snapshot
 --- A file that was opened by argument or link: { path, origin, text, attached }. Without it, the
 --- pane follows the current buffer.
 local pin
+
+local COLOR_KEYS = { "dark", "bg", "fg", "heading", "link", "code_bg", "border", "muted" }
+
+local function same_colors(a, b)
+  if a == b then
+    return true
+  end
+  if not a or not b then
+    return false
+  end
+  for _, key in ipairs(COLOR_KEYS) do
+    if a[key] ~= b[key] then
+      return false
+    end
+  end
+  return true
+end
 
 --- The colorscheme colors of the preview, as 0xRRGGBB numbers. A color that is not set is omitted.
 local function colors()
@@ -102,7 +121,36 @@ local function send()
   elseif is_previewable() then
     buf = vim.api.nvim_get_current_buf()
     path = vim.bo.buftype == "" and vim.api.nvim_buf_get_name(0) or ""
-    text = buffer_text(buf)
+  else
+    return
+  end
+
+  local cursor_line = buf == vim.api.nvim_get_current_buf() and vim.api.nvim_win_get_cursor(0)[1] or nil
+  local changedtick = buf and vim.api.nvim_buf_get_changedtick(buf) or nil
+  local current_colors = colors()
+
+  if
+    buf
+    and last_snapshot
+    and last_snapshot.buf == buf
+    and last_snapshot.changedtick == changedtick
+    and last_snapshot.path == path
+    and same_colors(last_snapshot.colors, current_colors)
+  then
+    if cursor_line ~= last_snapshot.cursor_line then
+      last_snapshot.cursor_line = cursor_line
+      if last_payload then
+        last_payload.cursor_line = cursor_line
+      end
+      if cursor_line ~= nil then
+        rpc.notify(rpc.methods.preview, { open = true, cursor_line = cursor_line })
+      end
+    end
+    return
+  end
+
+  if not text then
+    text = buf and buffer_text(buf) or nil
   end
   if not text then
     return
@@ -111,8 +159,15 @@ local function send()
     open = true,
     path = path,
     text = text,
-    cursor_line = buf == vim.api.nvim_get_current_buf() and vim.api.nvim_win_get_cursor(0)[1] or nil,
-    colors = colors(),
+    cursor_line = cursor_line,
+    colors = current_colors,
+  }
+  last_snapshot = {
+    buf = buf,
+    changedtick = changedtick,
+    path = path,
+    colors = current_colors,
+    cursor_line = cursor_line,
   }
   rpc.notify(rpc.methods.preview, last_payload)
 end
@@ -133,6 +188,8 @@ function M.close()
   end
   is_open = false
   pin = nil
+  last_payload = nil
+  last_snapshot = nil
   vim.api.nvim_del_augroup_by_name(GROUP)
   rpc.notify(rpc.methods.preview, { open = false })
 end
@@ -148,7 +205,14 @@ local function open()
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = group,
     callback = function()
-      last_payload.colors = colors()
+      if not last_payload then
+        return
+      end
+      local current_colors = colors()
+      last_payload.colors = current_colors
+      if last_snapshot then
+        last_snapshot.colors = current_colors
+      end
       rpc.notify(rpc.methods.preview, last_payload)
     end,
   })

@@ -76,6 +76,10 @@ export type PreviewPayload =
   | { open: false }
   | {
       open: true;
+      cursorLine: number;
+    }
+  | {
+      open: true;
       path: string;
       text: string;
       cursorLine: number | null;
@@ -110,12 +114,14 @@ export function parsePreviewPayload(params: unknown[]): PreviewPayload | null {
   if (record.open === false) {
     return { open: false };
   }
+  if (record.open !== true) {
+    return null;
+  }
   const { path, text, cursor_line: line } = record;
-  if (
-    record.open !== true ||
-    typeof path !== 'string' ||
-    typeof text !== 'string'
-  ) {
+  if (!('path' in record) && !('text' in record) && typeof line === 'number') {
+    return { open: true, cursorLine: line };
+  }
+  if (typeof path !== 'string' || typeof text !== 'string') {
     return null;
   }
   return {
