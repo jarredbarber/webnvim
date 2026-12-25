@@ -157,7 +157,10 @@ fn cache_control(path: &str, status: StatusCode) -> Option<&'static str> {
         }
         return Some("no-cache");
     }
-    (matches!(path, "/" | "/index.html" | "/nvim-worker.js") || path.starts_with("/api/"))
+    (matches!(
+        path,
+        "/" | "/index.html" | "/nvim-worker.js" | "/mobile" | "/mobile/" | "/mobile/index.html"
+    ) || path.starts_with("/api/"))
         .then_some("no-cache")
 }
 

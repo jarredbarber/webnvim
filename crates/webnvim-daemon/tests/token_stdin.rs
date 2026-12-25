@@ -45,6 +45,7 @@ async fn every_route_requires_the_token_cookie() {
     let dir = tempfile::TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
     for file in [
         "index.html",
+        "mobile/index.html",
         "manifest.webmanifest",
         "assets/a.js",
         "icons/a.png",
@@ -82,6 +83,8 @@ async fn every_route_requires_the_token_cookie() {
     let write = format!("/api/fs/write?path={}&created=1", written.display());
     let routes = [
         "/",
+        "/mobile/",
+        "/mobile/index.html",
         "/assets/a.js",
         "/manifest.webmanifest",
         "/icons/a.png",

@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- Blocks a preview frame from navigating itself to another URL. `srcdoc` still loads. -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src 'none'" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#1e1e2e" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <title>webnvim mobile</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #1e1e2e;
+        --surface: #181825;
+        --surface-alt: #313244;
+        --border: #45475a;
+        --text: #cdd6f4;
+        --muted: #a6adc8;
+        --accent: #89b4fa;
+        --ok: #a6e3a1;
+        --warn: #f9e2af;
+        --danger: #f38ba8;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        overscroll-behavior: none;
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      }
+      .mobile-shell {
+        position: fixed;
+        top: 0;
+        right: 0;
+        left: 0;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100dvh;
+        padding:
+          env(safe-area-inset-top, 0px)
+          env(safe-area-inset-right, 0px)
+          env(safe-area-inset-bottom, 0px)
+          env(safe-area-inset-left, 0px);
+        overflow: hidden;
+        background: var(--bg);
+      }
+      .mobile-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex: 0 0 auto;
+        min-height: 44px;
+        padding: 0 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+      .mobile-path {
+        flex: 1 1 0;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.9rem;
+        font-weight: 500;
+      }
+      .mobile-badge {
+        flex: 0 0 auto;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        font-size: 0.75rem;
+        font-weight: 600;
+        line-height: 1.4;
+        color: var(--muted);
+        background: var(--bg);
+      }
+      .mobile-badge[data-status='saved'] {
+        color: var(--ok);
+        border-color: rgba(166, 227, 161, 0.35);
+      }
+      .mobile-badge[data-status='saving'] {
+        color: var(--accent);
+        border-color: rgba(137, 180, 250, 0.35);
+      }
+      .mobile-badge[data-status='offline'] {
+        color: var(--warn);
+        border-color: rgba(249, 226, 175, 0.4);
+      }
+      .mobile-badge[data-status='conflict'] {
+        color: var(--danger);
+        border-color: rgba(243, 139, 168, 0.45);
+      }
+      .mobile-conflict {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-bottom: 1px solid rgba(243, 139, 168, 0.45);
+        background: rgba(243, 139, 168, 0.12);
+        font-size: 0.85rem;
+      }
+      .mobile-conflict[hidden] {
+        display: none;
+      }
+      .mobile-conflict-text {
+        margin: 0;
+        line-height: 1.35;
+      }
+      .mobile-conflict-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .mobile-conflict-actions button {
+        min-height: 38px;
+        padding: 0 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.85rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .mobile-conflict-actions button.primary {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: #11111b;
+      }
+      .mobile-main {
+        position: relative;
+        flex: 1 1 0;
+        min-height: 0;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .mobile-editor {
+        flex: 1 1 0;
+        min-height: 0;
+        width: 100%;
+        overflow: hidden;
+      }
+      .mobile-editor[hidden] {
+        display: none;
+      }
+      .mobile-message {
+        flex: 1 1 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+        word-break: break-word;
+      }
+      .mobile-message[hidden] {
+        display: none;
+      }
+      .mobile-message[data-error='true'] {
+        color: var(--danger);
+      }
+      .mobile-key-row {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-height: 44px;
+        padding: 4px 8px;
+        border-top: 1px solid var(--border);
+        background: var(--surface);
+        touch-action: manipulation;
+      }
+      .mobile-key-row[hidden] {
+        display: none;
+      }
+      .mobile-key-row button {
+        min-width: 60px;
+        height: 36px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.85rem;
+        font-weight: 500;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: pointer;
+      }
+      .mobile-key-row button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .mobile-key-row-slot {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+      }
+      .cm-editor {
+        height: 100%;
+      }
+      .cm-scroller {
+        overflow: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="mobile-app" class="mobile-shell">
+      <header class="mobile-header">
+        <div id="mobile-path" class="mobile-path" title=""></div>
+        <span id="mobile-readonly" class="mobile-badge" hidden>read-only</span>
+        <span id="mobile-status" class="mobile-badge" role="status" aria-live="polite" hidden></span>
+      </header>
+      <div id="mobile-conflict" class="mobile-conflict" role="alert" hidden>
+        <p id="mobile-conflict-text" class="mobile-conflict-text"></p>
+        <div class="mobile-conflict-actions">
+          <button id="mobile-reload-btn" type="button" class="primary">Reload host version</button>
+          <button id="mobile-copy-btn" type="button">Keep as copy</button>
+        </div>
+      </div>
+      <main class="mobile-main">
+        <div id="mobile-message" class="mobile-message" role="status">Loading…</div>
+        <div id="mobile-editor" class="mobile-editor" hidden></div>
+      </main>
+      <div id="mobile-key-row" class="mobile-key-row" role="toolbar" aria-label="Editor actions" hidden>
+        <button id="mobile-undo-btn" type="button">Undo</button>
+        <button id="mobile-redo-btn" type="button">Redo</button>
+        <div id="mobile-key-row-slot" class="mobile-key-row-slot" data-slot="preview"></div>
+      </div>
+    </div>
+    <script type="module" src="/src/mobile/main.ts"></script>
+  </body>
+</html>

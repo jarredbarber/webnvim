@@ -73,6 +73,7 @@ webnvim runs Neovim 0.14.0-dev.
 - **Text:** IME input, CJK, emoji, ligatures and Nerd Font icons.
 - **Mouse:** Click, drag and scroll.
 - **Phone mode (experimental):** A window up to 639 px wide, or a touch screen up to 499 px high, gets a top bar with Insert, Normal and Command buttons. File buffers start in insert mode, and `'mouse'` is `a`. Tap to move the cursor, swipe to scroll, and long-press to select. A menu then offers Copy, Cut and Paste. Normal mode stays on after you tap Normal, until you tap Insert.
+- **Mobile editor (`/mobile/`):** Open `/mobile/?file=<absolute path>` on a phone to edit a single host file in CodeMirror 6 without starting Neovim or downloading WASM. See [Mobile editor](#mobile-editor).
 - **Opening URLs:** `gx` and `vim.ui.open()` open `http` and `https` URLs in a new browser tab, and in your default browser from the macOS app. In Safari, or when a URL opens without a recent key press or click, a notice shows the link instead. Paths and other schemes behave as over ssh.
 
 ### Not supported
@@ -232,3 +233,12 @@ The preview is a sandboxed frame. It cannot reach the daemon, the editor page or
 - **Network:** Remote images, stylesheets, scripts and links do not load. There is no opt-in.
 - **Scripts:** Scripts in Markdown do not run.
 - **Local assets:** Only `<img src>` and `<link rel="stylesheet">` load local files. The reference must be relative and point into the directory of the shown file or below it. Hidden names, `..` and symlinks are refused. Allowed types are png, jpg, jpeg, gif, webp, avif, bmp, ico, svg and css. The limits are 10 MiB for each file and 25 MiB for each render. `url()` and `@import` in CSS are not followed.
+
+## Mobile editor
+
+Open `/mobile/?file=<absolute path>` to edit one host file in CodeMirror 6 with no Neovim worker or WASM download. The daemon serves `/mobile`, `/mobile/`, and `/mobile/index.html` with `Cache-Control: no-cache`, the same COOP/COEP headers, host/origin checks, and `webnvim_token` cookie check as the main editor.
+
+- **Editing:** Markdown and common code languages get syntax highlighting, and Markdown continues lists on Enter. Autocorrect, autocapitalize, and spellcheck are on for Markdown and plain text and off for code. Undo and Redo sit in a key row above the on-screen keyboard and inside the safe area.
+- **Saving and drafts:** Changes autosave after a short pause and when you hide or leave the page. Unsaved text and the original `mtime_ms` stay in `localStorage` until the host confirms the save, so edits typed offline survive a reload and sync once the connection returns.
+- **Conflict check (`expect_mtime_ms`):** `PUT /api/fs/write` accepts an optional `expect_mtime_ms` query parameter (not allowed with `append=1`, which returns HTTP 400 `EINVAL`). The daemon checks it under the per-path write lock before creating a backup or writing, and returns HTTP 409 `ESTALE` without changing the host if the file is missing or its modification time differs. On `ESTALE`, `/mobile/` compares the host file with the text it tried to save so a lost reply reconciles silently. A real conflict pauses autosave and offers to reload the host version or save your version as a non-replacing copy beside the file.
+- **Limits:** Binary files, invalid UTF-8, and files over 1 MiB show a message instead of opening the editor. Read-only files open in read-only mode. CRLF line endings, a UTF-8 BOM, and the presence or absence of a final newline are preserved across open and save.
