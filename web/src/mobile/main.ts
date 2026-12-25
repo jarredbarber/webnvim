@@ -165,7 +165,7 @@ class MobileEditorApp {
     this.view?.dispatch({
       effects: this.themeCompartment.reconfigure(mobileEditorTheme(resolved)),
     });
-    this.preview?.setTheme(resolved);
+    this.preview?.syncTheme();
   }
 
   private editorContentAttrs(): Record<string, string> {

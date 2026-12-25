@@ -189,6 +189,12 @@ test('font size defaults to >= 16px, applies immediately, and persists across re
   await openSettingsFromFiles(page);
   await page.locator('#ms-font-size-dec').tap();
   await expect(page.locator('#ms-font-size-input')).toHaveValue('21');
+
+  // Clearing the input and committing restores the previous size instead of clamping to 12px.
+  await page.locator('#ms-font-size-input').fill('');
+  await page.locator('#ms-font-size-input').dispatchEvent('change');
+  await expect(page.locator('#ms-font-size-input')).toHaveValue('21');
+
   await closeSettingsToFiles(page);
   await openFileFromFiles(page, 'size.txt');
   await expect(page.locator('.cm-editor')).toHaveCSS('font-size', '21px');
@@ -339,7 +345,28 @@ test('fixed start folder opens on load, persists, and falls back to workspace wi
   await expect(page.locator('#mb-breadcrumbs')).toContainText('projects');
   await expect(page.locator('#mb-notice')).toBeHidden();
 
+  // Typing a multi-segment path sequentially preserves slashes mid-keystroke.
+  await openSettingsFromFiles(page);
+  const pathInput = page.locator('#ms-start-folder-path');
+  await pathInput.fill('');
+  await pathInput.pressSequentially('/a/b');
+  await expect(pathInput).toHaveValue('/a/b');
+  await pathInput.dispatchEvent('change');
+  const storedPath = await page.evaluate((key) => {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as { startFolderPath?: string }).startFolderPath : null;
+  }, SETTINGS_KEY);
+  expect(storedPath).toBe('/a/b');
+
   // Delete the configured start folder -> falls back to workspace root with notice.
+  await page.evaluate(
+    ({ key, folder }) => {
+      const raw = JSON.parse(window.localStorage.getItem(key) ?? '{}') as Record<string, unknown>;
+      raw.startFolderPath = folder;
+      window.localStorage.setItem(key, JSON.stringify(raw));
+    },
+    { key: SETTINGS_KEY, folder: targetDir },
+  );
   fs.rmSync(targetDir, { recursive: true, force: true });
   await page.goto(`${daemon.url}/mobile/`, { waitUntil: 'domcontentloaded' });
   await page.locator('#mobile-browser').waitFor({ state: 'visible' });

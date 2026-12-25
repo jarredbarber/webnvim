@@ -118,7 +118,7 @@ export class MobilePreviewController {
     this.callbacks.onVisibilityChange(false);
   }
 
-  setTheme(_theme: ResolvedMobileTheme): void {
+  syncTheme(): void {
     this.syncThemeAttr();
     const current = this.currentEntry();
     if (!current || this.disposed) return;

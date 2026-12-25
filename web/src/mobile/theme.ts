@@ -32,7 +32,7 @@ interface MobilePalette {
  * Shared Catppuccin Mocha (dark) and Latte (light) palettes for `/mobile/`.
  * Matches the CSS custom properties in `web/mobile/index.html`.
  */
-export const MOBILE_PALETTES: Record<ResolvedMobileTheme, MobilePalette> = {
+const MOBILE_PALETTES: Record<ResolvedMobileTheme, MobilePalette> = {
   dark: {
     dark: true,
     bg: '#1e1e2e',

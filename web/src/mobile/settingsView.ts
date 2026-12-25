@@ -130,7 +130,7 @@ export class MobileSettingsView {
     this.fontIncBtn.disabled = next >= MAX_FONT_SIZE;
   }
 
-  private commitStartFolderPath(raw: string): void {
+  private commitStartFolderPath(raw: string, normalizeInput: boolean): void {
     const trimmed = raw.trim();
     if (!trimmed) {
       this.clearStartFolderError();
@@ -148,7 +148,9 @@ export class MobileSettingsView {
     const normalized = normalizeAbsolutePath(trimmed);
     this.clearStartFolderError();
     this.callbacks.onUpdateSettings({ startFolderPath: normalized });
-    this.startFolderInput.value = normalized;
+    if (normalizeInput) {
+      this.startFolderInput.value = normalized;
+    }
   }
 
   private bindEvents(): void {
@@ -177,7 +179,12 @@ export class MobileSettingsView {
       }
     });
     this.fontInput.addEventListener('change', () => {
-      const parsed = Number(this.fontInput.value);
+      const trimmed = this.fontInput.value.trim();
+      if (!trimmed) {
+        this.commitFontSize(this.callbacks.getSettings().fontSize);
+        return;
+      }
+      const parsed = Number(trimmed);
       this.commitFontSize(Number.isFinite(parsed) ? parsed : this.callbacks.getSettings().fontSize);
     });
 
@@ -214,14 +221,13 @@ export class MobileSettingsView {
       this.clearStartFolderError();
       this.callbacks.onUpdateSettings({ startFolderMode: 'fixed', startFolderPath: folderPath });
       this.renderStartFolder('fixed', folderPath);
-      this.startFolderInput.value = folderPath;
     });
 
     this.startFolderInput.addEventListener('input', () => {
-      this.commitStartFolderPath(this.startFolderInput.value);
+      this.commitStartFolderPath(this.startFolderInput.value, false);
     });
     this.startFolderInput.addEventListener('change', () => {
-      this.commitStartFolderPath(this.startFolderInput.value);
+      this.commitStartFolderPath(this.startFolderInput.value, true);
     });
 
     this.useCurrentDirBtn.addEventListener('click', () => {
