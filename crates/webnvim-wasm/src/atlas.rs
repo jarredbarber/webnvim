@@ -166,6 +166,7 @@ pub struct GlyphAtlas {
     pub font_size_px: f32,
     pub nerd_font_size_px: f32,
     pub line_height: f32,
+    pub dpr: f32,
     pub cell_width: f32,
     pub cell_height: f32,
     pub baseline: f32,
@@ -222,6 +223,7 @@ impl GlyphAtlas {
             font_size_px: 14.0,
             nerd_font_size_px: 9.0,
             line_height: 1.25,
+            dpr: 1.0,
             cell_width: 9.0,
             cell_height: 18.0,
             baseline: 14.0,
@@ -449,12 +451,14 @@ impl GlyphAtlas {
         let lh = line_height.clamp(0.8, 3.0);
         if (self.font_size_px - px).abs() < 0.01
             && (self.line_height - lh).abs() < 0.001
+            && (self.dpr - clamped_dpr).abs() < 0.001
             && !self.entries.is_empty()
         {
             return false;
         }
         self.font_size_px = px;
         self.line_height = lh;
+        self.dpr = clamped_dpr;
 
         let (raw_line_height, advance, ascent) = if let Some(font) = self.primary_font {
             let metrics = font.metrics(&[]).scale(px);
