@@ -16,6 +16,7 @@ interface RecordedDraw {
   kind: 'quads' | 'blur' | 'blit';
   count?: number;
   firstRectX?: number;
+  scrollOffset?: number;
   texelDir?: [number, number];
   scissorEnabled?: boolean;
   scissorBox?: [number, number, number, number];
@@ -43,6 +44,7 @@ function createMockWebGL2Harness(width = 800, height = 600) {
   const fboAttachments = new Map<number, number>();
   let scissorEnabled = false;
   let lastScissorBox: [number, number, number, number] = [0, 0, 0, 0];
+  let lastScrollOffset = 0;
   const draws: RecordedDraw[] = [];
   const uploads: RecordedUpload = {
     texImageCalls: [],
@@ -255,6 +257,11 @@ function createMockWebGL2Harness(width = 800, height = 600) {
     clearColor: () => {},
     clear: () => {},
     uniform1i: () => {},
+    uniform1f: (loc: object | null, v: number) => {
+      if (loc && uniformLocations.get(loc) === 'u_scroll_offset') {
+        lastScrollOffset = v;
+      }
+    },
     uniform2f: (loc: object | null, x: number, y: number) => {
       if (loc && uniformLocations.get(loc) === 'u_texel_dir') {
         draws.push({
@@ -282,6 +289,7 @@ function createMockWebGL2Harness(width = 800, height = 600) {
         kind: 'quads',
         count: instanceCount,
         firstRectX,
+        scrollOffset: lastScrollOffset,
       });
     },
   };
@@ -1267,4 +1275,71 @@ test('WebGL2Renderer defaults preserveDrawingBuffer/depth/stencil false, uploads
   } finally {
     (globalThis as { window?: unknown }).window = originalWindow;
   }
+});
+
+test('WebGL2Renderer applies u_scroll_offset only to scrollable range and keeps backdrop/margins at 0', () => {
+  const { canvas, draws } = createMockWebGL2Harness(800, 600);
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const floats = new Float32Array(memory.buffer);
+  // 4 bg quads: [0]=backdrop(x=1), [1]=scroll row(x=2), [2]=scroll row(x=3), [3]=pinned margin(x=4)
+  floats.set(
+    [
+      1, 0, 100, 100, 0, 0, 0, 1,
+      2, 20, 100, 20, 0, 0, 0, 1,
+      3, 40, 100, 20, 0, 0, 0, 1,
+      4, 0, 100, 20, 0, 0, 0, 1,
+    ],
+    0,
+  );
+  const fakeCore = {
+    default_bg_r: () => 0,
+    default_bg_g: () => 0,
+    default_bg_b: () => 0,
+    atlas_dirty: () => false,
+    layer_count: () => 1,
+    layer_kind: () => 1, // split
+    layer_has_blend: () => false,
+    layer_msg_scrolled: () => false,
+    layer_grid_id: () => 2,
+    layer_clip_x: () => 0,
+    layer_clip_y: () => 0,
+    layer_clip_w: () => 800,
+    layer_clip_h: () => 600,
+    layer_scroll_offset_y: () => 12.5,
+    layer_bg_start: () => 0,
+    layer_bg_count: () => 4,
+    layer_bg_scroll_start: () => 1,
+    layer_bg_scroll_end: () => 3,
+    layer_glyph_start: () => 0,
+    layer_glyph_count: () => 0,
+    layer_primitive_start: () => 0,
+    layer_primitive_count: () => 0,
+    layer_image_start: () => 0,
+    layer_image_count: () => 0,
+    layer_overlay_start: () => 0,
+    layer_overlay_count: () => 0,
+    is_cursor_animating: () => false,
+    cursor_grid: () => 1,
+    bg_ptr: () => 0,
+    bg_len: () => 32,
+    glyph_ptr: () => 0,
+    glyph_len: () => 0,
+    primitive_ptr: () => 0,
+    primitive_len: () => 0,
+    overlay_ptr: () => 0,
+    overlay_len: () => 0,
+    image_ptr: () => 0,
+    image_len: () => 0,
+    pending_fallback_count: () => 0,
+  } as unknown as Parameters<WebGL2Renderer['render']>[0];
+
+  const renderer = new WebGL2Renderer(canvas, memory);
+  renderer.render(fakeCore);
+  const quadDraws = draws.filter((d) => d.kind === 'quads');
+  expect(quadDraws).toEqual([
+    { kind: 'quads', count: 1, firstRectX: 1, scrollOffset: 0 },
+    { kind: 'quads', count: 2, firstRectX: 2, scrollOffset: 12.5 },
+    { kind: 'quads', count: 1, firstRectX: 4, scrollOffset: 0 },
+  ]);
+  renderer.dispose();
 });

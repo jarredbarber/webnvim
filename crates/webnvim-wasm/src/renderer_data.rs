@@ -12,7 +12,7 @@ use crate::primitives::{
     emit_box_or_block, emit_strikethrough, emit_underline, is_box_or_block, PrimitiveMetrics,
     PRIMITIVE_STRIDE_FLOATS,
 };
-use crate::shaper::{shape_row_cells, ShapedPlacement};
+use crate::shaper::{is_ligature_candidate_byte, is_non_text_cell, shape_row_cells, ShapedPlacement};
 
 /// Floats per background or overlay quad: `[x, y, w, h, r, g, b, a]`.
 pub const QUAD_STRIDE_FLOATS: usize = 8;
@@ -132,6 +132,107 @@ struct CachedRow {
 }
 
 #[derive(Default)]
+struct GridRowCache {
+    epoch: u64,
+    rows: Vec<CachedRow>,
+}
+
+impl GridRowCache {
+    fn sync_with_grid(&mut self, grid: &crate::grid::Grid, scratch: &mut RowScratch) {
+        if self.epoch != grid.epoch || self.rows.len() != grid.rows {
+            self.epoch = grid.epoch;
+            self.rows.clear();
+            self.rows.resize_with(grid.rows, CachedRow::default);
+            return;
+        }
+
+        let all_aligned = self
+            .rows
+            .iter()
+            .zip(grid.row_gens.iter())
+            .all(|(cached, &gen)| cached.shape_key.is_some_and(|k| k.row_gen == gen));
+        if all_aligned {
+            return;
+        }
+
+        let n = grid.rows;
+        scratch.gen_index.clear();
+        scratch.gen_in_place.clear();
+        scratch.gen_in_place.resize(n, false);
+
+        for r in 0..n {
+            let target_gen = grid.row_gens.get(r).copied().unwrap_or(0);
+            let cached_gen = self
+                .rows
+                .get(r)
+                .and_then(|c| c.shape_key)
+                .map(|k| k.row_gen);
+            if cached_gen == Some(target_gen) {
+                if let Some(slot) = scratch.gen_in_place.get_mut(r) {
+                    *slot = true;
+                }
+            } else if let Some(g) = cached_gen {
+                scratch.gen_index.push((g, r));
+            }
+        }
+
+        if scratch.gen_index.is_empty() {
+            return;
+        }
+
+        scratch.gen_index.sort_unstable_by_key(|&(g, _)| g);
+        scratch.gen_taken.clear();
+        scratch.gen_taken.resize(scratch.gen_index.len(), false);
+        scratch.reordered_rows.clear();
+        scratch.reordered_rows.resize_with(n, CachedRow::default);
+
+        // Move already-aligned rows directly to their destination slot.
+        for r in 0..n {
+            if scratch.gen_in_place.get(r).copied().unwrap_or(false) {
+                if let (Some(src), Some(dst)) = (self.rows.get_mut(r), scratch.reordered_rows.get_mut(r)) {
+                    std::mem::swap(src, dst);
+                }
+            }
+        }
+
+        // Match shifted rows by row_gen (handles full-width scroll up/down and sub-region scrolls).
+        for r in 0..n {
+            if scratch.gen_in_place.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            let target_gen = grid.row_gens.get(r).copied().unwrap_or(0);
+            let start = scratch.gen_index.partition_point(|&(g, _)| g < target_gen);
+            let mut matched_src = None;
+            let mut idx = start;
+            while let Some(&(g, src_row)) = scratch.gen_index.get(idx) {
+                if g != target_gen {
+                    break;
+                }
+                if !scratch.gen_taken.get(idx).copied().unwrap_or(true) {
+                    if let Some(taken) = scratch.gen_taken.get_mut(idx) {
+                        *taken = true;
+                    }
+                    matched_src = Some(src_row);
+                    break;
+                }
+                idx += 1;
+            }
+            if let Some(src_row) = matched_src {
+                if let (Some(src), Some(dst)) = (
+                    self.rows.get_mut(src_row),
+                    scratch.reordered_rows.get_mut(r),
+                ) {
+                    std::mem::swap(src, dst);
+                }
+            }
+        }
+
+        std::mem::swap(&mut self.rows, &mut scratch.reordered_rows);
+        scratch.reordered_rows.clear();
+    }
+}
+
+#[derive(Default)]
 pub struct InstanceBuffers {
     pub bg_instances: Vec<f32>,
     pub glyph_instances: Vec<f32>,
@@ -143,7 +244,7 @@ pub struct InstanceBuffers {
     anim_cursor_overlay_index: Option<usize>,
     built_with_cursor_animating: bool,
     built_with_block_cursor: bool,
-    row_cache: HashMap<(u64, usize), CachedRow>,
+    row_cache: HashMap<u64, GridRowCache>,
     #[cfg(test)]
     shaped_glyphs: Vec<ShapedPlacement>,
 }
@@ -167,7 +268,68 @@ struct RowEmitContext<'a> {
 #[derive(Default)]
 struct RowScratch {
     unicode_buf: Option<UnicodeBuffer>,
+    run_text: String,
+    byte_to_col: Vec<(usize, usize)>,
+    gen_index: Vec<(u64, usize)>,
+    gen_in_place: Vec<bool>,
+    gen_taken: Vec<bool>,
+    reordered_rows: Vec<CachedRow>,
     has_blend: bool,
+}
+
+fn is_ligature_or_complex_cell(cell: &crate::grid::Cell) -> bool {
+    let text = cell.as_str();
+    if text.is_empty() || is_non_text_cell(text) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() != 1 {
+        return true;
+    }
+    let Some(&b) = bytes.first() else {
+        return false;
+    };
+    !(0x21..=0x7E).contains(&b) || is_ligature_candidate_byte(b)
+}
+
+fn cursor_affects_shaping(
+    row_cells: &[crate::grid::Cell],
+    col_limit: usize,
+    cursor_col: usize,
+    cursor_is_block: bool,
+) -> bool {
+    if cursor_is_block {
+        return true;
+    }
+    let Some(cell) = row_cells.get(cursor_col) else {
+        return false;
+    };
+    let text = cell.as_str();
+    if text.is_empty() {
+        // Wide-character continuation cell: keep cursor isolation exact.
+        return true;
+    }
+    if is_non_text_cell(text) {
+        return false;
+    }
+    if is_ligature_or_complex_cell(cell) {
+        return true;
+    }
+    if cursor_col > 0
+        && row_cells
+            .get(cursor_col - 1)
+            .is_some_and(is_ligature_or_complex_cell)
+    {
+        return true;
+    }
+    if cursor_col + 1 < col_limit
+        && row_cells
+            .get(cursor_col + 1)
+            .is_some_and(is_ligature_or_complex_cell)
+    {
+        return true;
+    }
+    false
 }
 
 impl InstanceBuffers {
@@ -191,8 +353,7 @@ impl InstanceBuffers {
             self.shaped_glyphs.clear();
 
             if self.rebuild_pass(state, atlas, anim, start_gen) {
-                self.row_cache
-                    .retain(|&(gid, r), _| state.grid(gid).is_some_and(|g| r < g.rows));
+                self.row_cache.retain(|&gid, _| state.grid(gid).is_some());
                 return;
             }
         }
@@ -226,23 +387,8 @@ impl InstanceBuffers {
 
         for layer in &mut self.layers {
             let target_scroll = anim.grid_scroll_offset_px(layer.grid_id);
-            let delta_y = target_scroll - layer.applied_scroll_y;
-            if delta_y != 0.0 {
-                for idx in layer.bg_scroll_start..layer.bg_scroll_end {
-                    self.bg_instances[idx as usize * QUAD_STRIDE_FLOATS + 1] += delta_y;
-                }
-                for idx in layer.primitive_scroll_start..layer.primitive_scroll_end {
-                    self.primitive_instances[idx as usize * PRIMITIVE_STRIDE_FLOATS + 1] += delta_y;
-                }
-                for idx in layer.glyph_scroll_start..layer.glyph_scroll_end {
-                    self.glyph_instances[idx as usize * GLYPH_STRIDE_FLOATS + 1] += delta_y;
-                }
-                for idx in layer.image_scroll_start..layer.image_scroll_end {
-                    self.image_instances[idx as usize * IMAGE_STRIDE_FLOATS + 1] += delta_y;
-                }
-                layer.applied_scroll_y = target_scroll;
-                layer.scroll_offset_y = target_scroll;
-            }
+            layer.applied_scroll_y = target_scroll;
+            layer.scroll_offset_y = target_scroll;
         }
 
         if cursor_animating {
@@ -297,6 +443,24 @@ impl InstanceBuffers {
             }
         }
         style
+    }
+
+    fn flush_bg_span(
+        &mut self,
+        span: Option<(u32, u8, usize, usize)>,
+        origin_x: f32,
+        y: f32,
+        cw: f32,
+        ch: f32,
+    ) {
+        if let Some((bg, blend, start_col, end_col)) = span {
+            let x = origin_x + start_col as f32 * cw;
+            let w = (end_col - start_col) as f32 * cw;
+            let c = rgb_to_rgba_f32(bg);
+            let alpha = (100u8 - blend) as f32 / 100.0;
+            self.bg_instances
+                .extend_from_slice(&[x, y, w, ch, c[0], c[1], c[2], alpha]);
+        }
     }
 
     fn flush_underline_span(
@@ -376,7 +540,7 @@ impl InstanceBuffers {
         let default_bg = state.default_colors.bg;
         let default_fg = state.default_colors.fg;
 
-        let cursor_col = if ctx.effective_cursor.0 == ctx.layer_grid_id
+        let raw_cursor_col = if ctx.effective_cursor.0 == ctx.layer_grid_id
             && row == ctx.effective_cursor.1
         {
             Some(ctx.effective_cursor.2)
@@ -385,7 +549,10 @@ impl InstanceBuffers {
         };
         let row_cells = ctx.grid.row_cells(row);
         let row_gen = ctx.grid.row_gens.get(row).copied().unwrap_or(0);
-        let cursor_mode_attr_id = if cursor_col.is_some() && ctx.cursor_draw_static_block {
+        let shape_cursor_col = raw_cursor_col.filter(|&c| {
+            cursor_affects_shaping(row_cells, ctx.col_limit, c, ctx.cursor_draw_static_block)
+        });
+        let cursor_mode_attr_id = if shape_cursor_col.is_some() && ctx.cursor_draw_static_block {
             ctx.mode.attr_id
         } else {
             0
@@ -394,14 +561,14 @@ impl InstanceBuffers {
             grid_epoch: ctx.grid.epoch,
             row_gen,
             col_limit: ctx.col_limit,
-            cursor_col,
-            cursor_draw_static_block: cursor_col.is_some() && ctx.cursor_draw_static_block,
+            cursor_col: shape_cursor_col,
+            cursor_draw_static_block: shape_cursor_col.is_some() && ctx.cursor_draw_static_block,
             cursor_mode_attr_id,
             hl_version: state.hl_version,
             atlas_gen: ctx.start_gen,
         };
         let cursor_overlay =
-            if cursor_col.is_some() && !ctx.is_block_cursor && !ctx.cursor_animating {
+            if raw_cursor_col.is_some() && !ctx.is_block_cursor && !ctx.cursor_animating {
                 Some((ctx.mode.cursor_shape, ctx.mode.cell_percentage))
             } else {
                 None
@@ -415,7 +582,11 @@ impl InstanceBuffers {
             cursor_overlay,
         };
 
-        if let Some(cached) = self.row_cache.get(&(ctx.layer_grid_id, row)) {
+        if let Some(cached) = self
+            .row_cache
+            .get(&ctx.layer_grid_id)
+            .and_then(|gc| gc.rows.get(row))
+        {
             if cached.geom_key == Some(geom_key) {
                 scratch.has_blend |= cached.has_blend;
                 self.bg_instances.extend_from_slice(&cached.bg);
@@ -436,6 +607,7 @@ impl InstanceBuffers {
         let glyph_start = self.glyph_instances.len();
         let image_start = self.image_instances.len();
 
+        let mut bg_span: Option<(u32, u8, usize, usize)> = None;
         let mut ul_span: Option<(UnderlineStyle, u32, usize, usize)> = None;
         let mut strike_span: Option<(u32, usize, usize)> = None;
         let mut row_has_blend = false;
@@ -445,7 +617,7 @@ impl InstanceBuffers {
                 continue;
             };
             let x = ctx.origin_x + col as f32 * cw;
-            let is_cursor = cursor_col == Some(col);
+            let is_cursor = raw_cursor_col == Some(col);
             let is_static_block_cursor = is_cursor && ctx.cursor_draw_static_block;
             let style = Self::resolve_cell_style(
                 state,
@@ -455,7 +627,6 @@ impl InstanceBuffers {
             );
 
             if paint_default_bg || style.bg != default_bg || is_static_block_cursor {
-                let c = rgb_to_rgba_f32(style.bg);
                 let blend = if ctx.is_float && !is_static_block_cursor {
                     style.blend.min(100)
                 } else {
@@ -464,9 +635,19 @@ impl InstanceBuffers {
                 if blend > 0 {
                     row_has_blend = true;
                 }
-                let alpha = (100u8 - blend) as f32 / 100.0;
-                self.bg_instances
-                    .extend_from_slice(&[x, y, cw, ch, c[0], c[1], c[2], alpha]);
+                match bg_span {
+                    Some((cur_bg, cur_blend, start_col, end_col))
+                        if cur_bg == style.bg && cur_blend == blend && end_col == col =>
+                    {
+                        bg_span = Some((cur_bg, cur_blend, start_col, col + 1));
+                    }
+                    prev => {
+                        self.flush_bg_span(prev, ctx.origin_x, y, cw, ch);
+                        bg_span = Some((style.bg, blend, col, col + 1));
+                    }
+                }
+            } else if bg_span.is_some() {
+                self.flush_bg_span(bg_span.take(), ctx.origin_x, y, cw, ch);
             }
 
             if let Some(first_ch) = cell.text.chars().next() {
@@ -565,12 +746,15 @@ impl InstanceBuffers {
             }
         }
 
+        self.flush_bg_span(bg_span, ctx.origin_x, y, cw, ch);
         self.flush_underline_span(ul_span, ctx.origin_x, y, cw, ctx.prim_metrics);
         self.flush_strikethrough_span(strike_span, ctx.origin_x, y, cw, ctx.prim_metrics);
 
         let mut cached = self
             .row_cache
-            .remove(&(ctx.layer_grid_id, row))
+            .get_mut(&ctx.layer_grid_id)
+            .and_then(|gc| gc.rows.get_mut(row))
+            .map(std::mem::take)
             .unwrap_or_default();
         if cached.shape_key != Some(shape_key) {
             cached.placements.clear();
@@ -578,13 +762,15 @@ impl InstanceBuffers {
             shape_row_cells(
                 shaped_slice,
                 cw,
-                cursor_col,
+                shape_cursor_col,
                 ctx.cursor_draw_static_block,
                 |_col, hl_id, cursor_block| {
                     Self::resolve_cell_style(state, hl_id, cursor_block, ctx.mode.attr_id)
                 },
                 atlas,
                 &mut scratch.unicode_buf,
+                &mut scratch.run_text,
+                &mut scratch.byte_to_col,
                 &mut cached.placements,
             );
             cached.shape_key = Some(shape_key);
@@ -657,7 +843,19 @@ impl InstanceBuffers {
         };
         cached.has_blend = row_has_blend;
         scratch.has_blend |= row_has_blend;
-        self.row_cache.insert((ctx.layer_grid_id, row), cached);
+        let grid_cache = self
+            .row_cache
+            .entry(ctx.layer_grid_id)
+            .or_insert_with(|| GridRowCache {
+                epoch: ctx.grid.epoch,
+                rows: Vec::new(),
+            });
+        if grid_cache.rows.len() <= row {
+            grid_cache.rows.resize_with(row + 1, CachedRow::default);
+        }
+        if let Some(slot) = grid_cache.rows.get_mut(row) {
+            *slot = cached;
+        }
         true
     }
 
@@ -756,12 +954,19 @@ impl InstanceBuffers {
             let image_scroll_start = (self.image_instances.len() / IMAGE_STRIDE_FLOATS) as u32;
             scratch.has_blend = false;
 
+            self.row_cache
+                .entry(layer.grid_id)
+                .or_default()
+                .sync_with_grid(grid, &mut scratch);
+
+            // Emit un-scrolled base Y coordinates for all rows; `u_scroll_offset` applies
+            // `scroll_offset_px` in the vertex shader for the scrollable sub-range.
             if has_margins {
                 if !self.emit_rows(
                     &ctx,
                     atlas,
                     scroll_top..scroll_bot,
-                    origin_y + scroll_offset_px,
+                    origin_y,
                     is_float,
                     &mut scratch,
                 ) {
@@ -771,7 +976,7 @@ impl InstanceBuffers {
                 &ctx,
                 atlas,
                 0..row_limit,
-                origin_y + scroll_offset_px,
+                origin_y,
                 is_float,
                 &mut scratch,
             ) {
@@ -1084,15 +1289,17 @@ mod tests {
         assert_eq!(layer.glyph_count, 4);
         assert_eq!(layer.glyph_scroll_start, 0);
         assert_eq!(layer.glyph_scroll_end, 2);
-        // Margin rows (indices 0 and 3) emit background quads for all 4 cols each (paint_default_bg = true)
+        // Margin rows (indices 0 and 3) emit coalesced background quads:
+        // row 0 has cursor at col 0 + [1..4) default bg (2 quads), row 3 has [0..4) default bg (1 quad).
         assert_eq!(layer.bg_scroll_start, 0);
         assert_eq!(layer.bg_scroll_end, 0);
-        assert_eq!(layer.bg_count, 8);
-        // Scrollable glyph row 1 is shifted downward by scroll_offset_px > 0
+        assert_eq!(layer.bg_count, 3);
+        // Vertices stay at un-scrolled base Y; layer.scroll_offset_y carries the GPU shader offset.
         let y_row1 = buffers.glyph_instances[1];
         let y_row0 = buffers.glyph_instances[2 * GLYPH_STRIDE_FLOATS + 1];
         assert!(y_row1 > ch);
         assert!(y_row0 < ch);
+        assert!(layer.scroll_offset_y > 0.0);
     }
 
     /// A grid of `cols` x 2 whose row 0 holds image cells with highlight 7.
@@ -1170,14 +1377,18 @@ mod tests {
         anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
         let mut buffers = InstanceBuffers::default();
         buffers.rebuild(&state, &mut atlas, &anim);
-        let before = buffers.image_instances[1];
-        assert!(before > 0.0);
+        let before = buffers.image_instances.clone();
+        assert_eq!(before[1], 0.0);
+        assert!(buffers.layers[0].scroll_offset_y > 0.0);
 
         anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0 / 60.0);
-        let delta = anim.grid_scroll_offset_px(1) - buffers.layers[0].applied_scroll_y;
-        assert!(delta != 0.0);
+        let target = anim.grid_scroll_offset_px(1);
+        assert_ne!(target, buffers.layers[0].applied_scroll_y);
         assert!(buffers.apply_animation_deltas(1, &anim));
-        assert_eq!(buffers.image_instances[1], before + delta);
+        // Zero CPU vertex mutation: only the layer scroll offset updates for the vertex shader.
+        assert_eq!(buffers.image_instances, before);
+        assert_eq!(buffers.layers[0].scroll_offset_y, target);
+        assert_eq!(buffers.layers[0].applied_scroll_y, target);
     }
 
     #[test]
@@ -1288,5 +1499,182 @@ mod tests {
         assert_eq!(anim.grid_scroll_bounds(1), None);
 
         assert!(!buffers.apply_animation_deltas(1, &anim));
+    }
+
+    #[test]
+    fn coalesces_contiguous_background_quads_by_color_and_blend() {
+        let mut state = EditorState::default();
+        state.default_colors.bg = 0x101010;
+        state.hl_attrs.insert(
+            1,
+            HlAttr {
+                bg: Some(0xAA0000),
+                blend: 25,
+                ..Default::default()
+            },
+        );
+        state.hl_attrs.insert(
+            2,
+            HlAttr {
+                bg: Some(0xAA0000),
+                blend: 50,
+                ..Default::default()
+            },
+        );
+        state.hl_attrs.insert(
+            3,
+            HlAttr {
+                bg: Some(0x0000AA),
+                blend: 0,
+                ..Default::default()
+            },
+        );
+        state.resize_grid(1, 6, 1);
+        state.cursor_row = 1; // outside grid so no cursor inversion
+        {
+            let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+            // [1, 1, 2, 0, 3, 3] on non-float (blend ignored -> cols 0..3 coalesce as 0xAA0000!)
+            for (col, hl_id) in [1_u64, 1, 2, 0, 3, 3].into_iter().enumerate() {
+                grid.set_cell(0, col, "a", hl_id);
+            }
+        }
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let cw = atlas.cell_width;
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &AnimationState::default());
+
+        let (chunks, rem) = buffers.bg_instances.as_chunks::<QUAD_STRIDE_FLOATS>();
+        assert!(rem.is_empty());
+        assert_eq!(chunks.len(), 2);
+        assert!((chunks[0][0] - 0.0).abs() < 1e-4);
+        assert!((chunks[0][2] - 3.0 * cw).abs() < 1e-4);
+        assert!((chunks[1][0] - 4.0 * cw).abs() < 1e-4);
+        assert!((chunks[1][2] - 2.0 * cw).abs() < 1e-4);
+    }
+
+    #[test]
+    fn non_block_cursor_move_on_non_ligature_cells_does_not_reshape_row() {
+        let mut state = EditorState::default();
+        state.cursor_style_enabled = true;
+        state.modes = vec![crate::grid::ModeInfo {
+            name: "insert".to_string(),
+            short_name: "i".to_string(),
+            cursor_shape: CursorShape::Vertical,
+            cell_percentage: 25,
+            attr_id: 0,
+        }];
+        state.current_mode_idx = 0;
+        state.resize_grid(1, 10, 2);
+        state.cursor_row = 0;
+        state.cursor_col = 1;
+        {
+            let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+            for (col, ch) in "abcdef->gh".chars().enumerate() {
+                grid.set_cell(0, col, ch.to_string(), 0);
+            }
+        }
+
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let anim = AnimationState::default();
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 2);
+
+        // Move bar cursor across non-ligature ASCII cells (1 -> 2 -> 3): 0 rows reshaped!
+        state.cursor_col = 3;
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 0);
+
+        // Move bar cursor adjacent to/onto ligature run (3 -> 6): row reshapes!
+        state.cursor_col = 6;
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 1);
+    }
+
+    #[test]
+    fn full_width_scroll_up_and_down_reshapes_only_revealed_row() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 10, 5);
+        state.cursor_row = 4;
+        state.cursor_col = 0;
+        state.cursor_style_enabled = true;
+        state.modes = vec![crate::grid::ModeInfo {
+            name: "insert".to_string(),
+            short_name: "i".to_string(),
+            cursor_shape: CursorShape::Vertical,
+            cell_percentage: 25,
+            attr_id: 0,
+        }];
+        state.current_mode_idx = 0;
+        {
+            let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+            for r in 0..5 {
+                for (c, ch) in format!("line{r}").chars().enumerate() {
+                    grid.set_cell(r, c, ch.to_string(), 0);
+                }
+            }
+        }
+
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let anim = AnimationState::default();
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 5);
+
+        // Full-width scroll up by 1: only newly revealed row 4 reshapes.
+        state.grids.get_mut(&1).unwrap().grid.scroll(0, 5, 0, 10, 1, 0);
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 1);
+
+        // Full-width scroll down by 1: only newly revealed row 0 reshapes.
+        state.grids.get_mut(&1).unwrap().grid.scroll(0, 5, 0, 10, -1, 0);
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 1);
+
+        // Partial-width scroll bumps and reshapes all affected rows (1..4 = 3 rows).
+        state.grids.get_mut(&1).unwrap().grid.scroll(1, 4, 1, 8, 1, 0);
+        buffers.rebuild(&state, &mut atlas, &anim);
+        assert_eq!(buffers.last_shaped_row_count, 3);
+    }
+
+    #[test]
+    fn apply_animation_deltas_mutates_zero_vertex_buffers() {
+        let mut state = EditorState::default();
+        state.resize_grid(1, 6, 4);
+        {
+            let grid = &mut state.grids.get_mut(&1).unwrap().grid;
+            grid.set_cell(1, 0, "A", 0);
+            grid.set_cell(1, 1, "\u{10EEEE}\u{0305}\u{0305}", 0);
+        }
+        state.batch_scroll.insert(
+            1,
+            BatchScrollInfo {
+                grid_scroll_rows: 1,
+                has_grid_scroll: true,
+                grid_scroll_top: 0,
+                grid_scroll_bot: 4,
+                prev_viewport: None,
+                had_viewport: false,
+                had_resize: false,
+            },
+        );
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut anim = AnimationState::default();
+        anim.on_redraw_flush(&mut state, atlas.cell_width, atlas.cell_height);
+        let mut buffers = InstanceBuffers::default();
+        buffers.rebuild(&state, &mut atlas, &anim);
+
+        let bg_before = buffers.bg_instances.clone();
+        let prim_before = buffers.primitive_instances.clone();
+        let glyph_before = buffers.glyph_instances.clone();
+        let img_before = buffers.image_instances.clone();
+
+        anim.step(&state, atlas.cell_width, atlas.cell_height, 1.0 / 60.0);
+        assert!(buffers.apply_animation_deltas(1, &anim));
+
+        assert_eq!(buffers.bg_instances, bg_before);
+        assert_eq!(buffers.primitive_instances, prim_before);
+        assert_eq!(buffers.glyph_instances, glyph_before);
+        assert_eq!(buffers.image_instances, img_before);
     }
 }

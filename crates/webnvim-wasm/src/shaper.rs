@@ -18,7 +18,7 @@ pub struct ShapedPlacement {
 }
 
 #[inline]
-fn is_non_text_cell(text: &str) -> bool {
+pub(crate) fn is_non_text_cell(text: &str) -> bool {
     let Some(first) = text.chars().next() else {
         return true;
     };
@@ -61,12 +61,12 @@ pub fn shape_row_cells(
     resolve_style: impl Fn(usize, u64, bool) -> ResolvedStyle,
     atlas: &mut GlyphAtlas,
     scratch_buf: &mut Option<UnicodeBuffer>,
+    run_text: &mut String,
+    byte_to_col: &mut Vec<(usize, usize)>,
     out: &mut Vec<ShapedPlacement>,
 ) {
     let cols = cells.len();
     let mut col = 0;
-    let mut run_text = String::new();
-    let mut byte_to_col: Vec<(usize, usize)> = Vec::new();
 
     while col < cols {
         let cell = &cells[col];
@@ -139,8 +139,8 @@ pub fn shape_row_cells(
         shape_run_into(
             atlas,
             run_font_id,
-            &run_text,
-            &byte_to_col,
+            run_text,
+            byte_to_col,
             cw,
             style.fg,
             style.bold,
@@ -152,7 +152,7 @@ pub fn shape_row_cells(
 }
 
 #[inline]
-fn is_ligature_candidate_byte(b: u8) -> bool {
+pub(crate) fn is_ligature_candidate_byte(b: u8) -> bool {
     matches!(
         b,
         b'-' | b'='
@@ -331,6 +331,8 @@ mod tests {
         };
         let mut fast_out = Vec::new();
         let mut scratch = None;
+        let mut run_text = String::new();
+        let mut byte_to_col = Vec::new();
         shape_row_cells(
             grid.row_cells(0),
             cw,
@@ -339,6 +341,8 @@ mod tests {
             resolve,
             atlas,
             &mut scratch,
+            &mut run_text,
+            &mut byte_to_col,
             &mut fast_out,
         );
 
@@ -400,6 +404,8 @@ mod tests {
             grid.set_cell(0, col, ch.to_string(), 0);
         }
         let mut scratch = None;
+        let mut run_text = String::new();
+        let mut byte_to_col = Vec::new();
         let mut out = Vec::new();
         shape_row_cells(
             grid.row_cells(0),
@@ -418,6 +424,8 @@ mod tests {
             },
             &mut atlas,
             &mut scratch,
+            &mut run_text,
+            &mut byte_to_col,
             &mut out,
         );
         let unshaped_hyphen = atlas.ascii_glyph_ids[b'-' as usize] as u32;
@@ -450,6 +458,8 @@ mod tests {
             },
             &mut atlas,
             &mut scratch,
+            &mut run_text,
+            &mut byte_to_col,
             &mut out,
         );
         assert_eq!(out.len(), 1);
@@ -472,6 +482,8 @@ mod tests {
         grid.set_cell(0, 6, "A", 0);
 
         let mut scratch = None;
+        let mut run_text = String::new();
+        let mut byte_to_col = Vec::new();
         let mut out = Vec::new();
         shape_row_cells(
             grid.row_cells(0),
@@ -490,6 +502,8 @@ mod tests {
             },
             &mut atlas,
             &mut scratch,
+            &mut run_text,
+            &mut byte_to_col,
             &mut out,
         );
 
@@ -527,6 +541,8 @@ mod tests {
         grid.set_cell(0, 3, "x\u{20DD}", 0);
 
         let mut scratch = None;
+        let mut run_text = String::new();
+        let mut byte_to_col = Vec::new();
         let mut out = Vec::new();
         shape_row_cells(
             grid.row_cells(0),
@@ -545,6 +561,8 @@ mod tests {
             },
             &mut atlas,
             &mut scratch,
+            &mut run_text,
+            &mut byte_to_col,
             &mut out,
         );
         // Every cluster must emit at least one visible placement and stay within its cell column

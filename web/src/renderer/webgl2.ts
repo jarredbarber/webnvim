@@ -13,10 +13,12 @@ layout(location = 1) in vec4 a_rect;
 layout(location = 2) in vec4 a_color;
 
 uniform vec2 u_resolution;
+uniform float u_scroll_offset;
 out vec4 v_color;
 
 void main() {
   vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  px.y += u_scroll_offset;
   vec2 clip = (px / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   v_color = a_color;
@@ -40,6 +42,7 @@ layout(location = 2) in vec4 a_uv;
 layout(location = 3) in vec4 a_color;
 
 uniform vec2 u_resolution;
+uniform float u_scroll_offset;
 out vec2 v_uv;
 out vec4 v_color;
 flat out float v_page;
@@ -47,6 +50,7 @@ flat out float v_is_color;
 
 void main() {
   vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  px.y += u_scroll_offset;
   vec2 clip = (px / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   v_uv = mix(a_uv.xy, a_uv.zw, a_pos);
@@ -79,6 +83,7 @@ layout(location = 1) in vec4 a_rect;
 layout(location = 2) in vec4 a_cell;
 
 uniform vec2 u_resolution;
+uniform float u_scroll_offset;
 uniform vec2 u_cells;
 uniform vec2 u_size;
 uniform float u_dpr;
@@ -86,6 +91,7 @@ out vec2 v_uv;
 
 void main() {
   vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  px.y += u_scroll_offset;
   vec2 clip = (px / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   // Fit the image into its box of cells without distortion, at most at its natural size.
@@ -117,6 +123,7 @@ layout(location = 2) in vec4 a_color;
 layout(location = 3) in vec4 a_meta;
 
 uniform vec2 u_resolution;
+uniform float u_scroll_offset;
 out vec2 v_local;
 out vec2 v_size;
 out vec4 v_color;
@@ -124,6 +131,7 @@ out vec4 v_meta;
 
 void main() {
   vec2 px = a_rect.xy + a_pos * a_rect.zw;
+  px.y += u_scroll_offset;
   vec2 clip = (px / u_resolution) * 2.0 - 1.0;
   gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
   v_local = a_pos;
@@ -401,6 +409,7 @@ export class WebGL2Renderer {
 
   private quadProgram: WebGLProgram | null = null;
   private quadResolutionLoc: WebGLUniformLocation | null = null;
+  private quadScrollOffsetLoc: WebGLUniformLocation | null = null;
   private bgVao: WebGLVertexArrayObject | null = null;
   private bgInstanceVbo: WebGLBuffer | null = null;
   private overlayVao: WebGLVertexArrayObject | null = null;
@@ -410,17 +419,20 @@ export class WebGL2Renderer {
 
   private glyphProgram: WebGLProgram | null = null;
   private glyphResolutionLoc: WebGLUniformLocation | null = null;
+  private glyphScrollOffsetLoc: WebGLUniformLocation | null = null;
   private glyphAtlasLoc: WebGLUniformLocation | null = null;
   private glyphVao: WebGLVertexArrayObject | null = null;
   private glyphInstanceVbo: WebGLBuffer | null = null;
 
   private primitiveProgram: WebGLProgram | null = null;
   private primitiveResolutionLoc: WebGLUniformLocation | null = null;
+  private primitiveScrollOffsetLoc: WebGLUniformLocation | null = null;
   private primitiveVao: WebGLVertexArrayObject | null = null;
   private primitiveInstanceVbo: WebGLBuffer | null = null;
 
   private imageProgram: WebGLProgram | null = null;
   private imageResolutionLoc: WebGLUniformLocation | null = null;
+  private imageScrollOffsetLoc: WebGLUniformLocation | null = null;
   private imageCellsLoc: WebGLUniformLocation | null = null;
   private imageSizeLoc: WebGLUniformLocation | null = null;
   private imageDprLoc: WebGLUniformLocation | null = null;
@@ -535,16 +547,20 @@ export class WebGL2Renderer {
 
     this.quadProgram = createProgram(gl, QUAD_VS, QUAD_FS);
     this.quadResolutionLoc = gl.getUniformLocation(this.quadProgram, 'u_resolution');
+    this.quadScrollOffsetLoc = gl.getUniformLocation(this.quadProgram, 'u_scroll_offset');
 
     this.glyphProgram = createProgram(gl, GLYPH_VS, GLYPH_FS);
     this.glyphResolutionLoc = gl.getUniformLocation(this.glyphProgram, 'u_resolution');
+    this.glyphScrollOffsetLoc = gl.getUniformLocation(this.glyphProgram, 'u_scroll_offset');
     this.glyphAtlasLoc = gl.getUniformLocation(this.glyphProgram, 'u_atlas');
 
     this.primitiveProgram = createProgram(gl, PRIMITIVE_VS, PRIMITIVE_FS);
     this.primitiveResolutionLoc = gl.getUniformLocation(this.primitiveProgram, 'u_resolution');
+    this.primitiveScrollOffsetLoc = gl.getUniformLocation(this.primitiveProgram, 'u_scroll_offset');
 
     this.imageProgram = createProgram(gl, IMAGE_VS, IMAGE_FS);
     this.imageResolutionLoc = gl.getUniformLocation(this.imageProgram, 'u_resolution');
+    this.imageScrollOffsetLoc = gl.getUniformLocation(this.imageProgram, 'u_scroll_offset');
     this.imageCellsLoc = gl.getUniformLocation(this.imageProgram, 'u_cells');
     this.imageSizeLoc = gl.getUniformLocation(this.imageProgram, 'u_size');
     this.imageDprLoc = gl.getUniformLocation(this.imageProgram, 'u_dpr');
@@ -625,6 +641,7 @@ export class WebGL2Renderer {
   private resetGpuStateAfterContextLoss(): void {
     this.quadProgram = null;
     this.quadResolutionLoc = null;
+    this.quadScrollOffsetLoc = null;
     this.bgVao = null;
     this.bgInstanceVbo = null;
     this.overlayVao = null;
@@ -634,17 +651,20 @@ export class WebGL2Renderer {
 
     this.glyphProgram = null;
     this.glyphResolutionLoc = null;
+    this.glyphScrollOffsetLoc = null;
     this.glyphAtlasLoc = null;
     this.glyphVao = null;
     this.glyphInstanceVbo = null;
 
     this.primitiveProgram = null;
     this.primitiveResolutionLoc = null;
+    this.primitiveScrollOffsetLoc = null;
     this.primitiveVao = null;
     this.primitiveInstanceVbo = null;
 
     this.imageProgram = null;
     this.imageResolutionLoc = null;
+    this.imageScrollOffsetLoc = null;
     this.imageCellsLoc = null;
     this.imageSizeLoc = null;
     this.imageDprLoc = null;
@@ -1019,6 +1039,7 @@ export class WebGL2Renderer {
   private drawStreamRange(
     program: WebGLProgram,
     resolutionLoc: WebGLUniformLocation | null,
+    scrollOffsetLoc: WebGLUniformLocation | null,
     vao: WebGLVertexArrayObject,
     instanceVbo: WebGLBuffer,
     vec4AttrCount: number,
@@ -1026,6 +1047,7 @@ export class WebGL2Renderer {
     count: number,
     w: number,
     h: number,
+    scrollOffsetY = 0,
     configure?: (gl: WebGL2RenderingContext) => void,
   ): void {
     if (count <= 0) return;
@@ -1034,6 +1056,7 @@ export class WebGL2Renderer {
     const baseByteOffset = startInstance * strideBytes;
     gl.useProgram(program);
     gl.uniform2f(resolutionLoc, w, h);
+    gl.uniform1f(scrollOffsetLoc, scrollOffsetY);
     configure?.(gl);
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, instanceVbo);
@@ -1043,11 +1066,45 @@ export class WebGL2Renderer {
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, count);
   }
 
-  private drawBgRange(startInstance: number, count: number, w: number, h: number): void {
+  private drawSplitRanges(
+    start: number,
+    count: number,
+    scrollStart: number,
+    scrollEnd: number,
+    scrollOffsetY: number,
+    draw: (rangeStart: number, rangeCount: number, offsetY: number) => void,
+  ): void {
+    if (count <= 0) return;
+    const end = start + count;
+    if (scrollOffsetY === 0) {
+      draw(start, count, 0);
+      return;
+    }
+    const clampedStart = Math.max(start, Math.min(end, scrollStart));
+    const clampedEnd = Math.max(clampedStart, Math.min(end, scrollEnd));
+    if (clampedStart > start) {
+      draw(start, clampedStart - start, 0);
+    }
+    if (clampedEnd > clampedStart) {
+      draw(clampedStart, clampedEnd - clampedStart, scrollOffsetY);
+    }
+    if (end > clampedEnd) {
+      draw(clampedEnd, end - clampedEnd, 0);
+    }
+  }
+
+  private drawBgRange(
+    startInstance: number,
+    count: number,
+    w: number,
+    h: number,
+    scrollOffsetY = 0,
+  ): void {
     if (!this.quadProgram || !this.bgVao || !this.bgInstanceVbo) return;
     this.drawStreamRange(
       this.quadProgram,
       this.quadResolutionLoc,
+      this.quadScrollOffsetLoc,
       this.bgVao,
       this.bgInstanceVbo,
       2,
@@ -1055,6 +1112,7 @@ export class WebGL2Renderer {
       count,
       w,
       h,
+      scrollOffsetY,
     );
   }
 
@@ -1063,6 +1121,7 @@ export class WebGL2Renderer {
     this.drawStreamRange(
       this.quadProgram,
       this.quadResolutionLoc,
+      this.quadScrollOffsetLoc,
       this.overlayVao,
       this.overlayInstanceVbo,
       2,
@@ -1070,6 +1129,7 @@ export class WebGL2Renderer {
       count,
       w,
       h,
+      0,
     );
   }
 
@@ -1079,6 +1139,7 @@ export class WebGL2Renderer {
     this.drawStreamRange(
       this.quadProgram,
       this.quadResolutionLoc,
+      this.quadScrollOffsetLoc,
       this.chromeVao,
       this.chromeInstanceVbo,
       2,
@@ -1086,15 +1147,23 @@ export class WebGL2Renderer {
       count,
       w,
       h,
+      0,
     );
   }
 
-  private drawGlyphRange(startInstance: number, count: number, w: number, h: number): void {
+  private drawGlyphRange(
+    startInstance: number,
+    count: number,
+    w: number,
+    h: number,
+    scrollOffsetY = 0,
+  ): void {
     if (!this.glyphProgram || !this.glyphVao || !this.glyphInstanceVbo || !this.atlasTexture) return;
     const atlasTexture = this.atlasTexture;
     this.drawStreamRange(
       this.glyphProgram,
       this.glyphResolutionLoc,
+      this.glyphScrollOffsetLoc,
       this.glyphVao,
       this.glyphInstanceVbo,
       3,
@@ -1102,6 +1171,7 @@ export class WebGL2Renderer {
       count,
       w,
       h,
+      scrollOffsetY,
       (gl) => {
         gl.uniform1i(this.glyphAtlasLoc, 0);
         gl.activeTexture(gl.TEXTURE0);
@@ -1110,11 +1180,18 @@ export class WebGL2Renderer {
     );
   }
 
-  private drawPrimitiveRange(startInstance: number, count: number, w: number, h: number): void {
+  private drawPrimitiveRange(
+    startInstance: number,
+    count: number,
+    w: number,
+    h: number,
+    scrollOffsetY = 0,
+  ): void {
     if (!this.primitiveProgram || !this.primitiveVao || !this.primitiveInstanceVbo) return;
     this.drawStreamRange(
       this.primitiveProgram,
       this.primitiveResolutionLoc,
+      this.primitiveScrollOffsetLoc,
       this.primitiveVao,
       this.primitiveInstanceVbo,
       3,
@@ -1122,11 +1199,12 @@ export class WebGL2Renderer {
       count,
       w,
       h,
+      scrollOffsetY,
     );
   }
 
   /** Draws `[x, y, w, h, column, row, id, 0]` instances, one call per run of one image. */
-  private drawImages(data: Float32Array, w: number, h: number): void {
+  private drawImages(data: Float32Array, w: number, h: number, scrollOffsetY = 0): void {
     if (!this.imageProgram || !this.imageVao || !this.imageInstanceVbo) return;
     for (let start = 0, end = 0; start < data.length; start = end) {
       const id = data[start + 6];
@@ -1144,6 +1222,7 @@ export class WebGL2Renderer {
         h,
         (end - start) / 8,
         (gl) => {
+          gl.uniform1f(this.imageScrollOffsetLoc, scrollOffsetY);
           gl.uniform2f(this.imageCellsLoc, image.cols, image.rows);
           gl.uniform2f(this.imageSizeLoc, image.width, image.height);
           gl.uniform1f(this.imageDprLoc, this.currentDpr);
@@ -1247,28 +1326,86 @@ export class WebGL2Renderer {
 
     this.setScissorTopLeft(cx, cy, cw, ch, w, h);
 
+    const scrollOffsetY =
+      typeof core.layer_scroll_offset_y === 'function' ? core.layer_scroll_offset_y(idx) : 0;
+
     const bgStart = core.layer_bg_start(idx);
     const bgCount = core.layer_bg_count(idx);
     if (bgCount > 0) {
-      this.drawBgRange(bgStart, bgCount, w, h);
+      const bgScrollStart =
+        typeof core.layer_bg_scroll_start === 'function'
+          ? core.layer_bg_scroll_start(idx)
+          : bgStart;
+      const bgScrollEnd =
+        typeof core.layer_bg_scroll_end === 'function'
+          ? core.layer_bg_scroll_end(idx)
+          : bgStart + bgCount;
+      this.drawSplitRanges(bgStart, bgCount, bgScrollStart, bgScrollEnd, scrollOffsetY, (s, c, off) =>
+        this.drawBgRange(s, c, w, h, off),
+      );
     }
 
     const imageStart = core.layer_image_start(idx);
     const imageCount = core.layer_image_count(idx);
     if (imageCount > 0) {
-      this.drawImages(imageAll.subarray(imageStart * 8, (imageStart + imageCount) * 8), w, h);
+      const imgScrollStart =
+        typeof core.layer_image_scroll_start === 'function'
+          ? core.layer_image_scroll_start(idx)
+          : imageStart;
+      const imgScrollEnd =
+        typeof core.layer_image_scroll_end === 'function'
+          ? core.layer_image_scroll_end(idx)
+          : imageStart + imageCount;
+      this.drawSplitRanges(
+        imageStart,
+        imageCount,
+        imgScrollStart,
+        imgScrollEnd,
+        scrollOffsetY,
+        (s, c, off) => this.drawImages(imageAll.subarray(s * 8, (s + c) * 8), w, h, off),
+      );
     }
 
     const glyphStart = core.layer_glyph_start(idx);
     const glyphCount = core.layer_glyph_count(idx);
     if (glyphCount > 0) {
-      this.drawGlyphRange(glyphStart, glyphCount, w, h);
+      const glyphScrollStart =
+        typeof core.layer_glyph_scroll_start === 'function'
+          ? core.layer_glyph_scroll_start(idx)
+          : glyphStart;
+      const glyphScrollEnd =
+        typeof core.layer_glyph_scroll_end === 'function'
+          ? core.layer_glyph_scroll_end(idx)
+          : glyphStart + glyphCount;
+      this.drawSplitRanges(
+        glyphStart,
+        glyphCount,
+        glyphScrollStart,
+        glyphScrollEnd,
+        scrollOffsetY,
+        (s, c, off) => this.drawGlyphRange(s, c, w, h, off),
+      );
     }
 
     const primStart = core.layer_primitive_start(idx);
     const primCount = core.layer_primitive_count(idx);
     if (primCount > 0) {
-      this.drawPrimitiveRange(primStart, primCount, w, h);
+      const primScrollStart =
+        typeof core.layer_primitive_scroll_start === 'function'
+          ? core.layer_primitive_scroll_start(idx)
+          : primStart;
+      const primScrollEnd =
+        typeof core.layer_primitive_scroll_end === 'function'
+          ? core.layer_primitive_scroll_end(idx)
+          : primStart + primCount;
+      this.drawSplitRanges(
+        primStart,
+        primCount,
+        primScrollStart,
+        primScrollEnd,
+        scrollOffsetY,
+        (s, c, off) => this.drawPrimitiveRange(s, c, w, h, off),
+      );
     }
 
     const overlayStart = core.layer_overlay_start(idx);

@@ -345,6 +345,46 @@ impl Grid {
             return;
         }
 
+        if left == 0 && right == self.cols {
+            let cell_start = top * self.cols;
+            let cell_end = bot * self.cols;
+            let cell_shift = shift * self.cols;
+            if rows > 0 {
+                if let Some(slice) = self.cells.get_mut(cell_start..cell_end) {
+                    slice.rotate_left(cell_shift);
+                }
+                if let Some(gens) = self.row_gens.get_mut(top..bot) {
+                    gens.rotate_left(shift);
+                }
+                for r in (bot - shift)..bot {
+                    let row_start = r * self.cols;
+                    if let Some(row_cells) = self.cells.get_mut(row_start..row_start + self.cols) {
+                        for cell in row_cells {
+                            *cell = Cell::default();
+                        }
+                    }
+                    self.bump_row(r);
+                }
+            } else {
+                if let Some(slice) = self.cells.get_mut(cell_start..cell_end) {
+                    slice.rotate_right(cell_shift);
+                }
+                if let Some(gens) = self.row_gens.get_mut(top..bot) {
+                    gens.rotate_right(shift);
+                }
+                for r in top..(top + shift) {
+                    let row_start = r * self.cols;
+                    if let Some(row_cells) = self.cells.get_mut(row_start..row_start + self.cols) {
+                        for cell in row_cells {
+                            *cell = Cell::default();
+                        }
+                    }
+                    self.bump_row(r);
+                }
+            }
+            return;
+        }
+
         if rows > 0 {
             for r in top..(bot - shift) {
                 let src_r = r + shift;
@@ -1212,5 +1252,40 @@ mod tests {
         let fallback = state.root_grid();
         assert_eq!(fallback.cols, 0);
         assert_eq!(fallback.rows, 0);
+    }
+
+    #[test]
+    fn full_width_scroll_preserves_row_gens_and_partial_width_bumps_affected() {
+        let mut grid = Grid::new(4, 5);
+        for r in 0..5 {
+            grid.set_cell(r, 0, char::from_digit(r as u32, 10).unwrap().to_string(), 0);
+        }
+        let before = grid.row_gens.clone();
+
+        // Full-width scroll up by 1 in [0..5)
+        grid.scroll(0, 5, 0, 4, 1, 0);
+        assert_eq!(&grid.row_gens[0..4], &before[1..5]);
+        assert!(!before.contains(&grid.row_gens[4]));
+        assert_eq!(grid.row_text(0), "1   ");
+        assert_eq!(grid.row_text(4), "    ");
+
+        // Full-width scroll down by 1 in [1..4)
+        let mid_before = grid.row_gens.clone();
+        grid.scroll(1, 4, 0, 4, -1, 0);
+        assert_eq!(grid.row_gens[0], mid_before[0]);
+        assert_eq!(grid.row_gens[4], mid_before[4]);
+        assert!(!mid_before.contains(&grid.row_gens[1]));
+        assert_eq!(&grid.row_gens[2..4], &mid_before[1..3]);
+        assert_eq!(grid.row_text(1), "    ");
+        assert_eq!(grid.row_text(2), "2   ");
+
+        // Partial-width scroll bumps every affected row
+        let partial_before = grid.row_gens.clone();
+        grid.scroll(1, 4, 1, 3, 1, 0);
+        assert_eq!(grid.row_gens[0], partial_before[0]);
+        assert_eq!(grid.row_gens[4], partial_before[4]);
+        for (r, &prev_gen) in partial_before.iter().enumerate().take(4).skip(1) {
+            assert_ne!(grid.row_gens[r], prev_gen);
+        }
     }
 }
