@@ -92,6 +92,21 @@ impl WebNvimCore {
         }
     }
 
+    /// Loads Symbols Nerd Font Mono TTF bytes into the glyph atlas.
+    /// Returns `true` if previously rendered fallback glyphs now resolve to the Nerd Font
+    /// and instance buffers were marked dirty for re-render.
+    pub fn load_nerd_font(&mut self, bytes: &[u8]) -> bool {
+        let needs_rerender = self.atlas.load_nerd_font(bytes);
+        if needs_rerender {
+            self.buffers_dirty = true;
+        }
+        needs_rerender
+    }
+
+    pub fn has_nerd_font(&self) -> bool {
+        self.atlas.has_nerd_font()
+    }
+
     /// Streams raw Msgpack-RPC stdout byte chunks through the frame-boundary slicer.
     /// Complete `redraw` frames are decoded in-place without JS heap allocations; any
     /// non-`redraw` frames (`Response`, `Request`, or custom `Notification`) are queued for
@@ -1081,6 +1096,7 @@ mod tests {
     #[test]
     fn resolves_nerd_font_fallback_icons_and_styles_in_glyph_atlas() {
         let mut core = WebNvimCore::new(14.0, 1.25, 1.0);
+        assert!(!core.has_nerd_font());
         let icons = ["\u{e0b0}", "\u{f121}", "\u{ea60}", "\u{f0219}", "\u{e7a8}"];
         let cells: Vec<Value> = icons
             .iter()
@@ -1125,7 +1141,20 @@ mod tests {
             Value::Array(vec![Value::from("flush")]),
         ]);
 
+        // Before lazy Nerd Font loads, Nerd glyphs queue as browser fallbacks.
         assert!(process_and_rebuild(&mut core, &frame));
+        let before_nerd_count = core
+            .buffers
+            .last_shaped_glyphs_for_test()
+            .iter()
+            .filter(|g| g.font_id == crate::atlas::FONT_NERD_SYMBOLS)
+            .count();
+        assert_eq!(before_nerd_count, 0);
+
+        // Loading the Nerd Font signals re-render and marks buffers dirty.
+        assert!(core.load_nerd_font(crate::atlas::TEST_NERD_FONT_BYTES));
+        assert!(core.has_nerd_font());
+        assert!(core.rebuild_if_dirty());
         assert!(core.glyph_count() >= 7);
 
         let shaped = core.buffers.last_shaped_glyphs_for_test();
@@ -1134,6 +1163,9 @@ mod tests {
             .filter(|g| g.font_id == crate::atlas::FONT_NERD_SYMBOLS)
             .count();
         assert_eq!(nerd_count, 4);
+
+        // Calling load_nerd_font a second time is a no-op returning false.
+        assert!(!core.load_nerd_font(crate::atlas::TEST_NERD_FONT_BYTES));
 
         // Regular 'A' and bold+italic 'A' must map to different UV regions in GlyphAtlas
         let reg_key = crate::atlas::GlyphKey {

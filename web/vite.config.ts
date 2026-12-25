@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -37,14 +38,30 @@ async function bundleNvimWorker(): Promise<string> {
     // The worker is a classic script, because it loads `nvim.js` with `importScripts`.
     format: 'iife',
     target: 'esnext',
+    minify: true,
   });
   return result.outputFiles[0].text;
 }
 
+function workerContentHash(code: string): string {
+  return crypto.createHash('sha256').update(code).digest('hex').slice(0, 12);
+}
+
 /** Serves and emits `src/worker/` as `/nvim-worker.js`, a path that the daemon does not cache. */
 function nvimWorker(): Plugin {
+  let builtCode: string | null = null;
+  let builtHash = '';
+
   return {
     name: 'webnvim-nvim-worker',
+    async config(_config, { command }) {
+      if (command === 'build') {
+        builtCode = await bundleNvimWorker();
+        builtHash = workerContentHash(builtCode);
+        return { define: { __WEBNVIM_BUILD_ID__: JSON.stringify(builtHash) } };
+      }
+      return { define: { __WEBNVIM_BUILD_ID__: JSON.stringify('') } };
+    },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         if (req.url?.split('?')[0] !== '/nvim-worker.js') return next();
@@ -58,7 +75,8 @@ function nvimWorker(): Plugin {
       });
     },
     async generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'nvim-worker.js', source: await bundleNvimWorker() });
+      const source = builtCode ?? (await bundleNvimWorker());
+      this.emitFile({ type: 'asset', fileName: 'nvim-worker.js', source });
     },
   };
 }
@@ -92,7 +110,23 @@ function compressAndVersionAssets(): Plugin {
       if (index?.type !== 'asset') {
         throw new Error('index.html is not in the bundle');
       }
-      indexHtml = index.source;
+      const preloadLinks: string[] = [];
+      for (const fileName of Object.keys(bundle)) {
+        if (/^assets\/webnvim_wasm_bg-[^/]+\.wasm$/.test(fileName)) {
+          preloadLinks.push(
+            `    <link rel="preload" href="/${fileName}" as="fetch" type="application/wasm" crossorigin="anonymous" />`,
+          );
+        }
+      }
+      preloadLinks.push(
+        `    <link rel="preload" href="/${nvimWasmDir}/nvim.wasm" as="fetch" type="application/wasm" crossorigin="anonymous" />`,
+        `    <link rel="preload" href="/${nvimWasmDir}/nvim.data" as="fetch" crossorigin="anonymous" />`,
+      );
+      const rawHtml =
+        typeof index.source === 'string'
+          ? index.source
+          : Buffer.from(index.source).toString('utf8');
+      indexHtml = rawHtml.replace('</head>', `${preloadLinks.join('\n')}\n  </head>`);
       delete bundle['index.html'];
     },
     writeBundle({ dir = 'dist' }) {
@@ -113,9 +147,6 @@ function compressAndVersionAssets(): Plugin {
 
 export default defineConfig({
   plugins: [nvimWorker(), compressAndVersionAssets()],
-  define: {
-    __WEBNVIM_BUILD_ID__: JSON.stringify(String(Date.now())),
-  },
   build: {
     target: 'esnext',
     outDir: 'dist',

@@ -58,8 +58,100 @@ interface ExitLike {
 
 const DEFAULT_HOME_DIR = '/home/user';
 
+interface InitEnvConfig {
+  homeDir: string;
+  hasWorkspace: boolean;
+  workspaceRoot: string;
+  hostPath: string | null;
+  hostShell: string | null;
+  runtimeDir: string | null;
+}
+
 let moduleRef: EmscriptenModule | null = null;
 let exitHandled = false;
+let preloadedWasmBaseUrl: string | null = null;
+let preloadedModulePromise: Promise<EmscriptenModule> | null = null;
+let preloadError: unknown = null;
+let pendingInitEnv: InitEnvConfig | null = null;
+let resolveInitEnv: ((cfg: InitEnvConfig) => void) | null = null;
+let initEnvPromise: Promise<InitEnvConfig> | null = null;
+
+function applyEnv(mod: EmscriptenModule, cfg: InitEnvConfig): void {
+  mod.ENV.TERM = 'xterm-256color';
+  // The host `PATH`, so that `vim.env.PATH` can extend it for host processes.
+  if (cfg.hostPath !== null) {
+    mod.ENV.PATH = cfg.hostPath;
+  }
+  // `'shell'` starts as the shell of the host.
+  if (cfg.hostShell !== null) {
+    mod.ENV.SHELL = cfg.hostShell;
+  }
+  mod.ENV.HOME = cfg.homeDir;
+  mod.ENV.XDG_CONFIG_HOME = `${cfg.homeDir}/.config`;
+  mod.ENV.XDG_DATA_HOME = `${cfg.homeDir}/.local/share`;
+  mod.ENV.XDG_STATE_HOME = `${cfg.homeDir}/.local/state`;
+  mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
+  // A host directory, so that host processes reach `v:servername`.
+  if (cfg.runtimeDir) mod.ENV.XDG_RUNTIME_DIR = cfg.runtimeDir;
+  // Host processes must see tempname() files, so a connected session uses its host directory.
+  mod.ENV.TMPDIR = cfg.runtimeDir ?? MEMFS_TMP_DIR;
+  mod.ENV.VIMRUNTIME = '/runtime';
+  mod.ENV.WEBNVIM = '1';
+  if (cfg.hasWorkspace) {
+    mod.ENV.WEBNVIM_WORKSPACE_ROOT = cfg.workspaceRoot;
+  }
+}
+
+function getInitEnvPromise(): Promise<InitEnvConfig> {
+  if (!initEnvPromise) {
+    initEnvPromise = new Promise<InitEnvConfig>((resolve) => {
+      resolveInitEnv = resolve;
+    });
+  }
+  return initEnvPromise;
+}
+
+function normalizeWasmBaseUrl(raw: unknown): string {
+  const base = typeof raw === 'string' && raw.length > 0 ? raw : '/nvim-wasm/';
+  return base.endsWith('/') ? base : base + '/';
+}
+
+function startCreateNvim(wasmBaseUrl: string): Promise<EmscriptenModule> {
+  if (preloadedModulePromise && preloadedWasmBaseUrl === wasmBaseUrl) {
+    return preloadedModulePromise;
+  }
+  preloadedWasmBaseUrl = wasmBaseUrl;
+  preloadError = null;
+  importScripts(wasmBaseUrl + 'nvim.js');
+  const promise = createNvim({
+    locateFile: (p: string) => wasmBaseUrl + p,
+    noInitialRun: true,
+    interactive: false,
+    stdout: () => {},
+    stderr: (c: number) => writeStderr(c),
+    tty: false,
+    print: (t: unknown) => postMessage({ type: 'status', text: String(t) }),
+    printErr: (t: unknown) => postMessage({ type: 'status', text: '[err] ' + String(t) }),
+    preRun: [
+      (mod: EmscriptenModule) => {
+        if (pendingInitEnv) {
+          applyEnv(mod, pendingInitEnv);
+          return;
+        }
+        mod.addRunDependency?.('webnvim-init');
+        void getInitEnvPromise().then((cfg) => {
+          applyEnv(mod, cfg);
+          mod.removeRunDependency?.('webnvim-init');
+        });
+      },
+    ],
+  });
+  promise.catch((err) => {
+    preloadError = err;
+  });
+  preloadedModulePromise = promise;
+  return promise;
+}
 
 function parseExitStatusCode(err: unknown): number | null {
   if (typeof err === 'string') {
@@ -175,13 +267,20 @@ self.onmessage = async (ev: MessageEvent) => {
   const msg = ev.data as PageMessage | null | undefined;
   if (!msg || typeof msg.type !== 'string') return;
 
+  if (msg.type === 'preload') {
+    const wasmBaseUrl = normalizeWasmBaseUrl(msg.wasmBaseUrl);
+    try {
+      startCreateNvim(wasmBaseUrl);
+    } catch (err) {
+      preloadError = err;
+    }
+    return;
+  }
+
   if (msg.type === 'init') {
     attachRing(msg.sab!, msg.cap);
 
-    const rawBase = typeof msg.wasmBaseUrl === 'string' && msg.wasmBaseUrl.length > 0
-      ? msg.wasmBaseUrl
-      : '/nvim-wasm/';
-    const wasmBaseUrl = rawBase.endsWith('/') ? rawBase : rawBase + '/';
+    const wasmBaseUrl = normalizeWasmBaseUrl(msg.wasmBaseUrl);
 
     const workspaceRoot = normalizeMountPath(msg.workspaceRoot);
     const explicitHomeDir = normalizeMountPath(msg.homeDir);
@@ -208,45 +307,26 @@ self.onmessage = async (ev: MessageEvent) => {
         throw new Error(`[hostfs] ${reserved} is reserved by the browser; use another directory`);
       }
 
-      importScripts(wasmBaseUrl + 'nvim.js');
+      if (preloadError !== null && preloadedWasmBaseUrl === wasmBaseUrl) {
+        throw preloadError;
+      }
 
-      const m = await createNvim({
-        locateFile: (p: string) => wasmBaseUrl + p,
-        noInitialRun: true,
-        interactive: false,
-        stdout: () => {},
-        stderr: (c: number) => writeStderr(c),
-        tty: false,
-        print: (t: unknown) => postMessage({ type: 'status', text: String(t) }),
-        printErr: (t: unknown) => postMessage({ type: 'status', text: '[err] ' + String(t) }),
-        preRun: [
-          (mod: EmscriptenModule) => {
-            mod.ENV.TERM = 'xterm-256color';
-            // The host `PATH`, so that `vim.env.PATH` can extend it for host processes.
-            if (typeof msg.hostPath === 'string') {
-              mod.ENV.PATH = msg.hostPath;
-            }
-            // `'shell'` starts as the shell of the host.
-            if (typeof msg.hostShell === 'string') {
-              mod.ENV.SHELL = msg.hostShell;
-            }
-            mod.ENV.HOME = homeDir;
-            mod.ENV.XDG_CONFIG_HOME = `${homeDir}/.config`;
-            mod.ENV.XDG_DATA_HOME = `${homeDir}/.local/share`;
-            mod.ENV.XDG_STATE_HOME = `${homeDir}/.local/state`;
-            mod.ENV.XDG_CACHE_HOME = MEMFS_CACHE_HOME;
-            // A host directory, so that host processes reach `v:servername`.
-            if (runtimeDir) mod.ENV.XDG_RUNTIME_DIR = runtimeDir;
-            // Host processes must see tempname() files, so a connected session uses its host directory.
-            mod.ENV.TMPDIR = runtimeDir ?? MEMFS_TMP_DIR;
-            mod.ENV.VIMRUNTIME = '/runtime';
-            mod.ENV.WEBNVIM = '1';
-            if (hasWorkspace) {
-              mod.ENV.WEBNVIM_WORKSPACE_ROOT = workspaceRoot;
-            }
-          },
-        ],
-      });
+      const envConfig: InitEnvConfig = {
+        homeDir,
+        hasWorkspace,
+        workspaceRoot,
+        hostPath: typeof msg.hostPath === 'string' ? msg.hostPath : null,
+        hostShell: typeof msg.hostShell === 'string' ? msg.hostShell : null,
+        runtimeDir,
+      };
+      pendingInitEnv = envConfig;
+      if (resolveInitEnv) {
+        const resolve = resolveInitEnv;
+        resolveInitEnv = null;
+        resolve(envConfig);
+      }
+
+      const m = await startCreateNvim(wasmBaseUrl);
 
       moduleRef = m;
       attachModule(m);

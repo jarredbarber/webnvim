@@ -30,11 +30,18 @@ export interface RpcTransport {
   hasRunningTerminal?(): boolean;
 }
 
+export interface PrewarmedWorker {
+  worker: WorkerLike;
+  workerUrl: string;
+  wasmBaseUrl: string;
+}
+
 export interface WorkerTransportOptions {
   /** Runs the processes of `nvim-wasm`. Without it, every program fails to start. */
   systemClient?: SystemWsClient | null;
   workerUrl?: string;
   wasmBaseUrl?: string;
+  prewarmedWorker?: PrewarmedWorker | null;
   workspaceRoot?: string | null;
   homeDir?: string | null;
   hostPath?: string | null;
@@ -96,17 +103,35 @@ function defaultBaseUrl(): string {
   return base.endsWith('/') ? base : `${base}/`;
 }
 
-function defaultWorkerUrl(): string {
+export function defaultWorkerUrl(): string {
   const base = `${defaultBaseUrl()}nvim-worker.js`;
   const buildId = typeof __WEBNVIM_BUILD_ID__ === 'string' ? __WEBNVIM_BUILD_ID__ : '';
   return buildId.length > 0 ? `${base}?v=${encodeURIComponent(buildId)}` : base;
 }
 
-function defaultWasmBaseUrl(): string {
+export function defaultWasmBaseUrl(): string {
   // Only `vite build` defines the versioned directory.
   const dir =
     typeof __WEBNVIM_NVIM_WASM_DIR__ === 'string' ? __WEBNVIM_NVIM_WASM_DIR__ : 'nvim-wasm/';
   return `${defaultBaseUrl()}${dir}`;
+}
+
+/**
+ * Spawns `/nvim-worker.js` early and triggers `nvim.js` / `nvim.wasm` / `nvim.data` loading
+ * before host probes and main-thread WASM initialization complete.
+ */
+export function prewarmWorker(options: {
+  workerUrl?: string;
+  wasmBaseUrl?: string;
+  createWorker?: (url: string) => WorkerLike;
+} = {}): PrewarmedWorker {
+  const workerUrl = options.workerUrl ?? defaultWorkerUrl();
+  const wasmBaseUrl = options.wasmBaseUrl ?? defaultWasmBaseUrl();
+  const worker = options.createWorker
+    ? options.createWorker(workerUrl)
+    : new Worker(workerUrl);
+  worker.postMessage({ type: 'preload', wasmBaseUrl });
+  return { worker, workerUrl, wasmBaseUrl };
 }
 
 function toUint8Array(raw: Uint8Array | ArrayBuffer | number[]): Uint8Array {
@@ -187,9 +212,18 @@ export class WorkerTransport implements RpcTransport {
 
     const workerUrl = this.options.workerUrl ?? defaultWorkerUrl();
     const wasmBaseUrl = this.options.wasmBaseUrl ?? defaultWasmBaseUrl();
-    const worker = this.options.createWorker
-      ? this.options.createWorker(workerUrl)
-      : new Worker(workerUrl);
+    const prewarmed = this.options.prewarmedWorker;
+    let worker: WorkerLike;
+    if (prewarmed && prewarmed.workerUrl === workerUrl && prewarmed.wasmBaseUrl === wasmBaseUrl) {
+      worker = prewarmed.worker;
+    } else {
+      if (prewarmed) {
+        prewarmed.worker.terminate();
+      }
+      worker = this.options.createWorker
+        ? this.options.createWorker(workerUrl)
+        : new Worker(workerUrl);
+    }
 
     this.worker = worker;
     worker.onmessage = (ev: MessageEvent) => {

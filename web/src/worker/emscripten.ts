@@ -81,6 +81,8 @@ export interface EmscriptenModule {
   FS: EmscriptenFs;
   ENV: Record<string, string>;
   HEAPU8: Uint8Array;
+  addRunDependency?(id: string): void;
+  removeRunDependency?(id: string): void;
   ccall(
     name: string,
     returnType: string | null,

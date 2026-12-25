@@ -7,7 +7,7 @@ import {
   RPC_RESPONSE,
 } from './protocol';
 import type { SystemWsClient } from './systemWsClient';
-import { WorkerTransport, type RpcTransport } from './workerTransport';
+import { WorkerTransport, type PrewarmedWorker, type RpcTransport } from './workerTransport';
 
 export const DEFAULT_PASTE_CHUNK_CHARS = 64 * 1024;
 /** Time without an answer to one `nvim_paste` or ordered Lua request after which held input is released. */
@@ -84,6 +84,7 @@ export interface RpcClientOptions {
   transport?: RpcTransport;
   workerUrl?: string;
   wasmBaseUrl?: string;
+  prewarmedWorker?: PrewarmedWorker | null;
   workspaceRoot?: string | null;
   /** Files and options for `nvim`, after the arguments that webnvim sets. */
   startupArgs?: string[];
@@ -129,6 +130,7 @@ export class RpcClient {
       new WorkerTransport({
         workerUrl: options.workerUrl,
         wasmBaseUrl: options.wasmBaseUrl,
+        prewarmedWorker: options.prewarmedWorker,
         workspaceRoot: options.workspaceRoot,
         startupArgs: options.startupArgs,
         homeDir: options.homeDir,
