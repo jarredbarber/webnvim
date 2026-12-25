@@ -53,3 +53,37 @@ export function clearDraft(filePath: string): void {
     // Ignore storage errors
   }
 }
+
+export function moveDraft(oldPath: string, newPath: string): boolean {
+  if (oldPath === newPath) return false;
+  const draft = loadDraft(oldPath);
+  if (!draft) return false;
+  saveDraft(newPath, draft);
+  clearDraft(oldPath);
+  return true;
+}
+
+export function moveDraftsUnderPrefix(oldPath: string, newPath: string): number {
+  if (oldPath === newPath) return 0;
+  const prefix = oldPath === '/' ? '/' : `${oldPath}/`;
+  let moved = 0;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(DRAFT_KEY_PREFIX)) keys.push(k);
+    }
+    for (const k of keys) {
+      const filePath = k.slice(DRAFT_KEY_PREFIX.length);
+      if (filePath === oldPath) {
+        if (moveDraft(oldPath, newPath)) moved += 1;
+      } else if (filePath.startsWith(prefix)) {
+        const nextPath = `${newPath}${filePath.slice(oldPath.length)}`;
+        if (moveDraft(filePath, nextPath)) moved += 1;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return moved;
+}

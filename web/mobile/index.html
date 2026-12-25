@@ -65,9 +65,32 @@
         gap: 10px;
         flex: 0 0 auto;
         min-height: 44px;
-        padding: 0 12px;
+        padding: 0 8px 0 4px;
         border-bottom: 1px solid var(--border);
         background: var(--surface);
+      }
+      .mobile-header[hidden] {
+        display: none;
+      }
+      .mobile-back-btn {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--accent);
+        font: inherit;
+        font-size: 0.9rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .mobile-back-btn[hidden] {
+        display: none;
       }
       .mobile-path {
         flex: 1 1 0;
@@ -317,11 +340,402 @@
         border: 0;
         background: var(--preview-bg);
       }
+      .mobile-browser {
+        flex: 1 1 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        background: var(--bg);
+      }
+      .mobile-browser[hidden] {
+        display: none;
+      }
+      .mb-top {
+        flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 6px 8px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+      .mb-breadcrumbs {
+        display: flex;
+        align-items: center;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        min-height: 44px;
+      }
+      .mb-breadcrumbs::-webkit-scrollbar {
+        display: none;
+      }
+      .mb-crumb {
+        flex: 0 0 auto;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--accent);
+        font: inherit;
+        font-size: 0.92rem;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .mb-crumb[data-current='true'] {
+        color: var(--text);
+        font-weight: 600;
+      }
+      .mb-crumb-sep {
+        flex: 0 0 auto;
+        color: var(--muted);
+        font-size: 0.85rem;
+        padding: 0 1px;
+      }
+      .mb-search {
+        width: 100%;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.95rem;
+      }
+      .mb-search::placeholder {
+        color: var(--muted);
+      }
+      .mb-controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .mb-controls button {
+        flex: 1 1 auto;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.82rem;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .mb-controls button[aria-pressed='true'] {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      .mb-notice {
+        flex: 0 0 auto;
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-alt);
+        color: var(--warn);
+        font-size: 0.85rem;
+        line-height: 1.35;
+        word-break: break-word;
+      }
+      .mb-notice[data-error='true'] {
+        color: var(--danger);
+      }
+      .mb-notice[hidden] {
+        display: none;
+      }
+      .mb-scroll {
+        flex: 1 1 0;
+        min-height: 0;
+        overflow-y: auto;
+        overflow-x: hidden;
+        -webkit-overflow-scrolling: touch;
+      }
+      .mb-recents {
+        padding: 8px 8px 4px;
+        border-bottom: 1px solid var(--border);
+      }
+      .mb-recents[hidden] {
+        display: none;
+      }
+      .mb-section-label {
+        padding: 0 6px 4px;
+        color: var(--muted);
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .mb-recents-list {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .mb-recent-btn {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        justify-content: center;
+        width: 100%;
+        min-height: 44px;
+        padding: 6px 10px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .mb-recent-btn:active {
+        background: var(--surface-alt);
+      }
+      .mb-recent-name {
+        width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.9rem;
+        font-weight: 500;
+      }
+      .mb-recent-dir {
+        width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.76rem;
+        color: var(--muted);
+      }
+      .mb-empty {
+        padding: 28px 16px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 0.92rem;
+      }
+      .mb-empty[hidden] {
+        display: none;
+      }
+      .mb-list {
+        position: relative;
+        width: 100%;
+      }
+      .mb-row {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 52px;
+        display: flex;
+        align-items: center;
+        border-bottom: 1px solid rgba(69, 71, 90, 0.45);
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .mb-row[data-hidden='true'] .mb-row-name {
+        color: var(--muted);
+      }
+      .mb-row[data-broken='true'] .mb-row-name {
+        color: var(--danger);
+      }
+      .mb-row-main {
+        flex: 1 1 0;
+        min-width: 0;
+        min-height: 44px;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 0 8px 0 12px;
+        border: 0;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .mb-row-main:active {
+        background: var(--surface-alt);
+      }
+      .mb-row-icon {
+        flex: 0 0 18px;
+        text-align: center;
+        color: var(--muted);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.95rem;
+        font-weight: 700;
+      }
+      .mb-row-icon[data-kind='dir'] {
+        color: var(--accent);
+      }
+      .mb-row-icon[data-kind='broken'] {
+        color: var(--danger);
+      }
+      .mb-row-text {
+        flex: 1 1 0;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+      }
+      .mb-row-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.94rem;
+        font-weight: 500;
+      }
+      .mb-row-sub {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 0.76rem;
+        color: var(--muted);
+      }
+      .mb-row-actions {
+        flex: 0 0 48px;
+        min-width: 44px;
+        min-height: 44px;
+        height: 100%;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 1.25rem;
+        cursor: pointer;
+      }
+      .mb-row-actions:active {
+        background: var(--surface-alt);
+      }
+      .mb-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        display: flex;
+        align-items: flex-end;
+        justify-content: center;
+        padding: 16px;
+        background: rgba(17, 17, 27, 0.72);
+      }
+      .mb-overlay[hidden] {
+        display: none;
+      }
+      .mb-sheet {
+        width: 100%;
+        max-width: 440px;
+        padding: 14px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: var(--surface);
+        color: var(--text);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .mb-sheet-title {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .mb-sheet-desc {
+        margin: 0;
+        font-size: 0.88rem;
+        color: var(--muted);
+        line-height: 1.35;
+      }
+      .mb-sheet-desc[hidden] {
+        display: none;
+      }
+      .mb-menu-items {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .mb-menu-item,
+      .mb-sheet-btn {
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 14px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.92rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .mb-menu-item {
+        text-align: left;
+      }
+      .mb-menu-item.danger,
+      .mb-sheet-btn.danger {
+        border-color: rgba(243, 139, 168, 0.55);
+        color: var(--danger);
+      }
+      .mb-sheet-btn.primary {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: #11111b;
+      }
+      .mb-sheet-label {
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+      .mb-sheet-label[hidden] {
+        display: none;
+      }
+      .mb-sheet-input {
+        width: 100%;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.95rem;
+      }
+      .mb-sheet-input[hidden] {
+        display: none;
+      }
+      .mb-dialog-error {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: rgba(243, 139, 168, 0.14);
+        color: var(--danger);
+        font-size: 0.85rem;
+        line-height: 1.35;
+        word-break: break-word;
+      }
+      .mb-dialog-error[hidden] {
+        display: none;
+      }
+      .mb-sheet-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .mb-sheet-actions button {
+        flex: 1 1 0;
+      }
     </style>
   </head>
   <body>
     <div id="mobile-app" class="mobile-shell">
-      <header class="mobile-header">
+      <header id="mobile-header" class="mobile-header" hidden>
+        <button id="mobile-back-btn" class="mobile-back-btn" type="button" aria-label="Back to files">Files</button>
         <div id="mobile-path" class="mobile-path" title=""></div>
         <span id="mobile-readonly" class="mobile-badge" hidden>read-only</span>
         <span id="mobile-status" class="mobile-badge" role="status" aria-live="polite" hidden></span>
@@ -334,9 +748,66 @@
         </div>
       </div>
       <main class="mobile-main">
+        <section id="mobile-browser" class="mobile-browser" aria-label="File browser" hidden>
+          <div class="mb-top">
+            <nav id="mb-breadcrumbs" class="mb-breadcrumbs" aria-label="Path"></nav>
+            <input
+              id="mb-search"
+              class="mb-search"
+              type="search"
+              aria-label="Search files"
+              placeholder="Search files…"
+              autocorrect="off"
+              autocapitalize="off"
+              spellcheck="false"
+            />
+            <div class="mb-controls" role="toolbar" aria-label="File browser controls">
+              <button id="mb-sort-btn" type="button" aria-pressed="false">Sort: Name</button>
+              <button id="mb-hidden-btn" type="button" aria-pressed="false">Hidden: Off</button>
+              <button id="mb-new-file-btn" type="button">New file</button>
+              <button id="mb-new-folder-btn" type="button">New folder</button>
+            </div>
+          </div>
+          <div id="mb-notice" class="mb-notice" role="status" aria-live="polite" hidden></div>
+          <div id="mb-scroll" class="mb-scroll">
+            <section id="mb-recents" class="mb-recents" aria-label="Recent files" hidden>
+              <div class="mb-section-label">Recent</div>
+              <div id="mb-recents-list" class="mb-recents-list"></div>
+            </section>
+            <div id="mb-empty" class="mb-empty" hidden></div>
+            <div id="mb-list" class="mb-list" role="list"></div>
+          </div>
+        </section>
         <div id="mobile-message" class="mobile-message" role="status">Loading…</div>
         <div id="mobile-editor" class="mobile-editor" hidden></div>
       </main>
+      <div id="mb-menu-backdrop" class="mb-overlay" hidden>
+        <div class="mb-sheet" role="menu" aria-labelledby="mb-menu-title">
+          <div id="mb-menu-title" class="mb-sheet-title"></div>
+          <div id="mb-menu-items" class="mb-menu-items"></div>
+          <button id="mb-menu-close" class="mb-sheet-btn" type="button">Close menu</button>
+        </div>
+      </div>
+      <div id="mb-dialog-backdrop" class="mb-overlay" hidden>
+        <form id="mb-dialog" class="mb-sheet" role="dialog" aria-modal="true" aria-labelledby="mb-dialog-title">
+          <h2 id="mb-dialog-title" class="mb-sheet-title"></h2>
+          <p id="mb-dialog-desc" class="mb-sheet-desc" hidden></p>
+          <label id="mb-dialog-label" class="mb-sheet-label" for="mb-dialog-input"></label>
+          <input
+            id="mb-dialog-input"
+            class="mb-sheet-input"
+            type="text"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <div id="mb-dialog-error" class="mb-dialog-error" role="alert" hidden></div>
+          <div class="mb-sheet-actions">
+            <button id="mb-dialog-cancel" class="mb-sheet-btn" type="button">Cancel</button>
+            <button id="mb-dialog-confirm" class="mb-sheet-btn primary" type="submit">Confirm</button>
+          </div>
+        </form>
+      </div>
       <div id="mobile-key-row" class="mobile-key-row" role="toolbar" aria-label="Editor actions" hidden>
         <button id="mobile-undo-btn" type="button">Undo</button>
         <button id="mobile-redo-btn" type="button">Redo</button>

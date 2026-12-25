@@ -132,6 +132,16 @@ export class MobilePreviewController {
     this.renderCurrent(cursorLine);
   }
 
+  close(): void {
+    if (!this.isOpen()) return;
+    this.loadGeneration += 1;
+    this.stack = [];
+    this.paneEl = null;
+    this.noticeEl = null;
+    this.pane.update({ open: false });
+    this.callbacks.onVisibilityChange(false);
+  }
+
   dispose(): void {
     this.disposed = true;
     this.loadGeneration += 1;
