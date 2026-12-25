@@ -912,3 +912,186 @@ test('E2E: dynamic display scale change updates canvas resolution, font metrics,
     await daemon.stop();
   }
 });
+
+test('WebGL2Renderer batches shader compile/link before status checks and cleans up on error', () => {
+  const ops: string[] = [];
+  let deletedPrograms = 0;
+  let deletedShaders = 0;
+  let linkCalls = 0;
+  let failLinkAt = -1;
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88e4,
+    FLOAT: 0x1406,
+    TEXTURE_2D_ARRAY: 0x8c1a,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    isContextLost: () => false,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {
+      ops.push('compileShader');
+    },
+    getShaderParameter: () => {
+      ops.push('getShaderParameter');
+      return true;
+    },
+    getShaderInfoLog: () => 'shader error',
+    deleteShader: () => {
+      deletedShaders += 1;
+    },
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {
+      ops.push('linkProgram');
+      linkCalls += 1;
+    },
+    getProgramParameter: () => {
+      ops.push('getProgramParameter');
+      return failLinkAt < 0 || ops.filter((o) => o === 'getProgramParameter').length !== failLinkAt;
+    },
+    getProgramInfoLog: () => 'forced link failure',
+    getUniformLocation: () => ({}),
+    deleteProgram: () => {
+      deletedPrograms += 1;
+    },
+    createVertexArray: () => ({}),
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    createBuffer: () => ({}),
+    bindBuffer: () => {},
+    bufferData: () => {},
+    createTexture: () => ({}),
+    bindTexture: () => {},
+    texParameteri: () => {},
+    bindFramebuffer: () => {},
+    useProgram: () => {},
+    deleteVertexArray: () => {},
+    deleteBuffer: () => {},
+    deleteTexture: () => {},
+    enable: () => {},
+    blendFunc: () => {},
+  };
+
+  const canvas = {
+    width: 800,
+    height: 600,
+    getContext: () => gl,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const renderer = new WebGL2Renderer(canvas, new WebAssembly.Memory({ initial: 1 }));
+  expect(linkCalls).toBe(6);
+
+  const firstStatusIdx = ops.findIndex(
+    (op) => op === 'getShaderParameter' || op === 'getProgramParameter',
+  );
+  const lastLinkIdx = ops.lastIndexOf('linkProgram');
+  expect(firstStatusIdx).toBeGreaterThan(lastLinkIdx);
+  expect(ops.filter((op) => op === 'getShaderParameter').length).toBe(0);
+  expect(deletedShaders).toBe(12);
+  renderer.dispose();
+
+  // Failure path: throws visibly with link log and deletes all 6 programs and 12 shaders
+  ops.length = 0;
+  deletedPrograms = 0;
+  deletedShaders = 0;
+  failLinkAt = 3;
+  expect(() => new WebGL2Renderer(canvas, new WebAssembly.Memory({ initial: 1 }))).toThrow(
+    'forced link failure',
+  );
+  expect(deletedShaders).toBe(12);
+  expect(deletedPrograms).toBe(6);
+});
+
+test('WebGL2Renderer releases idle blur FBOs when translucent floats close and reallocates when reopened', () => {
+  const harness = createGpuResetMockHarness();
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const floats = new Float32Array(memory.buffer);
+  floats.set([0, 0, 800, 600, 0, 0, 0, 1, 10, 10, 100, 100, 0, 0, 1, 1], 0);
+  let hasFloat = true;
+
+  const fakeCore = {
+    default_bg_r: () => 0,
+    default_bg_g: () => 0,
+    default_bg_b: () => 0,
+    atlas_dirty: () => false,
+    layer_count: () => (hasFloat ? 2 : 1),
+    bg_ptr: () => 0,
+    bg_len: () => (hasFloat ? 16 : 8),
+    glyph_ptr: () => 0,
+    glyph_len: () => 0,
+    primitive_ptr: () => 0,
+    primitive_len: () => 0,
+    image_ptr: () => 0,
+    image_len: () => 0,
+    overlay_ptr: () => 0,
+    overlay_len: () => 0,
+    is_cursor_animating: () => false,
+    cursor_grid: () => 1,
+    layer_kind: (i: number) => (i === 0 ? 0 : 3),
+    layer_has_blend: (i: number) => i === 1,
+    layer_grid_id: (i: number) => (i === 0 ? 1 : 5),
+    layer_clip_x: (i: number) => (i === 0 ? 0 : 10),
+    layer_clip_y: (i: number) => (i === 0 ? 0 : 10),
+    layer_clip_w: (i: number) => (i === 0 ? 800 : 100),
+    layer_clip_h: (i: number) => (i === 0 ? 600 : 100),
+    layer_msg_scrolled: () => false,
+    layer_bg_start: (i: number) => i,
+    layer_bg_count: () => 1,
+    layer_glyph_start: () => 0,
+    layer_glyph_count: () => 0,
+    layer_primitive_start: () => 0,
+    layer_primitive_count: () => 0,
+    layer_image_start: () => 0,
+    layer_image_count: () => 0,
+    layer_overlay_start: () => 0,
+    layer_overlay_count: () => 0,
+  } as unknown as Parameters<WebGL2Renderer['render']>[0];
+
+  const renderer = new WebGL2Renderer(harness.canvas, memory, { backdropBlur: true });
+
+  // Render with translucent float allocates 3 blur FBOs + 3 blur textures (+1 atlas texture)
+  renderer.render(fakeCore);
+  expect(harness.counts().createdFramebuffers).toBe(3);
+  expect(harness.counts().deletedFramebuffers).toBe(0);
+  expect(harness.counts().createdTextures).toBe(4);
+  expect(harness.counts().deletedTextures).toBe(0);
+
+  // Closing the translucent float releases all 3 blur FBOs and 3 blur textures immediately
+  hasFloat = false;
+  renderer.render(fakeCore);
+  expect(harness.counts().deletedFramebuffers).toBe(3);
+  expect(harness.counts().deletedTextures).toBe(3);
+
+  // Subsequent idle frames do not double-delete or reallocate
+  renderer.render(fakeCore);
+  expect(harness.counts().createdFramebuffers).toBe(3);
+  expect(harness.counts().deletedFramebuffers).toBe(3);
+
+  // Reopening a translucent float cleanly reallocates fresh blur FBOs and textures
+  hasFloat = true;
+  renderer.render(fakeCore);
+  expect(harness.counts().createdFramebuffers).toBe(6);
+  expect(harness.counts().createdTextures).toBe(7);
+
+  // Dispose frees the active FBOs + atlas texture with zero leaks
+  renderer.dispose();
+  expect(harness.counts().deletedFramebuffers).toBe(6);
+  expect(harness.counts().deletedTextures).toBe(7);
+});
