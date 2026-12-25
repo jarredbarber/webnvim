@@ -569,6 +569,28 @@ test('every interactive touch target is at least 44px and long press opens actio
   });
   expect(smallTargets).toEqual([]);
 
+  // Header controls stay compact on single lines without wrapping or horizontal overflow at phone width.
+  const layoutIssues = await page.evaluate(() => {
+    const issues: string[] = [];
+    const top = document.querySelector('.mb-top');
+    if (top && top.scrollWidth > top.clientWidth + 1) {
+      issues.push(`.mb-top overflows horizontally (${top.scrollWidth} > ${top.clientWidth})`);
+    }
+    for (const selector of ['.mb-header-row', '.mb-search-row']) {
+      const row = document.querySelector(selector);
+      if (!row) {
+        issues.push(`missing ${selector}`);
+        continue;
+      }
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 48) {
+        issues.push(`${selector} wrapped/too tall (${Math.round(rect.height)}px)`);
+      }
+    }
+    return issues;
+  });
+  expect(layoutIssues).toEqual([]);
+
   // Long press via pointerdown held > 500ms opens menu
   const rowMain = page.locator('.mb-row-main', { hasText: 'note.txt' });
   const box = await rowMain.boundingBox();

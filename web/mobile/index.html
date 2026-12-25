@@ -403,12 +403,21 @@
         flex: 0 0 auto;
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 6px 8px 8px;
+        gap: 4px;
+        padding: 4px 8px 6px;
         border-bottom: 1px solid var(--border);
         background: var(--surface);
       }
+      .mb-header-row,
+      .mb-search-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+      }
       .mb-breadcrumbs {
+        flex: 1 1 0;
+        min-width: 0;
         display: flex;
         align-items: center;
         overflow-x: auto;
@@ -445,7 +454,8 @@
         padding: 0 1px;
       }
       .mb-search {
-        width: 100%;
+        flex: 1 1 0;
+        min-width: 0;
         min-height: 44px;
         padding: 0 12px;
         border: 1px solid var(--border);
@@ -459,24 +469,41 @@
         color: var(--muted);
       }
       .mb-controls {
+        flex: 0 0 auto;
         display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
+        align-items: center;
+        flex-wrap: nowrap;
+        gap: 2px;
       }
-      .mb-controls button {
-        flex: 1 1 auto;
-        min-width: 44px;
-        min-height: 44px;
-        padding: 0 10px;
-        border: 1px solid var(--border);
+      .mb-icon-btn {
+        flex: 0 0 44px;
+        width: 44px;
+        height: 44px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        border: 0;
         border-radius: 8px;
-        background: var(--bg);
-        color: var(--text);
-        font: inherit;
-        font-size: 0.82rem;
-        font-weight: 500;
-        white-space: nowrap;
+        background: transparent;
+        color: var(--muted);
         cursor: pointer;
+        touch-action: manipulation;
+      }
+      .mb-icon-btn:active {
+        background: color-mix(in srgb, var(--text) 10%, transparent);
+        color: var(--text);
+      }
+      .mb-icon-btn[aria-pressed='true'] {
+        background: color-mix(in srgb, var(--accent) 16%, transparent);
+        color: var(--accent);
+      }
+      .mb-icon-btn [data-icon='on'],
+      .mb-icon-btn[aria-pressed='true'] [data-icon='off'] {
+        display: none;
+      }
+      .mb-icon-btn[aria-pressed='true'] [data-icon='on'] {
+        display: block;
       }
       .mb-controls button[aria-pressed='true'] {
         border-color: var(--accent);
@@ -983,23 +1010,70 @@
       <main class="mobile-main">
         <section id="mobile-browser" class="mobile-browser" aria-label="File browser" hidden>
           <div class="mb-top">
-            <nav id="mb-breadcrumbs" class="mb-breadcrumbs" aria-label="Path"></nav>
-            <input
-              id="mb-search"
-              class="mb-search"
-              type="search"
-              aria-label="Search files"
-              placeholder="Search files…"
-              autocorrect="off"
-              autocapitalize="off"
-              spellcheck="false"
-            />
-            <div class="mb-controls" role="toolbar" aria-label="File browser controls">
-              <button id="mb-sort-btn" type="button" aria-pressed="false">Sort: Name</button>
-              <button id="mb-hidden-btn" type="button" aria-pressed="false">Hidden: Off</button>
-              <button id="mb-new-file-btn" type="button">New file</button>
-              <button id="mb-new-folder-btn" type="button">New folder</button>
-              <button id="mb-settings-btn" type="button">Settings</button>
+            <div class="mb-header-row">
+              <nav id="mb-breadcrumbs" class="mb-breadcrumbs" aria-label="Path"></nav>
+              <div class="mb-controls" role="toolbar" aria-label="File actions">
+                <button id="mb-new-file-btn" class="mb-icon-btn" type="button" aria-label="New file" title="New file">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                    <polyline points="14 2 14 8 20 8"/>
+                    <line x1="12" y1="11" x2="12" y2="17"/>
+                    <line x1="9" y1="14" x2="15" y2="14"/>
+                  </svg>
+                </button>
+                <button id="mb-new-folder-btn" class="mb-icon-btn" type="button" aria-label="New folder" title="New folder">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                    <line x1="12" y1="11" x2="12" y2="17"/>
+                    <line x1="9" y1="14" x2="15" y2="14"/>
+                  </svg>
+                </button>
+                <button id="mb-settings-btn" class="mb-icon-btn" type="button" aria-label="Settings" title="Settings">
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="3"/>
+                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="mb-search-row">
+              <input
+                id="mb-search"
+                class="mb-search"
+                type="search"
+                aria-label="Search files"
+                placeholder="Search files…"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+              />
+              <div class="mb-controls" role="toolbar" aria-label="View options">
+                <button id="mb-sort-btn" class="mb-icon-btn" type="button" aria-pressed="false" aria-label="Sort: Name" title="Sort: Name">
+                  <svg data-icon="off" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 6h13"/>
+                    <path d="M3 12h9"/>
+                    <path d="M3 18h5"/>
+                    <path d="m17 15 3 3 3-3"/>
+                    <path d="M20 6v12"/>
+                  </svg>
+                  <svg data-icon="on" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9"/>
+                    <polyline points="12 7 12 12 15 14"/>
+                  </svg>
+                </button>
+                <button id="mb-hidden-btn" class="mb-icon-btn" type="button" aria-pressed="false" aria-label="Hidden: Off" title="Hidden: Off">
+                  <svg data-icon="off" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/>
+                    <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/>
+                    <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/>
+                    <line x1="1" y1="1" x2="23" y2="23"/>
+                  </svg>
+                  <svg data-icon="on" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
           <div id="mb-notice" class="mb-notice" role="status" aria-live="polite" hidden></div>

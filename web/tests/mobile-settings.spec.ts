@@ -298,7 +298,7 @@ test('hidden files setting and Files toggle stay in sync both ways and persist',
   await closeSettingsToFiles(page);
 
   await expect(page.locator('#mb-hidden-btn')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('#mb-hidden-btn')).toHaveText('Hidden: On');
+  await expect(page.locator('#mb-hidden-btn')).toHaveAttribute('aria-label', 'Hidden: On');
   await expect(page.locator('.mb-row-name', { hasText: '.secret' })).toBeVisible();
 
   // Persists across reload.

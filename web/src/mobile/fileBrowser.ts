@@ -345,9 +345,13 @@ export class MobileFileBrowser {
   }
 
   private updateControlLabels(): void {
-    this.sortBtn.textContent = this.sortMode === 'name' ? 'Sort: Name' : 'Sort: Modified';
+    const sortLabel = this.sortMode === 'name' ? 'Sort: Name' : 'Sort: Modified';
+    this.sortBtn.setAttribute('aria-label', sortLabel);
+    this.sortBtn.title = sortLabel;
     this.sortBtn.setAttribute('aria-pressed', this.sortMode === 'mtime' ? 'true' : 'false');
-    this.hiddenBtn.textContent = this.showHidden ? 'Hidden: On' : 'Hidden: Off';
+    const hiddenLabel = this.showHidden ? 'Hidden: On' : 'Hidden: Off';
+    this.hiddenBtn.setAttribute('aria-label', hiddenLabel);
+    this.hiddenBtn.title = hiddenLabel;
     this.hiddenBtn.setAttribute('aria-pressed', this.showHidden ? 'true' : 'false');
   }
 
