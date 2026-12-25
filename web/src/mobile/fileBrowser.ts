@@ -63,6 +63,8 @@ export interface FileBrowserCallbacks {
   onScrollChange: (dir: string, scrollTop: number) => void;
   onEntryRenamed: (oldPath: string, newPath: string) => void;
   onEntryDeleted: (targetPath: string) => void;
+  onOpenSettings: () => void;
+  onShowHiddenChange: (showHidden: boolean) => void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -110,6 +112,7 @@ export class MobileFileBrowser {
   private readonly hiddenBtn = requireEl<HTMLButtonElement>('mb-hidden-btn');
   private readonly newFileBtn = requireEl<HTMLButtonElement>('mb-new-file-btn');
   private readonly newFolderBtn = requireEl<HTMLButtonElement>('mb-new-folder-btn');
+  private readonly settingsBtn = requireEl<HTMLButtonElement>('mb-settings-btn');
   private readonly noticeEl = requireEl<HTMLDivElement>('mb-notice');
   private readonly scroller = requireEl<HTMLDivElement>('mb-scroll');
   private readonly recentsEl = requireEl<HTMLElement>('mb-recents');
@@ -146,6 +149,7 @@ export class MobileFileBrowser {
   private loadGen = 0;
   private readError: string | null = null;
   private searchError: string | null = null;
+  private startupNotice: string | null = null;
   private searchTruncated = false;
   private searching = false;
 
@@ -173,6 +177,29 @@ export class MobileFileBrowser {
 
   getScrollTop(): number {
     return this.scroller.scrollTop;
+  }
+
+  getShowHidden(): boolean {
+    return this.showHidden;
+  }
+
+  setShowHidden(show: boolean): void {
+    if (this.showHidden === show) return;
+    this.showHidden = show;
+    saveShowHidden(show);
+    this.updateControlLabels();
+    this.callbacks.onShowHiddenChange(show);
+    if (this.searchQuery.trim().length > 0) {
+      this.startSearch(this.searchQuery);
+    } else {
+      this.rebuildRows();
+      this.renderWindow();
+    }
+  }
+
+  setStartupNotice(message: string | null): void {
+    this.startupNotice = message;
+    this.updateNotice();
   }
 
   show(): void {
@@ -263,19 +290,12 @@ export class MobileFileBrowser {
     });
 
     this.hiddenBtn.addEventListener('click', () => {
-      this.showHidden = !this.showHidden;
-      saveShowHidden(this.showHidden);
-      this.updateControlLabels();
-      if (this.searchQuery.trim().length > 0) {
-        this.startSearch(this.searchQuery);
-      } else {
-        this.rebuildRows();
-        this.renderWindow();
-      }
+      this.setShowHidden(!this.showHidden);
     });
 
     this.newFileBtn.addEventListener('click', () => this.openDialog({ kind: 'new-file' }));
     this.newFolderBtn.addEventListener('click', () => this.openDialog({ kind: 'new-folder' }));
+    this.settingsBtn.addEventListener('click', () => this.callbacks.onOpenSettings());
 
     this.scroller.addEventListener(
       'scroll',
@@ -518,6 +538,9 @@ export class MobileFileBrowser {
   private updateNotice(): void {
     const messages: string[] = [];
     let isError = false;
+    if (this.startupNotice) {
+      messages.push(this.startupNotice);
+    }
     if (this.readError) {
       messages.push(this.readError);
       isError = true;

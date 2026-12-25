@@ -25,6 +25,14 @@ import { MobileFileBrowser } from './fileBrowser';
 import { createHostFs, HostFsError } from './hostFs';
 import { MobilePreviewController } from './preview';
 import {
+  loadMobileSettings,
+  resolveMobileTheme,
+  saveMobileSettings,
+  type MobileSettings,
+  type ResolvedMobileTheme,
+} from './settingsStore';
+import { MobileSettingsView } from './settingsView';
+import {
   bytesEqual,
   copyCandidatePath,
   decodeHostFile,
@@ -35,7 +43,7 @@ import {
   isReadOnlyMode,
   MAX_MOBILE_FILE_BYTES,
 } from './text';
-import { mobileEditorTheme } from './theme';
+import { mobileEditorFontSize, mobileEditorTheme, themeMetaColor } from './theme';
 
 type EditorStatus = 'saved' | 'saving' | 'offline' | 'conflict';
 
@@ -80,11 +88,19 @@ class MobileEditorApp {
 
   private readonly languageCompartment = new Compartment();
   private readonly lineSeparatorCompartment = new Compartment();
+  private readonly themeCompartment = new Compartment();
+  private readonly fontSizeCompartment = new Compartment();
+  private readonly lineWrapCompartment = new Compartment();
+  private readonly contentAttrsCompartment = new Compartment();
   private readonly scrollByDir = new Map<string, number>();
   private readonly browser: MobileFileBrowser;
+  private readonly settingsView: MobileSettingsView;
+  private readonly lightQuery: MediaQueryList;
+  private readonly themeMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
 
+  private settings: MobileSettings = loadMobileSettings();
   private preview: MobilePreviewController | null = null;
-  private mode: 'browser' | 'editor' = 'browser';
+  private mode: 'browser' | 'editor' | 'settings' = 'browser';
   private hasBrowserInHistory = false;
   private sessionGen = 0;
   private view: EditorView | null = null;
@@ -105,16 +121,110 @@ class MobileEditorApp {
   private suppressingDocChange = false;
 
   constructor() {
+    this.lightQuery = window.matchMedia('(prefers-color-scheme: light)');
+    this.lightQuery.addEventListener('change', () => {
+      if (this.settings.theme === 'system') {
+        this.applyTheme();
+      }
+    });
+
     this.browser = new MobileFileBrowser(this.hostFs, {
-      onNavigateDir: (dir) => this.navigateToDir(dir),
+      onNavigateDir: (dir) => {
+        this.browser.setStartupNotice(null);
+        this.navigateToDir(dir);
+      },
       onOpenFile: (file) => this.navigateToFile(file),
       onScrollChange: (dir, scrollTop) => this.recordBrowserScroll(dir, scrollTop),
       onEntryRenamed: (oldPath, newPath) => this.handleEntryRenamed(oldPath, newPath),
       onEntryDeleted: () => undefined,
+      onOpenSettings: () => this.openSettings(),
+      onShowHiddenChange: (showHidden) => this.settingsView.syncShowHidden(showHidden),
+    });
+
+    this.settingsView = new MobileSettingsView({
+      getSettings: () => this.settings,
+      getShowHidden: () => this.browser.getShowHidden(),
+      getCurrentDir: () => this.browser.getCurrentDir(),
+      onUpdateSettings: (patch) => this.updateSettings(patch),
+      onSetShowHidden: (show) => this.browser.setShowHidden(show),
+      onClose: () => this.closeSettings(),
     });
   }
 
+  private resolveCurrentTheme(): ResolvedMobileTheme {
+    return resolveMobileTheme(this.settings.theme, this.lightQuery.matches);
+  }
+
+  private applyTheme(): void {
+    const resolved = this.resolveCurrentTheme();
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.style.colorScheme = resolved;
+    if (this.themeMeta) {
+      this.themeMeta.content = themeMetaColor(resolved);
+    }
+    this.view?.dispatch({
+      effects: this.themeCompartment.reconfigure(mobileEditorTheme(resolved)),
+    });
+    this.preview?.setTheme(resolved);
+  }
+
+  private editorContentAttrs(): Record<string, string> {
+    const enableProse = isProseFile(this.filePath) && this.settings.autocorrect;
+    return enableProse
+      ? { autocorrect: 'on', autocapitalize: 'sentences', spellcheck: 'true' }
+      : { autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
+  }
+
+  private updateSettings(patch: Partial<MobileSettings>): void {
+    const prev = this.settings;
+    this.settings = saveMobileSettings({ ...this.settings, ...patch });
+
+    if (this.settings.theme !== prev.theme) {
+      this.applyTheme();
+    }
+    if (this.settings.fontSize !== prev.fontSize && this.view) {
+      this.view.dispatch({
+        effects: this.fontSizeCompartment.reconfigure(mobileEditorFontSize(this.settings.fontSize)),
+      });
+    }
+    if (this.settings.lineWrap !== prev.lineWrap && this.view) {
+      this.view.dispatch({
+        effects: this.lineWrapCompartment.reconfigure(
+          this.settings.lineWrap ? EditorView.lineWrapping : [],
+        ),
+      });
+    }
+    if (this.settings.autocorrect !== prev.autocorrect && this.view) {
+      this.view.dispatch({
+        effects: this.contentAttrsCompartment.reconfigure(
+          EditorView.contentAttributes.of(this.editorContentAttrs()),
+        ),
+      });
+    }
+  }
+
+  private openSettings(): void {
+    this.saveCurrentBrowserScroll();
+    this.mode = 'settings';
+    this.browser.hide();
+    this.headerEl.hidden = true;
+    this.messageEl.hidden = true;
+    this.editorHost.hidden = true;
+    this.keyRow.hidden = true;
+    this.conflictEl.hidden = true;
+    this.settingsView.show();
+    document.title = 'Settings - webnvim mobile';
+  }
+
+  private closeSettings(): void {
+    this.settingsView.hide();
+    this.mode = 'browser';
+    this.browser.show();
+    document.title = 'Files - webnvim mobile';
+  }
+
   start(): void {
+    this.applyTheme();
     this.bindViewport();
     this.bindEvents();
     this.preview = new MobilePreviewController({
@@ -129,6 +239,7 @@ class MobileEditorApp {
       getEditorFilePath: () => this.filePath,
       getEditorText: () => (this.view ? this.docText(this.view.state) : ''),
       getEditorLine: () => this.getEditorLine(),
+      getTheme: () => this.resolveCurrentTheme(),
       scrollEditorToLine: (line) => this.scrollEditorToLine(line),
       openInEditor: (targetPath) => this.switchFile(targetPath),
       onVisibilityChange: (open) => {
@@ -169,27 +280,52 @@ class MobileEditorApp {
     void this.openInitialBrowser();
   }
 
+  private async resolveWorkspaceFallbackDir(): Promise<string> {
+    try {
+      const info = await this.hostFs.health();
+      if (info.workspace_root && info.workspace_root.startsWith('/')) {
+        return normalizeAbsolutePath(info.workspace_root);
+      }
+      if (info.home_dir && info.home_dir.startsWith('/')) {
+        return normalizeAbsolutePath(info.home_dir);
+      }
+    } catch {
+      // Fall back to /
+    }
+    return '/';
+  }
+
   private async openInitialBrowser(): Promise<void> {
-    let dir = loadLastDir();
-    if (!dir) {
+    let target: string | null = null;
+    let startupNotice: string | null = null;
+
+    if (this.settings.startFolderMode === 'fixed' && this.settings.startFolderPath.startsWith('/')) {
+      const configured = this.settings.startFolderPath;
       try {
-        const info = await this.hostFs.health();
-        if (info.workspace_root && info.workspace_root.startsWith('/')) {
-          dir = normalizeAbsolutePath(info.workspace_root);
-        } else if (info.home_dir && info.home_dir.startsWith('/')) {
-          dir = normalizeAbsolutePath(info.home_dir);
+        const stat = await this.hostFs.stat(configured, true);
+        if (isDirectoryMode(stat.mode)) {
+          target = configured;
+        } else {
+          const fallback = await this.resolveWorkspaceFallbackDir();
+          target = fallback;
+          startupNotice = `Start folder "${configured}" is not a folder. Opened "${fallback}" instead.`;
         }
       } catch {
-        // Fall back to /
+        const fallback = await this.resolveWorkspaceFallbackDir();
+        target = fallback;
+        startupNotice = `Start folder "${configured}" could not be found. Opened "${fallback}" instead.`;
       }
+    } else {
+      target = loadLastDir() ?? (await this.resolveWorkspaceFallbackDir());
     }
-    const target = dir ?? '/';
+
     this.hasBrowserInHistory = true;
     window.history.replaceState(
       { view: 'browser', dir: target, scrollTop: 0 } satisfies HistoryState,
       '',
       mobileUrl({ dir: target }),
     );
+    this.browser.setStartupNotice(startupNotice);
     this.enterBrowser(target, 0);
   }
 
@@ -236,6 +372,7 @@ class MobileEditorApp {
 
   private enterBrowser(dir: string, scrollTop: number): void {
     this.leaveEditor();
+    this.settingsView.hide();
     this.mode = 'browser';
     this.headerEl.hidden = true;
     this.messageEl.hidden = true;
@@ -249,6 +386,7 @@ class MobileEditorApp {
 
   private enterEditor(file: string): void {
     this.leaveEditor();
+    this.settingsView.hide();
     this.mode = 'editor';
     this.browser.hide();
     this.headerEl.hidden = false;
@@ -585,18 +723,16 @@ class MobileEditorApp {
   private mountEditor(initialText: string): void {
     const md = isMarkdownFile(this.filePath);
     const prose = isProseFile(this.filePath);
-
-    const contentAttrs = prose
-      ? { autocorrect: 'on', autocapitalize: 'sentences', spellcheck: 'true' }
-      : { autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
+    const resolvedTheme = this.resolveCurrentTheme();
 
     const extensions: Extension[] = [
-      mobileEditorTheme,
-      EditorView.lineWrapping,
+      this.themeCompartment.of(mobileEditorTheme(resolvedTheme)),
+      this.fontSizeCompartment.of(mobileEditorFontSize(this.settings.fontSize)),
+      this.lineWrapCompartment.of(this.settings.lineWrap ? EditorView.lineWrapping : []),
       drawSelection(),
       highlightActiveLine(),
       history(),
-      EditorView.contentAttributes.of(contentAttrs),
+      this.contentAttrsCompartment.of(EditorView.contentAttributes.of(this.editorContentAttrs())),
       this.lineSeparatorCompartment.of(EditorState.lineSeparator.of(this.eol)),
       this.languageCompartment.of(md ? markdown({ codeLanguages: languages }) : []),
       keymap.of([...(md ? markdownKeymap : []), ...defaultKeymap, ...historyKeymap]),

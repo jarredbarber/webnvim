@@ -20,12 +20,43 @@
         --surface: #181825;
         --surface-alt: #313244;
         --border: #45475a;
+        --row-border: rgba(69, 71, 90, 0.45);
+        --overlay-bg: rgba(17, 17, 27, 0.72);
         --text: #cdd6f4;
         --muted: #a6adc8;
         --accent: #89b4fa;
+        --accent-fg: #11111b;
+        --accent-border: rgba(137, 180, 250, 0.35);
         --ok: #a6e3a1;
+        --ok-border: rgba(166, 227, 161, 0.35);
         --warn: #f9e2af;
+        --warn-border: rgba(249, 226, 175, 0.4);
         --danger: #f38ba8;
+        --danger-border: rgba(243, 139, 168, 0.45);
+        --danger-bg: rgba(243, 139, 168, 0.14);
+        --danger-soft-bg: rgba(243, 139, 168, 0.12);
+      }
+      :root[data-theme='light'] {
+        color-scheme: light;
+        --bg: #eff1f5;
+        --surface: #e6e9ef;
+        --surface-alt: #ccd0da;
+        --border: #bcc0cc;
+        --row-border: rgba(188, 192, 204, 0.65);
+        --overlay-bg: rgba(76, 79, 105, 0.38);
+        --text: #4c4f69;
+        --muted: #6c6f85;
+        --accent: #1e66f5;
+        --accent-fg: #eff1f5;
+        --accent-border: rgba(30, 102, 245, 0.35);
+        --ok: #40a02b;
+        --ok-border: rgba(64, 160, 43, 0.35);
+        --warn: #df8e1d;
+        --warn-border: rgba(223, 142, 29, 0.45);
+        --danger: #d20f39;
+        --danger-border: rgba(210, 15, 57, 0.4);
+        --danger-bg: rgba(210, 15, 57, 0.1);
+        --danger-soft-bg: rgba(210, 15, 57, 0.08);
       }
       * {
         box-sizing: border-box;
@@ -114,19 +145,19 @@
       }
       .mobile-badge[data-status='saved'] {
         color: var(--ok);
-        border-color: rgba(166, 227, 161, 0.35);
+        border-color: var(--ok-border);
       }
       .mobile-badge[data-status='saving'] {
         color: var(--accent);
-        border-color: rgba(137, 180, 250, 0.35);
+        border-color: var(--accent-border);
       }
       .mobile-badge[data-status='offline'] {
         color: var(--warn);
-        border-color: rgba(249, 226, 175, 0.4);
+        border-color: var(--warn-border);
       }
       .mobile-badge[data-status='conflict'] {
         color: var(--danger);
-        border-color: rgba(243, 139, 168, 0.45);
+        border-color: var(--danger-border);
       }
       .mobile-conflict {
         flex: 0 0 auto;
@@ -134,8 +165,8 @@
         flex-direction: column;
         gap: 8px;
         padding: 10px 12px;
-        border-bottom: 1px solid rgba(243, 139, 168, 0.45);
-        background: rgba(243, 139, 168, 0.12);
+        border-bottom: 1px solid var(--danger-border);
+        background: var(--danger-soft-bg);
         font-size: 0.85rem;
       }
       .mobile-conflict[hidden] {
@@ -165,7 +196,7 @@
       .mobile-conflict-actions button.primary {
         border-color: var(--accent);
         background: var(--accent);
-        color: #11111b;
+        color: var(--accent-fg);
       }
       .mobile-main {
         position: relative;
@@ -249,14 +280,14 @@
         -webkit-overflow-scrolling: touch;
       }
       .mobile-preview-pane {
-        --preview-bg: #1e1e2e;
-        --preview-surface: #181825;
-        --preview-border: #45475a;
-        --preview-text: #cdd6f4;
-        --preview-accent: #89b4fa;
-        --preview-accent-fg: #11111b;
-        --preview-danger: #f38ba8;
-        --preview-danger-bg: rgba(243, 139, 168, 0.14);
+        --preview-bg: var(--bg);
+        --preview-surface: var(--surface);
+        --preview-border: var(--border);
+        --preview-text: var(--text);
+        --preview-accent: var(--accent);
+        --preview-accent-fg: var(--accent-fg);
+        --preview-danger: var(--danger);
+        --preview-danger-bg: var(--danger-bg);
         position: fixed;
         inset: 0;
         z-index: 20;
@@ -269,16 +300,6 @@
           env(safe-area-inset-left, 0px);
         background: var(--preview-bg);
         color: var(--preview-text);
-      }
-      .mobile-preview-pane[data-theme='light'] {
-        --preview-bg: #eff1f5;
-        --preview-surface: #e6e9ef;
-        --preview-border: #bcc0cc;
-        --preview-text: #4c4f69;
-        --preview-accent: #1e66f5;
-        --preview-accent-fg: #eff1f5;
-        --preview-danger: #d20f39;
-        --preview-danger-bg: rgba(210, 15, 57, 0.1);
       }
       .mobile-preview-chrome {
         flex: 0 0 auto;
@@ -405,7 +426,7 @@
         background: var(--bg);
         color: var(--text);
         font: inherit;
-        font-size: 0.95rem;
+        font-size: 16px;
       }
       .mb-search::placeholder {
         color: var(--muted);
@@ -534,7 +555,7 @@
         height: 52px;
         display: flex;
         align-items: center;
-        border-bottom: 1px solid rgba(69, 71, 90, 0.45);
+        border-bottom: 1px solid var(--row-border);
         user-select: none;
         -webkit-user-select: none;
       }
@@ -624,7 +645,7 @@
         align-items: flex-end;
         justify-content: center;
         padding: 16px;
-        background: rgba(17, 17, 27, 0.72);
+        background: var(--overlay-bg);
       }
       .mb-overlay[hidden] {
         display: none;
@@ -682,13 +703,13 @@
       }
       .mb-menu-item.danger,
       .mb-sheet-btn.danger {
-        border-color: rgba(243, 139, 168, 0.55);
+        border-color: var(--danger-border);
         color: var(--danger);
       }
       .mb-sheet-btn.primary {
         border-color: var(--accent);
         background: var(--accent);
-        color: #11111b;
+        color: var(--accent-fg);
       }
       .mb-sheet-label {
         font-size: 0.84rem;
@@ -706,7 +727,7 @@
         background: var(--bg);
         color: var(--text);
         font: inherit;
-        font-size: 0.95rem;
+        font-size: 16px;
       }
       .mb-sheet-input[hidden] {
         display: none;
@@ -714,7 +735,7 @@
       .mb-dialog-error {
         padding: 8px 10px;
         border-radius: 8px;
-        background: rgba(243, 139, 168, 0.14);
+        background: var(--danger-bg);
         color: var(--danger);
         font-size: 0.85rem;
         line-height: 1.35;
@@ -730,6 +751,186 @@
       }
       .mb-sheet-actions button {
         flex: 1 1 0;
+      }
+      .mobile-settings {
+        flex: 1 1 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg);
+        color: var(--text);
+      }
+      .mobile-settings[hidden] {
+        display: none;
+      }
+      .ms-header {
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 44px;
+        padding: 4px 8px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+      .ms-title {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 600;
+      }
+      .ms-body {
+        flex: 1 1 0;
+        min-height: 0;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .ms-group {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--surface);
+      }
+      .ms-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .ms-label {
+        font-size: 0.95rem;
+        font-weight: 600;
+      }
+      .ms-help {
+        margin: 0;
+        font-size: 0.82rem;
+        color: var(--muted);
+        line-height: 1.35;
+      }
+      .ms-segmented {
+        display: flex;
+        gap: 6px;
+      }
+      .ms-seg-btn {
+        flex: 1 1 0;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.9rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .ms-seg-btn[aria-pressed='true'] {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: var(--accent-fg);
+      }
+      .ms-stepper {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .ms-step-btn {
+        flex: 0 0 auto;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 1.1rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .ms-step-btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .ms-input {
+        flex: 1 1 0;
+        min-width: 0;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 16px;
+      }
+      .ms-input-num {
+        text-align: center;
+        max-width: 96px;
+      }
+      .ms-switch {
+        flex: 0 0 auto;
+        min-width: 64px;
+        min-height: 44px;
+        padding: 0 14px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--bg);
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.9rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .ms-switch[aria-checked='true'] {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: var(--accent-fg);
+      }
+      .ms-folder-field {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .ms-folder-field[hidden] {
+        display: none;
+      }
+      .ms-folder-row {
+        display: flex;
+        gap: 8px;
+      }
+      .ms-action-btn {
+        flex: 0 0 auto;
+        min-width: 44px;
+        min-height: 44px;
+        padding: 0 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.88rem;
+        font-weight: 500;
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .ms-error {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--danger-bg);
+        color: var(--danger);
+        font-size: 0.85rem;
+        line-height: 1.35;
+      }
+      .ms-error[hidden] {
+        display: none;
       }
     </style>
   </head>
@@ -767,6 +968,7 @@
               <button id="mb-hidden-btn" type="button" aria-pressed="false">Hidden: Off</button>
               <button id="mb-new-file-btn" type="button">New file</button>
               <button id="mb-new-folder-btn" type="button">New folder</button>
+              <button id="mb-settings-btn" type="button">Settings</button>
             </div>
           </div>
           <div id="mb-notice" class="mb-notice" role="status" aria-live="polite" hidden></div>
@@ -777,6 +979,90 @@
             </section>
             <div id="mb-empty" class="mb-empty" hidden></div>
             <div id="mb-list" class="mb-list" role="list"></div>
+          </div>
+        </section>
+        <section id="mobile-settings" class="mobile-settings" aria-label="Settings" hidden>
+          <header class="ms-header">
+            <button id="ms-back-btn" class="mobile-back-btn" type="button" aria-label="Back to files">Files</button>
+            <h1 class="ms-title">Settings</h1>
+          </header>
+          <div class="ms-body">
+            <div class="ms-group">
+              <span class="ms-label">Theme</span>
+              <div class="ms-segmented" role="group" aria-label="Theme">
+                <button id="ms-theme-system" class="ms-seg-btn" type="button" aria-pressed="true">System</button>
+                <button id="ms-theme-light" class="ms-seg-btn" type="button" aria-pressed="false">Light</button>
+                <button id="ms-theme-dark" class="ms-seg-btn" type="button" aria-pressed="false">Dark</button>
+              </div>
+              <p class="ms-help">Applies across Files, Editor, Preview, and Settings.</p>
+            </div>
+
+            <div class="ms-group">
+              <label class="ms-label" for="ms-font-size-input">Editor font size (px)</label>
+              <div class="ms-stepper">
+                <button id="ms-font-size-dec" class="ms-step-btn" type="button" aria-label="Decrease font size">−</button>
+                <input
+                  id="ms-font-size-input"
+                  class="ms-input ms-input-num"
+                  type="number"
+                  min="12"
+                  max="32"
+                  step="1"
+                  inputmode="numeric"
+                />
+                <button id="ms-font-size-inc" class="ms-step-btn" type="button" aria-label="Increase font size">+</button>
+              </div>
+              <p class="ms-help">Default is 16 px so iOS does not zoom on focus.</p>
+            </div>
+
+            <div class="ms-group">
+              <div class="ms-row">
+                <span id="ms-line-wrap-label" class="ms-label">Line wrap</span>
+                <button id="ms-line-wrap" class="ms-switch" type="button" role="switch" aria-checked="true" aria-labelledby="ms-line-wrap-label">On</button>
+              </div>
+              <p class="ms-help">Wrap long lines to fit the screen width.</p>
+            </div>
+
+            <div class="ms-group">
+              <div class="ms-row">
+                <span id="ms-autocorrect-label" class="ms-label">Autocorrect (prose)</span>
+                <button id="ms-autocorrect" class="ms-switch" type="button" role="switch" aria-checked="true" aria-labelledby="ms-autocorrect-label">On</button>
+              </div>
+              <p class="ms-help">Markdown and plain text only. Code files always keep autocorrect off.</p>
+            </div>
+
+            <div class="ms-group">
+              <div class="ms-row">
+                <span id="ms-hidden-label" class="ms-label">Hidden files</span>
+                <button id="ms-hidden" class="ms-switch" type="button" role="switch" aria-checked="false" aria-labelledby="ms-hidden-label">Off</button>
+              </div>
+              <p class="ms-help">Synced with the Hidden toggle in Files.</p>
+            </div>
+
+            <div class="ms-group">
+              <span class="ms-label">Start folder</span>
+              <div class="ms-segmented" role="group" aria-label="Start folder mode">
+                <button id="ms-start-last" class="ms-seg-btn" type="button" aria-pressed="true">Last folder</button>
+                <button id="ms-start-fixed" class="ms-seg-btn" type="button" aria-pressed="false">Fixed folder</button>
+              </div>
+              <div id="ms-start-folder-field" class="ms-folder-field" hidden>
+                <label class="ms-help" for="ms-start-folder-path">Absolute folder path</label>
+                <div class="ms-folder-row">
+                  <input
+                    id="ms-start-folder-path"
+                    class="ms-input"
+                    type="text"
+                    placeholder="/path/to/folder"
+                    autocorrect="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                  />
+                  <button id="ms-use-current-dir-btn" class="ms-action-btn" type="button">Use current</button>
+                </div>
+                <div id="ms-start-folder-error" class="ms-error" role="alert" hidden></div>
+              </div>
+            </div>
+            <p class="ms-help">Changes apply immediately and are stored only on this device.</p>
           </div>
         </section>
         <div id="mobile-message" class="mobile-message" role="status">Loading…</div>

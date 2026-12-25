@@ -2,34 +2,13 @@
  * Full-screen Markdown preview controller for `/mobile/`.
  * Reuses `PreviewPane` and `resolvePreviewLink` while routing all host reads through `HostFs`.
  */
-import type { PreviewColors } from '../net/protocol';
 import type { PreviewAssetReader } from '../ui/previewDocument';
 import { resolvePreviewLink } from '../ui/previewLink';
 import { PreviewPane, type PreviewHeaderHandle } from '../ui/previewPane';
 import { HostFsError, type HostFs } from './hostFs';
+import type { ResolvedMobileTheme } from './settingsStore';
 import { decodeHostFile, isDirectoryMode, MAX_MOBILE_FILE_BYTES } from './text';
-
-const PREVIEW_DARK_COLORS: PreviewColors = {
-  dark: true,
-  bg: 0x1e1e2e,
-  fg: 0xcdd6f4,
-  heading: 0x89b4fa,
-  link: 0x89b4fa,
-  code_bg: 0x181825,
-  border: 0x45475a,
-  muted: 0xa6adc8,
-};
-
-const PREVIEW_LIGHT_COLORS: PreviewColors = {
-  dark: false,
-  bg: 0xeff1f5,
-  fg: 0x4c4f69,
-  heading: 0x1e66f5,
-  link: 0x1e66f5,
-  code_bg: 0xe6e9ef,
-  border: 0xbcc0cc,
-  muted: 0x6c6f85,
-};
+import { previewColorsForTheme } from './theme';
 
 interface PreviewEntry {
   path: string;
@@ -47,6 +26,7 @@ export interface MobilePreviewCallbacks {
   getEditorFilePath: () => string;
   getEditorText: () => string;
   getEditorLine: () => number;
+  getTheme: () => ResolvedMobileTheme;
   scrollEditorToLine: (zeroBasedLine: number) => void;
   openInEditor: (filePath: string) => Promise<boolean>;
   onVisibilityChange: (open: boolean) => void;
@@ -55,7 +35,6 @@ export interface MobilePreviewCallbacks {
 export class MobilePreviewController {
   private readonly button: HTMLButtonElement;
   private readonly pane: PreviewPane;
-  private readonly lightQuery: MediaQueryList;
   private readonly assetReader: PreviewAssetReader;
 
   private stack: PreviewEntry[] = [];
@@ -65,9 +44,6 @@ export class MobilePreviewController {
   private disposed = false;
 
   constructor(private readonly callbacks: MobilePreviewCallbacks) {
-    this.lightQuery = window.matchMedia('(prefers-color-scheme: light)');
-    this.lightQuery.addEventListener('change', this.onColorSchemeChange);
-
     this.button = document.createElement('button');
     this.button.id = 'mobile-preview-btn';
     this.button.type = 'button';
@@ -142,11 +118,19 @@ export class MobilePreviewController {
     this.callbacks.onVisibilityChange(false);
   }
 
+  setTheme(_theme: ResolvedMobileTheme): void {
+    this.syncThemeAttr();
+    const current = this.currentEntry();
+    if (!current || this.disposed) return;
+    const cursorLine =
+      current.scrollLine !== null ? current.scrollLine + 1 : current.initialCursorLine;
+    this.renderCurrent(cursorLine);
+  }
+
   dispose(): void {
     this.disposed = true;
     this.loadGeneration += 1;
     this.stack = [];
-    this.lightQuery.removeEventListener('change', this.onColorSchemeChange);
     this.pane.dispose();
     this.button.remove();
     this.paneEl = null;
@@ -157,24 +141,11 @@ export class MobilePreviewController {
     return this.stack.length > 0 ? this.stack[this.stack.length - 1] : null;
   }
 
-  private currentColors(): PreviewColors {
-    return this.lightQuery.matches ? PREVIEW_LIGHT_COLORS : PREVIEW_DARK_COLORS;
-  }
-
   private syncThemeAttr(): void {
     if (this.paneEl) {
-      this.paneEl.dataset.theme = this.lightQuery.matches ? 'light' : 'dark';
+      this.paneEl.dataset.theme = this.callbacks.getTheme();
     }
   }
-
-  private readonly onColorSchemeChange = (): void => {
-    this.syncThemeAttr();
-    const current = this.currentEntry();
-    if (!current || this.disposed) return;
-    const cursorLine =
-      current.scrollLine !== null ? current.scrollLine + 1 : current.initialCursorLine;
-    this.renderCurrent(cursorLine);
-  };
 
   private renderCurrent(cursorLine: number): void {
     const current = this.currentEntry();
@@ -190,7 +161,7 @@ export class MobilePreviewController {
       path: current.path,
       text,
       cursorLine,
-      colors: this.currentColors(),
+      colors: previewColorsForTheme(this.callbacks.getTheme()),
     });
     this.syncThemeAttr();
   }
