@@ -456,6 +456,14 @@ impl WebNvimCore {
         self.layer(idx).map_or(0, |l| l.overlay_count)
     }
 
+    pub fn layer_scroll_clip_y(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.scroll_clip_y)
+    }
+
+    pub fn layer_scroll_clip_h(&self, idx: u32) -> f32 {
+        self.layer(idx).map_or(0.0, |l| l.scroll_clip_h)
+    }
+
     pub fn layer_scroll_offset_y(&self, idx: u32) -> f32 {
         self.layer(idx).map_or(0.0, |l| l.scroll_offset_y)
     }
@@ -2058,6 +2066,9 @@ mod tests {
         let left_scroll_start = core.layer_glyph_scroll_start(left_idx) as usize;
         let left_scroll_end = core.layer_glyph_scroll_end(left_idx) as usize;
         assert!((core.layer_scroll_offset_y(left_idx) - mid_off).abs() < 0.01);
+        // The scroll region starts below the winbar, so scrolled rows cannot cover it.
+        assert!((core.layer_scroll_clip_y(left_idx) - (left_clip.1 + ch)).abs() < 0.01);
+        assert!(core.layer_scroll_clip_h(left_idx) < left_clip.3);
         assert_eq!(core.layer_scroll_offset_y(right_idx), 0.0);
         let left_ys: Vec<(usize, f32, f32)> = (0..left_count_mid)
             .map(|k| {

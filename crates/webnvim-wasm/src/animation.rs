@@ -9,10 +9,8 @@ const SCROLL_OMEGA: f32 = 40.0;
 const CURSOR_OMEGA_LEAD: f32 = 32.0;
 /// Angular frequency (rad/s) for trailing cursor edges.
 const CURSOR_OMEGA_TRAIL: f32 = 20.0;
-/// Sub-pixel convergence threshold in CSS pixels for scroll springs (scaled by DPR).
+/// Sub-pixel convergence threshold in CSS pixels for all springs (scaled by DPR).
 const SETTLE_EPSILON_CSS_PX: f32 = 0.25;
-/// Sub-pixel convergence threshold below which cursor springs snap cleanly to rest.
-const SETTLE_EPSILON_PX: f32 = 0.25;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CriticallyDampedSpring {
@@ -76,7 +74,7 @@ impl CursorSpring {
         self.active = false;
     }
 
-    fn set_target(&mut self, rect: [f32; 4], animate: bool, cell_height: f32) {
+    fn set_target(&mut self, rect: [f32; 4], animate: bool, cell_height: f32, epsilon_px: f32) {
         if !self.initialized || !animate {
             self.snap_to(rect);
             return;
@@ -88,7 +86,7 @@ impl CursorSpring {
             return;
         }
         self.target = rect;
-        let moved = (0..4).any(|i| (self.edges[i].value - rect[i]).abs() > SETTLE_EPSILON_PX);
+        let moved = (0..4).any(|i| (self.edges[i].value - rect[i]).abs() > epsilon_px);
         if moved {
             self.active = true;
         } else if !self.active {
@@ -96,7 +94,7 @@ impl CursorSpring {
         }
     }
 
-    fn step(&mut self, dt: f32) -> bool {
+    fn step(&mut self, dt: f32, epsilon_px: f32) -> bool {
         if !self.active {
             return false;
         }
@@ -128,7 +126,7 @@ impl CursorSpring {
             .zip(self.target.iter())
             .zip(omegas.iter())
         {
-            if edge.step(target, dt, omega, SETTLE_EPSILON_PX) {
+            if edge.step(target, dt, omega, epsilon_px) {
                 any_active = true;
             }
         }
@@ -256,7 +254,9 @@ impl AnimationState {
         ch: f32,
     ) {
         if let Some(target) = self.compute_cursor_target(state, layers, cw, ch) {
-            self.cursor.set_target(target, self.cursor_animation, ch);
+            let epsilon_px = self.scroll_settle_epsilon_px();
+            self.cursor
+                .set_target(target, self.cursor_animation, ch, epsilon_px);
         } else {
             self.cursor.active = false;
             self.cursor.initialized = false;
@@ -363,7 +363,7 @@ impl AnimationState {
         if let Some(target) = self.compute_cursor_target(state, &layers, cw, ch) {
             if self.cursor.active {
                 self.cursor.target = target;
-                if self.cursor.step(dt) {
+                if self.cursor.step(dt, self.scroll_settle_epsilon_px()) {
                     changed = true;
                 }
             } else if changed || !self.cursor.initialized {
