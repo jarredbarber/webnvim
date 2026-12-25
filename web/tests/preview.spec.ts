@@ -1,4 +1,5 @@
 import { expect, test, type Frame, type Page } from '@playwright/test';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -113,14 +114,21 @@ test('the preview payload parser rejects malformed notifications', () => {
     cursorLine: 3,
     colors: { dark: true },
   });
+  expect(parsePreviewPayload([{ open: true, cursor_line: 7 }])).toEqual({
+    open: true,
+    cursorLine: 7,
+  });
   expect(parsePreviewPayload([{ open: false }])).toEqual({ open: false });
   for (const bad of [
     null,
     'x',
     {},
+    { open: true },
+    { open: true, cursor_line: '7' },
     { ...valid, open: 1 },
     { ...valid, text: 5 },
     { ...valid, path: undefined },
+    { open: true, path: undefined, cursor_line: 3 },
   ]) {
     expect(parsePreviewPayload([bad])).toBeNull();
   }
@@ -129,7 +137,7 @@ test('the preview payload parser rejects malformed notifications', () => {
 test('the preview payload parser keeps only integer colors and a boolean dark', () => {
   const colorsOf = (colors: unknown) => {
     const parsed = parsePreviewPayload([{ open: true, path: '', text: '', colors }]);
-    return parsed?.open ? parsed.colors : null;
+    return parsed?.open && 'colors' in parsed ? parsed.colors : null;
   };
   expect(colorsOf({ dark: false, bg: 0, fg: 0xffffff, link: 5 })).toEqual({
     dark: false,
@@ -141,6 +149,89 @@ test('the preview payload parser keeps only integer colors and a boolean dark', 
   expect(colorsOf({ ...bad, muted: NaN, code_bg: '1;}body{', other: 1 })).toEqual({ dark: true });
   expect(colorsOf(undefined)).toEqual({ dark: true });
   expect(colorsOf('red')).toEqual({ dark: true });
+});
+
+test('lua webnvim.preview sends cursor-only updates when changedtick, path, and colors are unchanged', () => {
+  const luaRtp = path.resolve(import.meta.dirname, '..', '..', 'lua', 'webnvim');
+  const script = `
+    vim.opt.rtp:prepend(${JSON.stringify(luaRtp)})
+    local rpc = require('webnvim.rpc')
+    local sent = {}
+    rpc.notify = function(method, payload)
+      if method == rpc.methods.preview then
+        local copy = vim.deepcopy(payload)
+        table.insert(sent, copy)
+      end
+      return true
+    end
+
+    local preview = require('webnvim.preview')
+    preview.setup()
+
+    local buf = vim.api.nvim_get_current_buf()
+    vim.bo[buf].filetype = 'markdown'
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'line 1', 'line 2', 'line 3' })
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+
+    preview.toggle()
+    assert(#sent == 1, 'expected initial full send, got ' .. #sent)
+    assert(sent[1].open == true and sent[1].text == 'line 1\\nline 2\\nline 3', 'expected initial full payload')
+    assert(sent[1].cursor_line == 1, 'expected initial cursor_line == 1')
+
+    local function wait(ms, fn)
+      vim.defer_fn(function()
+        local ok, err = pcall(fn)
+        if not ok then
+          io.stderr:write('LUA_ERR: ' .. tostring(err) .. '\\n')
+          vim.cmd('cq 1')
+        end
+      end, ms)
+    end
+
+    -- Move cursor to line 3 without changing buffer text.
+    vim.api.nvim_win_set_cursor(0, { 3, 0 })
+    wait(220, function()
+      assert(#sent == 2, 'expected cursor-only update, got ' .. #sent)
+      assert(sent[2].open == true and sent[2].cursor_line == 3, 'expected cursor_line == 3')
+      assert(sent[2].text == nil and sent[2].path == nil, 'cursor-only update must omit text and path')
+
+      -- Repeat CursorMoved on same line: should emit nothing.
+      vim.api.nvim_exec_autocmds('CursorMoved', {})
+      wait(220, function()
+        assert(#sent == 2, 'expected no resend for unchanged cursor line, got ' .. #sent)
+
+        -- ColorScheme change must still send full payload with text and updated colors.
+        vim.api.nvim_exec_autocmds('ColorScheme', {})
+        assert(#sent == 3, 'expected ColorScheme send, got ' .. #sent)
+        assert(sent[3].text == 'line 1\\nline 2\\nline 3' and sent[3].cursor_line == 3, 'ColorScheme must preserve full payload')
+
+        -- Modify buffer text: changedtick increases, so full payload must be sent.
+        vim.api.nvim_buf_set_lines(buf, 1, 2, false, { 'line 2 edited' })
+        wait(220, function()
+          assert(#sent == 4, 'expected full send after edit, got ' .. #sent)
+          assert(sent[4].text == 'line 1\\nline 2 edited\\nline 3', 'expected updated text after edit')
+
+          -- Close and reopen: cached state must reset so reopen sends full payload.
+          preview.close()
+          assert(#sent == 5 and sent[5].open == false, 'expected close payload')
+          preview.toggle()
+          assert(#sent == 6 and sent[6].open == true and sent[6].text == 'line 1\\nline 2 edited\\nline 3', 'expected full payload after reopen')
+
+          io.stdout:write('LUA_PREVIEW_CURSOR_ONLY_OK\\n')
+          vim.cmd('qa!')
+        end)
+      end)
+    end)
+  `;
+
+  const res = spawnSync(
+    'nvim',
+    ['--clean', '--headless', '-u', 'NONE', '-c', `lua assert(load([===[${script}]===]))()`],
+    { encoding: 'utf8', timeout: 5000 },
+  );
+  const combined = `${res.stdout}\n${res.stderr}`;
+  expect(res.status, combined).toBe(0);
+  expect(combined).toContain('LUA_PREVIEW_CURSOR_ONLY_OK');
 });
 
 /** The `Normal` highlight of Neovim, as CSS colors. */

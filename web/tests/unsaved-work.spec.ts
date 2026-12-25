@@ -203,12 +203,48 @@ test('lua webnvim.modified tracks normal and acwrite buffers, excludes scratch/u
           end,
           function()
             assert(#events == base_count + 6 and events[#events] == false, 'expected false after switching buftype to nofile')
-            vim.api.nvim_exec_autocmds('UIEnter', {})
+            vim.bo[normal_buf].buftype = ''
+            vim.bo[normal_buf].modified = false
+            vim.api.nvim_buf_set_lines(normal_buf, 0, -1, false, { 'base' })
+            vim.bo[normal_buf].modified = false
+            vim.api.nvim_set_current_buf(normal_buf)
           end,
           function()
-            assert(#events == base_count + 7 and events[#events] == false, 'expected UIEnter to emit current state')
-            io.stdout:write('LUA_MODIFIED_TRACKER_OK\\n')
-            vim.cmd('qa!')
+            local undo_base = #events
+            vim.api.nvim_buf_set_lines(normal_buf, 0, -1, false, { 'edited for undo' })
+            vim.defer_fn(function()
+              local ok, err = pcall(function()
+                assert(#events == undo_base + 1 and events[#events] == true, 'expected true after edit before undo')
+                vim.cmd('silent undo')
+              end)
+              if not ok then
+                io.stderr:write('LUA_ERR: ' .. tostring(err) .. '\\n')
+                vim.cmd('cq 1')
+                return
+              end
+              vim.defer_fn(function()
+                local ok2, err2 = pcall(function()
+                  assert(#events == undo_base + 2 and events[#events] == false, 'expected false after undo')
+                  vim.api.nvim_exec_autocmds('UIEnter', {})
+                end)
+                if not ok2 then
+                  io.stderr:write('LUA_ERR: ' .. tostring(err2) .. '\\n')
+                  vim.cmd('cq 1')
+                  return
+                end
+                vim.defer_fn(function()
+                  local ok3, err3 = pcall(function()
+                    assert(#events == undo_base + 3 and events[#events] == false, 'expected UIEnter to emit current state')
+                    io.stdout:write('LUA_MODIFIED_TRACKER_OK\\n')
+                    vim.cmd('qa!')
+                  end)
+                  if not ok3 then
+                    io.stderr:write('LUA_ERR: ' .. tostring(err3) .. '\\n')
+                    vim.cmd('cq 1')
+                  end
+                end, 15)
+              end, 15)
+            end, 15)
           end,
         }
 
@@ -242,6 +278,47 @@ test('lua webnvim.modified tracks normal and acwrite buffers, excludes scratch/u
   const combined = `${res.stdout}\n${res.stderr}`;
   expect(res.status, combined).toBe(0);
   expect(combined).toContain('LUA_MODIFIED_TRACKER_OK');
+});
+
+test('lua webnvim.modified does not register TextChanged autocmds or scan buffers per keystroke', () => {
+  const luaRtp = path.join(REPO_ROOT, 'lua', 'webnvim');
+  const script = `
+    vim.opt.rtp:prepend(${JSON.stringify(luaRtp)})
+    local rpc = require('webnvim.rpc')
+    rpc.notify = function() return true end
+
+    local modified = require('webnvim.modified')
+    modified.setup()
+
+    for _, ev in ipairs({ 'TextChanged', 'TextChangedI', 'TextChangedP' }) do
+      local aus = vim.api.nvim_get_autocmds({ group = 'WebnvimModifiedTracker', event = ev })
+      assert(#aus == 0, 'unexpected autocmd registered for ' .. ev)
+    end
+
+    local orig_list_bufs = vim.api.nvim_list_bufs
+    local list_bufs_calls = 0
+    vim.api.nvim_list_bufs = function(...)
+      list_bufs_calls = list_bufs_calls + 1
+      return orig_list_bufs(...)
+    end
+
+    vim.api.nvim_exec_autocmds('TextChanged', {})
+    vim.api.nvim_exec_autocmds('TextChangedI', {})
+    vim.api.nvim_exec_autocmds('TextChangedP', {})
+    assert(list_bufs_calls == 0, 'expected 0 nvim_list_bufs calls on TextChanged*, got ' .. tostring(list_bufs_calls))
+
+    io.stdout:write('LUA_NO_PER_KEYSTROKE_SCAN_OK\\n')
+    vim.cmd('qa!')
+  `;
+
+  const res = spawnSync(
+    'nvim',
+    ['--clean', '--headless', '-u', 'NONE', '-c', `lua assert(load([===[${script}]===]))()`],
+    { encoding: 'utf8', timeout: 5000 },
+  );
+  const combined = `${res.stdout}\n${res.stderr}`;
+  expect(res.status, combined).toBe(0);
+  expect(combined).toContain('LUA_NO_PER_KEYSTROKE_SCAN_OK');
 });
 
 test('SessionLifecycle tracks unsaved state and resets on exit, close, reconnect, and dispose', async () => {

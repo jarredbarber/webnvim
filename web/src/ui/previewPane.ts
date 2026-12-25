@@ -1,7 +1,7 @@
 /** The `:WebnvimPreview` pane: a header and a sandboxed frame beside the canvas. */
 import type { PreviewColors, PreviewPayload } from '../net';
 
-type OpenPayload = Extract<PreviewPayload, { open: true }>;
+type OpenPayload = Extract<PreviewPayload, { open: true; text: string }>;
 
 export interface PreviewPaneOptions {
   /** The pane goes after this element. */
@@ -38,6 +38,13 @@ export class PreviewPane {
     if (this.disposed) return;
     if (!payload.open) {
       this.close();
+      return;
+    }
+    if (!('text' in payload)) {
+      if (this.latest) {
+        this.latest.cursorLine = payload.cursorLine;
+        this.post();
+      }
       return;
     }
     const previous = this.latest;
