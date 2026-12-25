@@ -130,6 +130,7 @@ test(':checkt clears the host cache, and a failed chmod is not an error', () => 
     end
     cmd(':checkt')
     cmd(':silent! checktime')
+    assert(cleared == 2, cleared)
     cmd('/checktime')
     assert(cleared == 2, cleared)
 
@@ -137,10 +138,10 @@ test(':checkt clears the host cache, and a failed chmod is not an error', () => 
     vim.fn.writefile({ 'x' }, file)
     vim.uv.fs_chmod(file, 256)
     vim.uv.fs_chmod = function() return nil, 'EPERM' end
-    vim.v.errmsg = ''
     vim.cmd('edit ' .. file)
-    pcall(vim.cmd, 'write!')
-    assert(not vim.v.errmsg:find('assertion'), vim.v.errmsg)
+    local _, message = pcall(vim.cmd, 'write!')
+    local output = tostring(message) .. vim.api.nvim_exec2('messages', { output = true }).output
+    assert(not output:find('assert'), output)
   `);
 });
 
