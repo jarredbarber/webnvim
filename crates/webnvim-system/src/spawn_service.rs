@@ -638,6 +638,18 @@ fn spawn_on_pty(req: &SpawnStart, size: PtySize, cwd: &Path) -> Result<Spawned, 
     for key in PTY_IGNORED_ENV {
         cmd = cmd.env_remove(key);
     }
+    // Reset `SIGHUP` so a parent with `SIG_IGN` (such as a background runner or `nohup`) does not
+    // prevent PTY hangup when the master fd closes.
+    // SAFETY: `libc::signal` with `SIG_DFL` is async-signal-safe and does not allocate or touch
+    // locks between `fork` and `exec`.
+    cmd = unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGHUP, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
     let child = cmd.envs(&req.env).spawn(pts).map_err(|err| match err {
         pty_process::Error::Io(err) => {
             SystemError::from_protocol(map_spawn_error(&req.command, &err))
@@ -1528,5 +1540,38 @@ mod tests {
         mgr.shutdown_all().await;
         wait_until_gone(pid).await;
         assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_hangup_succeeds_when_parent_ignores_sighup() {
+        use std::os::unix::process::CommandExt as _;
+
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe: {e}"));
+        let test_name = "spawn_service::tests::hangup_and_shutdown_end_a_stopped_pty_process";
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", test_name]);
+        // SAFETY: `libc::signal` with `SIG_IGN` is async-signal-safe and runs only in the forked
+        // child before `exec`, leaving this test runner's signal dispositions unchanged.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::signal(libc::SIGHUP, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap_or_else(|e| panic!("run child test: {e}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(&format!("test {test_name} ... ok")),
+            "expected child test to run and pass:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 }
