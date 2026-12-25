@@ -25,6 +25,9 @@ export interface DaemonOptions {
   extraArgs?: string[];
   keepWorkdirOnStop?: boolean;
   initialContent?: string;
+  daemonBin?: string;
+  staticDir?: string;
+  env?: Record<string, string>;
 }
 
 export interface DaemonHandle {
@@ -35,11 +38,13 @@ export interface DaemonHandle {
 }
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
-  if (!fs.existsSync(DAEMON_BIN)) {
-    throw new Error(`Daemon binary not found at ${DAEMON_BIN}; run cargo build -p webnvim-daemon`);
+  const daemonBin = options.daemonBin ?? DAEMON_BIN;
+  const staticDir = options.staticDir ?? STATIC_DIR;
+  if (!fs.existsSync(daemonBin)) {
+    throw new Error(`Daemon binary not found at ${daemonBin}; run cargo build -p webnvim-daemon`);
   }
-  if (!fs.existsSync(path.join(STATIC_DIR, 'index.html'))) {
-    throw new Error(`Frontend dist not found at ${STATIC_DIR}; run npm run build`);
+  if (!fs.existsSync(path.join(staticDir, 'index.html'))) {
+    throw new Error(`Frontend dist not found at ${staticDir}; run npm run build`);
   }
 
   const rawWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'webnvim-e2e-'));
@@ -48,7 +53,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   fs.writeFileSync(targetFile, options.initialContent ?? 'hello world\n', 'utf8');
 
   const child: ChildProcess = spawn(
-    DAEMON_BIN,
+    daemonBin,
     [
       '--host',
       '127.0.0.1',
@@ -57,13 +62,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       '--workspace',
       workdir,
       '--static-dir',
-      STATIC_DIR,
+      staticDir,
       ...(options.extraArgs ?? []),
     ],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       // `'shell'` comes from `$SHELL`, so the shell of the developer must not decide.
-      env: { ...process.env, RUST_LOG: 'info', SHELL: '/bin/sh' },
+      env: { ...process.env, RUST_LOG: 'info', SHELL: '/bin/sh', ...(options.env ?? {}) },
     },
   );
 

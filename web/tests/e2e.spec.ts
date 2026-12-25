@@ -244,22 +244,44 @@ test('keyEncode unit expectations', () => {
   ).toBe('<M-CR>');
 });
 
-test('InputLatencyTracker drains coalesced input timestamps on flush without skewing later samples', () => {
+test('InputLatencyTracker drains coalesced input timestamps on flush and measures end-to-end input-to-render after render completes', () => {
   const tracker = new InputLatencyTracker({ maxPending: 4, maxSamples: 4 });
 
-  // Paced inputs each get 1 flush
+  // Paced input -> redraw flush -> rebuild -> render complete
   tracker.recordInput(100);
   tracker.recordRedrawFlush(110, 112);
-  tracker.recordInput(200);
-  tracker.recordRedrawFlush(213, 215);
+  tracker.recordRebuild(1.5);
+  tracker.recordRender(3, 125);
   expect(tracker.pendingCount()).toBe(0);
   expect(tracker.stats()).toMatchObject({
-    sampleCount: 2,
-    lastInputToRedrawMs: 15,
+    sampleCount: 1,
+    renderSampleCount: 1,
+    lastInputToRedrawMs: 12,
+    lastInputToRenderMs: 25,
     lastWasmMs: 2,
+    lastRebuildMs: 1.5,
+    lastRenderMs: 3,
   });
 
-  // Burst of 5 inputs coalesced into a single redraw flush: oldest is 302 (since maxPending=4 drops 300)
+  // Two redraw flushes coalesced before one render: earliest input (200) wins
+  tracker.recordInput(200);
+  tracker.recordRedrawFlush(213, 215);
+  tracker.recordInput(220);
+  tracker.recordRedrawFlush(224, 226);
+  tracker.recordRebuild(2.5);
+  tracker.recordRender(4, 240);
+  expect(tracker.pendingCount()).toBe(0);
+  expect(tracker.stats()).toMatchObject({
+    sampleCount: 3,
+    renderSampleCount: 2,
+    lastInputToRedrawMs: 6,
+    lastInputToRenderMs: 40,
+    lastWasmMs: 2,
+    lastRebuildMs: 2.5,
+    lastRenderMs: 4,
+  });
+
+  // Burst of 5 inputs coalesced into a single redraw flush: oldest is 302 (maxPending=4 drops 300)
   tracker.recordInput(300);
   tracker.recordInput(302);
   tracker.recordInput(304);
@@ -267,34 +289,207 @@ test('InputLatencyTracker drains coalesced input timestamps on flush without ske
   tracker.recordInput(308);
   expect(tracker.pendingCount()).toBe(4);
   tracker.recordRedrawFlush(318, 320);
+  tracker.recordRebuild(1);
+  tracker.recordRender(2, 330);
   expect(tracker.pendingCount()).toBe(0);
-  expect(tracker.stats().sampleCount).toBe(3);
+  expect(tracker.stats().sampleCount).toBe(4);
+  expect(tracker.stats().renderSampleCount).toBe(3);
   expect(tracker.stats().lastInputToRedrawMs).toBe(18);
+  expect(tracker.stats().lastInputToRenderMs).toBe(28);
 
   // Later single input after a 5s idle gap must NOT inherit orphaned timestamps from the burst
   tracker.recordInput(5320);
   tracker.recordRedrawFlush(5329, 5331);
+  tracker.recordRebuild(0.5);
+  tracker.recordRender(1.5, 5336);
   expect(tracker.pendingCount()).toBe(0);
   expect(tracker.stats().sampleCount).toBe(4);
+  expect(tracker.stats().renderSampleCount).toBe(4);
   expect(tracker.stats().lastInputToRedrawMs).toBe(11);
+  expect(tracker.stats().lastInputToRenderMs).toBe(16);
 
-  // Flush with no pending inputs updates lastWasmMs without adding a sample
+  // Flush/render with no pending inputs updates stage timings without adding input-to-render sample
   tracker.recordRedrawFlush(6000, 6003);
   tracker.recordRender(4);
   expect(tracker.stats()).toMatchObject({
     sampleCount: 4,
+    renderSampleCount: 4,
     lastInputToRedrawMs: 11,
+    lastInputToRenderMs: 16,
     lastWasmMs: 3,
+    lastRebuildMs: 0.5,
     lastRenderMs: 4,
-    p50InputToRedrawMs: 12,
+    p50InputToRedrawMs: 11,
     p95InputToRedrawMs: 18,
+    p50InputToRenderMs: 25,
+    p95InputToRenderMs: 40,
+    p50WasmMs: 2,
+    p95WasmMs: 3,
+    p50RebuildMs: 1,
+    p95RebuildMs: 2.5,
+    p50RenderMs: 2,
+    p95RenderMs: 4,
   });
 
-  // clearPending drops un-flushed inputs on disconnect/reconnect
+  // clearPending drops un-flushed inputs and un-rendered flush timestamps on disconnect/reconnect
   tracker.recordInput(7000);
+  tracker.recordRedrawFlush(7005, 7007);
+  tracker.recordInput(7010);
   expect(tracker.pendingCount()).toBe(1);
   tracker.clearPending();
   expect(tracker.pendingCount()).toBe(0);
+  tracker.recordRender(1, 7050);
+  expect(tracker.stats().lastInputToRenderMs).toBe(16);
+});
+
+test('KeyboardController and MouseController forward event.timeStamp to callbacks', () => {
+  const createEmitter = () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    return {
+      addEventListener: (type: string, cb: EventListener) => {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(cb);
+      },
+      removeEventListener: (type: string, cb: EventListener) => {
+        listeners.get(type)?.delete(cb);
+      },
+      emit: (type: string, event: Record<string, unknown>) => {
+        const ev = {
+          defaultPrevented: false,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+          stopPropagation() {},
+          ...event,
+        };
+        for (const cb of listeners.get(type) ?? []) {
+          cb(ev as unknown as Event);
+        }
+        return ev;
+      },
+    };
+  };
+
+  const target = createEmitter();
+  const inputEmitter = createEmitter();
+  const inputElement = {
+    value: '',
+    addEventListener: inputEmitter.addEventListener,
+    removeEventListener: inputEmitter.removeEventListener,
+    focus: () => {},
+  };
+  const keyTimes: Array<{ keys: string; ts: number | undefined }> = [];
+  const pasteTimes: Array<{ text: string; ts: number | undefined }> = [];
+  const kbd = new KeyboardController({
+    target: target as unknown as Window,
+    inputElement: inputElement as unknown as HTMLTextAreaElement,
+    onInput: (keys, ts) => keyTimes.push({ keys, ts }),
+    onPaste: (text, ts) => pasteTimes.push({ text, ts }),
+    keyboardLock: false,
+  });
+
+  try {
+    target.emit('keydown', {
+      key: 'a',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      timeStamp: 123.5,
+    });
+    inputEmitter.emit('compositionend', { data: 'é', timeStamp: 234.5 });
+    inputEmitter.emit('paste', {
+      target: inputElement,
+      timeStamp: 345.5,
+      clipboardData: { getData: () => 'hello' },
+    });
+    expect(keyTimes).toEqual([
+      { keys: 'a', ts: 123.5 },
+      { keys: 'é', ts: 234.5 },
+    ]);
+    expect(pasteTimes).toEqual([{ text: 'hello', ts: 345.5 }]);
+
+    // Zero/missing timeStamp falls back to a positive timestamp
+    target.emit('keydown', {
+      key: 'b',
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      metaKey: false,
+      timeStamp: 0,
+    });
+    expect(keyTimes[2].ts).toBeGreaterThan(0);
+  } finally {
+    kbd.dispose();
+  }
+
+  const canvasEmitter = createEmitter();
+  const fakeCanvas = {
+    addEventListener: canvasEmitter.addEventListener,
+    removeEventListener: canvasEmitter.removeEventListener,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+    width: 400,
+    height: 300,
+    focus: () => {},
+  };
+  const mouseTimes: Array<{ action: string; ts: number | undefined }> = [];
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  (globalThis as Record<string, unknown>).requestAnimationFrame = undefined;
+  (globalThis as Record<string, unknown>).cancelAnimationFrame = undefined;
+  const mouse = new MouseController({
+    canvas: fakeCanvas as unknown as HTMLCanvasElement,
+    hitTest: () => ({ gridId: 1, row: 1, col: 2 }),
+    hitTestGrid: (gridId, xPx) => ({ gridId, row: 1, col: Math.floor(xPx / 10) }),
+    onMouseInput: (_btn, action, _mod, _grid, _row, _col, ts) => {
+      mouseTimes.push({ action, ts });
+    },
+  });
+
+  try {
+    canvasEmitter.emit('pointerdown', {
+      pointerId: 1,
+      button: 0,
+      clientX: 20,
+      clientY: 20,
+      timeStamp: 400.25,
+    });
+    canvasEmitter.emit('pointermove', {
+      pointerId: 1,
+      clientX: 50,
+      clientY: 20,
+      timeStamp: 410.5,
+    });
+    canvasEmitter.emit('pointerup', {
+      pointerId: 1,
+      button: 0,
+      clientX: 50,
+      clientY: 20,
+      timeStamp: 420.75,
+    });
+    canvasEmitter.emit('wheel', {
+      deltaX: 0,
+      deltaY: 48,
+      deltaMode: 0,
+      clientX: 20,
+      clientY: 20,
+      timeStamp: 430.0,
+    });
+    expect(mouseTimes).toEqual([
+      { action: 'press', ts: 400.25 },
+      { action: 'drag', ts: 410.5 },
+      { action: 'release', ts: 420.75 },
+      { action: 'down', ts: 430.0 },
+    ]);
+  } finally {
+    mouse.dispose();
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+  }
 });
 
 test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores localStorage', () => {
@@ -438,12 +633,19 @@ test('renders Neovim via WebGL2, edits in Normal/Insert modes, saves to disk, an
 
     const latencyBeforePaced = await page.evaluate(() => window.__webnvim!.latencyStats());
     expect(latencyBeforePaced.sampleCount).toBeGreaterThan(0);
+    expect(latencyBeforePaced.renderSampleCount).toBeGreaterThan(0);
     expect(latencyBeforePaced.lastInputToRedrawMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.lastInputToRenderMs).toBeGreaterThanOrEqual(0);
     expect(latencyBeforePaced.lastWasmMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.lastRebuildMs).toBeGreaterThanOrEqual(0);
     expect(latencyBeforePaced.lastRenderMs).toBeGreaterThanOrEqual(0);
     expect(latencyBeforePaced.p50InputToRedrawMs).toBeGreaterThanOrEqual(0);
     expect(latencyBeforePaced.p95InputToRedrawMs).toBeGreaterThanOrEqual(
       latencyBeforePaced.p50InputToRedrawMs,
+    );
+    expect(latencyBeforePaced.p50InputToRenderMs).toBeGreaterThanOrEqual(0);
+    expect(latencyBeforePaced.p95InputToRenderMs).toBeGreaterThanOrEqual(
+      latencyBeforePaced.p50InputToRenderMs,
     );
 
     // Paced keystrokes (waiting for each redraw flush) reliably increment sampleCount

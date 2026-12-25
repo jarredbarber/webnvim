@@ -179,8 +179,8 @@ export function createEditorInputElement(): HTMLTextAreaElement {
 export interface KeyboardControllerOptions {
   target: HTMLElement | Window;
   inputElement?: HTMLTextAreaElement;
-  onInput: (keys: string) => void;
-  onPaste?: (text: string) => void;
+  onInput: (keys: string, eventTimeMs?: number) => void;
+  onPaste?: (text: string, eventTimeMs?: number) => void;
   keyboardLock?: boolean;
   isPaused?: () => boolean;
   /** Whether an on-screen keyboard types into `inputElement`. */
@@ -256,11 +256,19 @@ function readNowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+export function resolveEventTimestamp(event?: { timeStamp?: number }): number {
+  const ts = event?.timeStamp;
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return ts;
+  }
+  return readNowMs();
+}
+
 export class KeyboardController {
   private readonly target: HTMLElement | Window;
   private readonly inputElement: HTMLTextAreaElement | null;
-  private readonly onInput: (keys: string) => void;
-  private readonly onPaste?: (text: string) => void;
+  private readonly onInput: (keys: string, eventTimeMs?: number) => void;
+  private readonly onPaste?: (text: string, eventTimeMs?: number) => void;
   private readonly isPaused?: () => boolean;
   private readonly isTouchKeyboard?: () => boolean;
   private lastRepeatAt: number | null = null;
@@ -452,26 +460,26 @@ export class KeyboardController {
     return matched;
   }
 
-  private dispatchText(text: string): void {
+  private dispatchText(text: string, eventTimeMs: number): void {
     const encoded = encodeTextForNvim(text);
     if (encoded.length === 0) {
       return;
     }
-    this.onInput(encoded);
+    this.onInput(encoded, eventTimeMs);
   }
 
-  private dispatchPaste(text: string): void {
+  private dispatchPaste(text: string, eventTimeMs: number): void {
     if (text.length === 0) {
       return;
     }
     if (this.onPaste) {
-      this.onPaste(text);
+      this.onPaste(text, eventTimeMs);
       return;
     }
-    this.dispatchText(text);
+    this.dispatchText(text, eventTimeMs);
   }
 
-  private dispatchSpecialKey(key: 'Enter' | 'Backspace' | 'Delete'): void {
+  private dispatchSpecialKey(key: 'Enter' | 'Backspace' | 'Delete', eventTimeMs: number): void {
     const encoded = encodeKeyboardEvent({
       key,
       ctrlKey: false,
@@ -482,7 +490,7 @@ export class KeyboardController {
     if (encoded === null) {
       return;
     }
-    this.onInput(encoded);
+    this.onInput(encoded, eventTimeMs);
   }
 
   private handleKeyDown = (event: KeyboardEvent): void => {
@@ -514,7 +522,7 @@ export class KeyboardController {
     this.setKeydownSuppression(event.key);
     this.markHandledInCurrentTurn();
     this.clearInputValue();
-    this.onInput(encoded.repeat(this.countRepeat(event)));
+    this.onInput(encoded.repeat(this.countRepeat(event)), resolveEventTimestamp(event));
   };
 
   /** How many times a key event counts, for a delete key that is held on a touch keyboard. */
@@ -570,7 +578,7 @@ export class KeyboardController {
     if (data.length > 0) {
       this.setCompositionSuppression(data);
       this.markHandledInCurrentTurn();
-      this.dispatchText(data);
+      this.dispatchText(data, resolveEventTimestamp(event));
     }
   };
 
@@ -587,7 +595,7 @@ export class KeyboardController {
     const suppressed = this.matchesKeydownSuppression(event);
     this.consumeBeforeInputEvent(event);
     if (!suppressed) {
-      this.dispatchSpecialKey(key);
+      this.dispatchSpecialKey(key, resolveEventTimestamp(event));
     }
   }
 
@@ -623,7 +631,7 @@ export class KeyboardController {
       }
       if (data.length > 0) {
         this.consumeBeforeInputEvent(event);
-        this.dispatchText(data);
+        this.dispatchText(data, resolveEventTimestamp(event));
       }
       return;
     }
@@ -638,7 +646,7 @@ export class KeyboardController {
       const data = event.data ?? '';
       if (data.length > 0) {
         this.consumeBeforeInputEvent(event);
-        this.dispatchText(data);
+        this.dispatchText(data, resolveEventTimestamp(event));
       }
       return;
     }
@@ -651,7 +659,7 @@ export class KeyboardController {
       const data = event.data ?? event.dataTransfer?.getData('text/plain') ?? '';
       if (data.length > 0) {
         this.consumeBeforeInputEvent(event);
-        this.dispatchPaste(data);
+        this.dispatchPaste(data, resolveEventTimestamp(event));
       }
     }
   };
@@ -675,10 +683,10 @@ export class KeyboardController {
     this.markPasteSuppression();
 
     const text = event.clipboardData?.getData('text/plain') ?? '';
-    this.dispatchPaste(text);
+    this.dispatchPaste(text, resolveEventTimestamp(event));
   };
 
-  private handleInput = (): void => {
+  private handleInput = (event: Event): void => {
     if (this.disposed) {
       return;
     }
@@ -699,7 +707,7 @@ export class KeyboardController {
       return;
     }
     if (leftover.length > 0) {
-      this.dispatchText(leftover);
+      this.dispatchText(leftover, resolveEventTimestamp(event));
     }
   };
 

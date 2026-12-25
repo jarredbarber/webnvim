@@ -476,22 +476,30 @@ export class SessionLifecycle {
     ]);
   }
 
-  sendInput(keys: string): void {
+  sendInput(keys: string, eventTimeMs?: number): void {
     if (this.disposed || !this.rpc) {
       return;
     }
     if (this.rpc.isOpen()) {
-      this.runtime?.onInputRecorded?.(performance.now());
+      this.runtime?.onInputRecorded?.(
+        typeof eventTimeMs === 'number' && Number.isFinite(eventTimeMs) && eventTimeMs > 0
+          ? eventTimeMs
+          : performance.now(),
+      );
     }
     this.rpc.sendInput(keys);
   }
 
-  paste(text: string): void {
+  paste(text: string, eventTimeMs?: number): void {
     if (this.disposed || !this.rpc) {
       return;
     }
     if (this.rpc.isOpen()) {
-      this.runtime?.onInputRecorded?.(performance.now());
+      this.runtime?.onInputRecorded?.(
+        typeof eventTimeMs === 'number' && Number.isFinite(eventTimeMs) && eventTimeMs > 0
+          ? eventTimeMs
+          : performance.now(),
+      );
     }
     void this.rpc.paste(text).catch((err) => {
       console.warn('[webnvim] paste failed:', err);
@@ -527,9 +535,17 @@ export class SessionLifecycle {
     grid: number,
     row: number,
     col: number,
+    eventTimeMs?: number,
   ): void {
     if (this.disposed || !this.rpc) {
       return;
+    }
+    if (this.rpc.isOpen()) {
+      this.runtime?.onInputRecorded?.(
+        typeof eventTimeMs === 'number' && Number.isFinite(eventTimeMs) && eventTimeMs > 0
+          ? eventTimeMs
+          : performance.now(),
+      );
     }
     this.rpc.sendMouseInput(button, action, modifier, grid, row, col);
   }

@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
+  testIgnore: process.env.WEBNVIM_BENCHMARK ? undefined : /latency-benchmark\.spec\.ts/,
   timeout: 30_000,
   fullyParallel: false,
   workers: process.env.CI ? 1 : 2,

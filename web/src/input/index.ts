@@ -7,6 +7,7 @@ export {
   KeyboardController,
   KeyboardLockController,
   createEditorInputElement,
+  resolveEventTimestamp,
   type KeyboardControllerOptions,
   type KeyboardLockApi,
 } from './keyboard';

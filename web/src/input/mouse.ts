@@ -1,4 +1,5 @@
 import type { MouseAction, MouseButton } from '../net';
+import { resolveEventTimestamp } from './keyboard';
 import {
   CanvasMetricsCache,
   WheelAccumulator,
@@ -26,6 +27,7 @@ export interface MouseControllerOptions {
     grid: number,
     row: number,
     col: number,
+    eventTimeMs?: number,
   ) => void;
   wheelStepPx?: number;
   onFocusEditor?: () => void;
@@ -119,6 +121,7 @@ export class MouseController {
       hit.gridId,
       hit.row,
       hit.col,
+      resolveEventTimestamp(e),
     );
   };
 
@@ -145,6 +148,7 @@ export class MouseController {
       hit.gridId,
       hit.row,
       hit.col,
+      resolveEventTimestamp(e),
     );
   };
 
@@ -171,6 +175,7 @@ export class MouseController {
       hit.gridId,
       hit.row,
       hit.col,
+      resolveEventTimestamp(e),
     );
   };
 
@@ -183,8 +188,9 @@ export class MouseController {
     const { xPx, yPx } = this.eventToCanvasPx(e);
     const hit = this.hitTest(xPx, yPx);
     const mods = encodeMouseModifiers(e);
+    const timeStamp = resolveEventTimestamp(e);
     for (const action of actions) {
-      this.onMouseInput('wheel', action, mods, hit.gridId, hit.row, hit.col);
+      this.onMouseInput('wheel', action, mods, hit.gridId, hit.row, hit.col, timeStamp);
     }
   };
 

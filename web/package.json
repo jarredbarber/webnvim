@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit && tsc --noEmit -p src/worker",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "bench:latency": "WEBNVIM_BENCHMARK=1 playwright test tests/latency-benchmark.spec.ts"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.0.0",
