@@ -115,7 +115,7 @@ struct RowGeomKey {
     y_bits: u32,
     is_float: bool,
     paint_default_bg: bool,
-    cursor_overlay: Option<(CursorShape, u16)>,
+    cursor_overlay: Option<(usize, CursorShape, u16)>,
 }
 
 #[derive(Default)]
@@ -567,12 +567,9 @@ impl InstanceBuffers {
             hl_version: state.hl_version,
             atlas_gen: ctx.start_gen,
         };
-        let cursor_overlay =
-            if raw_cursor_col.is_some() && !ctx.is_block_cursor && !ctx.cursor_animating {
-                Some((ctx.mode.cursor_shape, ctx.mode.cell_percentage))
-            } else {
-                None
-            };
+        let cursor_overlay = raw_cursor_col
+            .filter(|_| !ctx.is_block_cursor && !ctx.cursor_animating)
+            .map(|c| (c, ctx.mode.cursor_shape, ctx.mode.cell_percentage));
         let geom_key = RowGeomKey {
             shape: shape_key,
             origin_x_bits: ctx.origin_x.to_bits(),
@@ -1575,20 +1572,27 @@ mod tests {
         }
 
         let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let cw = atlas.cell_width;
         let anim = AnimationState::default();
         let mut buffers = InstanceBuffers::default();
         buffers.rebuild(&state, &mut atlas, &anim);
         assert_eq!(buffers.last_shaped_row_count, 2);
+        assert_eq!(buffers.overlay_instances.len(), QUAD_STRIDE_FLOATS);
+        assert!((buffers.overlay_instances[0] - 1.0 * cw).abs() < 1e-4);
 
-        // Move bar cursor across non-ligature ASCII cells (1 -> 2 -> 3): 0 rows reshaped!
+        // Move bar cursor across non-ligature ASCII cells (1 -> 3): 0 rows reshaped, overlay X updates!
         state.cursor_col = 3;
         buffers.rebuild(&state, &mut atlas, &anim);
         assert_eq!(buffers.last_shaped_row_count, 0);
+        assert_eq!(buffers.overlay_instances.len(), QUAD_STRIDE_FLOATS);
+        assert!((buffers.overlay_instances[0] - 3.0 * cw).abs() < 1e-4);
 
-        // Move bar cursor adjacent to/onto ligature run (3 -> 6): row reshapes!
+        // Move bar cursor adjacent to/onto ligature run (3 -> 6): row reshapes and overlay X updates!
         state.cursor_col = 6;
         buffers.rebuild(&state, &mut atlas, &anim);
         assert_eq!(buffers.last_shaped_row_count, 1);
+        assert_eq!(buffers.overlay_instances.len(), QUAD_STRIDE_FLOATS);
+        assert!((buffers.overlay_instances[0] - 6.0 * cw).abs() < 1e-4);
     }
 
     #[test]
