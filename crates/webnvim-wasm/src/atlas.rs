@@ -4,7 +4,10 @@ use swash::zeno::{Angle, Transform};
 use swash::FontRef;
 
 const PRIMARY_FONT_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Regular.ttf");
-const NERD_FONT_BYTES: &[u8] = include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf");
+
+#[cfg(test)]
+pub(crate) const TEST_NERD_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/SymbolsNerdFontMono-Regular.ttf");
 
 pub const FONT_PRIMARY: u8 = 0;
 pub const FONT_NERD_SYMBOLS: u8 = 1;
@@ -192,34 +195,29 @@ pub struct GlyphAtlas {
     pending_fallback_set: HashSet<GlyphKey>,
     scale_context: ScaleContext,
     primary_font: Option<FontRef<'static>>,
-    nerd_font: Option<FontRef<'static>>,
     primary_face: Option<rustybuzz::Face<'static>>,
-    nerd_face: Option<rustybuzz::Face<'static>>,
+    nerd_font_bytes: Option<Box<[u8]>>,
     pub ascii_glyph_ids: [u16; 128],
 }
 
 impl GlyphAtlas {
     pub fn new(font_size_css: f32, line_height: f32, dpr: f32) -> Self {
-        Self::from_font_bytes(
-            PRIMARY_FONT_BYTES,
-            NERD_FONT_BYTES,
-            font_size_css,
-            line_height,
-            dpr,
-        )
+        Self::from_font_bytes(PRIMARY_FONT_BYTES, &[], font_size_css, line_height, dpr)
     }
 
     fn from_font_bytes(
         primary_bytes: &'static [u8],
-        nerd_bytes: &'static [u8],
+        nerd_bytes: &[u8],
         font_size_css: f32,
         line_height: f32,
         dpr: f32,
     ) -> Self {
         let primary_font = FontRef::from_index(primary_bytes, 0);
-        let nerd_font = FontRef::from_index(nerd_bytes, 0);
         let primary_face = rustybuzz::Face::from_slice(primary_bytes, 0);
-        let nerd_face = rustybuzz::Face::from_slice(nerd_bytes, 0);
+        let nerd_font_bytes = (!nerd_bytes.is_empty()
+            && FontRef::from_index(nerd_bytes, 0).is_some()
+            && rustybuzz::Face::from_slice(nerd_bytes, 0).is_some())
+        .then(|| nerd_bytes.to_vec().into_boxed_slice());
 
         let mut ascii_glyph_ids = [0_u16; 128];
         if let Some(font) = primary_font {
@@ -249,9 +247,8 @@ impl GlyphAtlas {
             pending_fallback_set: HashSet::new(),
             scale_context: ScaleContext::new(),
             primary_font,
-            nerd_font,
             primary_face,
-            nerd_face,
+            nerd_font_bytes,
             ascii_glyph_ids,
         };
         atlas.set_metrics(font_size_css, line_height, dpr);
@@ -259,18 +256,102 @@ impl GlyphAtlas {
     }
 
     #[inline]
-    pub fn font_ref(&self, font_id: u8) -> Option<FontRef<'static>> {
+    fn nerd_font_ref(&self) -> Option<FontRef<'_>> {
+        self.nerd_font_bytes
+            .as_deref()
+            .and_then(|bytes| FontRef::from_index(bytes, 0))
+    }
+
+    fn recompute_nerd_font_size_px(&mut self) {
+        self.nerd_font_size_px = if let Some(nerd_font) = self.nerd_font_ref() {
+            let nerd_gid = nerd_font.charmap().map('\u{f121}');
+            let nerd_adv = nerd_font
+                .glyph_metrics(&[])
+                .scale(self.font_size_px)
+                .advance_width(nerd_gid);
+            if nerd_adv > self.cell_width && nerd_adv > 0.0 {
+                (self.font_size_px * (self.cell_width / nerd_adv)).max(1.0)
+            } else {
+                self.font_size_px
+            }
+        } else {
+            self.font_size_px
+        };
+    }
+
+    /// Loads the Nerd Font Mono TTF bytes into the atlas after construction.
+    /// Returns `true` if previously seen fallback glyphs now resolve to `FONT_NERD_SYMBOLS`.
+    pub fn load_nerd_font(&mut self, bytes: &[u8]) -> bool {
+        if self.nerd_font_bytes.is_some() || bytes.is_empty() {
+            return false;
+        }
+        if FontRef::from_index(bytes, 0).is_none() || rustybuzz::Face::from_slice(bytes, 0).is_none()
+        {
+            return false;
+        }
+        self.nerd_font_bytes = Some(bytes.to_vec().into_boxed_slice());
+        self.recompute_nerd_font_size_px();
+
+        let Some(nerd_font) = FontRef::from_index(bytes, 0) else {
+            return false;
+        };
+        let charmap = nerd_font.charmap();
+        let resolves_to_nerd = |text: &str| {
+            let mut chars = text.chars().filter(|c| *c != ' ' && *c != '\0');
+            let Some(first) = chars.next() else {
+                return false;
+            };
+            if chars.next().is_some() {
+                return false;
+            }
+            charmap.map(first) != 0
+        };
+
+        let needs_rerender = self
+            .fallback_specs
+            .iter()
+            .any(|spec| resolves_to_nerd(&spec.text));
+        if needs_rerender {
+            let removed_keys: Vec<GlyphKey> = self
+                .pending_fallbacks
+                .iter()
+                .filter(|p| resolves_to_nerd(&p.text))
+                .map(|p| GlyphKey {
+                    font_id: FONT_FALLBACK,
+                    glyph_id: p.glyph_id,
+                    bold: p.bold,
+                    italic: p.italic,
+                })
+                .collect();
+            for key in removed_keys {
+                self.pending_fallback_set.remove(&key);
+            }
+            self.pending_fallbacks
+                .retain(|p| !resolves_to_nerd(&p.text));
+        }
+        needs_rerender
+    }
+
+    pub fn has_nerd_font(&self) -> bool {
+        self.nerd_font_bytes.is_some()
+    }
+
+    #[inline]
+    pub fn font_ref(&self, font_id: u8) -> Option<FontRef<'_>> {
         match font_id {
-            FONT_NERD_SYMBOLS => self.nerd_font,
+            FONT_NERD_SYMBOLS => self.nerd_font_ref(),
             _ => self.primary_font,
         }
     }
 
     #[inline]
-    pub fn face(&self, font_id: u8) -> Option<&rustybuzz::Face<'static>> {
+    pub fn face(&self, font_id: u8) -> Option<rustybuzz::Face<'_>> {
         match font_id {
-            FONT_NERD_SYMBOLS => self.nerd_face.as_ref(),
-            _ => self.primary_face.as_ref(),
+            FONT_NERD_SYMBOLS => self
+                .nerd_font_bytes
+                .as_deref()
+                .and_then(|bytes| rustybuzz::Face::from_slice(bytes, 0)),
+            _ => self.primary_face.clone(),
         }
     }
 
@@ -353,7 +434,10 @@ impl GlyphAtlas {
                 if b == b' ' || b == 0 || self.ascii_glyph_ids[b as usize] != 0 {
                     return FONT_PRIMARY;
                 }
-                return if self.nerd_font.is_some_and(|f| f.charmap().map(b as char) != 0) {
+                return if self
+                    .nerd_font_ref()
+                    .is_some_and(|f| f.charmap().map(b as char) != 0)
+                {
                     FONT_NERD_SYMBOLS
                 } else {
                     FONT_FALLBACK
@@ -388,7 +472,10 @@ impl GlyphAtlas {
 
         if self.primary_has_char(first) {
             FONT_PRIMARY
-        } else if self.nerd_font.is_some_and(|f| f.charmap().map(first) != 0) {
+        } else if self
+            .nerd_font_ref()
+            .is_some_and(|f| f.charmap().map(first) != 0)
+        {
             FONT_NERD_SYMBOLS
         } else {
             FONT_FALLBACK
@@ -411,7 +498,7 @@ impl GlyphAtlas {
         if primary_gid != 0 {
             return (FONT_PRIMARY, primary_gid);
         }
-        let nerd_gid = self.nerd_font.map_or(0, |f| f.charmap().map(ch));
+        let nerd_gid = self.nerd_font_ref().map_or(0, |f| f.charmap().map(ch));
         if nerd_gid != 0 {
             return (FONT_NERD_SYMBOLS, nerd_gid);
         }
@@ -493,17 +580,7 @@ impl GlyphAtlas {
 
         // Fit Nerd Font Mono fallback icons inside a single cell width so 1em icons do not
         // overflow into adjacent monospace cells.
-        self.nerd_font_size_px = if let Some(nerd_font) = self.nerd_font {
-            let nerd_gid = nerd_font.charmap().map('\u{f121}');
-            let nerd_adv = nerd_font.glyph_metrics(&[]).scale(px).advance_width(nerd_gid);
-            if nerd_adv > self.cell_width && nerd_adv > 0.0 {
-                (px * (self.cell_width / nerd_adv)).max(1.0)
-            } else {
-                px
-            }
-        } else {
-            px
-        };
+        self.recompute_nerd_font_size_px();
 
         self.reset_atlas(INITIAL_ATLAS_SIZE);
         if let Some(font) = self.primary_font {
@@ -683,7 +760,14 @@ impl GlyphAtlas {
             return empty;
         }
 
-        let Some(font) = self.font_ref(key.font_id) else {
+        let font = match key.font_id {
+            FONT_NERD_SYMBOLS => self
+                .nerd_font_bytes
+                .as_deref()
+                .and_then(|bytes| FontRef::from_index(bytes, 0)),
+            _ => self.primary_font,
+        };
+        let Some(font) = font else {
             let empty = GlyphEntry::default();
             self.entries.insert(key, empty);
             return empty;
@@ -909,9 +993,11 @@ mod tests {
 
     #[test]
     fn cached_font_refs_resolve_primary_and_nerd_glyphs_consistently() {
-        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
         assert_eq!(atlas.resolve_font("   "), FONT_PRIMARY);
         assert_eq!(atlas.resolve_font("A"), FONT_PRIMARY);
+        assert_eq!(atlas.resolve_font("\u{f121}"), FONT_FALLBACK);
+        assert!(!atlas.load_nerd_font(TEST_NERD_FONT_BYTES));
         assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
         assert_ne!(
             atlas.font_ref(FONT_PRIMARY).unwrap().charmap().map('A'),
@@ -993,7 +1079,8 @@ mod tests {
 
     #[test]
     fn resolve_font_routes_cjk_emoji_combining_and_unmapped_to_fallback() {
-        let atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        assert!(!atlas.load_nerd_font(TEST_NERD_FONT_BYTES));
         assert_eq!(atlas.resolve_font("A"), FONT_PRIMARY);
         assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
 
@@ -1110,6 +1197,29 @@ mod tests {
             atlas.upload_fallback_glyph(tofu_id, false, false, 0, 0, 0, 0, false, &[]);
         assert!(!tofu_entry.is_color);
         assert!(tofu_entry.width > 0 && tofu_entry.height > 0);
+    }
+
+    #[test]
+    fn load_nerd_font_ignores_invalid_bytes_and_signals_rerender_for_seen_nerd_glyphs() {
+        let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        assert!(!atlas.load_nerd_font(b""));
+        assert!(!atlas.load_nerd_font(b"not-a-font"));
+        assert!(!atlas.has_nerd_font());
+
+        let id = atlas.intern_fallback("\u{f121}", 1);
+        atlas.pending_fallbacks.push(PendingFallback {
+            glyph_id: id,
+            text: "\u{f121}".into(),
+            span_cols: 1,
+            bold: false,
+            italic: false,
+        });
+        assert_eq!(atlas.pending_fallback_count(), 1);
+        assert!(atlas.load_nerd_font(TEST_NERD_FONT_BYTES));
+        assert!(atlas.has_nerd_font());
+        assert_eq!(atlas.pending_fallback_count(), 0);
+        assert_eq!(atlas.resolve_font("\u{f121}"), FONT_NERD_SYMBOLS);
+        assert!(!atlas.load_nerd_font(TEST_NERD_FONT_BYTES));
     }
 
     #[test]

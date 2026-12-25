@@ -12,6 +12,8 @@ export {
   DEFAULT_MAX_QUEUED_BYTES,
   DEFAULT_RING_CAPACITY,
   WorkerTransport,
+  prewarmWorker,
+  type PrewarmedWorker,
   type RpcTransport,
   type WorkerLike,
   type WorkerTransportOptions,

@@ -259,7 +259,7 @@ fn shape_run_rustybuzz(
     buf.push_str(run_text);
     buf.guess_segment_properties();
 
-    let glyph_buf = rustybuzz::shape(face, &[], buf);
+    let glyph_buf = rustybuzz::shape(&face, &[], buf);
     let units_per_em = face.units_per_em().max(1) as f32;
     let scale = atlas.font_scale_px(font_id) / units_per_em;
 
@@ -392,6 +392,7 @@ mod tests {
     #[test]
     fn ascii_fast_path_preserves_ligatures_and_nerd_font_fallback() {
         let mut atlas = GlyphAtlas::new(14.0, 1.25, 1.0);
+        assert!(!atlas.load_nerd_font(crate::atlas::TEST_NERD_FONT_BYTES));
         let cw = atlas.cell_width;
 
         // Ligature runs still route through rustybuzz::shape() and produce ligature glyphs

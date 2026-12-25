@@ -131,7 +131,22 @@ export const STALLED_FRAME_THRESHOLD_SECS = 2.0;
 export const STALLED_FRAME_SETTLE_DT_SECS = 1.0;
 
 const WASM_URL = new URL('../wasm-pkg/webnvim_wasm_bg.wasm', import.meta.url);
+const NERD_FONT_URL = new URL(
+  '../../../crates/webnvim-wasm/assets/SymbolsNerdFontMono-Regular.ttf',
+  import.meta.url,
+);
 let cachedWasmExports: InitOutput | null = null;
+let cachedNerdFontBytesPromise: Promise<Uint8Array | null> | null = null;
+
+function fetchNerdFontBytes(): Promise<Uint8Array | null> {
+  if (!cachedNerdFontBytesPromise) {
+    cachedNerdFontBytesPromise = fetch(NERD_FONT_URL)
+      .then((resp) => (resp.ok ? resp.arrayBuffer() : null))
+      .then((buf) => (buf ? new Uint8Array(buf) : null))
+      .catch(() => null);
+  }
+  return cachedNerdFontBytesPromise;
+}
 
 export function computeAnimationStepDt(nowMs: number, lastFrameTimeMs: number): number {
   const rawDt = (nowMs - lastFrameTimeMs) / 1000;
@@ -451,6 +466,7 @@ export async function mountEditorView(
     activeDispose = disposeInstance;
 
     const probesPromise = session.probeHost();
+    session.preloadWorker();
 
     let wasmExports: InitOutput;
     try {
@@ -834,6 +850,20 @@ export async function mountEditorView(
     if (!phone.isActive()) {
       keyboard.focus();
     }
+    void fetchNerdFontBytes().then((bytes) => {
+      if (
+        !bytes ||
+        outerDisposed ||
+        instanceDisposed ||
+        sessionEnded ||
+        generation !== sessionGeneration
+      ) {
+        return;
+      }
+      if (core.load_nerd_font(bytes)) {
+        scheduleRender();
+      }
+    });
     await session.start({
       core,
       prepareAttach: () => {

@@ -69,7 +69,11 @@ async function startCountingProxy(targetUrl: string) {
   };
 }
 
-const LARGE_ASSETS = [/\/nvim\.data$/, /\/nvim\.wasm$/, /\/webnvim_wasm_bg-[^/]+\.wasm$/];
+const LARGE_ASSETS = [
+  { pattern: /\/nvim\.data$/, minBytes: 1_000_000 },
+  { pattern: /\/nvim\.wasm$/, minBytes: 1_000_000 },
+  { pattern: /\/webnvim_wasm_bg-[^/]+\.wasm$/, minBytes: 200_000 },
+];
 
 test('daemon boots Neovim from gzip assets, and a repeat load transfers none of the large files', async ({
   launchOptions,
@@ -110,17 +114,17 @@ test('daemon boots Neovim from gzip assets, and a repeat load transfers none of 
     };
 
     const first = await load();
-    for (const asset of LARGE_ASSETS) {
-      const matches = first.filter((t) => asset.test(t.path));
-      expect(matches, `first load of ${asset}`).toHaveLength(1);
+    for (const { pattern, minBytes } of LARGE_ASSETS) {
+      const matches = first.filter((t) => pattern.test(t.path));
+      expect(matches, `first load of ${pattern}`).toHaveLength(1);
       expect(matches[0]).toMatchObject({ status: 200, encoding: 'gzip' });
-      expect(matches[0].bytes).toBeGreaterThan(1_000_000);
+      expect(matches[0].bytes).toBeGreaterThan(minBytes);
     }
 
     const second = await load();
     // The page itself is `no-cache`, so the second load must still reach the proxy.
     expect(second.some((t) => t.path === '/')).toBe(true);
-    expect(second.filter((t) => LARGE_ASSETS.some((asset) => asset.test(t.path)))).toEqual([]);
+    expect(second.filter((t) => LARGE_ASSETS.some(({ pattern }) => pattern.test(t.path)))).toEqual([]);
   } finally {
     await context.close();
     proxy.stop();

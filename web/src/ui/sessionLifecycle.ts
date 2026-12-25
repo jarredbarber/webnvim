@@ -11,11 +11,13 @@ import {
   parseImagePayload,
   parsePreviewPayload,
   parseUnsavedStatePayload,
+  prewarmWorker,
   type DaemonHealthInfo,
   type ImagePayload,
   type MouseAction,
   type MouseButton,
   type PreviewPayload,
+  type PrewarmedWorker,
   type RpcTransport,
   type WhenBlocked,
 } from '../net';
@@ -103,6 +105,7 @@ export class SessionLifecycle {
   private readonly abortController = new AbortController();
 
   private rpc: RpcClient | null = null;
+  private prewarmedWorker: PrewarmedWorker | null = null;
   private runtime: SessionRuntime | null = null;
   private unbindSystemWs: Array<() => void> = [];
   private unbindFocusListeners: Array<() => void> = [];
@@ -189,6 +192,26 @@ export class SessionLifecycle {
     return this.lastError;
   }
 
+  preloadWorker(): void {
+    if (this.disposed || this.started || this.prewarmedWorker || this.options.transport) {
+      return;
+    }
+    if (typeof SharedArrayBuffer === 'undefined' || typeof Worker === 'undefined') {
+      return;
+    }
+    if (typeof window !== 'undefined' && globalThis.crossOriginIsolated === false) {
+      return;
+    }
+    try {
+      this.prewarmedWorker = prewarmWorker({
+        workerUrl: this.options.workerUrl,
+        wasmBaseUrl: this.options.wasmBaseUrl,
+      });
+    } catch {
+      this.prewarmedWorker = null;
+    }
+  }
+
   probeHost(): Promise<SessionHostProbes> {
     if (this.disposed) {
       return Promise.resolve({
@@ -236,10 +259,14 @@ export class SessionLifecycle {
       return;
     }
 
+    const prewarmedWorker = this.prewarmedWorker;
+    this.prewarmedWorker = null;
+
     const rpc = new RpcClient({
       transport: this.options.transport,
       workerUrl: this.options.workerUrl,
       wasmBaseUrl: this.options.wasmBaseUrl,
+      prewarmedWorker,
       workspaceRoot: probes.workspaceRoot,
       startupArgs: parseStartupArgs(globalThis.location?.search ?? ''),
       homeDir: probes.homeDir,
@@ -575,6 +602,10 @@ export class SessionLifecycle {
     }
     this.unbindSystemWs = [];
 
+    if (this.prewarmedWorker) {
+      this.prewarmedWorker.worker.terminate();
+      this.prewarmedWorker = null;
+    }
     if (this.rpc) {
       this.rpc.close();
       this.rpc = null;
