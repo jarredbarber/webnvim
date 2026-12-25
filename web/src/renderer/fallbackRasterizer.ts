@@ -1,3 +1,10 @@
+export interface FallbackGlyphRequest {
+  text: string;
+  spanCols: number;
+  bold: boolean;
+  italic: boolean;
+}
+
 export interface RasterizedFallbackGlyph {
   width: number;
   height: number;
@@ -10,6 +17,8 @@ export interface RasterizedFallbackGlyph {
 type Canvas2DContext = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
 
+const MAX_BATCH_COLS = 16;
+
 const EMOJI_SEQUENCE_RE =
   /\p{Extended_Pictographic}|\u{FE0F}|\u{200D}|[\u{1F1E6}-\u{1F1FF}]|[\u{1F3FB}-\u{1F3FF}]/u;
 
@@ -17,6 +26,15 @@ const EMOJI_FONT_FAMILY =
   '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", monospace, sans-serif';
 const TEXT_FONT_FAMILY =
   'monospace, "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR", "PingFang SC", "Hiragino Sans", sans-serif, "Apple Color Emoji", "Noto Color Emoji"';
+
+const EMPTY_GLYPH: RasterizedFallbackGlyph = {
+  width: 0,
+  height: 0,
+  left: 0,
+  top: 0,
+  isColor: false,
+  rgba: new Uint8Array(0),
+};
 
 function createScratchCanvas(w: number, h: number): { canvas: AnyCanvas; ctx: Canvas2DContext } | null {
   if (typeof OffscreenCanvas !== 'undefined') {
@@ -34,9 +52,9 @@ function createScratchCanvas(w: number, h: number): { canvas: AnyCanvas; ctx: Ca
   return null;
 }
 
-function resizeScratchCanvas(canvas: AnyCanvas, w: number, h: number): void {
-  if (canvas.width !== w) canvas.width = w;
-  if (canvas.height !== h) canvas.height = h;
+function growScratchCanvas(canvas: AnyCanvas, w: number, h: number): void {
+  if (canvas.width < w) canvas.width = w;
+  if (canvas.height < h) canvas.height = h;
 }
 
 interface PixelBounds {
@@ -47,7 +65,14 @@ interface PixelBounds {
   isColor: boolean;
 }
 
-function scanNonZeroBounds(data: Uint8ClampedArray, w: number, h: number): PixelBounds | null {
+function scanSubRectBounds(
+  data: Uint8ClampedArray,
+  strideW: number,
+  ox: number,
+  oy: number,
+  w: number,
+  h: number,
+): PixelBounds | null {
   let minX = w;
   let minY = h;
   let maxX = -1;
@@ -55,7 +80,7 @@ function scanNonZeroBounds(data: Uint8ClampedArray, w: number, h: number): Pixel
   let isColor = false;
 
   for (let y = 0; y < h; y += 1) {
-    const rowOff = y * w * 4;
+    const rowOff = ((oy + y) * strideW + ox) * 4;
     for (let x = 0; x < w; x += 1) {
       const i = rowOff + x * 4;
       const a = data[i + 3];
@@ -87,6 +112,65 @@ function scanNonZeroBounds(data: Uint8ClampedArray, w: number, h: number): Pixel
   return { minX, minY, maxX, maxY, isColor };
 }
 
+interface BatchItem {
+  index: number;
+  text: string;
+  availW: number;
+  availH: number;
+  spanCols: number;
+  fontFamily: string;
+  stylePrefix: string;
+  drawFontPx: number;
+  slotX: number;
+  slotY: number;
+  bounds: PixelBounds | null;
+}
+
+function extractSubRect(
+  src: Uint8ClampedArray,
+  srcStrideW: number,
+  x: number,
+  y: number,
+  gw: number,
+  gh: number,
+): Uint8Array {
+  const rgba = new Uint8Array(gw * gh * 4);
+  const srcStride = srcStrideW * 4;
+  const dstStride = gw * 4;
+  for (let row = 0; row < gh; row += 1) {
+    const sOff = (y + row) * srcStride + x * 4;
+    rgba.set(src.subarray(sOff, sOff + dstStride), row * dstStride);
+  }
+  return rgba;
+}
+
+function buildGlyphResult(
+  gw: number,
+  gh: number,
+  isColor: boolean,
+  rgba: Uint8Array,
+  availW: number,
+  availH: number,
+  baseline: number,
+  spanCols: number,
+  naturalLeft: number,
+  naturalTop: number,
+): RasterizedFallbackGlyph {
+  const left =
+    spanCols >= 2
+      ? Math.round((availW - gw) / 2)
+      : Math.max(0, Math.min(availW - gw, naturalLeft));
+
+  const minTop = Math.ceil(baseline - (availH - gh));
+  const maxTop = Math.floor(baseline);
+  const top =
+    minTop <= maxTop
+      ? Math.max(minTop, Math.min(maxTop, naturalTop))
+      : Math.floor(baseline);
+
+  return { width: gw, height: gh, left, top, isColor, rgba };
+}
+
 export class FallbackRasterizer {
   private scratch: { canvas: AnyCanvas; ctx: Canvas2DContext } | null = null;
   private downsample: { canvas: AnyCanvas; ctx: Canvas2DContext } | null = null;
@@ -105,187 +189,223 @@ export class FallbackRasterizer {
     bold: boolean,
     italic: boolean,
   ): RasterizedFallbackGlyph {
-    const empty: RasterizedFallbackGlyph = {
-      width: 0,
-      height: 0,
-      left: 0,
-      top: 0,
-      isColor: false,
-      rgba: new Uint8Array(0),
-    };
-
-    if (!text) return empty;
-    const availW = Math.max(1, Math.round(spanCols * cellWidth));
-    const availH = Math.max(1, Math.round(cellHeight));
-    const baseFontPx = Math.max(4, fontSizePx);
-
-    const isEmoji = EMOJI_SEQUENCE_RE.test(text);
-    const fontFamily = isEmoji ? EMOJI_FONT_FAMILY : TEXT_FONT_FAMILY;
-    const stylePrefix = `${italic ? 'italic ' : ''}${bold ? 'bold ' : ''}`;
-
-    const firstPass = this.drawAndMeasure(
-      text,
-      stylePrefix,
-      fontFamily,
-      baseFontPx,
-      availW,
-      availH,
+    return this.rasterizeBatch(
+      [{ text, spanCols, bold, italic }],
+      fontSizePx,
+      cellWidth,
+      cellHeight,
       baseline,
-    );
-    if (!firstPass) {
-      return empty;
+    )[0];
+  }
+
+  rasterizeBatch(
+    requests: readonly FallbackGlyphRequest[],
+    fontSizePx: number,
+    cellWidth: number,
+    cellHeight: number,
+    baseline: number,
+  ): RasterizedFallbackGlyph[] {
+    const results: RasterizedFallbackGlyph[] = new Array(requests.length).fill(EMPTY_GLYPH);
+    if (requests.length === 0) return results;
+
+    const baseFontPx = Math.max(4, fontSizePx);
+    const availH = Math.max(1, Math.round(cellHeight));
+    const padX = Math.ceil(baseFontPx * 1.5);
+    const padTop = Math.ceil(baseFontPx);
+    const padBottom = Math.ceil(baseFontPx);
+
+    let maxAvailW = 1;
+    const pass1: BatchItem[] = [];
+    for (let i = 0; i < requests.length; i += 1) {
+      const req = requests[i];
+      if (!req.text) continue;
+      const availW = Math.max(1, Math.round(req.spanCols * cellWidth));
+      if (availW > maxAvailW) maxAvailW = availW;
+      pass1.push({
+        index: i,
+        text: req.text,
+        availW,
+        availH,
+        spanCols: req.spanCols,
+        fontFamily: EMOJI_SEQUENCE_RE.test(req.text) ? EMOJI_FONT_FAMILY : TEXT_FONT_FAMILY,
+        stylePrefix: `${req.italic ? 'italic ' : ''}${req.bold ? 'bold ' : ''}`,
+        drawFontPx: baseFontPx,
+        slotX: 0,
+        slotY: 0,
+        bounds: null,
+      });
+    }
+    if (pass1.length === 0) return results;
+
+    const slotW = Math.max(16, Math.ceil(maxAvailW + padX * 2));
+    const slotH = Math.max(16, Math.ceil(availH + padTop + padBottom));
+    const originX = padX;
+    const originY = padTop + Math.round(baseline);
+
+    const img1 = this.drawBatchPass(pass1, slotW, slotH, originX, originY);
+    if (!img1) return results;
+
+    const pass2: BatchItem[] = [];
+    for (const item of pass1) {
+      if (!item.bounds) continue;
+      const rawW = item.bounds.maxX - item.bounds.minX + 1;
+      const rawH = item.bounds.maxY - item.bounds.minY + 1;
+      if (rawW > item.availW || rawH > item.availH) {
+        const scale = Math.min(item.availW / rawW, item.availH / rawH);
+        const scaledFontPx = Math.max(4, Math.floor(baseFontPx * scale));
+        if (scaledFontPx < baseFontPx) {
+          item.drawFontPx = scaledFontPx;
+          pass2.push(item);
+        } else {
+          const down = this.downsampleItem(item, baseline);
+          if (down) results[item.index] = down;
+        }
+      } else {
+        results[item.index] = this.extractItemGlyph(item, img1.data, img1.width, originX, originY, baseline);
+      }
     }
 
-    let chosen = firstPass;
-    let rawW = chosen.bounds.maxX - chosen.bounds.minX + 1;
-    let rawH = chosen.bounds.maxY - chosen.bounds.minY + 1;
-
-    // If vector glyph exceeds cell bounds, re-draw once at scaled font size for crisp hinting.
-    if (rawW > availW || rawH > availH) {
-      const scale = Math.min(availW / rawW, availH / rawH);
-      const scaledFontPx = Math.max(4, Math.floor(baseFontPx * scale));
-      if (scaledFontPx < baseFontPx) {
-        const secondPass = this.drawAndMeasure(
-          text,
-          stylePrefix,
-          fontFamily,
-          scaledFontPx,
-          availW,
-          availH,
-          baseline,
-        );
-        if (secondPass) {
-          chosen = secondPass;
-          rawW = chosen.bounds.maxX - chosen.bounds.minX + 1;
-          rawH = chosen.bounds.maxY - chosen.bounds.minY + 1;
+    if (pass2.length > 0) {
+      const img2 = this.drawBatchPass(pass2, slotW, slotH, originX, originY);
+      if (img2) {
+        for (const item of pass2) {
+          if (!item.bounds) continue;
+          const rawW = item.bounds.maxX - item.bounds.minX + 1;
+          const rawH = item.bounds.maxY - item.bounds.minY + 1;
+          if (rawW > item.availW || rawH > item.availH) {
+            const down = this.downsampleItem(item, baseline);
+            if (down) results[item.index] = down;
+          } else {
+            results[item.index] = this.extractItemGlyph(item, img2.data, img2.width, originX, originY, baseline);
+          }
         }
       }
     }
 
-    let gw = rawW;
-    let gh = rawH;
-    let rgba: Uint8Array;
-    let isColor = chosen.bounds.isColor;
-    let naturalTop = chosen.originY - chosen.bounds.minY;
-    let naturalLeft = chosen.bounds.minX - chosen.originX;
-
-    // Bitmap emoji fonts (sbix/CBDT) may ignore small CSS font sizes; downsample cleanly if still oversized.
-    if (rawW > availW || rawH > availH) {
-      const scale = Math.min(availW / rawW, availH / rawH);
-      gw = Math.max(1, Math.min(availW, Math.round(rawW * scale)));
-      gh = Math.max(1, Math.min(availH, Math.round(rawH * scale)));
-      if (!this.downsample) {
-        this.downsample = createScratchCanvas(gw, gh);
-      }
-      if (!this.downsample) return empty;
-      resizeScratchCanvas(this.downsample.canvas, gw, gh);
-      const dctx = this.downsample.ctx;
-      dctx.clearRect(0, 0, gw, gh);
-      dctx.imageSmoothingEnabled = true;
-      dctx.imageSmoothingQuality = 'high';
-      dctx.drawImage(
-        chosen.canvas,
-        chosen.bounds.minX,
-        chosen.bounds.minY,
-        rawW,
-        rawH,
-        0,
-        0,
-        gw,
-        gh,
-      );
-      const downData = dctx.getImageData(0, 0, gw, gh).data;
-      const downBounds = scanNonZeroBounds(downData, gw, gh);
-      if (!downBounds) return empty;
-      isColor = isColor || downBounds.isColor;
-      rgba = new Uint8Array(downData.buffer, downData.byteOffset, gw * gh * 4).slice();
-      naturalTop = Math.round((baseline + gh * 0.5) * 0.5 + gh * 0.25);
-      naturalLeft = Math.round((availW - gw) / 2);
-    } else {
-      rgba = new Uint8Array(gw * gh * 4);
-      const src = chosen.data;
-      const srcStride = chosen.width * 4;
-      const dstStride = gw * 4;
-      for (let row = 0; row < gh; row += 1) {
-        const sOff = (chosen.bounds.minY + row) * srcStride + chosen.bounds.minX * 4;
-        rgba.set(src.subarray(sOff, sOff + dstStride), row * dstStride);
-      }
-    }
-
-    const left =
-      spanCols >= 2
-        ? Math.round((availW - gw) / 2)
-        : Math.max(0, Math.min(availW - gw, naturalLeft));
-
-    const minTop = Math.ceil(baseline - (availH - gh));
-    const maxTop = Math.floor(baseline);
-    const top =
-      minTop <= maxTop
-        ? Math.max(minTop, Math.min(maxTop, naturalTop))
-        : Math.floor(baseline);
-
-    return {
-      width: gw,
-      height: gh,
-      left,
-      top,
-      isColor,
-      rgba,
-    };
+    return results;
   }
 
-  private drawAndMeasure(
-    text: string,
-    stylePrefix: string,
-    fontFamily: string,
-    drawFontPx: number,
-    availW: number,
-    availH: number,
+  private extractItemGlyph(
+    item: BatchItem,
+    data: Uint8ClampedArray,
+    strideW: number,
+    originX: number,
+    originY: number,
     baseline: number,
-  ): {
-    canvas: AnyCanvas;
-    width: number;
-    height: number;
-    originX: number;
-    originY: number;
-    data: Uint8ClampedArray;
-    bounds: PixelBounds;
-  } | null {
-    const padX = Math.ceil(drawFontPx * 1.5);
-    const padTop = Math.ceil(drawFontPx);
-    const padBottom = Math.ceil(drawFontPx);
-    const scratchW = Math.max(16, Math.ceil(availW + padX * 2));
-    const scratchH = Math.max(16, Math.ceil(availH + padTop + padBottom));
+  ): RasterizedFallbackGlyph {
+    const bounds = item.bounds!;
+    const gw = bounds.maxX - bounds.minX + 1;
+    const gh = bounds.maxY - bounds.minY + 1;
+    const rgba = extractSubRect(
+      data,
+      strideW,
+      item.slotX + bounds.minX,
+      item.slotY + bounds.minY,
+      gw,
+      gh,
+    );
+    return buildGlyphResult(
+      gw,
+      gh,
+      bounds.isColor,
+      rgba,
+      item.availW,
+      item.availH,
+      baseline,
+      item.spanCols,
+      bounds.minX - originX,
+      originY - bounds.minY,
+    );
+  }
+
+  // Bitmap emoji fonts (sbix/CBDT) may ignore small CSS font sizes; downsample cleanly if still oversized.
+  private downsampleItem(item: BatchItem, baseline: number): RasterizedFallbackGlyph | null {
+    if (!item.bounds || !this.scratch) return null;
+    const rawW = item.bounds.maxX - item.bounds.minX + 1;
+    const rawH = item.bounds.maxY - item.bounds.minY + 1;
+    const scale = Math.min(item.availW / rawW, item.availH / rawH);
+    const gw = Math.max(1, Math.min(item.availW, Math.round(rawW * scale)));
+    const gh = Math.max(1, Math.min(item.availH, Math.round(rawH * scale)));
+    if (!this.downsample) {
+      this.downsample = createScratchCanvas(gw, gh);
+    }
+    if (!this.downsample) return null;
+    growScratchCanvas(this.downsample.canvas, gw, gh);
+    const dctx = this.downsample.ctx;
+    dctx.clearRect(0, 0, gw, gh);
+    dctx.imageSmoothingEnabled = true;
+    dctx.imageSmoothingQuality = 'high';
+    dctx.drawImage(
+      this.scratch.canvas,
+      item.slotX + item.bounds.minX,
+      item.slotY + item.bounds.minY,
+      rawW,
+      rawH,
+      0,
+      0,
+      gw,
+      gh,
+    );
+    const downData = dctx.getImageData(0, 0, gw, gh).data;
+    const downBounds = scanSubRectBounds(downData, gw, 0, 0, gw, gh);
+    if (!downBounds) return null;
+    const rgba = new Uint8Array(downData.buffer, downData.byteOffset, gw * gh * 4).slice();
+    return buildGlyphResult(
+      gw,
+      gh,
+      item.bounds.isColor || downBounds.isColor,
+      rgba,
+      item.availW,
+      item.availH,
+      baseline,
+      item.spanCols,
+      Math.round((item.availW - gw) / 2),
+      Math.round((baseline + gh * 0.5) * 0.5 + gh * 0.25),
+    );
+  }
+
+  private drawBatchPass(
+    items: BatchItem[],
+    slotW: number,
+    slotH: number,
+    originX: number,
+    originY: number,
+  ): { data: Uint8ClampedArray; width: number } | null {
+    const cols = Math.min(MAX_BATCH_COLS, items.length);
+    const rows = Math.ceil(items.length / cols);
+    const readW = cols * slotW;
+    const readH = rows * slotH;
 
     if (!this.scratch) {
-      this.scratch = createScratchCanvas(scratchW, scratchH);
+      this.scratch = createScratchCanvas(readW, readH);
     }
     if (!this.scratch) return null;
     const { canvas, ctx } = this.scratch;
-    resizeScratchCanvas(canvas, scratchW, scratchH);
+    growScratchCanvas(canvas, readW, readH);
 
-    const originX = padX;
-    const originY = padTop + Math.round(baseline);
-
-    ctx.clearRect(0, 0, scratchW, scratchH);
+    ctx.clearRect(0, 0, readW, readH);
     ctx.fillStyle = '#ffffff';
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
-    ctx.font = `${stylePrefix}${drawFontPx}px ${fontFamily}`;
-    ctx.fillText(text, originX, originY);
 
-    const img = ctx.getImageData(0, 0, scratchW, scratchH);
-    const bounds = scanNonZeroBounds(img.data, scratchW, scratchH);
-    if (!bounds) return null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i];
+      item.slotX = (i % cols) * slotW;
+      item.slotY = Math.floor(i / cols) * slotH;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(item.slotX, item.slotY, slotW, slotH);
+      ctx.clip();
+      ctx.font = `${item.stylePrefix}${item.drawFontPx}px ${item.fontFamily}`;
+      ctx.fillText(item.text, item.slotX + originX, item.slotY + originY);
+      ctx.restore();
+    }
 
-    return {
-      canvas,
-      width: scratchW,
-      height: scratchH,
-      originX,
-      originY,
-      data: img.data,
-      bounds,
-    };
+    const img = ctx.getImageData(0, 0, readW, readH);
+    for (const item of items) {
+      item.bounds = scanSubRectBounds(img.data, readW, item.slotX, item.slotY, slotW, slotH);
+    }
+
+    return { data: img.data, width: readW };
   }
 }
