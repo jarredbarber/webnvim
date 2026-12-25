@@ -909,17 +909,16 @@ export class WebGL2Renderer {
         });
       }
 
-      for (const req of pending) {
-        const glyph = this.fallbackRasterizer.rasterize(
-          req.text,
-          fontSizePx,
-          cellW,
-          cellH,
-          baseline,
-          req.spanCols,
-          req.bold,
-          req.italic,
-        );
+      const glyphs = this.fallbackRasterizer.rasterizeBatch(
+        pending,
+        fontSizePx,
+        cellW,
+        cellH,
+        baseline,
+      );
+      for (let i = 0; i < pending.length; i += 1) {
+        const req = pending[i];
+        const glyph = glyphs[i];
         core.upload_fallback_glyph(
           req.glyphId,
           req.bold,
