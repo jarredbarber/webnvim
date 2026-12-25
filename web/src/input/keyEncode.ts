@@ -59,12 +59,14 @@ function escapeLiteralChar(ch: string): string {
 
 /** `Cmd+C`, `Cmd+V` and `Cmd+X` stay with the browser, which sends the clipboard events. */
 function isBrowserClipboardChord(e: KeyEventLike): boolean {
+  // CapsLock makes the key uppercase.
+  const key = e.key.toLowerCase();
   return (
     e.metaKey &&
     !e.ctrlKey &&
     !e.altKey &&
     !e.shiftKey &&
-    (e.key === 'c' || e.key === 'v' || e.key === 'x')
+    (key === 'c' || key === 'v' || key === 'x')
   );
 }
 

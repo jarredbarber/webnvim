@@ -347,14 +347,24 @@ const follow = (line) => {
   const top = getRect.call(block).top;
   if (top < 0 || top > innerHeight - 40) scrollToElement(block, innerHeight / 3, false);
 };
+// The scroll position from before the first of the updates that still decode, and their line.
+let saved = null, savedLine = null, updates = 0;
 addEventListener('message', async (e) => {
   if (e.source !== host || !e.data || typeof e.data !== 'object') return;
-  const { html, line } = e.data;
+  const { html } = e.data;
+  let { line } = e.data;
   if (typeof html === 'string') {
-    const x = scrollX, y = scrollY;
-    setProgrammatic(y);
+    // Images with no size yet can clamp the scroll position, so a second update must not read it.
+    saved ??= { x: scrollX, y: scrollY };
+    if (typeof line === 'number') savedLine = line;
+    const update = ++updates;
+    setProgrammatic(saved.y);
     find('body').innerHTML = html;
     await Promise.allSettled(Array.from(findAll('img'), (img) => img.decode()));
+    if (update !== updates) return;
+    const { x, y } = saved;
+    line = savedLine;
+    saved = savedLine = null;
     setProgrammatic(y);
     scrollTo(x, y);
   }

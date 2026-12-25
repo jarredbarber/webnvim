@@ -98,6 +98,7 @@ export class PreviewPane {
     this.pane = null;
     this.setHeaderPath = null;
     this.frame = null;
+    this.rendering = false;
     window.removeEventListener('message', this.onMessage);
   }
 
@@ -105,15 +106,20 @@ export class PreviewPane {
     const generation = ++this.generation;
     const isStale = (): boolean => generation !== this.generation;
     this.rendering = true;
-    this.doc = await import('./previewDocument');
-    const content = await this.doc.buildPreviewContent(
-      text,
-      this.doc.documentDirectory(path),
-      isStale,
-      this.options.assetReader,
-    );
+    let content: string;
+    try {
+      this.doc = await import('./previewDocument');
+      content = await this.doc.buildPreviewContent(
+        text,
+        this.doc.documentDirectory(path),
+        isStale,
+        this.options.assetReader,
+      );
+    } finally {
+      // A newer render owns the flag.
+      if (!isStale()) this.rendering = false;
+    }
     if (isStale()) return;
-    this.rendering = false;
     // New colors need a new `srcdoc`: the frame has no message for them.
     const reload = this.shown?.path !== path || !sameColors(this.shown.colors, colors);
     this.shown = { path, content, colors, maxLine: countMaxLine(text) };
@@ -202,6 +208,7 @@ export class PreviewPane {
     if (line !== null && line !== this.sentLine) {
       message.line = this.sentLine = line;
     }
+    if (message.html === undefined && message.line === undefined) return;
     // The origin of the frame is opaque, so no narrower target is possible.
     this.frame?.contentWindow?.postMessage(message, '*');
   }
