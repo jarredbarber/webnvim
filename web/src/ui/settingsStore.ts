@@ -1,3 +1,5 @@
+export const DEVICE_SETTINGS_STORAGE_KEY = 'webnvim.settings.v1';
+
 export const MIN_FONT_SIZE = 8;
 export const MAX_FONT_SIZE = 72;
 export const DEFAULT_FONT_SIZE = 14;
@@ -13,6 +15,8 @@ export interface DeviceSettings {
   cursorAnimation: boolean;
   /** Undefined when the user did not set it: the renderer then follows the system preference. */
   backdropBlur?: boolean;
+  markdownImages: boolean;
+  focusCheck: boolean;
 }
 
 export function createDefaultDeviceSettings(): DeviceSettings {
@@ -22,6 +26,9 @@ export function createDefaultDeviceSettings(): DeviceSettings {
     lineHeight: DEFAULT_LINE_HEIGHT,
     smoothScroll: true,
     cursorAnimation: false,
+    backdropBlur: undefined,
+    markdownImages: true,
+    focusCheck: true,
   };
 }
 
@@ -39,41 +46,45 @@ export function clampLineHeight(lineHeight: number): number {
   return Math.max(MIN_LINE_HEIGHT, Math.min(MAX_LINE_HEIGHT, lineHeight));
 }
 
-export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings | null {
-  const raw = params[0];
+export function sanitizeDeviceSettings(raw: unknown): DeviceSettings {
+  const defaults = createDefaultDeviceSettings();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return null;
+    return defaults;
   }
 
   const record = raw as Record<string, unknown>;
-  const defaults = createDefaultDeviceSettings();
 
-  const rawFontSize = record.font_size ?? record.fontSize;
   const fontSize =
-    typeof rawFontSize === 'number' && Number.isFinite(rawFontSize)
-      ? clampFontSize(rawFontSize)
+    typeof record.fontSize === 'number' && Number.isFinite(record.fontSize)
+      ? clampFontSize(record.fontSize)
       : defaults.fontSize;
 
-  const rawLineHeight = record.line_height ?? record.lineHeight;
   const lineHeight =
-    typeof rawLineHeight === 'number' && Number.isFinite(rawLineHeight)
-      ? clampLineHeight(rawLineHeight)
+    typeof record.lineHeight === 'number' && Number.isFinite(record.lineHeight)
+      ? clampLineHeight(record.lineHeight)
       : defaults.lineHeight;
 
-  const rawSmoothScroll = record.smooth_scroll ?? record.smoothScroll;
   const smoothScroll =
-    typeof rawSmoothScroll === 'boolean' ? rawSmoothScroll : defaults.smoothScroll;
+    typeof record.smoothScroll === 'boolean' ? record.smoothScroll : defaults.smoothScroll;
 
-  const rawCursorAnimation = record.cursor_animation ?? record.cursorAnimation;
   const cursorAnimation =
-    typeof rawCursorAnimation === 'boolean' ? rawCursorAnimation : defaults.cursorAnimation;
+    typeof record.cursorAnimation === 'boolean'
+      ? record.cursorAnimation
+      : defaults.cursorAnimation;
 
-  const rawClipboardSync = record.clipboard_sync ?? record.clipboardSync;
   const clipboardSync =
-    typeof rawClipboardSync === 'boolean' ? rawClipboardSync : defaults.clipboardSync;
+    typeof record.clipboardSync === 'boolean' ? record.clipboardSync : defaults.clipboardSync;
 
-  const rawBackdropBlur = record.backdrop_blur ?? record.backdropBlur;
-  const backdropBlur = typeof rawBackdropBlur === 'boolean' ? rawBackdropBlur : undefined;
+  const backdropBlur =
+    typeof record.backdropBlur === 'boolean' ? record.backdropBlur : undefined;
+
+  const markdownImages =
+    typeof record.markdownImages === 'boolean'
+      ? record.markdownImages
+      : defaults.markdownImages;
+
+  const focusCheck =
+    typeof record.focusCheck === 'boolean' ? record.focusCheck : defaults.focusCheck;
 
   return {
     clipboardSync,
@@ -82,32 +93,76 @@ export function parseLuaSettingsNotification(params: unknown[]): DeviceSettings 
     smoothScroll,
     cursorAnimation,
     backdropBlur,
+    markdownImages,
+    focusCheck,
   };
 }
 
-let cachedDeviceSettings: DeviceSettings = createDefaultDeviceSettings();
+function readStorage(): DeviceSettings {
+  try {
+    const storage = typeof window !== 'undefined' ? window.localStorage : undefined;
+    const raw = storage?.getItem(DEVICE_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return createDefaultDeviceSettings();
+    }
+    return sanitizeDeviceSettings(JSON.parse(raw));
+  } catch {
+    return createDefaultDeviceSettings();
+  }
+}
+
+function writeStorage(settings: DeviceSettings): void {
+  try {
+    const storage = typeof window !== 'undefined' ? window.localStorage : undefined;
+    storage?.setItem(DEVICE_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore quota or privacy-mode storage errors.
+  }
+}
+
+function removeStorage(): void {
+  try {
+    const storage = typeof window !== 'undefined' ? window.localStorage : undefined;
+    storage?.removeItem(DEVICE_SETTINGS_STORAGE_KEY);
+  } catch {
+    // Ignore privacy-mode storage errors.
+  }
+}
+
+let cachedDeviceSettings: DeviceSettings = readStorage();
 const deviceListeners = new Set<(settings: DeviceSettings) => void>();
+
+function notifyListeners(): DeviceSettings {
+  const snapshot = { ...cachedDeviceSettings };
+  for (const listener of deviceListeners) {
+    listener(snapshot);
+  }
+  return snapshot;
+}
+
+export function loadDeviceSettings(): DeviceSettings {
+  cachedDeviceSettings = readStorage();
+  return { ...cachedDeviceSettings };
+}
 
 export function getDeviceSettings(): DeviceSettings {
   return { ...cachedDeviceSettings };
 }
 
-export function resetDeviceSettings(): DeviceSettings {
-  cachedDeviceSettings = createDefaultDeviceSettings();
-  const snapshot = { ...cachedDeviceSettings };
-  for (const listener of deviceListeners) {
-    listener(snapshot);
-  }
-  return snapshot;
+export function saveDeviceSettings(next: DeviceSettings): DeviceSettings {
+  cachedDeviceSettings = sanitizeDeviceSettings(next);
+  writeStorage(cachedDeviceSettings);
+  return notifyListeners();
 }
 
-export function saveDeviceSettings(next: DeviceSettings): DeviceSettings {
-  cachedDeviceSettings = { ...next };
-  const snapshot = { ...cachedDeviceSettings };
-  for (const listener of deviceListeners) {
-    listener(snapshot);
-  }
-  return snapshot;
+export function updateDeviceSettings(patch: Partial<DeviceSettings>): DeviceSettings {
+  return saveDeviceSettings({ ...cachedDeviceSettings, ...patch });
+}
+
+export function resetDeviceSettings(): DeviceSettings {
+  cachedDeviceSettings = createDefaultDeviceSettings();
+  removeStorage();
+  return notifyListeners();
 }
 
 export function subscribeDeviceSettings(

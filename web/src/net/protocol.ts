@@ -22,7 +22,6 @@ export interface ClipboardSetPayload {
 export type ClipboardGetResult = [string[], string];
 
 export const EMPTY_CLIPBOARD_RESULT: ClipboardGetResult = [[], 'v'];
-export const NOTIFY_SETTINGS = 'webnvim_settings';
 export const NOTIFY_UNSAVED_STATE = 'webnvim_unsaved_state';
 
 export interface UnsavedStatePayload {

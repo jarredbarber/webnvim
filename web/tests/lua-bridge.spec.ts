@@ -145,46 +145,9 @@ test(':checkt clears the host cache, and a failed chmod is not an error', () => 
   `);
 });
 
-test('a cleared guifont leaves no font size', () => {
+test('vfs.focus_checktime() clears cache and schedules :checktime unconditionally', () => {
   runLua(`
-    local settings = require('webnvim.settings')
-    settings.setup()
-    vim.o.guifont = 'X:h20'
-    settings.apply_guifont()
-    assert(settings.resolve().font_size == 20)
-    settings.configure({ font_size = 16 })
-    assert(settings.resolve().font_size == 16)
-    vim.o.guifont = 'X:h22'
-    settings.apply_guifont()
-    assert(settings.resolve().font_size == 22)
-    vim.o.guifont = ''
-    settings.apply_guifont()
-    assert(settings.resolve().font_size == 16)
-  `);
-});
-
-test('focus_check setting defaults to true and gates vfs.focus_checktime()', () => {
-  runLua(`
-    local webnvim = require('webnvim')
-    local settings = require('webnvim.settings')
     local vfs = require('webnvim.vfs')
-
-    assert(settings.resolve().focus_check == true, 'default focus_check must be true')
-
-    vim.g.webnvim = { focus_check = false }
-    assert(settings.resolve().focus_check == false, 'vim.g.webnvim.focus_check = false')
-
-    vim.g.webnvim = { focus_check = 'false' }
-    assert(settings.resolve().focus_check == true, 'non-boolean vim.g.webnvim.focus_check ignored')
-
-    vim.g.webnvim = { focus_check = 0 }
-    assert(settings.resolve().focus_check == true, 'numeric vim.g.webnvim.focus_check ignored')
-
-    webnvim.configure({ focus_check = false })
-    assert(settings.resolve().focus_check == false, 'configure({ focus_check = false })')
-
-    webnvim.configure({ focus_check = 'nope' })
-    assert(settings.resolve().focus_check == false, 'non-boolean configure ignored')
 
     local cleared = 0
     local scheduled = 0
@@ -196,12 +159,46 @@ test('focus_check setting defaults to true and gates vfs.focus_checktime()', () 
     end
 
     vfs.focus_checktime()
-    assert(cleared == 0 and scheduled == 0, string.format('expected 0/0 when false, got %d/%d', cleared, scheduled))
+    assert(cleared == 1 and scheduled == 1, string.format('expected 1/1, got %d/%d', cleared, scheduled))
+  `);
+});
 
-    webnvim.configure({ focus_check = true })
-    assert(settings.resolve().focus_check == true, 'configure({ focus_check = true })')
+test('image.set_markdown_images toggles automatic Markdown inline image extmarks', () => {
+  runLua(`
+    local rpc = require('webnvim.rpc')
+    local image = require('webnvim.image')
+    rpc.active_ui_channel = function() return 1 end
+    local notified = {}
+    rpc.notify = function(method, payload)
+      table.insert(notified, { method = method, payload = payload })
+      return true
+    end
+    image.setup()
 
-    vfs.focus_checktime()
-    assert(cleared == 1 and scheduled == 1, string.format('expected 1/1 when true, got %d/%d', cleared, scheduled))
+    local ns = vim.api.nvim_get_namespaces().webnvim_image
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    vim.bo[buf].filetype = 'markdown'
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '![pic](pic.png)' })
+
+    -- Default is enabled: refresh adds an extmark
+    image.set_markdown_images(true)
+    local marks_on = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
+    assert(#marks_on == 1, string.format('expected 1 mark when enabled, got %d', #marks_on))
+
+    -- Non-boolean is ignored
+    image.set_markdown_images('false')
+    local marks_still_on = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
+    assert(#marks_still_on == 1, 'non-boolean must not disable markdown_images')
+
+    -- Disabling clears automatic Markdown image extmarks
+    image.set_markdown_images(false)
+    local marks_off = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
+    assert(#marks_off == 0, string.format('expected 0 marks when disabled, got %d', #marks_off))
+
+    -- Re-enabling restores them
+    image.set_markdown_images(true)
+    local marks_restored = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
+    assert(#marks_restored == 1, string.format('expected 1 mark when re-enabled, got %d', #marks_restored))
   `);
 });

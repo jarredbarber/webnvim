@@ -12,10 +12,13 @@ import {
 } from '../net';
 import { normalizeDpr, WebGL2Renderer, type ImageInfo } from '../renderer';
 import {
-  getDeviceSettings,
+  loadDeviceSettings,
+  resetDeviceSettings,
   subscribeDeviceSettings,
+  updateDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
+import { SettingsModal } from './settingsModal';
 import { ExitOverlay, describeSessionEnd } from './exitOverlay';
 import { LoadingOverlay } from './loadingOverlay';
 import { PhoneMode } from './phoneMode';
@@ -113,6 +116,8 @@ export interface WebNvimDebugApi {
   fontSize: () => number;
   lineHeight: () => number;
   settings: () => DeviceSettings;
+  updateSettings: (patch: Partial<DeviceSettings>) => DeviceSettings;
+  resetSettings: () => DeviceSettings;
   cellWidth: () => number;
   cellHeight: () => number;
   setBackdropBlur: (enabled: boolean) => void;
@@ -375,6 +380,7 @@ export async function mountEditorView(
     let keyboard: KeyboardController | null = null;
     let preview: PreviewPane | null = null;
     let phone: PhoneMode | null = null;
+    let settingsModal: SettingsModal | null = null;
     const urls = new UrlOpener(shell, () => keyboard?.focus());
 
     loadingOverlay.show();
@@ -387,7 +393,7 @@ export async function mountEditorView(
     const editorInput = createEditorInputElement();
     shell.replaceChildren(editorInput, canvas, loadingOverlay.element, overlay.element);
 
-    let activeSettings = getDeviceSettings();
+    let activeSettings = loadDeviceSettings();
     let activeFontSize = activeSettings.fontSize;
     let activeLineHeight = activeSettings.lineHeight;
 
@@ -401,6 +407,7 @@ export async function mountEditorView(
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      settingsModal?.close();
       keyboard?.blur();
       preview?.dispose();
       urls.dispose();
@@ -411,6 +418,12 @@ export async function mountEditorView(
           lastError: session.getLastError(),
         }),
       );
+    };
+
+    const syncMarkdownImages = (enabled: boolean): void => {
+      if (session.isConnected()) {
+        session.execLua('require("webnvim.image").set_markdown_images(...)', [enabled]);
+      }
     };
 
     const defaultTitle = document.title;
@@ -426,6 +439,7 @@ export async function mountEditorView(
       },
       onConnected: () => {
         phone?.connected();
+        syncMarkdownImages(activeSettings.markdownImages);
       },
       onTitle: (title) => {
         document.title = title || defaultTitle;
@@ -451,6 +465,7 @@ export async function mountEditorView(
         showTerminalOverlay();
       },
       isClipboardSyncEnabled: () => activeSettings.clipboardSync,
+      isFocusCheckEnabled: () => activeSettings.focusCheck,
     });
 
     const disposeInstance = (): void => {
@@ -459,6 +474,8 @@ export async function mountEditorView(
       if (activeSession === session) {
         activeSession = null;
       }
+      settingsModal?.dispose();
+      settingsModal = null;
       preview?.dispose();
       urls.dispose();
       cleanupUi?.();
@@ -509,6 +526,7 @@ export async function mountEditorView(
     let renderer: WebGL2Renderer;
     try {
       renderer = new WebGL2Renderer(canvas, wasmExports.memory, {
+        backdropBlur: activeSettings.backdropBlur,
         onContextRestored: () => scheduleRender(),
         onDprChange: () => applyCanvasMetrics(true),
         onImageLoad: () => scheduleRender(),
@@ -642,11 +660,14 @@ export async function mountEditorView(
       };
     };
 
+    const isInputPaused = (): boolean =>
+      instanceDisposed || sessionEnded || (settingsModal?.isOpen() ?? false);
+
     keyboard = new KeyboardController({
       target: window,
       inputElement: editorInput,
       isTouchKeyboard: () => phone?.isActive() ?? false,
-      isPaused: () => instanceDisposed || sessionEnded,
+      isPaused: isInputPaused,
       onInput: (keys, eventTimeMs) => {
         if (!sessionEnded) {
           session.sendInput(keys, eventTimeMs);
@@ -670,7 +691,7 @@ export async function mountEditorView(
       metricsCache: canvasMetrics,
       hitTest: hitTestCoords,
       hitTestGrid: hitTestGridCoords,
-      isPaused: () => instanceDisposed || sessionEnded,
+      isPaused: isInputPaused,
       onFocusEditor: () => {
         keyboard?.focus();
       },
@@ -684,11 +705,20 @@ export async function mountEditorView(
       hitTest: hitTestCoords,
       hitTestGrid: hitTestGridCoords,
       lineHeightPx: () => core.cell_height() / normalizeDpr(window.devicePixelRatio),
-      isPaused: () => instanceDisposed || sessionEnded,
+      isPaused: isInputPaused,
       keyboard,
       sendMouse,
       paste: (text) => session.paste(text),
       callLua: (code, args, whenBlocked) => session.callLuaInOrder(code, args, whenBlocked),
+    });
+
+    settingsModal = new SettingsModal({
+      shell,
+      onClose: () => {
+        if (!phone?.isActive()) {
+          keyboard?.focus();
+        }
+      },
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -704,12 +734,16 @@ export async function mountEditorView(
     const unsubscribeDevice = subscribeDeviceSettings((next) => {
       const prevFontSize = activeFontSize;
       const prevLineHeight = activeLineHeight;
+      const prevMarkdownImages = activeSettings.markdownImages;
       activeSettings = next;
       activeFontSize = next.fontSize;
       activeLineHeight = next.lineHeight;
       renderer.setBackdropBlur(next.backdropBlur);
       if (next.fontSize !== prevFontSize || next.lineHeight !== prevLineHeight) {
         applyCanvasMetrics(true);
+      }
+      if (next.markdownImages !== prevMarkdownImages) {
+        syncMarkdownImages(next.markdownImages);
       }
       syncAnimationPrefs();
     });
@@ -813,6 +847,8 @@ export async function mountEditorView(
         lineHeight: activeLineHeight,
         backdropBlur: renderer.isBackdropBlurEnabled(),
       }),
+      updateSettings: (patch: Partial<DeviceSettings>) => updateDeviceSettings(patch),
+      resetSettings: () => resetDeviceSettings(),
       cellWidth: () => core.cell_width(),
       cellHeight: () => core.cell_height(),
       setBackdropBlur: (enabled: boolean) => {

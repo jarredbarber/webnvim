@@ -39,6 +39,7 @@ import { InputLatencyTracker } from '../src/ui/App';
 import {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
+  DEVICE_SETTINGS_STORAGE_KEY,
   MAX_FONT_SIZE,
   MAX_LINE_HEIGHT,
   MIN_FONT_SIZE,
@@ -46,8 +47,11 @@ import {
   clampFontSize,
   clampLineHeight,
   getDeviceSettings,
-  parseLuaSettingsNotification,
+  loadDeviceSettings,
   resetDeviceSettings,
+  sanitizeDeviceSettings,
+  saveDeviceSettings,
+  updateDeviceSettings,
 } from '../src/ui/settingsStore';
 
 test('startup arguments from the URL cannot run commands', () => {
@@ -496,16 +500,8 @@ test('KeyboardController and MouseController forward event.timeStamp to callback
   }
 });
 
-test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores localStorage', () => {
+test('settingsStore persists to localStorage, sanitizes/clamps values, and falls back safely', () => {
   const store = new Map<string, string>();
-  store.set(
-    'webnvim.device_settings.v1',
-    JSON.stringify({
-      fontSize: 30,
-      fontFamily: 'Ignored',
-      cursorAnimation: true,
-    }),
-  );
   const mockStorage: Storage = {
     get length() {
       return store.size;
@@ -533,45 +529,54 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
       smoothScroll: true,
       cursorAnimation: false,
       backdropBlur: undefined,
+      markdownImages: true,
+      focusCheck: true,
     });
 
-    expect(parseLuaSettingsNotification([])).toBeNull();
-    expect(parseLuaSettingsNotification(['bad'])).toBeNull();
-
-    const withDeprecatedFontFamily = parseLuaSettingsNotification([
-      {
-        clipboard_sync: false,
-        font_family: '  Fira Code  ',
-        fontFamily: 'Ignored Legacy',
-        font_size: 999,
-        line_height: 0.5,
-        smooth_scroll: false,
-        cursor_animation: true,
-        backdrop_blur: false,
-      },
-    ]);
-    expect(withDeprecatedFontFamily).toEqual({
+    // Persistence via saveDeviceSettings & updateDeviceSettings
+    const updated = updateDeviceSettings({
+      fontSize: 999,
+      lineHeight: 0.5,
+      smoothScroll: false,
+      cursorAnimation: true,
+      clipboardSync: false,
+      backdropBlur: false,
+      markdownImages: false,
+      focusCheck: false,
+    });
+    expect(updated).toEqual({
       clipboardSync: false,
       fontSize: MAX_FONT_SIZE,
       lineHeight: MIN_LINE_HEIGHT,
       smoothScroll: false,
       cursorAnimation: true,
       backdropBlur: false,
+      markdownImages: false,
+      focusCheck: false,
     });
-    expect(withDeprecatedFontFamily).not.toHaveProperty('fontFamily');
+    expect(store.get(DEVICE_SETTINGS_STORAGE_KEY)).toBeTruthy();
 
+    // Reloading from localStorage restores persisted values
+    expect(loadDeviceSettings()).toEqual(updated);
+
+    // backdropBlur tri-state: false -> true -> undefined (system)
+    expect(updateDeviceSettings({ backdropBlur: true }).backdropBlur).toBe(true);
+    expect(loadDeviceSettings().backdropBlur).toBe(true);
+    expect(updateDeviceSettings({ backdropBlur: undefined }).backdropBlur).toBeUndefined();
+    expect(loadDeviceSettings().backdropBlur).toBeUndefined();
+
+    // Sanitization rejects invalid types and clamps out-of-range numbers
     expect(
-      parseLuaSettingsNotification([
-        {
-          clipboard_sync: 'yes',
-          font_family: '   ',
-          font_size: Number.NaN,
-          line_height: 10,
-          smooth_scroll: 1,
-          cursor_animation: null,
-          backdrop_blur: 'no',
-        },
-      ]),
+      sanitizeDeviceSettings({
+        clipboardSync: 'yes',
+        fontSize: Number.NaN,
+        lineHeight: 10,
+        smoothScroll: 1,
+        cursorAnimation: null,
+        backdropBlur: 'no',
+        markdownImages: 'false',
+        focusCheck: 0,
+      }),
     ).toEqual({
       clipboardSync: true,
       fontSize: DEFAULT_FONT_SIZE,
@@ -579,7 +584,49 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
       smoothScroll: true,
       cursorAnimation: false,
       backdropBlur: undefined,
+      markdownImages: true,
+      focusCheck: true,
     });
+    expect(sanitizeDeviceSettings(null)).toEqual(sanitizeDeviceSettings([]));
+
+    // Malformed JSON in localStorage falls back safely to defaults
+    store.set(DEVICE_SETTINGS_STORAGE_KEY, '{not valid json');
+    expect(loadDeviceSettings()).toEqual({
+      clipboardSync: true,
+      fontSize: DEFAULT_FONT_SIZE,
+      lineHeight: DEFAULT_LINE_HEIGHT,
+      smoothScroll: true,
+      cursorAnimation: false,
+      backdropBlur: undefined,
+      markdownImages: true,
+      focusCheck: true,
+    });
+
+    // Throwing localStorage falls back safely without throwing
+    const throwingStorage: Storage = {
+      get length(): number {
+        throw new Error('blocked');
+      },
+      clear: () => {
+        throw new Error('blocked');
+      },
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      key: () => {
+        throw new Error('blocked');
+      },
+      removeItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('blocked');
+      },
+    };
+    (globalThis as { window: unknown }).window = { localStorage: throwingStorage };
+    expect(loadDeviceSettings().fontSize).toBe(DEFAULT_FONT_SIZE);
+    expect(saveDeviceSettings({ ...getDeviceSettings(), fontSize: 20 }).fontSize).toBe(20);
+    expect(resetDeviceSettings().fontSize).toBe(DEFAULT_FONT_SIZE);
 
     expect(clampFontSize(MIN_FONT_SIZE - 5)).toBe(MIN_FONT_SIZE);
     expect(clampFontSize(MAX_FONT_SIZE + 10)).toBe(MAX_FONT_SIZE);
@@ -591,6 +638,7 @@ test('settingsStore uses in-memory defaults, clamps Lua payloads, and ignores lo
     expect(clampLineHeight(1.5)).toBe(1.5);
     expect(clampLineHeight(Number.NaN)).toBe(DEFAULT_LINE_HEIGHT);
   } finally {
+    (globalThis as { window: unknown }).window = { localStorage: mockStorage };
     resetDeviceSettings();
     (globalThis as { window: unknown }).window = origWin;
   }

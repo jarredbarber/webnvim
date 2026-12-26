@@ -7,7 +7,7 @@ import {
 import { enableReadPixels, openEditor, runNvimLua, startDaemon } from './helpers';
 
 async function enableCursorAnimation(page: Page): Promise<void> {
-  await runNvimLua(page, 'require("webnvim").configure({ cursor_animation = true })');
+  await page.evaluate(() => window.__webnvim?.updateSettings({ cursorAnimation: true }));
   await page.waitForFunction(
     () => window.__webnvim?.animationState().cursorAnimationEnabled === true,
   );
@@ -564,10 +564,9 @@ test('disabling animations via prefers-reduced-motion or device settings switche
       return a !== undefined && a.smoothScrollEnabled && a.cursorAnimationEnabled;
     });
 
-    // 2. Disable both smoothScroll and cursorAnimation in Lua settings -> instant snapping
-    await runNvimLua(
-      page,
-      'require("webnvim").configure({ smooth_scroll = false, cursor_animation = false })',
+    // 2. Disable both smoothScroll and cursorAnimation in device settings -> instant snapping
+    await page.evaluate(() =>
+      window.__webnvim?.updateSettings({ smoothScroll: false, cursorAnimation: false }),
     );
     await page.waitForFunction(() => {
       const a = window.__webnvim?.animationState();

@@ -9,7 +9,6 @@ local open_url = require("webnvim.open_url")
 local phone = require("webnvim.phone")
 local preview = require("webnvim.preview")
 local rpc = require("webnvim.rpc")
-local settings = require("webnvim.settings")
 local vfs = require("webnvim.vfs")
 
 local M = {}
@@ -20,7 +19,6 @@ M.clipboard = clipboard
 M.image = image
 M.modified = modified
 M.phone = phone
-M.settings = settings
 M.vfs = vfs
 M._setup_done = false
 
@@ -54,11 +52,6 @@ local function setup_host_processes()
   vim.o.makeef = "/tmp/webnvim-##.err"
 end
 
---- Configures webnvim renderer and editor settings and applies them immediately.
-function M.configure(opts)
-  return settings.configure(opts)
-end
-
 --- Initializes built-in webnvim companion modules.
 function M.setup()
   if M._setup_done then
@@ -76,7 +69,6 @@ function M.setup()
   image.setup()
   open_url.setup()
   preview.setup()
-  settings.setup()
   setup_fallback_ux()
 end
 

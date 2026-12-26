@@ -723,17 +723,20 @@ test('E2E: default host_fs boots host config, lazy.nvim plugins (>512K & >16M), 
     await waitForCanvasText(page, 'boot-v1');
     await runNvimLua(
       page,
-      "local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false); lines[2] = \"vim.g.host_boot_ver = 'boot-v2-edited'\"; table.insert(lines, 'vim.g.webnvim = { font_size = 19 }'); vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)",
+      "local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false); lines[2] = \"vim.g.host_boot_ver = 'boot-v2-edited'\"; vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)",
     );
     await runNvimCommand(page, ':w');
     await expect
       .poll(() => (fs.existsSync(initLuaFile) ? fs.readFileSync(initLuaFile, 'utf8') : ''))
       .toContain('boot-v2-edited');
 
+    // Update browser-local font size setting to verify localStorage persistence alongside host reload
+    await page.evaluate(() => window.__webnvim?.updateSettings({ fontSize: 19 }));
+
     // Close open buffers cleanly after saving shada before the reload
     await runNvimCommand(page, ':wshada! | silent! %bwipeout!');
 
-    // 5. Full browser reload: verify init.lua edit, vim.g.webnvim, shada (register + oldfiles), and undofile survive reload
+    // 5. Full browser reload: verify init.lua edit, browser settings, shada (register + oldfiles), and undofile survive reload
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForEditorConnected(page);
     await waitForSystemConnected(page);
@@ -2512,7 +2515,7 @@ test('E2E: a delete that fails drops the cached stat of the file', async ({ page
   }
 });
 
-test('E2E: focus_check = false skips focus/visibilitychange revalidation and :checktime while keeping explicit :checktime and file open/save working', async ({
+test('E2E: focusCheck = false skips focus/visibilitychange revalidation and :checktime while keeping explicit :checktime and file open/save working', async ({
   page,
 }) => {
   const daemon = await startDaemon({ initialContent: 'focus-v1\n' });
@@ -2526,7 +2529,7 @@ test('E2E: focus_check = false skips focus/visibilitychange revalidation and :ch
 
     await openEditor(page, proxy.url, { openFile: false });
     await runNvimCommand(page, ':set autoread');
-    await runNvimLua(page, 'vim.g.webnvim = { focus_check = false }');
+    await page.evaluate(() => window.__webnvim?.updateSettings({ focusCheck: false }));
     await runNvimCommand(page, ':e focus_off.txt');
     await waitForCanvasText(page, 'focus-v1');
     await runNvimLua(
@@ -2571,7 +2574,7 @@ test('E2E: focus_check = false skips focus/visibilitychange revalidation and :ch
     await runNvimCommand(page, ':checktime');
     await waitForCanvasText(page, 'focus-v2-external');
 
-    // File open and save still fetch and write the current host version when focus_check = false.
+    // File open and save still fetch and write the current host version when focusCheck = false.
     fs.writeFileSync(secondFile, 'second-v2-on-disk\n', 'utf8');
     const t3 = new Date(Date.now() + 20_000);
     fs.utimesSync(secondFile, t3, t3);
@@ -2586,8 +2589,8 @@ test('E2E: focus_check = false skips focus/visibilitychange revalidation and :ch
     await waitForAnimationsSettled(page);
     expect(fs.readFileSync(secondFile, 'utf8')).toBe('second-v3-saved\n');
 
-    // Re-enabling focus_check via configure() restores focus reload behavior.
-    await runNvimLua(page, "require('webnvim').configure({ focus_check = true })");
+    // Re-enabling focusCheck restores focus reload behavior.
+    await page.evaluate(() => window.__webnvim?.updateSettings({ focusCheck: true }));
     fs.writeFileSync(secondFile, 'second-v4-via-focus\n', 'utf8');
     const t4 = new Date(Date.now() + 30_000);
     fs.utimesSync(secondFile, t4, t4);
