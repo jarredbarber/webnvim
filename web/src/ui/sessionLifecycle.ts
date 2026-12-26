@@ -653,8 +653,27 @@ export class SessionLifecycle {
       }
       inFlight = true;
       lastTriggerMs = now;
-      void this.rpc
-        .sendRequest('nvim_exec_lua', ['require("webnvim.vfs").focus_checktime()', []])
+      const rpc = this.rpc;
+      const transport = rpc.getTransport();
+      const run = async (): Promise<void> => {
+        if (transport.revalidateCache) {
+          const enabled = await rpc.sendRequest('nvim_exec_lua', [
+            'return require("webnvim.settings").resolve().focus_check',
+            [],
+          ]);
+          if (enabled === false || this.disposed || !this.connected || !this.rpc?.isOpen()) {
+            return;
+          }
+          const ok = await transport.revalidateCache();
+          if (!ok || this.disposed || !this.connected || !this.rpc?.isOpen()) {
+            return;
+          }
+          await this.rpc.sendRequest('nvim_exec_lua', ['require("webnvim.vfs").run_checktime()', []]);
+        } else {
+          await rpc.sendRequest('nvim_exec_lua', ['require("webnvim.vfs").focus_checktime()', []]);
+        }
+      };
+      void run()
         .catch(() => {})
         .finally(() => {
           inFlight = false;

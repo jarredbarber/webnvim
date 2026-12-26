@@ -8,6 +8,9 @@ import {
   PROC_FAILED,
   PROC_FRAME_HEADER_BYTES,
   PROC_PROCESS_EXIT,
+  PROC_REVALIDATE_DATA,
+  PROC_REVALIDATE_END,
+  PROC_REVALIDATE_REQUEST,
   PROC_RING_HEADER_BYTES,
   PROC_SOCK_ACCEPT,
   PROC_SOCK_DATA,
@@ -21,6 +24,14 @@ import {
   type PtySize,
 } from '../net/procFrames';
 import type { EmscriptenModule } from './emscripten';
+import {
+  RevalidateFrameAssembler,
+  commandTouchesPluginDir,
+  type CacheChange,
+  type CacheSnapshot,
+  type CheckCompleteResult,
+  type CheckRequestResult,
+} from './hostFsCache';
 import { MEMFS_TMP_DIR } from './runtime';
 import { createSock } from './sock';
 
@@ -88,14 +99,43 @@ interface Proc {
   reaped?: boolean;
   /** The process has exited and its output is at its end. */
   ended?: boolean;
+  /** Whether the command's cwd or args named a plugin directory. */
+  touchesPlugins?: boolean;
+  /** Exit withheld until revalidation check `holdCheckId` completes. */
+  heldExit?: { code: number; signal: number };
+  /** Stream EOF (`PROC_EXIT`) withheld until revalidation check `holdCheckId` completes. */
+  heldEnd?: boolean;
+  /** Individual stream EOF withheld while exit is held. */
+  heldOutEof?: boolean;
+  heldErrEof?: boolean;
+  /** Revalidation check id that must complete before releasing held exit/EOF. */
+  holdCheckId?: number;
+  /** `pollSeq` when `holdCheckId` was last requested for this process. */
+  holdPollSeq?: number;
+}
+
+export interface HostRevalidator {
+  requestCheck(includePlugins: boolean, focusId?: number): CheckRequestResult;
+  completeCheck(id: number, changes: CacheChange[] | null): CheckCompleteResult;
+  markUnchecked(includePlugins?: boolean): void;
+  retryIfStale(): CacheSnapshot | null;
 }
 
 export interface ProcOptions {
   /** Without a host connection, no program exists. */
   enabled: boolean;
   sab: SharedArrayBuffer;
-  /** Called when a host process can have changed files: it has ended, or a terminal has output. */
-  onHostChange: () => void;
+  pluginDirs?: readonly string[];
+  homeDir?: string;
+  /** Returns the HOSTFS revalidator once `createHostFs` is initialized. */
+  getRevalidator: () => HostRevalidator | null;
+}
+
+export interface ProcController {
+  /** Drains unread frames on the proc ring if any are waiting. */
+  pollIfPending(): void;
+  /** Runs a full revalidation (including plugin files) and blocks until it completes. */
+  revalidateSync(): void;
 }
 
 /**
@@ -111,7 +151,7 @@ export function newStream(fd: number): Stream {
   return { fd, pid: 0, queue: [], queued: 0, eof: false };
 }
 
-export function installProc(module: EmscriptenModule, options: ProcOptions): void {
+export function installProc(module: EmscriptenModule, options: ProcOptions): ProcController {
   const m = module as EmscriptenModule & { webnvimProc?: object };
   const FS = m.FS as any;
   const head = new Int32Array(options.sab, 0, 2);
@@ -119,9 +159,13 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
   const streams = new Map<number, Stream>();
   const procs = new Map<number, Proc>();
   const inherited = inheritedStream();
+  const assembler = new RevalidateFrameAssembler();
+  const pluginDirs = options.pluginDirs ?? [];
   let nextPid = PID_BASE;
   let nextDevice = 1;
-  /** Terminal output that `onHostChange` has not been called for, and the time of the last call. */
+  let completedCheckId = 0;
+  let pollSeq = 0;
+  /** Terminal/socket output that a background check has not been triggered for, and last time. */
   let terminalOutput = false;
   let lastChange = 0;
   const major: number = FS.makedev(80, 0);
@@ -220,27 +264,124 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     return out;
   }
 
+  function sendSnapshot(snapshot: CacheSnapshot, focusIds: number[] = []): void {
+    send(0, { op: 'revalidate', id: snapshot.id, claims: snapshot.claims, focusIds });
+  }
+
+  function sendFocusDone(focusIds: number[], ok: boolean): void {
+    if (focusIds.length > 0) {
+      send(0, { op: 'revalidate_done', focusIds, ok });
+    }
+  }
+
+  function triggerCheck(includePlugins: boolean, focusId?: number): number {
+    const revalidator = options.getRevalidator();
+    if (!revalidator) {
+      if (focusId !== undefined) sendFocusDone([focusId], false);
+      return 0;
+    }
+    const res = revalidator.requestCheck(includePlugins, focusId);
+    if (res.snapshot) {
+      sendSnapshot(res.snapshot, focusId !== undefined ? [focusId] : []);
+    }
+    if (res.immediateFocusIds.length > 0) {
+      sendFocusDone(res.immediateFocusIds, true);
+    }
+    return res.requiredCheckId;
+  }
+
+  function releaseProc(pid: number, proc: Proc): void {
+    proc.holdCheckId = undefined;
+    if (proc.heldExit) {
+      proc.exit ??= proc.heldExit;
+      proc.heldExit = undefined;
+    }
+    if (proc.heldOutEof && proc.out) {
+      proc.out.eof = true;
+      setReadable(proc.out);
+      proc.heldOutEof = false;
+    }
+    if (proc.heldErrEof && proc.err) {
+      proc.err.eof = true;
+      setReadable(proc.err);
+      proc.heldErrEof = false;
+    }
+    if (proc.heldEnd) {
+      proc.ended = true;
+      proc.heldEnd = false;
+      for (const s of [proc.out, proc.err]) {
+        if (!s) continue;
+        s.eof = true;
+        setReadable(s);
+      }
+      if (proc.reaped) procs.delete(pid);
+    }
+  }
+
+  function releaseWithheld(upToCheckId: number): void {
+    for (const [pid, proc] of Array.from(procs.entries())) {
+      if (proc.holdCheckId !== undefined && proc.holdCheckId <= upToCheckId) {
+        releaseProc(pid, proc);
+      }
+    }
+  }
+
   /** Moves the frames of the page into the streams. Returns the head that it read up to. */
   function poll(): number {
+    pollSeq += 1;
     let tail = Atomics.load(head, 1);
     const end = Atomics.load(head, 0);
-    let changed = false;
+    let sockChanged = false;
     while (tail !== end) {
       const header = new DataView(ringBytes(tail, PROC_FRAME_HEADER_BYTES).buffer);
       const length = header.getUint32(0, true);
       const type = header.getUint8(4);
-      const proc = procs.get(header.getUint32(5, true));
+      const framePid = header.getUint32(5, true);
       const body = ringBytes((tail + PROC_FRAME_HEADER_BYTES) % ring.length, length);
       tail = (tail + PROC_FRAME_HEADER_BYTES + length) % ring.length;
+
+      if (type === PROC_REVALIDATE_DATA) {
+        assembler.append(framePid, body);
+        continue;
+      }
+      if (type === PROC_REVALIDATE_END) {
+        const changes = assembler.finish(framePid, body[0] === 1);
+        const revalidator = options.getRevalidator();
+        if (revalidator) {
+          const res = revalidator.completeCheck(framePid, changes);
+          if (res.completedId > completedCheckId) {
+            completedCheckId = res.completedId;
+          }
+          releaseWithheld(completedCheckId);
+          if (res.nextSnapshot) {
+            sendSnapshot(res.nextSnapshot, res.nextFocusIds);
+          }
+          if (res.droppedFocusIds.length > 0) {
+            sendFocusDone(res.droppedFocusIds, !res.shouldRetry);
+          }
+        }
+        continue;
+      }
+      if (type === PROC_REVALIDATE_REQUEST) {
+        if (framePid > 0) {
+          triggerCheck(body[0] !== 0, framePid);
+        } else {
+          const snapshot = options.getRevalidator()?.retryIfStale() ?? null;
+          if (snapshot) sendSnapshot(snapshot);
+        }
+        continue;
+      }
+
+      const proc = procs.get(framePid);
       if (type === PROC_STATE) {
         proc?.states?.push(body[0] === 1);
         continue;
       }
       if (type >= PROC_SOCK_OPENED) {
-        sock.frame(type, header.getUint32(5, true), body);
+        sock.frame(type, framePid, body);
         // A host process that connects to Neovim can have changed files before. A new listener
         // made a socket file.
-        changed ||= type === PROC_SOCK_ACCEPT || type === PROC_SOCK_OPENED;
+        sockChanged ||= type === PROC_SOCK_ACCEPT || type === PROC_SOCK_OPENED;
         terminalOutput ||= type === PROC_SOCK_DATA;
         continue;
       }
@@ -252,17 +393,30 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
       } else if (type === PROC_FAILED) {
         proc.failed = view.getInt32(0, true);
       } else if (type === PROC_EXIT || type === PROC_PROCESS_EXIT) {
-        proc.exit ??= { code: view.getInt32(0, true), signal: view.getInt32(4, true) };
-        if (type === PROC_EXIT) {
-          proc.ended = true;
-          for (const s of [proc.out, proc.err]) {
-            if (!s) continue;
-            s.eof = true;
-            setReadable(s);
+        const exit = { code: view.getInt32(0, true), signal: view.getInt32(4, true) };
+        const unchecked = type === PROC_EXIT && body.length >= 9 && body[8] === 1;
+        if (proc.internal || unchecked || !options.getRevalidator()) {
+          proc.heldExit ??= exit;
+          if (type === PROC_EXIT) proc.heldEnd = true;
+          releaseProc(framePid, proc);
+          if (unchecked) {
+            options.getRevalidator()?.markUnchecked(Boolean(proc.touchesPlugins));
+            triggerCheck(Boolean(proc.touchesPlugins));
           }
-          if (proc.reaped) procs.delete(header.getUint32(5, true));
+        } else {
+          proc.heldExit ??= exit;
+          if (type === PROC_EXIT) proc.heldEnd = true;
+          if (proc.holdPollSeq !== pollSeq) {
+            proc.holdPollSeq = pollSeq;
+            const reqId = triggerCheck(Boolean(proc.touchesPlugins));
+            if (reqId > 0) {
+              proc.holdCheckId = Math.max(proc.holdCheckId ?? 0, reqId);
+            }
+          }
+          if (proc.holdCheckId === undefined) {
+            releaseProc(framePid, proc);
+          }
         }
-        changed ||= !proc.internal;
       } else {
         const s = type === PROC_STDOUT ? proc.out : type === PROC_STDERR ? proc.err : undefined;
         if (s && !s.closed) {
@@ -270,8 +424,13 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
           else if (proc.out !== proc.err) {
             // The end of this output, while another output of the process is still open. If both
             // outputs are one stream, only `PROC_EXIT` ends it.
-            s.eof = true;
-            setReadable(s);
+            if (proc.holdCheckId !== undefined) {
+              if (s === proc.out) proc.heldOutEof = true;
+              else if (s === proc.err) proc.heldErrEof = true;
+            } else {
+              s.eof = true;
+              setReadable(s);
+            }
           }
         }
         // A command in a shell that still runs can have changed files.
@@ -280,10 +439,10 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     }
     Atomics.store(head, 1, tail);
     // Neovim polls before it handles input, so a later call sees output that waits here.
-    if (changed || (terminalOutput && Date.now() - lastChange >= TERMINAL_CHANGE_INTERVAL_MS)) {
+    if (sockChanged || (terminalOutput && Date.now() - lastChange >= TERMINAL_CHANGE_INTERVAL_MS)) {
       terminalOutput = false;
       lastChange = Date.now();
-      options.onHostChange();
+      triggerCheck(false);
     }
     return end;
   }
@@ -307,10 +466,13 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
 
   function start(spawn: ProcSpawn, closeStdin: boolean, proc: Proc): number {
     const pid = nextPid++;
-    procs.set(pid, proc);
     const cwd: string = spawn.cwd.startsWith('/')
       ? spawn.cwd
       : `${FS.cwd().replace(/\/$/, '')}/${spawn.cwd}`;
+    if (!proc.internal) {
+      proc.touchesPlugins = commandTouchesPluginDir(cwd, spawn.args, pluginDirs, options.homeDir);
+    }
+    procs.set(pid, proc);
     send(pid, { op: 'spawn', ...spawn, cwd, closeStdin });
     return pid;
   }
@@ -409,6 +571,21 @@ export function installProc(module: EmscriptenModule, options: ProcOptions): voi
     },
     hangup(pid: number): void {
       if (procs.has(pid)) send(pid, { op: 'hangup' });
+    },
+  };
+
+  return {
+    pollIfPending(): void {
+      if (Atomics.load(head, 0) !== Atomics.load(head, 1)) {
+        poll();
+      }
+    },
+    revalidateSync(): void {
+      poll();
+      const reqId = triggerCheck(true);
+      if (reqId > 0) {
+        block(() => completedCheckId >= reqId);
+      }
     },
   };
 }

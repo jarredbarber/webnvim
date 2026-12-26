@@ -8,8 +8,6 @@ import {
   namedEntries,
   parentDirOf,
   type HostDirEntry,
-  type CacheChange,
-  type CacheClaim,
   type HostStat,
   type PrefetchData,
 } from './hostFsCache';
@@ -95,7 +93,16 @@ function toMs(val: unknown): number | undefined {
   return undefined;
 }
 
-export function createHostFs(m: EmscriptenModule) {
+export interface HostFsOptions {
+  /** Directories containing plugins (excluded from command-exit revalidation unless referenced). */
+  pluginDirs?: readonly string[];
+  /** Drains unread frames on the proc ring so arrived revalidation replies apply before reads. */
+  pollRing?: () => void;
+  /** Runs a full revalidation and blocks until its reply is applied (for `/.webnvim-clear`). */
+  revalidateSync?: () => void;
+}
+
+export function createHostFs(m: EmscriptenModule, options: HostFsOptions = {}) {
   let deferOpenTruncate = false;
   let inFsOpen = false;
   let pendingOpenTruncNode: HostNode | null = null;
@@ -112,15 +119,65 @@ export function createHostFs(m: EmscriptenModule) {
   let lastReadNode: HostNode | null = null;
 
   const client = new HostFsClient((errno) => new m.FS.ErrnoError(errno));
-  const cache = new HostFsCache(revalidate);
+  const cache = new HostFsCache(options.pluginDirs);
   const mountedRoots = new Set<HostNode>();
 
-  function revalidate(claims: CacheClaim[]): CacheChange[] | null {
-    try {
-      const res = client.json<{ changed?: CacheChange[] }>('POST', '/api/fs/revalidate', { claims });
-      return Array.isArray(res.changed) ? res.changed : null;
-    } catch {
-      return null;
+  function pollPending(): void {
+    options.pollRing?.();
+  }
+
+  function findMountedNode(path: string): HostNode | null {
+    if (path === '/') return m.FS.root as HostNode;
+    const parts = path.split('/').filter(Boolean);
+    if (parts.length === 0) return null;
+    let cur: HostNode | undefined;
+    let startIdx = 0;
+    for (const root of mountedRoots) {
+      if (m.FS.getPath(root) === `/${parts[0]}`) {
+        cur = root;
+        startIdx = 1;
+        break;
+      }
+    }
+    if (!cur) {
+      const root = m.FS.root as HostNode;
+      if (mountedRoots.has(root)) {
+        cur = root;
+        startIdx = 0;
+      } else {
+        return null;
+      }
+    }
+    for (let i = startIdx; i < parts.length; i += 1) {
+      cur = cur._hostChildren?.get(parts[i]);
+      if (!cur) return null;
+    }
+    return cur;
+  }
+
+  /** Performs the same backup and node-tree cleanup as `clearAll`, scoped to `affectedPaths`. */
+  function applyRevalidateCleanup(affectedPaths: readonly string[]): void {
+    if (affectedPaths.length === 0) return;
+    if (freeBackups.size > 0) {
+      for (const path of affectedPaths) {
+        freeBackups.delete(path);
+        freeBackups.delete(path + HOSTFS_BACKUP_SUFFIX);
+        for (const bp of Array.from(freeBackups)) {
+          if (parentDirOf(bp) === path) freeBackups.delete(bp);
+        }
+      }
+    }
+    const keepNodes = collectOpenNodeAncestors();
+    for (const path of affectedPaths) {
+      const node = findMountedNode(path);
+      if (!node) continue;
+      if (mountedRoots.has(node)) {
+        for (const child of Array.from(node._hostChildren?.values() ?? [])) {
+          pruneHostNode(child, keepNodes);
+        }
+      } else {
+        pruneHostNode(node, keepNodes);
+      }
     }
   }
 
@@ -148,14 +205,7 @@ export function createHostFs(m: EmscriptenModule) {
   }
 
   function clearAll(): void {
-    cache.clear();
-    freeBackups.clear();
-    const keepNodes = collectOpenNodeAncestors();
-    for (const rootNode of mountedRoots) {
-      for (const child of Array.from(rootNode._hostChildren!.values())) {
-        pruneHostNode(child, keepNodes);
-      }
-    }
+    options.revalidateSync?.();
   }
 
   function lookupDir(dir: string, budget: { steps: number }): HostNode | null {
@@ -213,6 +263,7 @@ export function createHostFs(m: EmscriptenModule) {
   }
 
   function getCachedStat(path: string, follow: boolean): HostStat {
+    pollPending();
     const cached = cache.stat(path, follow);
     if (cached) {
       if (cached.ok) {
@@ -340,6 +391,7 @@ export function createHostFs(m: EmscriptenModule) {
   // The daemon refuses to read a file over its size limit. The open must fail then, so that Neovim
   // does not take the file for an empty one.
   function preloadHostStream(stream: HostStream): void {
+    pollPending();
     const path = m.FS.getPath(stream.node);
     if (cache.bytes(path) !== undefined) return;
     try {
@@ -782,6 +834,7 @@ export function createHostFs(m: EmscriptenModule) {
         }
       },
       readdir(node: HostNode): string[] {
+        pollPending();
         const path = m.FS.getPath(node);
         const cached = cache.listing(path);
         if (cached) {
@@ -811,6 +864,7 @@ export function createHostFs(m: EmscriptenModule) {
         if (!m.FS.isLink(node.mode)) {
           throw new m.FS.ErrnoError(HOSTFS_ERRNO.EINVAL);
         }
+        pollPending();
         const path = m.FS.getPath(node);
         const cached = cache.link(path);
         if (cached !== undefined) {
@@ -876,6 +930,7 @@ export function createHostFs(m: EmscriptenModule) {
         if (stream._hostLoaded) {
           return copyFrom(stream._hostWriteBuf!, position, stream._hostWriteLen);
         }
+        pollPending();
         const path = m.FS.getPath(stream.node);
         const prefetchedBytes = stream._hostAppend ? undefined : cache.bytes(path);
         if (prefetchedBytes !== undefined) {
@@ -1013,6 +1068,8 @@ export function createHostFs(m: EmscriptenModule) {
       },
     },
     clearAll,
+    cache,
+    applyRevalidateCleanup,
     /**
      * Shows the host entries of `/` that no mount covers: files, symlinks and directories that
      * are new. Emscripten cannot mount at `/`, so the root node of MEMFS gets the host operations,
@@ -1033,6 +1090,7 @@ export function createHostFs(m: EmscriptenModule) {
           return HOSTFS.node_ops.lookup(parent, name);
         },
         readdir(node: HostNode): string[] {
+          pollPending();
           const names = new Set(memfs.readdir(node));
           const entries = cache.listing('/')?.entries ?? fetchListing('/');
           for (const { name } of entries) {

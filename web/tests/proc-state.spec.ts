@@ -2,21 +2,25 @@ import { test, expect } from '@playwright/test';
 import {
   PROC_EXIT,
   PROC_FRAME_HEADER_BYTES,
+  PROC_PROCESS_EXIT,
+  PROC_REVALIDATE_END,
   PROC_RING_HEADER_BYTES,
   PROC_SOCK_FAILED,
   PROC_STARTED,
   PROC_STATE,
 } from '../src/net/procFrames';
 import { HOSTFS_ERRNO as ERRNO } from '../src/worker/errno';
-import { installProc } from '../src/worker/proc';
+import { HostFsCache } from '../src/worker/hostFsCache';
+import { installProc, type HostRevalidator } from '../src/worker/proc';
 
 /** `proc.ts` without a browser: frames go into the ring as the page would write them. */
 const FIRST_PID = 1_000_000;
 
-function setup() {
+function setup(revalidator: HostRevalidator | null = null) {
   const sab = new SharedArrayBuffer(PROC_RING_HEADER_BYTES + 4096);
   const head = new Int32Array(sab, 0, 2);
   const ring = new Uint8Array(sab, PROC_RING_HEADER_BYTES);
+  const posted: unknown[] = [];
   const push = (type: number, pid: number, body: Uint8Array): void => {
     const at = Atomics.load(head, 0);
     const view = new DataView(ring.buffer, ring.byteOffset);
@@ -39,8 +43,10 @@ function setup() {
     HEAPU8: { buffer: new ArrayBuffer(4096) },
     ccall: () => 0,
   };
-  (globalThis as { postMessage?: unknown }).postMessage = () => {};
-  installProc(module as never, { enabled: true, sab, onHostChange() {} });
+  (globalThis as { postMessage?: unknown }).postMessage = (msg: unknown) => {
+    posted.push(msg);
+  };
+  installProc(module as never, { enabled: true, sab, getRevalidator: () => revalidator });
   const proc = (module as unknown as { webnvimProc: any }).webnvimProc;
   const spawn = (pty: boolean): number =>
     proc.spawn(
@@ -50,7 +56,7 @@ function setup() {
       -1,
     );
   const sock = (module as unknown as { webnvimSock: any }).webnvimSock;
-  return { proc, sock, push, spawn };
+  return { proc, sock, push, spawn, posted };
 }
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -99,4 +105,35 @@ test('sock: a UDP `bind` that fails returns its errno at once', () => {
   const started = Date.now();
   expect(sock.bind(fd, { tcp: { host: '127.0.0.1', port: 1 } })).toBe(-ERRNO.EADDRINUSE);
   expect(Date.now() - started).toBeLessThan(1000);
+});
+
+test('proc: command exits withhold until revalidation completes, while unchecked connection-loss exits release immediately and mark stale', () => {
+  const cache = new HostFsCache();
+  cache.putStat('/work/file.txt', true, { mode: 0o100644, size: 1 });
+  const { proc, push, spawn, posted } = setup(cache);
+
+  // 1. Normal exit is withheld until PROC_REVALIDATE_END arrives.
+  push(PROC_STARTED, FIRST_PID, new Uint8Array(0));
+  const pid1 = spawn(false);
+  const exit0 = new Uint8Array(9);
+  push(PROC_PROCESS_EXIT, pid1, exit0.subarray(0, 8));
+  proc.poll();
+  expect(proc.takeExit(pid1)).toBeUndefined();
+  const revMsgs = posted.filter((m: any) => m?.op === 'revalidate') as Array<{ id: number }>;
+  expect(revMsgs).toHaveLength(1);
+
+  push(PROC_REVALIDATE_END, revMsgs[0].id, Uint8Array.of(1));
+  proc.poll();
+  expect(proc.takeExit(pid1)).toEqual({ code: 0, signal: 0 });
+
+  // 2. Unchecked exit (connection loss: byte 8 == 1) releases immediately and marks cache stale.
+  push(PROC_STARTED, FIRST_PID + 1, new Uint8Array(0));
+  const pid2 = spawn(false);
+  const uncheckedExit = new Uint8Array(9);
+  new DataView(uncheckedExit.buffer).setInt32(4, 9, true);
+  uncheckedExit[8] = 1;
+  push(PROC_EXIT, pid2, uncheckedExit);
+  proc.poll();
+  expect(proc.takeExit(pid2)).toEqual({ code: 0, signal: 9 });
+  expect(cache.isStale).toBe(true);
 });

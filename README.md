@@ -94,7 +94,7 @@ webnvim runs Neovim 0.14.0-dev.
 
 - **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes or a terminal job runs.
 - **Crash recovery:** Swap files are in `~/.local/state/nvim/swap` on the host, so Neovim offers recovery after a reload or a crash. Each swap write goes through the connection. Processes and the session do not survive a reload.
-- **Changes on disk:** webnvim checks for them when the tab gets focus, unless `vim.g.webnvim.focus_check` is `false`. `autoread` is on, so Neovim reloads a changed buffer that you did not edit.
+- **Changes on disk:** webnvim checks for them in the background when the tab gets focus (unless `vim.g.webnvim.focus_check` is `false`), after host commands exit, and on `:checktime`. `autoread` is on, so Neovim reloads a changed buffer that you did not edit. On command exit, plugin directories (`~/.local/share/nvim`, `~/.config/nvim/pack`) are checked only if the command's working directory or an argument names a plugin directory; a command run elsewhere that changes plugin files is not seen until the next focus or `:checktime`.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
 - **Command key:** `Cmd` and `Super` keys arrive as `<D-...>`, except `Cmd+C`, `Cmd+V` and `Cmd+X`, which the browser keeps for the clipboard. A browser can keep other shortcuts, such as `Cmd+T` and `Cmd+W`.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.

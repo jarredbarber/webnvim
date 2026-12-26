@@ -329,11 +329,30 @@ self.onmessage = async (ev: MessageEvent) => {
 
       moduleRef = m;
       attachModule(m);
+      const pluginDirs = [
+        `${homeDir}/.local/share/nvim`,
+        `${homeDir}/.config/nvim/pack`,
+      ];
       let hostFs: ReturnType<typeof createHostFs> | null = null;
-      installProc(m, {
+      const procCtrl = installProc(m, {
         enabled: hasWorkspace,
         sab: msg.procSab!,
-        onHostChange: () => hostFs?.clearAll(),
+        pluginDirs,
+        homeDir,
+        getRevalidator: () =>
+          hostFs
+            ? {
+                requestCheck: (includePlugins, focusId) =>
+                  hostFs!.cache.requestCheck(includePlugins, focusId),
+                completeCheck: (id, changes) => {
+                  const res = hostFs!.cache.completeCheck(id, changes);
+                  hostFs!.applyRevalidateCleanup(res.affectedPaths);
+                  return res;
+                },
+                markUnchecked: (includePlugins) => hostFs!.cache.markUnchecked(includePlugins),
+                retryIfStale: () => hostFs!.cache.retryIfStale(),
+              }
+            : null,
       });
 
       const stdinStream = m.FS.streams[0] as StdinStream | null;
@@ -345,7 +364,11 @@ self.onmessage = async (ev: MessageEvent) => {
       const hasWebnvimRtp = installWebnvimRtp(m, msg.rtpFiles);
       patchFsStat(m);
       if (hasWorkspace) {
-        hostFs = createHostFs(m);
+        hostFs = createHostFs(m, {
+          pluginDirs,
+          pollRing: () => procCtrl.pollIfPending(),
+          revalidateSync: () => procCtrl.revalidateSync(),
+        });
         mountHost(m, hostFs);
         refuseGuestWrites(m);
         await hostFs.prefetch(getDefaultPrefetchPaths(homeDir));

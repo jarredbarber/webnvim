@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tower_http::compression::CompressionLayer;
+use tower_http::decompression::RequestDecompressionLayer;
 use webnvim_protocol::{
     FS_CHMOD_ROUTE, FS_MKDIR_ROUTE, FS_MKNOD_ROUTE, FS_PREFETCH_ROUTE, FS_READ_ROUTE,
     FS_READDIR_ROUTE, FS_READLINK_ROUTE, FS_RENAME_ROUTE, FS_REVALIDATE_ROUTE, FS_RMDIR_ROUTE,
@@ -182,6 +183,7 @@ pub(crate) fn fs_router(state: AppState) -> Router<AppState> {
             FS_REVALIDATE_ROUTE,
             post(revalidate_handler)
                 .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(MAX_REVALIDATE_BYTES))
+                .layer::<_, std::convert::Infallible>(RequestDecompressionLayer::new())
                 .layer(CompressionLayer::new()),
         )
         .layer(middleware::from_fn_with_state(state, require_allowed_origin))

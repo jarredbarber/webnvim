@@ -1,3 +1,5 @@
+import type { CacheClaim } from '../worker/hostFsCache';
+
 /**
  * The shared ring from the page (`procProxy.ts`) to the worker (`worker/proc.ts`). It has a header
  * of two `Int32` words, head and tail, then the data. Each frame is: body length (u32), type (u8),
@@ -30,6 +32,13 @@ export const PROC_SOCK_DATAGRAM = 13;
 
 /** A process on a pseudoterminal stopped or continued. Body: one byte, 1 for a stop. */
 export const PROC_STATE = 12;
+
+/** Revalidation reply chunk for check `pid`. Body: UTF-8 JSON bytes. Followed by `PROC_REVALIDATE_END`. */
+export const PROC_REVALIDATE_DATA = 14;
+/** End of revalidation reply for check `pid`. Body: one byte, 1 for ok, 0 for failure. */
+export const PROC_REVALIDATE_END = 15;
+/** Page requests a background revalidation (`pid` = focusId, or 0 for retry). Body: 1 = includePlugins, 0 = retry stale. */
+export const PROC_REVALIDATE_REQUEST = 16;
 
 export type SockAddr = { tcp: { host: string; port: number } } | { unix: { path: string } };
 export type SockKind = 'stream' | 'datagram';
@@ -79,4 +88,7 @@ export type ProcMessage = { type: 'proc'; pid: number } & (
   | { op: 'setopt'; option: SockOption }
   | { op: 'sock_close' }
   | { op: 'resolve'; host: string | null; service: string | null }
+  /** Background HOSTFS cache revalidation. */
+  | { op: 'revalidate'; id: number; claims: CacheClaim[]; focusIds?: number[] }
+  | { op: 'revalidate_done'; focusIds: number[]; ok: boolean }
 );
