@@ -189,7 +189,7 @@ async function startConfiguredDaemon(): Promise<ConfigDaemonHandle> {
   };
 }
 
-test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, and vim.g.webnvim settings', async ({
+test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, and browser settings', async ({
   page,
 }) => {
   const daemon = await startConfiguredDaemon();
@@ -241,7 +241,7 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
     await runNvimCommand(page, `:echo g:_luajit_compat`);
     await waitForCanvasText(page, 'compat-ok');
 
-    // 2. Default settings before vim.g.webnvim or configure()
+    // 2. Default settings
     const defaults = await page.evaluate(() => ({
       fontSize: window.__webnvim?.fontSize(),
       lineHeight: window.__webnvim?.lineHeight(),
@@ -260,20 +260,18 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
       cursorAnimation: false,
       clipboardSync: true,
       backdropBlur: true,
+      markdownImages: true,
+      focusCheck: true,
     });
-    expect(defaults.settings).not.toHaveProperty('fontFamily');
 
-    // The system preference applies until the user sets backdrop_blur.
+    // The system preference applies until the user sets backdropBlur.
     const blurEnabled = (): Promise<boolean | undefined> =>
       page.evaluate(() => window.__webnvim?.isBackdropBlurEnabled());
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await expect.poll(blurEnabled).toBe(false);
-    await runNvimLua(page, `require('webnvim').configure({ backdrop_blur = true })`);
+    await page.evaluate(() => window.__webnvim?.updateSettings({ backdropBlur: true }));
     await expect.poll(blurEnabled).toBe(true);
-    await runNvimLua(
-      page,
-      `local s = require('webnvim.settings'); s._configured = {}; s.apply()`,
-    );
+    await page.evaluate(() => window.__webnvim?.updateSettings({ backdropBlur: undefined }));
     await expect.poll(blurEnabled).toBe(false);
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await expect.poll(blurEnabled).toBe(true);
@@ -299,17 +297,15 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
     await waitForCanvasText(page, ':echo "keep word"');
     await page.keyboard.press('Escape');
 
-    // 3. vim.g.webnvim in the host init.lua applies at boot (deprecated font_family is ignored,
-    // and a webnvim.lua file is not read)
-    fs.writeFileSync(
-      path.join(path.dirname(daemon.initLuaFile), 'webnvim.lua'),
-      'return { line_height = 2 }\n',
-      'utf8',
-    );
-    fs.appendFileSync(
-      daemon.initLuaFile,
-      'vim.g.webnvim = { font_size = 18, font_family = "Fira Code", smooth_scroll = false, cursor_animation = true, clipboard_sync = false, backdrop_blur = false }\n',
-      'utf8',
+    // 3. Browser-local settings persist across reload via localStorage
+    await page.evaluate(() =>
+      window.__webnvim?.updateSettings({
+        fontSize: 18,
+        smoothScroll: false,
+        cursorAnimation: true,
+        clipboardSync: false,
+        backdropBlur: false,
+      }),
     );
     await page.reload({ waitUntil: 'domcontentloaded' });
     await waitForSystemConnected(page);
@@ -326,12 +322,18 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
         cursorAnimation: true,
         clipboardSync: false,
         backdropBlur: false,
+        markdownImages: true,
+        focusCheck: true,
       });
 
-    // 4. require("webnvim").configure({...}) overrides vim.g.webnvim live
-    await runNvimLua(
-      page,
-      `require('webnvim').configure({ font_size = 22, font_family = "Fira Code", line_height = 1.75, backdrop_blur = true, cursor_animation = false })`,
+    // 4. Updating settings live updates the running renderer immediately
+    await page.evaluate(() =>
+      window.__webnvim?.updateSettings({
+        fontSize: 22,
+        lineHeight: 1.75,
+        backdropBlur: true,
+        cursorAnimation: false,
+      }),
     );
     await page.waitForFunction(
       () =>
@@ -340,7 +342,6 @@ test('E2E: host symlinked config, pure-Lua plugins, colorscheme, luajit_compat, 
         window.__webnvim?.isBackdropBlurEnabled() === true &&
         window.__webnvim?.animationState().cursorAnimationEnabled === false,
     );
-    expect(await page.evaluate(() => window.__webnvim?.settings())).not.toHaveProperty('fontFamily');
 
     expect(errors).toEqual([]);
   } finally {

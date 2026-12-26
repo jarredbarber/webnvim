@@ -34,6 +34,7 @@ export { LoadingOverlay } from './loadingOverlay';
 export {
   DEFAULT_FONT_SIZE,
   DEFAULT_LINE_HEIGHT,
+  DEVICE_SETTINGS_STORAGE_KEY,
   MAX_FONT_SIZE,
   MAX_LINE_HEIGHT,
   MIN_FONT_SIZE,
@@ -42,12 +43,15 @@ export {
   clampLineHeight,
   createDefaultDeviceSettings,
   getDeviceSettings,
-  parseLuaSettingsNotification,
+  loadDeviceSettings,
   resetDeviceSettings,
+  sanitizeDeviceSettings,
   saveDeviceSettings,
   subscribeDeviceSettings,
+  updateDeviceSettings,
   type DeviceSettings,
 } from './settingsStore';
+export { SettingsModal, type SettingsModalOptions } from './settingsModal';
 export {
   bindUnloadGuard,
   type UnloadGuardOptions,

@@ -94,7 +94,7 @@ webnvim runs Neovim 0.14.0-dev.
 
 - **Sessions:** Each tab is its own Neovim. A reload or a closed tab ends it. The browser asks first if a buffer has unsaved changes or a terminal job runs.
 - **Crash recovery:** Swap files are in `~/.local/state/nvim/swap` on the host, so Neovim offers recovery after a reload or a crash. Each swap write goes through the connection. Processes and the session do not survive a reload.
-- **Changes on disk:** webnvim checks for them in the background when the tab gets focus (unless `vim.g.webnvim.focus_check` is `false`), after host commands exit, and on `:checktime`. `autoread` is on, so Neovim reloads a changed buffer that you did not edit. On command exit, plugin directories (`~/.local/share/nvim`, `~/.config/nvim/pack`) are checked only if the command's working directory or an argument names a plugin directory; a command run elsewhere that changes plugin files is not seen until the next focus or `:checktime`.
+- **Changes on disk:** webnvim checks for them in the background when the tab gets focus (unless **Check files on focus** is disabled in Settings), after host commands exit, and on `:checktime`. `autoread` is on, so Neovim reloads a changed buffer that you did not edit. On command exit, plugin directories (`~/.local/share/nvim`, `~/.config/nvim/pack`) are checked only if the command's working directory or an argument names a plugin directory; a command run elsewhere that changes plugin files is not seen until the next focus or `:checktime`.
 - **Browser shortcuts:** A browser tab can keep keys such as `Ctrl+W`, `Ctrl+T` and `Ctrl+N`. In Chromium, install webnvim as an app or use full screen to send them to Neovim.
 - **Command key:** `Cmd` and `Super` keys arrive as `<D-...>`, except `Cmd+C`, `Cmd+V` and `Cmd+X`, which the browser keeps for the clipboard. A browser can keep other shortcuts, such as `Cmd+T` and `Cmd+W`.
 - **Paste:** On Linux and Windows, `Ctrl+Shift+V` pastes and `Ctrl+V` stays visual block mode.
@@ -163,24 +163,16 @@ Limits:
 
 ## Configuration
 
-Set `vim.g.webnvim` in your `init.lua`. Desktop Neovim ignores it, so a shared config needs no guard. All keys are optional:
+Click the gear icon in the top-right corner of the editor to open Settings. Changes apply immediately and are stored per browser in `localStorage` (`webnvim.settings.v1`):
 
-```lua
-vim.g.webnvim = {
-  font_size = 14,           -- CSS pixels, 8 to 72
-  line_height = 1.25,       -- multiplier, 1.0 to 2.5
-  smooth_scroll = true,     -- animate window scroll
-  cursor_animation = false, -- animate cursor movement
-  clipboard_sync = true,    -- sync the + and * registers with the browser clipboard
-  markdown_images = true,   -- show the images of Markdown links below their line
-  focus_check = true,       -- check host files for changes when the tab gets focus
-  -- backdrop_blur = true,  -- blur behind translucent floating windows
-}
-```
-
-`backdrop_blur` has no default value. When you do not set it, blur is on unless the system asks for reduced transparency or reduced motion.
-
-To change settings while Neovim runs, call `require("webnvim").configure({ font_size = 16 })`. These values override `vim.g.webnvim` until you reload the page.
+- **Font size:** CSS pixels, 8 to 72 (default `14`)
+- **Line height:** multiplier, 1.0 to 2.5 (default `1.25`)
+- **Smooth scroll:** animate window scroll (default on)
+- **Cursor animation:** animate cursor movement (default off)
+- **Clipboard sync:** sync the `+` and `*` registers with the browser clipboard (default on)
+- **Backdrop blur:** blur behind translucent floating windows (`System`, `On`, or `Off`; default `System`, which turns blur off when the OS asks for reduced transparency or reduced motion)
+- **Markdown images:** show the images of Markdown links below their line (default on)
+- **Check files on focus:** check host files for changes when the tab gets focus (default on)
 
 ## Inline images
 
@@ -194,7 +186,7 @@ image.clear(id) -- clear() removes all images of the current buffer
 
 The limits are 20 MiB for each file and 4096 × 4096 pixels. Images use virtual lines, so they do not wrap: a narrower split cuts an image off. An image keeps its size in cells when the window or the font size changes. Remote URLs and animations are not supported.
 
-webnvim also shows images that a plugin sends with the Kitty graphics protocol through `nvim_ui_send`, for example `snacks.image`. Only file transmission with Unicode placeholders is supported. `snacks.image` needs ImageMagick to convert other formats, so only PNG files work with it. If a plugin shows Markdown images, set `markdown_images = false` to prevent two copies.
+webnvim also shows images that a plugin sends with the Kitty graphics protocol through `nvim_ui_send`, for example `snacks.image`. Only file transmission with Unicode placeholders is supported. `snacks.image` needs ImageMagick to convert other formats, so only PNG files work with it. If a plugin shows Markdown images, disable **Markdown images** in Settings to prevent two copies.
 
 ## Tree-sitter grammars
 

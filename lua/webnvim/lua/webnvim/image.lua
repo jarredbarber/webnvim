@@ -2,9 +2,10 @@
 --- in `virt_lines`, with the image ID as their foreground color. The browser draws the image
 --- over these cells.
 local rpc = require("webnvim.rpc")
-local settings = require("webnvim.settings")
 
 local M = {}
+
+local markdown_images = true
 
 local PLACEHOLDER = vim.fn.nr2char(0x10EEEE)
 local ns = vim.api.nvim_create_namespace("webnvim_image")
@@ -254,7 +255,7 @@ local function refresh(buf)
   if not vim.api.nvim_buf_is_loaded(buf) or not rpc.active_ui_channel() then
     return
   end
-  if vim.bo[buf].filetype ~= "markdown" or not settings.resolve().markdown_images then
+  if vim.bo[buf].filetype ~= "markdown" or not markdown_images then
     remove_buffer(buf, true)
     return
   end
@@ -289,6 +290,15 @@ local function refresh_all()
   end
 end
 
+--- Enables or disables automatic Markdown inline images and refreshes open buffers.
+function M.set_markdown_images(enabled)
+  if type(enabled) ~= "boolean" then
+    return
+  end
+  markdown_images = enabled
+  refresh_all()
+end
+
 function M.setup()
   local ui_send = vim.api.nvim_ui_send
   vim.api.nvim_ui_send = function(data)
@@ -306,7 +316,6 @@ function M.setup()
   on({ "BufUnload", "BufWipeout" }, function(ev)
     remove_buffer(ev.buf)
   end)
-  on("User", refresh_all, "WebnvimSettings")
   on("UIEnter", function()
     -- A request that was sent before the UI attached has no answer.
     for id, image in pairs(images) do

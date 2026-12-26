@@ -4,7 +4,6 @@ import {
   NOTIFY_IMAGE,
   NOTIFY_OPEN_URL,
   NOTIFY_PREVIEW,
-  NOTIFY_SETTINGS,
   NOTIFY_UNSAVED_STATE,
   RpcClient,
   SystemWsClient,
@@ -21,7 +20,7 @@ import {
   type RpcTransport,
   type WhenBlocked,
 } from '../net';
-import { parseLuaSettingsNotification, saveDeviceSettings } from './settingsStore';
+import { getDeviceSettings } from './settingsStore';
 import { parseStartupArgs } from './startupArgs';
 
 export type SessionStatus =
@@ -86,6 +85,7 @@ export interface SessionLifecycleOptions {
   onClose?: () => void;
   onError?: (message: string) => void;
   isClipboardSyncEnabled?: () => boolean;
+  isFocusCheckEnabled?: () => boolean;
   fetch?: typeof fetch;
 }
 
@@ -350,13 +350,6 @@ export class SessionLifecycle {
             void this.showImage(runtime, request).catch((err) => {
               console.warn('[webnvim] image failed:', err);
             });
-          }
-          return;
-        }
-        if (method === NOTIFY_SETTINGS) {
-          const parsed = parseLuaSettingsNotification(params);
-          if (parsed) {
-            saveDeviceSettings(parsed);
           }
           return;
         }
@@ -643,8 +636,10 @@ export class SessionLifecycle {
     }
     let inFlight = false;
     let lastTriggerMs = -Infinity;
+    const isFocusCheckEnabled =
+      this.options.isFocusCheckEnabled ?? (() => getDeviceSettings().focusCheck);
     const triggerChecktime = (): void => {
-      if (this.disposed || !this.connected || !this.rpc?.isOpen()) {
+      if (this.disposed || !this.connected || !this.rpc?.isOpen() || !isFocusCheckEnabled()) {
         return;
       }
       const now = performance.now();
@@ -657,13 +652,6 @@ export class SessionLifecycle {
       const transport = rpc.getTransport();
       const run = async (): Promise<void> => {
         if (transport.revalidateCache) {
-          const enabled = await rpc.sendRequest('nvim_exec_lua', [
-            'return require("webnvim.settings").resolve().focus_check',
-            [],
-          ]);
-          if (enabled === false || this.disposed || !this.connected || !this.rpc?.isOpen()) {
-            return;
-          }
           const ok = await transport.revalidateCache();
           if (!ok || this.disposed || !this.connected || !this.rpc?.isOpen()) {
             return;

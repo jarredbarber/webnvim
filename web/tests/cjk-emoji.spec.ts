@@ -262,7 +262,7 @@ test.describe('multi-page glyph atlas capacity', () => {
 
       // Enable wrap and set font size to 72px at DPR=2 (144px glyphs) so 500 glyphs exceed 1 page
       await runNvimCommand(page, ':set wrap');
-      await runNvimCommand(page, ':lua vim.rpcnotify(0, "webnvim_settings", { font_size = 72 })');
+      await page.evaluate(() => window.__webnvim?.updateSettings({ fontSize: 72 }));
       await waitForAnimationsSettled(page);
 
       // Scroll through the buffer so all 500 distinct CJK glyphs render into the atlas

@@ -300,6 +300,255 @@
         outline: 2px solid #f5e0dc;
         outline-offset: 2px;
       }
+      .editor-settings-btn {
+        position: absolute;
+        top: calc(env(safe-area-inset-top, 0px) + 8px);
+        right: calc(env(safe-area-inset-right, 0px) + 8px);
+        z-index: 6;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 32px;
+        height: 32px;
+        padding: 0;
+        border: 1px solid rgba(205, 214, 244, 0.18);
+        border-radius: 8px;
+        background: rgba(24, 24, 37, 0.72);
+        color: #cdd6f4;
+        opacity: 0.45;
+        cursor: pointer;
+        transition: opacity 120ms ease, background-color 120ms ease;
+      }
+      .editor-settings-btn:hover,
+      .editor-settings-btn:focus-visible,
+      .editor-settings-btn[aria-expanded='true'] {
+        opacity: 1;
+        background: rgba(24, 24, 37, 0.94);
+      }
+      .editor-settings-btn:focus-visible {
+        outline: 2px solid #89b4fa;
+        outline-offset: 2px;
+      }
+      .editor-shell.phone .editor-settings-btn {
+        top: calc(env(safe-area-inset-top, 0px) + 52px);
+      }
+      .editor-shell:has(.editor-preview-pane) .editor-settings-btn {
+        top: calc(env(safe-area-inset-top, 0px) + 38px);
+      }
+      .editor-shell.phone:has(.editor-preview-pane) .editor-settings-btn {
+        top: calc(env(safe-area-inset-top, 0px) + 82px);
+      }
+      .editor-settings-backdrop {
+        --settings-backdrop: rgba(12, 12, 18, 0.62);
+        --settings-bg: #1e1e2e;
+        --settings-surface: #28283c;
+        --settings-border: #45475a;
+        --settings-text: #cdd6f4;
+        --settings-muted: #a6adc8;
+        --settings-accent: #89b4fa;
+        --settings-accent-fg: #11111b;
+        color-scheme: dark;
+        position: absolute;
+        inset: 0;
+        z-index: 12;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        background: var(--settings-backdrop);
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
+      }
+      @media (prefers-color-scheme: light) {
+        .editor-settings-backdrop {
+          --settings-backdrop: rgba(15, 23, 42, 0.35);
+          --settings-bg: #ffffff;
+          --settings-surface: #f1f5f9;
+          --settings-border: #cbd5e1;
+          --settings-text: #0f172a;
+          --settings-muted: #475569;
+          --settings-accent: #2563eb;
+          --settings-accent-fg: #ffffff;
+          color-scheme: light;
+        }
+      }
+      .editor-settings-backdrop[hidden] {
+        display: none;
+      }
+      .editor-settings-modal {
+        width: min(440px, 100%);
+        max-height: 100%;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--settings-border);
+        border-radius: 12px;
+        background: var(--settings-bg);
+        color: var(--settings-text);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+        overflow: hidden;
+      }
+      .editor-settings-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--settings-border);
+      }
+      .editor-settings-title {
+        margin: 0;
+        font-size: 1.05rem;
+        font-weight: 600;
+      }
+      .editor-settings-close {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 30px;
+        height: 30px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--settings-muted);
+        font: inherit;
+        font-size: 1.25rem;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .editor-settings-close:hover {
+        background: var(--settings-surface);
+        color: var(--settings-text);
+      }
+      .editor-settings-body {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding: 16px 18px;
+        overflow-y: auto;
+      }
+      .editor-settings-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+      .editor-settings-label {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+      .editor-settings-name {
+        font-size: 0.92rem;
+        font-weight: 500;
+      }
+      .editor-settings-hint {
+        font-size: 0.78rem;
+        color: var(--settings-muted);
+      }
+      .editor-settings-stepper {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .editor-settings-step-btn {
+        width: 28px;
+        height: 28px;
+        border: 1px solid var(--settings-border);
+        border-radius: 6px;
+        background: var(--settings-surface);
+        color: var(--settings-text);
+        font: inherit;
+        font-size: 1rem;
+        line-height: 1;
+        cursor: pointer;
+      }
+      .editor-settings-step-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .editor-settings-number {
+        width: 56px;
+        height: 28px;
+        padding: 0 6px;
+        border: 1px solid var(--settings-border);
+        border-radius: 6px;
+        background: var(--settings-surface);
+        color: var(--settings-text);
+        font: inherit;
+        font-size: 0.88rem;
+        text-align: center;
+      }
+      .editor-settings-switch {
+        min-width: 54px;
+        height: 28px;
+        padding: 0 10px;
+        border: 1px solid var(--settings-border);
+        border-radius: 999px;
+        background: var(--settings-surface);
+        color: var(--settings-muted);
+        font: inherit;
+        font-size: 0.82rem;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .editor-settings-switch[aria-checked='true'] {
+        border-color: var(--settings-accent);
+        background: var(--settings-accent);
+        color: var(--settings-accent-fg);
+      }
+      .editor-settings-segment {
+        display: inline-flex;
+        border: 1px solid var(--settings-border);
+        border-radius: 8px;
+        overflow: hidden;
+        flex-shrink: 0;
+      }
+      .editor-settings-seg-btn {
+        height: 28px;
+        padding: 0 10px;
+        border: 0;
+        border-right: 1px solid var(--settings-border);
+        background: var(--settings-surface);
+        color: var(--settings-muted);
+        font: inherit;
+        font-size: 0.82rem;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .editor-settings-seg-btn:last-child {
+        border-right: 0;
+      }
+      .editor-settings-seg-btn[aria-pressed='true'] {
+        background: var(--settings-accent);
+        color: var(--settings-accent-fg);
+      }
+      .editor-settings-footer {
+        display: flex;
+        justify-content: flex-end;
+        padding: 12px 18px;
+        border-top: 1px solid var(--settings-border);
+      }
+      .editor-settings-reset {
+        height: 30px;
+        padding: 0 12px;
+        border: 1px solid var(--settings-border);
+        border-radius: 6px;
+        background: var(--settings-surface);
+        color: var(--settings-text);
+        font: inherit;
+        font-size: 0.84rem;
+        cursor: pointer;
+      }
+      .editor-settings-reset:hover {
+        border-color: var(--settings-accent);
+      }
+      .editor-settings-modal button:focus-visible,
+      .editor-settings-modal input:focus-visible {
+        outline: 2px solid var(--settings-accent);
+        outline-offset: 2px;
+      }
     </style>
   </head>
   <body>
