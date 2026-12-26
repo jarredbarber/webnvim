@@ -29,6 +29,7 @@ for arch in $archs; do
 done
 lipo -create "$@" -output "$app/Contents/MacOS/webnvim-daemon"
 mkdir -p "$app/Contents/Resources"
+./make-icon.sh ../web/public/icons/icon.svg "$app/Contents/Resources/AppIcon.icns"
 cp -R ../web/dist "$app/Contents/Resources/web"
 # Compression gains nothing on loopback. The daemon serves the plain files.
 find "$app/Contents/Resources/web" -name '*.gz' -delete
