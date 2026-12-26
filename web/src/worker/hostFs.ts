@@ -89,6 +89,9 @@ function errnoOf(err: unknown): number | undefined {
   return (err as { errno?: number } | null | undefined)?.errno;
 }
 
+/** A swap file in a 'directory' that ends in `//`: the full path with `%` for each slash. */
+const SWAP_NAME = /\/%[^/]*\.s[a-w][a-z]$/;
+
 function toMs(val: unknown): number | undefined {
   if (val instanceof Date) return val.getTime();
   if (typeof val === 'number' && Number.isFinite(val)) return Math.trunc(val);
@@ -212,7 +215,20 @@ export function createHostFs(m: EmscriptenModule) {
     };
   }
 
+  // Neovim looks for a free swap name with one stat for each swap file that exists. One listing
+  // of the directory answers all of them.
+  function seedSwapDir(path: string): void {
+    const dir = parentDirOf(path);
+    if (!SWAP_NAME.test(path) || cache.listing(dir)) return;
+    try {
+      fetchListing(dir);
+    } catch {
+      // The stat below reports the error.
+    }
+  }
+
   function getCachedStat(path: string, follow: boolean): HostStat {
+    if (!cache.stat(path, follow)) seedSwapDir(path);
     const cached = cache.stat(path, follow);
     if (cached) {
       if (cached.ok) {

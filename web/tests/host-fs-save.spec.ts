@@ -253,6 +253,22 @@ for (const kind of ['plain', 'symlink', 'hardlink'] as const) {
 }
 
 // Only a 500: Chromium itself resends a request when a reused connection resets.
+test('E2E: old swap files cost one listing, not one stat each', async ({ page }) => {
+  await withEditor(page, async ({ workdir }, proxy) => {
+    const dir = path.join(workdir, 'swaps');
+    const name = workdir.replaceAll('/', '%');
+    fs.mkdirSync(dir);
+    for (const ext of 'ponmlkjihgfedcb') fs.writeFileSync(path.join(dir, `${name}.sw${ext}`), '');
+    await runNvimLua(page, `vim.o.directory = '${dir}//'; vim.o.swapfile = true`);
+    await runNvimCommand(page, ':enew');
+    proxy.log.length = 0;
+    await runNvimLua(page, `vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'x' })`);
+    await expect.poll(() => fs.existsSync(path.join(dir, `${name}.swa`))).toBe(true);
+    const stats = proxy.log.filter((line) => line.startsWith('GET /api/fs/stat %'));
+    expect(stats.length, proxy.log.join('\n')).toBeLessThanOrEqual(1);
+  });
+});
+
 test('E2E: a write that fails once is reported and not sent again', async ({ page }) => {
   await withEditor(page, async (daemon, proxy) => {
     await editWith(page, 'note.txt', 'new content');
