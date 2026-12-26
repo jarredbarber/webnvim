@@ -2511,3 +2511,93 @@ test('E2E: a delete that fails drops the cached stat of the file', async ({ page
     await daemon.stop();
   }
 });
+
+test('E2E: focus_check = false skips focus/visibilitychange revalidation and :checktime while keeping explicit :checktime and file open/save working', async ({
+  page,
+}) => {
+  const daemon = await startDaemon({ initialContent: 'focus-v1\n' });
+  const proxy = await startFsProxy(daemon.url);
+
+  try {
+    const extFile = path.join(daemon.workdir, 'focus_off.txt');
+    fs.writeFileSync(extFile, 'focus-v1\n', 'utf8');
+    const secondFile = path.join(daemon.workdir, 'second.txt');
+    fs.writeFileSync(secondFile, 'second-v1\n', 'utf8');
+
+    await openEditor(page, proxy.url, { openFile: false });
+    await runNvimCommand(page, ':set autoread');
+    await runNvimLua(page, 'vim.g.webnvim = { focus_check = false }');
+    await runNvimCommand(page, ':e focus_off.txt');
+    await waitForCanvasText(page, 'focus-v1');
+    await runNvimLua(
+      page,
+      [
+        "assert(vim.uv.fs_stat(vim.env.WEBNVIM_WORKSPACE_ROOT .. '/focus_off.txt'))",
+        'vim.g._fcs_count = 0',
+        "vim.api.nvim_create_autocmd('FileChangedShell', { callback = function() vim.g._fcs_count = vim.g._fcs_count + 1 end })",
+      ].join('; '),
+    );
+
+    // Modify file on host with future mtime, then dispatch focus and visibilitychange.
+    fs.writeFileSync(extFile, 'focus-v2-external\n', 'utf8');
+    const t2 = new Date(Date.now() + 10_000);
+    fs.utimesSync(extFile, t2, t2);
+
+    proxy.stats.reset();
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    // Wait past the 250ms focus_checktime coalescing cooldown, then dispatch visibilitychange.
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForTimeout(150);
+
+    // Round-trip through Neovim to ensure any scheduled focus_checktime callbacks have settled.
+    await runNvimLua(
+      page,
+      "vim.g._focus_off_state = vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] .. '|' .. tostring(vim.g._fcs_count)",
+    );
+    await runNvimCommand(page, ':echo g:_focus_off_state');
+    await waitForCanvasText(page, 'focus-v1|0');
+    expect(proxy.stats.requests.filter((r) => r.url === '/api/fs/revalidate')).toEqual([]);
+
+    // Explicit :checktime still detects and reloads the updated host file.
+    await runNvimCommand(page, ':checktime');
+    await waitForCanvasText(page, 'focus-v2-external');
+
+    // File open and save still fetch and write the current host version when focus_check = false.
+    fs.writeFileSync(secondFile, 'second-v2-on-disk\n', 'utf8');
+    const t3 = new Date(Date.now() + 20_000);
+    fs.utimesSync(secondFile, t3, t3);
+    await runNvimCommand(page, ':e second.txt');
+    await waitForCanvasText(page, 'second-v2-on-disk');
+    await runNvimLua(
+      page,
+      "vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'second-v3-saved' }); vim.cmd('silent write'); vim.g._saved_ok = 'SAVED_OK'",
+    );
+    await runNvimCommand(page, ':echo g:_saved_ok');
+    await waitForCanvasText(page, 'SAVED_OK');
+    await waitForAnimationsSettled(page);
+    expect(fs.readFileSync(secondFile, 'utf8')).toBe('second-v3-saved\n');
+
+    // Re-enabling focus_check via configure() restores focus reload behavior.
+    await runNvimLua(page, "require('webnvim').configure({ focus_check = true })");
+    fs.writeFileSync(secondFile, 'second-v4-via-focus\n', 'utf8');
+    const t4 = new Date(Date.now() + 30_000);
+    fs.utimesSync(secondFile, t4, t4);
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitForCanvasText(page, 'second-v4-via-focus');
+  } finally {
+    await proxy.close();
+    await daemon.stop();
+  }
+});
