@@ -162,3 +162,46 @@ test('a cleared guifont leaves no font size', () => {
     assert(settings.resolve().font_size == 16)
   `);
 });
+
+test('focus_check setting defaults to true and gates vfs.focus_checktime()', () => {
+  runLua(`
+    local webnvim = require('webnvim')
+    local settings = require('webnvim.settings')
+    local vfs = require('webnvim.vfs')
+
+    assert(settings.resolve().focus_check == true, 'default focus_check must be true')
+
+    vim.g.webnvim = { focus_check = false }
+    assert(settings.resolve().focus_check == false, 'vim.g.webnvim.focus_check = false')
+
+    vim.g.webnvim = { focus_check = 'false' }
+    assert(settings.resolve().focus_check == true, 'non-boolean vim.g.webnvim.focus_check ignored')
+
+    vim.g.webnvim = { focus_check = 0 }
+    assert(settings.resolve().focus_check == true, 'numeric vim.g.webnvim.focus_check ignored')
+
+    webnvim.configure({ focus_check = false })
+    assert(settings.resolve().focus_check == false, 'configure({ focus_check = false })')
+
+    webnvim.configure({ focus_check = 'nope' })
+    assert(settings.resolve().focus_check == false, 'non-boolean configure ignored')
+
+    local cleared = 0
+    local scheduled = 0
+    vfs.clear_all = function() cleared = cleared + 1 end
+    local orig_schedule = vim.schedule
+    vim.schedule = function(fn)
+      scheduled = scheduled + 1
+      orig_schedule(fn)
+    end
+
+    vfs.focus_checktime()
+    assert(cleared == 0 and scheduled == 0, string.format('expected 0/0 when false, got %d/%d', cleared, scheduled))
+
+    webnvim.configure({ focus_check = true })
+    assert(settings.resolve().focus_check == true, 'configure({ focus_check = true })')
+
+    vfs.focus_checktime()
+    assert(cleared == 1 and scheduled == 1, string.format('expected 1/1 when true, got %d/%d', cleared, scheduled))
+  `);
+});

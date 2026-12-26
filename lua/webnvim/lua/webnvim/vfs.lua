@@ -1,3 +1,5 @@
+local settings = require("webnvim.settings")
+
 local M = {}
 
 M._setup_done = false
@@ -20,6 +22,9 @@ end
 
 --- Runs when the browser regains focus: lets Neovim compare its buffers with the host.
 function M.focus_checktime()
+  if not settings.resolve().focus_check then
+    return
+  end
   M.clear_all()
   vim.schedule(function()
     pcall(vim.cmd, "checktime")

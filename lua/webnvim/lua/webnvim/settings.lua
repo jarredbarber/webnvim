@@ -14,6 +14,7 @@ local DEFAULTS = {
   cursor_animation = false,
   clipboard_sync = true,
   markdown_images = true,
+  focus_check = true,
   -- No backdrop_blur: when the user does not set it, the browser follows prefers-reduced-transparency.
 }
 
@@ -23,6 +24,7 @@ local BOOLEAN_KEYS = {
   "clipboard_sync",
   "backdrop_blur",
   "markdown_images",
+  "focus_check",
 }
 
 M._configured = {}
@@ -51,6 +53,7 @@ local function copy_defaults()
     cursor_animation = DEFAULTS.cursor_animation,
     clipboard_sync = DEFAULTS.clipboard_sync,
     markdown_images = DEFAULTS.markdown_images,
+    focus_check = DEFAULTS.focus_check,
   }
 end
 
