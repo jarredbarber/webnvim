@@ -1469,3 +1469,85 @@ async fn mobile_routes_emit_no_cache_and_coop_coep() {
         }
     }
 }
+
+#[tokio::test]
+async fn revalidate_accepts_gzip_and_plain_json() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let srv = spawn_daemon(|_| {}).await;
+    let file = srv._workspace.path().join("check.txt");
+    std::fs::write(&file, "v1\n").unwrap_or_else(|e| panic!("write v1: {e}"));
+
+    let client = reqwest::Client::new();
+    let stat: Value = client
+        .get(format!("{}/api/fs/stat", base_url(srv.addr)))
+        .query(&[("path", file.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("stat: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("stat json: {e}"));
+
+    std::fs::write(&file, "v2-longer\n").unwrap_or_else(|e| panic!("write v2: {e}"));
+
+    let payload = serde_json::json!({
+        "claims": [
+            {
+                "path": file.to_string_lossy(),
+                "stat": stat,
+            }
+        ]
+    });
+    let raw_body = serde_json::to_vec(&payload).unwrap_or_else(|e| panic!("serialize: {e}"));
+
+    // 1. Plain uncompressed JSON body
+    let plain_resp = client
+        .post(format!("{}/api/fs/revalidate", base_url(srv.addr)))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(raw_body.clone())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("plain revalidate: {e}"));
+    assert_eq!(plain_resp.status(), reqwest::StatusCode::OK);
+    let plain_json: Value = plain_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("plain json: {e}"));
+    let plain_changed = plain_json
+        .get("changed")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("missing changed: {plain_json}"));
+    assert_eq!(plain_changed.len(), 1);
+    assert_eq!(
+        plain_changed
+            .first()
+            .and_then(|entry| entry.get("path"))
+            .and_then(Value::as_str),
+        Some(file.to_string_lossy().as_ref())
+    );
+
+    // 2. Gzip-compressed JSON body
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&raw_body)
+        .unwrap_or_else(|e| panic!("gzip write: {e}"));
+    let gz_body = encoder.finish().unwrap_or_else(|e| panic!("gzip finish: {e}"));
+
+    let gz_resp = client
+        .post(format!("{}/api/fs/revalidate", base_url(srv.addr)))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::CONTENT_ENCODING, "gzip")
+        .body(gz_body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("gzip revalidate: {e}"));
+    assert_eq!(gz_resp.status(), reqwest::StatusCode::OK);
+    let gz_json: Value = gz_resp
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("gzip json: {e}"));
+    assert_eq!(gz_json, plain_json);
+}

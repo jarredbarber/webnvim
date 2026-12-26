@@ -20,15 +20,23 @@ function M.clear_path(path)
   end
 end
 
+--- Runs `:checktime` after a background cache revalidation reply has been written.
+function M.run_checktime()
+  if not settings.resolve().focus_check then
+    return
+  end
+  vim.schedule(function()
+    pcall(vim.cmd, "checktime")
+  end)
+end
+
 --- Runs when the browser regains focus: lets Neovim compare its buffers with the host.
 function M.focus_checktime()
   if not settings.resolve().focus_check then
     return
   end
   M.clear_all()
-  vim.schedule(function()
-    pcall(vim.cmd, "checktime")
-  end)
+  M.run_checktime()
 end
 
 local saved_modes = {}

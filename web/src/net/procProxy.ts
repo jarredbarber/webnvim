@@ -7,6 +7,9 @@ import {
   PROC_FAILED,
   PROC_FRAME_HEADER_BYTES,
   PROC_PROCESS_EXIT,
+  PROC_REVALIDATE_DATA,
+  PROC_REVALIDATE_END,
+  PROC_REVALIDATE_REQUEST,
   PROC_RING_HEADER_BYTES,
   PROC_SOCK_ACCEPT,
   PROC_SOCK_DATA,
@@ -22,6 +25,7 @@ import {
   type SockAddr,
   type SockKind,
 } from './procFrames';
+import { FS_ROUTE_PREFIX } from './protocol';
 import { encodeBase64 } from './base64';
 import {
   SystemProtocolError,
@@ -30,11 +34,15 @@ import {
   type SpawnHandle,
   type SystemWsClient,
 } from './systemWsClient';
+import type { CacheChange, CacheClaim } from '../worker/hostFsCache';
 
 const RING_BYTES = 4 << 20;
 const FIRST_ACCEPTED_SOCK_ID = 2 ** 31;
 /** Output is split into frames of this size, so that each fits in the ring. */
 const MAX_BODY_BYTES = 1 << 20;
+const RETRY_BASE_MS = 250;
+const RETRY_MAX_MS = 2000;
+const FS_REVALIDATE_ROUTE = `${FS_ROUTE_PREFIX}/revalidate`;
 
 /** Where the writes for a process or a socket go. */
 interface Input {
@@ -85,6 +93,45 @@ function concat(chunks: Uint8Array[], length: number): Uint8Array {
   return out;
 }
 
+function exitBody(code: number, signal: number, unchecked = false): Uint8Array {
+  const body = new Uint8Array(9);
+  const view = new DataView(body.buffer);
+  view.setInt32(0, code, true);
+  view.setInt32(4, signal, true);
+  body[8] = unchecked ? 1 : 0;
+  return body;
+}
+
+async function gzipJson(payload: unknown): Promise<{ body: Uint8Array; gzipped: boolean }> {
+  const raw = new TextEncoder().encode(JSON.stringify(payload));
+  if (typeof CompressionStream === 'undefined') {
+    return { body: raw, gzipped: false };
+  }
+  try {
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    const writePromise = writer.write(raw).then(() => writer.close());
+    const reader = cs.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+    await writePromise;
+    return { body: concat(chunks, total), gzipped: true };
+  } catch {
+    return { body: raw, gzipped: false };
+  }
+}
+
+interface PendingFrame {
+  frame: Uint8Array;
+  onWritten?: () => void;
+}
+
 export class ProcProxy {
   readonly sab = new SharedArrayBuffer(PROC_RING_HEADER_BYTES + RING_BYTES);
   private readonly head = new Int32Array(this.sab, 0, 2);
@@ -93,7 +140,14 @@ export class ProcProxy {
   private readonly socks = new Map<number, Sock>();
   /** Ids of accepted connections. The worker chooses lower ids for its own sockets. */
   private nextConn = FIRST_ACCEPTED_SOCK_ID;
-  private readonly pending: Uint8Array[] = [];
+  private readonly pending: PendingFrame[] = [];
+  private readonly focusWaiters = new Map<number, (ok: boolean) => void>();
+  private nextFocusId = 1;
+  private retryPending = false;
+  private retryAttempt = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly unbindClientOpen: (() => void) | null;
+  private readonly fetchFn: typeof fetch | null;
   private pumping = false;
   private disposed = false;
 
@@ -101,9 +155,34 @@ export class ProcProxy {
   constructor(
     private readonly client: SystemWsClient | null,
     private readonly wake: () => void,
-  ) {}
+    fetchFn?: typeof fetch,
+  ) {
+    this.fetchFn =
+      fetchFn ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    this.unbindClientOpen = this.client
+      ? this.client.onOpen(() => this.triggerRetryNow())
+      : null;
+  }
+
+  /** Requests a full (including plugin files) background revalidation and resolves after the reply frame is written. */
+  requestRevalidate(): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    const focusId = this.nextFocusId++;
+    return new Promise<boolean>((resolve) => {
+      this.focusWaiters.set(focusId, resolve);
+      this.push(PROC_REVALIDATE_REQUEST, focusId, Uint8Array.of(1));
+    });
+  }
 
   handle(msg: ProcMessage): void {
+    if (msg.op === 'revalidate') {
+      void this.revalidate(msg.id, msg.claims, msg.focusIds ?? []);
+      return;
+    }
+    if (msg.op === 'revalidate_done') {
+      this.resolveFocusWaiters(msg.focusIds, msg.ok);
+      return;
+    }
     if (msg.op === 'spawn') {
       void this.spawn(msg);
       return;
@@ -173,6 +252,11 @@ export class ProcProxy {
   /** Stops the processes that still run. */
   dispose(): void {
     this.disposed = true;
+    this.clearRetryTimer();
+    this.retryPending = false;
+    this.unbindClientOpen?.();
+    for (const resolve of this.focusWaiters.values()) resolve(false);
+    this.focusWaiters.clear();
     this.pending.length = 0;
     for (const sock of this.socks.values()) void sock.handle?.close().catch(() => {});
     this.socks.clear();
@@ -276,9 +360,9 @@ export class ProcProxy {
     const proc: Proc = { handle: null, stdin: [], eof: false, writing: false, pty: msg.pty !== undefined };
     this.procs.set(pid, proc);
     let started = false;
-    const exit = (code: number, signal: number): void => {
+    const exit = (code: number, signal: number, unchecked = false): void => {
       this.procs.delete(pid);
-      this.push(PROC_EXIT, pid, int32Body(code, signal));
+      this.push(PROC_EXIT, pid, exitBody(code, signal, unchecked));
     };
     try {
       if (!this.client) throw new Error('no host connection');
@@ -311,7 +395,7 @@ export class ProcProxy {
           onError: (err) => {
             if (!started) return;
             this.push(PROC_STDERR, pid, new TextEncoder().encode(`${err.message}\n`));
-            exit(0, 9);
+            exit(0, 9, true);
           },
         },
       );
@@ -364,18 +448,89 @@ export class ProcProxy {
     if ('closing' in proc && proc.closing) void proc.handle.close().catch(() => {});
   }
 
-  private push(type: number, pid: number, body: Uint8Array): void {
+  private resolveFocusWaiters(focusIds: readonly number[], ok: boolean): void {
+    for (const id of focusIds) {
+      const resolve = this.focusWaiters.get(id);
+      if (resolve) {
+        this.focusWaiters.delete(id);
+        resolve(ok);
+      }
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleRetry(): void {
+    if (this.disposed) return;
+    this.retryPending = true;
+    this.clearRetryTimer();
+    const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(this.retryAttempt, 4));
+    this.retryAttempt += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.triggerRetryNow();
+    }, delay);
+  }
+
+  private triggerRetryNow(): void {
+    if (this.disposed || !this.retryPending) return;
+    this.clearRetryTimer();
+    this.push(PROC_REVALIDATE_REQUEST, 0, Uint8Array.of(0));
+  }
+
+  private async revalidate(id: number, claims: CacheClaim[], focusIds: number[]): Promise<void> {
+    this.clearRetryTimer();
+    try {
+      if (this.disposed || !this.fetchFn) throw new Error('no fetch');
+      const { body, gzipped } = await gzipJson({ claims });
+      if (this.disposed) return;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (gzipped) headers['Content-Encoding'] = 'gzip';
+      const resp = await this.fetchFn(FS_REVALIDATE_ROUTE, {
+        method: 'POST',
+        headers,
+        body: body as BodyInit,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = (await resp.json()) as { changed?: CacheChange[] } | null;
+      if (!data || !Array.isArray(data.changed)) throw new Error('invalid revalidate response');
+      if (this.disposed) return;
+      this.retryPending = false;
+      this.retryAttempt = 0;
+      this.clearRetryTimer();
+      if (data.changed.length > 0) {
+        this.push(PROC_REVALIDATE_DATA, id, jsonBody(data.changed));
+      }
+      this.push(PROC_REVALIDATE_END, id, Uint8Array.of(1), () => {
+        this.resolveFocusWaiters(focusIds, true);
+      });
+    } catch {
+      if (this.disposed) return;
+      this.push(PROC_REVALIDATE_END, id, Uint8Array.of(0), () => {
+        this.resolveFocusWaiters(focusIds, false);
+      });
+      this.scheduleRetry();
+    }
+  }
+
+  private push(type: number, pid: number, body: Uint8Array, onWritten?: () => void): void {
     if (this.disposed) return;
     let at = 0;
     do {
       const part = body.subarray(at, at + MAX_BODY_BYTES);
+      const isLast = at + MAX_BODY_BYTES >= body.length;
       const frame = new Uint8Array(PROC_FRAME_HEADER_BYTES + part.length);
       const view = new DataView(frame.buffer);
       view.setUint32(0, part.length, true);
       view.setUint8(4, type);
       view.setUint32(5, pid, true);
       frame.set(part, PROC_FRAME_HEADER_BYTES);
-      this.pending.push(frame);
+      this.pending.push({ frame, onWritten: isLast ? onWritten : undefined });
       at += MAX_BODY_BYTES;
     } while (at < body.length);
     void this.pump();
@@ -386,7 +541,8 @@ export class ProcProxy {
     this.pumping = true;
     const size = this.ring.length;
     while (this.pending.length > 0 && !this.disposed) {
-      const frame = this.pending[0];
+      const entry = this.pending[0];
+      const { frame } = entry;
       const head = Atomics.load(this.head, 0);
       const tail = Atomics.load(this.head, 1);
       if (frame.length > size - 1 - ((head - tail + size) % size)) {
@@ -402,6 +558,7 @@ export class ProcProxy {
       this.pending.shift();
       Atomics.notify(this.head, 0);
       this.wake();
+      entry.onWritten?.();
     }
     this.pumping = false;
   }

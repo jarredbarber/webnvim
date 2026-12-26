@@ -28,6 +28,8 @@ export interface RpcTransport {
   onStatus?(handler: (text: string) => void): () => void;
   onError?(handler: (message: string) => void): () => void;
   hasRunningTerminal?(): boolean;
+  /** Runs a background HOSTFS revalidation and resolves after the reply frame is written to the ring. */
+  revalidateCache?(): Promise<boolean>;
 }
 
 export interface PrewarmedWorker {
@@ -497,6 +499,13 @@ export class WorkerTransport implements RpcTransport {
 
   hasRunningTerminal(): boolean {
     return this.proc?.hasTerminal() ?? false;
+  }
+
+  revalidateCache(): Promise<boolean> {
+    if (!this.isOpen() || !this.proc || !this.options.workspaceRoot) {
+      return Promise.resolve(false);
+    }
+    return this.proc.requestRevalidate();
   }
 
   private teardownTransport(failureError?: Error, sendShutdown = true): void {
